@@ -72,8 +72,9 @@ pub trait Codec: Send + Sync + 'static {
 /// Decode one complete frame into a message, or classify why it isn't one.
 ///
 /// Bytes that aren't JSON are a Parse error (`-32700`) with no id; JSON that
-/// isn't a valid message (a batch, `"params": "x"`, a fractional id) is an
-/// Invalid Request (`-32600`) that echoes the id when it can be read. A
+/// isn't a valid message (a batch, `"params": "x"`, a fractional id, an
+/// envelope key given twice) is an Invalid Request (`-32600`) that echoes
+/// the id when it can be read. A
 /// leading UTF-8 byte-order mark is skipped: some Windows tooling writes
 /// one, and it is never part of a JSON text.
 ///
@@ -87,7 +88,13 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
     match codec.decode::<JsonRpcMessage>(bytes) {
         Ok(msg) => Ok(msg),
         Err(first) => match codec.decode::<serde_json::Value>(bytes) {
-            Ok(value) => JsonRpcMessage::from_value(value),
+            // Only to say which error is owed: the decoder above is the
+            // authority. A `Value` keeps the last of a key given twice, so
+            // it can make a message of a frame refused for repeating one.
+            Ok(value) => {
+                let refused = InvalidFrame::invalid(&value, &first);
+                Err(JsonRpcMessage::from_value(value).err().unwrap_or(refused))
+            }
             Err(_) => Err(InvalidFrame::unparseable(first)),
         },
     }
@@ -213,6 +220,36 @@ mod tests {
             b"\xEF\xBB\xBF{\"jsonrpc\":\"2.0\",\"method\":\"x\"}",
         );
         assert!(matches!(with_bom, Ok(JsonRpcMessage::Notification(_))));
+    }
+
+    /// A key the envelope gives twice is refused however the frame is
+    /// decoded: a peer reading the first copy and one reading the last would
+    /// disagree about what was sent.
+    #[test]
+    fn a_repeated_envelope_key_is_refused_on_every_path() {
+        use crate::codes;
+        let frames: [&[u8]; 4] = [
+            br#"{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}"#,
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/list"}"#,
+            br#"{"jsonrpc":"2.0","method":"x","params":{},"params":{"a":1}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":{},"result":{"b":2}}"#,
+        ];
+        for frame in frames {
+            let shown = core::str::from_utf8(frame).unwrap();
+            assert!(
+                SerdeJsonCodec.decode::<JsonRpcMessage>(frame).is_err(),
+                "decoded {shown}"
+            );
+            let refused = decode_message(&SerdeJsonCodec, frame)
+                .err()
+                .unwrap_or_else(|| panic!("decode_message accepted {shown}"));
+            assert_eq!(refused.code, codes::INVALID_REQUEST, "{shown}");
+            #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            assert!(
+                decode_message(&SonicRsCodec, frame).is_err(),
+                "sonic-rs: {shown}"
+            );
+        }
     }
 
     #[test]

@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `AuthError` is `Clone`.
 
+### Changed
+
+- **Behavior change:** a JSON-RPC frame that gives an envelope key
+  (`jsonrpc`, `id`, `method`, `params`, `result`, `error`) twice is refused
+  as an Invalid Request (`-32600`). beta.2 kept the last copy. A peer or
+  gateway that reads the first copy would act on a different message than
+  the one this SDK answered.
+
 ### Fixed
 
 - `IntrospectionValidator`: concurrent requests with the same token share
