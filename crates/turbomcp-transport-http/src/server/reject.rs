@@ -316,12 +316,13 @@ pub(super) fn unsupported_media_type_rejection() -> Response {
 /// A body that couldn't be read (over the size limit, or cut off), with an
 /// HTTP status and a JSON-RPC error rather than plain text.
 pub(super) fn body_read_rejection(err: &axum::Error) -> Response {
-    // axum's `to_bytes` wraps `http_body_util::LengthLimitError` when the body
-    // exceeds `max_body_bytes`.
-    let too_large = err
-        .to_string()
-        .to_ascii_lowercase()
-        .contains("length limit");
+    // `to_bytes` reports a body over `max_body_bytes` as an
+    // `http_body_util::LengthLimitError`, boxed in an `axum::Error` or two.
+    let too_large =
+        core::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |cause| {
+            cause.source()
+        })
+        .any(|cause| cause.is::<http_body_util::LengthLimitError>());
     let (status, message) = if too_large {
         (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -413,6 +414,28 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(!text.contains("redis"), "{text}");
         assert!(text.contains("temporarily unavailable"), "{text}");
+    }
+
+    /// A body over the limit is told apart by its error's type, whatever
+    /// the error says.
+    #[test]
+    fn only_a_body_over_the_limit_is_413() {
+        let over = futures::executor::block_on(axum::body::to_bytes(
+            axum::body::Body::from("longer than one byte"),
+            1,
+        ))
+        .unwrap_err();
+        assert_eq!(
+            body_read_rejection(&over).status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let cut_off = axum::Error::new(std::io::Error::other(
+            "stream reset by peer past its length limit",
+        ));
+        assert_eq!(
+            body_read_rejection(&cut_off).status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[test]
