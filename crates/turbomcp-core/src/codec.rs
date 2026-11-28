@@ -6,7 +6,14 @@
 //!
 //! - [`SerdeJsonCodec`] — the portable baseline. Always available, including on
 //!   `wasm32`.
-//! - [`SonicRsCodec`] — SIMD-accelerated JSON (behind the `simd` feature, native
+#![cfg_attr(
+    all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")),
+    doc = "- [`SonicRsCodec`] — SIMD-accelerated JSON (behind the `simd` feature, native"
+)]
+#![cfg_attr(
+    not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    doc = "- `SonicRsCodec` — SIMD-accelerated JSON (behind the `simd` feature, native"
+)]
 //!   `x86_64`/`aarch64` only). [`DefaultCodec`] resolves to this where supported.
 //!
 //! All codecs are version-independent: they serialize whatever

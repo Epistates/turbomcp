@@ -289,8 +289,16 @@ impl fmt::Debug for Extensions {
 /// Read-only metadata about a single request.
 ///
 /// `#[non_exhaustive]`: construct via [`RequestContext::new`] + the `with_*`
-/// builders (the framework) or [`RequestContext::test_default`] (downstream
-/// tests, behind the `test-util` feature).
+/// builders (the framework) or
+#[cfg_attr(
+    any(feature = "test-util", test),
+    doc = "[`RequestContext::test_default`]"
+)]
+#[cfg_attr(
+    not(any(feature = "test-util", test)),
+    doc = "`RequestContext::test_default`"
+)]
+/// (downstream tests, behind the `test-util` feature).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RequestContext {
