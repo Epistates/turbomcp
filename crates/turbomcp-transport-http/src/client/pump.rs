@@ -29,6 +29,19 @@ pub(super) fn bounded_sse(
     )
 }
 
+/// What [`bounded_events`] ends a stream with. A resume replays the event
+/// that was too large, so a stream that ends this way is never resumed.
+#[derive(Debug)]
+pub(super) struct EventTooLarge;
+
+impl std::fmt::Display for EventTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSE event limit exceeded")
+    }
+}
+
+impl std::error::Error for EventTooLarge {}
+
 /// Cap each SSE event at `max_bytes`: the count restarts at every blank line
 /// (an event boundary), so a long stream of small events is fine and one
 /// endless event is not.
@@ -44,7 +57,7 @@ pub(super) fn bounded_events(
         for &b in &chunk {
             size += 1;
             if size > max_bytes {
-                return Err(std::io::Error::other("SSE event limit exceeded"));
+                return Err(std::io::Error::other(EventTooLarge));
             }
             if b == b'\n' {
                 if !prev_cr {
@@ -511,7 +524,19 @@ pub(super) async fn pump_sse(
                     event
                 }
                 Err(e) => {
-                    stream_err = Some(format!("sse stream error: {e}"));
+                    // Only a dropped connection is worth resuming: an event
+                    // too large, or one that isn't UTF-8 or SSE, comes back
+                    // the same on every replay.
+                    let resumable = matches!(
+                        &e,
+                        eventsource_stream::EventStreamError::Transport(io)
+                            if !io.get_ref().is_some_and(|inner| inner.is::<EventTooLarge>())
+                    );
+                    let message = format!("sse stream error: {e}");
+                    if !resumable {
+                        return Err(message.into());
+                    }
+                    stream_err = Some(message);
                     break;
                 }
             };

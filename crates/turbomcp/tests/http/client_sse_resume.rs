@@ -195,3 +195,99 @@ async fn retry_limit_does_not_discard_a_completed_response() {
     assert_eq!(f.state.resumes.load(Ordering::SeqCst), 0);
     f.client.connection().close().await;
 }
+
+/// An event over the client's size limit fails the call at once. Resuming
+/// replays the same event, which the limit refuses the same way, so a resume
+/// only re-downloads it, up to eight times with backoff, until the call
+/// times out.
+#[tokio::test]
+async fn an_oversized_event_fails_the_call_without_resuming() {
+    let padding = "x".repeat(4096);
+    // A priming event first, as a resumable server sends when the stream
+    // opens: it gives the client a cursor to resume from, so the oversized
+    // event after it is what a resume replays. Sent apart, as a server
+    // would, so the two don't share the chunk the limit refuses.
+    let oversized = move |id: &Value| {
+        use futures::StreamExt as _;
+        let reply = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[],"_meta":{"padding":padding}}});
+        let priming = futures::stream::once(async {
+            Ok::<_, std::convert::Infallible>(String::from("id: p0\ndata: \n\n"))
+        });
+        let event = futures::stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(format!("id: e1\ndata: {reply}\n\n"))
+        });
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(priming.chain(event)),
+        )
+            .into_response()
+    };
+    let for_post = oversized.clone();
+    let pending = Arc::new(Mutex::new(Value::Null));
+    let (pending_post, pending_get) = (Arc::clone(&pending), Arc::clone(&pending));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&resumes);
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(msg): Json<Value>| {
+            let oversized = for_post.clone();
+            let pending = Arc::clone(&pending_post);
+            async move {
+                match msg["method"].as_str().unwrap() {
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "initialize" => (
+                        [("mcp-session-id", "oversized-session")],
+                        Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":{
+                            "protocolVersion":"2025-11-25",
+                            "serverInfo":{"name":"oversized","version":"1"},
+                            "capabilities":{"tools":{}}}})),
+                    )
+                        .into_response(),
+                    _ => {
+                        *pending.lock().unwrap() = msg["id"].clone();
+                        oversized(&msg["id"])
+                    }
+                }
+            }
+        })
+        .get(move |headers: HeaderMap| {
+            let oversized = oversized.clone();
+            let pending = Arc::clone(&pending_get);
+            let counted = Arc::clone(&counted);
+            async move {
+                if !headers.contains_key("last-event-id") {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let id = pending.lock().unwrap().clone();
+                oversized(&id)
+            }
+        })
+        .delete(|| async { StatusCode::NO_CONTENT }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut limits = turbomcp::client::HttpClientLimits::default();
+    limits.max_response_bytes = 1024;
+    let transport = HttpClientTransport::new(url).unwrap().with_limits(limits);
+    let client = ClientBuilder::new("oversized-client", "1")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_timeout(Duration::from_secs(30))
+        .connect(transport)
+        .await
+        .unwrap();
+
+    let started = Instant::now();
+    let refused = client.list_tools(None).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(resumes.load(Ordering::SeqCst), 0, "resumed an oversized event");
+    server.abort();
+}
