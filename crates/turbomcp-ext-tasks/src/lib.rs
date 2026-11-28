@@ -493,15 +493,19 @@ impl Extension for TasksExtension {
         let value = match serde_json::to_value(CreateTaskResult::new(render::task(&task))) {
             Ok(v) => v,
             Err(e) => {
+                let failed = turbomcp_core::JsonRpcError {
+                    code: turbomcp_core::codes::INTERNAL_ERROR,
+                    message: format!("serialize CreateTaskResult: {e}"),
+                    data: None,
+                };
+                // The client never learns the task's id: settle it, so it
+                // doesn't hold its owner's running slot until its TTL ends
+                // (if it has one).
                 cancel.cancel();
-                return Some(error(
-                    request.id,
-                    turbomcp_core::JsonRpcError {
-                        code: turbomcp_core::codes::INTERNAL_ERROR,
-                        message: format!("serialize CreateTaskResult: {e}"),
-                        data: None,
-                    },
-                ));
+                self.store
+                    .complete(&task.task_id, TaskOutcome::Error(failed.clone()))
+                    .await;
+                return Some(error(request.id, failed));
             }
         };
         let store = Arc::clone(&self.store);
