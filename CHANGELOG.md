@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway that reads the first copy would act on a different message than
   the one this SDK answered.
 
+- **Behavior change:** the HTTP server refuses a `2025-*` request whose
+  `Mcp-Session-Id` is given twice, or isn't visible ASCII, with `400` and an
+  Invalid Request (`-32600`). beta.2 used the first copy.
+
 ### Fixed
 
 - The client runs a server request that reuses the id of one still in

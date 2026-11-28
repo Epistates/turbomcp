@@ -232,6 +232,19 @@ pub(super) fn header_mismatch_rejection(id: Option<&RequestId>, detail: &str) ->
     )
 }
 
+/// `400` + Invalid Request (`-32600`) for an `Mcp-Session-Id` that can't name
+/// a session: given twice, or not visible ASCII. The header is the `2025-*`
+/// wires', which have no header-mismatch code.
+pub(super) fn session_header_rejection(detail: &str) -> Response {
+    transport_error(
+        StatusCode::BAD_REQUEST,
+        None,
+        turbomcp_core::codes::INVALID_REQUEST,
+        format!("Invalid Request: {detail}"),
+        None,
+    )
+}
+
 /// `400` + `-32602` for a stateless request whose `_meta` envelope is missing
 /// a field SEP-2575 requires.
 pub(super) fn envelope_rejection(id: &RequestId, field: &str) -> Response {

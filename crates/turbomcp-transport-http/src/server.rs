@@ -55,9 +55,9 @@ use guards::{
     expires_at, is_json,
 };
 use reject::{
-    body_read_rejection, deadline_passed, envelope_rejection, header_mismatch_rejection,
-    insufficient_scope, invalid_frame_response, method_not_allowed, not_acceptable_rejection,
-    protocol_error_response, response_on_stateless_wire_rejection, service_unavailable,
+    body_read_rejection, deadline_passed, envelope_rejection, insufficient_scope,
+    invalid_frame_response, method_not_allowed, not_acceptable_rejection, protocol_error_response,
+    response_on_stateless_wire_rejection, service_unavailable, session_header_rejection,
     session_not_found, session_required_rejection, sessions_need_an_owner, too_many_requests,
     unknown_event_rejection, unsupported_media_type_rejection, version_header_rejection,
 };

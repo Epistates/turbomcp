@@ -11,9 +11,8 @@ pub(super) fn session_id_header(headers: &HeaderMap) -> Result<Option<&str>, Box
         return Ok(None);
     };
     if iter.next().is_some() {
-        return Err(Box::new(header_mismatch_rejection(
-            None,
-            "duplicate Mcp-Session-Id header",
+        return Err(Box::new(session_header_rejection(
+            "Mcp-Session-Id is given more than once",
         )));
     }
     let sid = first
@@ -21,8 +20,7 @@ pub(super) fn session_id_header(headers: &HeaderMap) -> Result<Option<&str>, Box
         .ok()
         .filter(|s| !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b)))
         .ok_or_else(|| {
-            Box::new(header_mismatch_rejection(
-                None,
+            Box::new(session_header_rejection(
                 "Mcp-Session-Id must contain only visible ASCII characters",
             ))
         })?;
