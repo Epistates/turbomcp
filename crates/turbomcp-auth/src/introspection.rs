@@ -104,6 +104,10 @@ impl core::fmt::Debug for ClientAuth {
     }
 }
 
+/// One call to the endpoint, and its answer: every request for the same
+/// token that arrives while it runs shares it, a failure included.
+type Flight = tokio::sync::OnceCell<Result<AuthPrincipal, AuthError>>;
+
 #[derive(Clone)]
 struct Cached {
     principal: AuthPrincipal,
@@ -151,9 +155,10 @@ pub struct IntrospectionValidator {
     /// unknown token costs one, and those are what an unauthenticated caller
     /// controls.
     in_flight: Arc<tokio::sync::Semaphore>,
-    /// Per-token-digest singleflight locks: concurrent misses for the same
-    /// token share one upstream call instead of multiplying load.
-    singleflight: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
+    /// The calls in flight, by token digest: concurrent misses for the same
+    /// token share one call and its answer, so an endpoint that is down is
+    /// asked once, not once per request in turn.
+    flights: Mutex<HashMap<[u8; 32], Weak<Flight>>>,
     client: reqwest::Client,
     policy: NetworkPolicy,
 }
@@ -223,7 +228,7 @@ impl IntrospectionValidator {
                 .time_to_live(Self::NEGATIVE_TTL)
                 .build(),
             in_flight: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT)),
-            singleflight: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
             client,
             policy,
         })
@@ -330,17 +335,30 @@ impl IntrospectionValidator {
         None
     }
 
-    fn singleflight_lock(&self, key: [u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.singleflight.lock();
+    /// The call in flight for `key`, joined or started.
+    fn flight(&self, key: [u8; 32]) -> Arc<Flight> {
+        let mut map = self.flights.lock();
         if map.len() > 256 {
             map.retain(|_, w| w.strong_count() > 0);
         }
         if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
             return existing;
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(key, Arc::downgrade(&lock));
-        lock
+        let flight = Arc::new(Flight::new());
+        map.insert(key, Arc::downgrade(&flight));
+        flight
+    }
+
+    /// Retire `flight`, which has its answer: a request after it asks
+    /// afresh, or finds what it cached.
+    fn landed(&self, key: &[u8; 32], flight: &Arc<Flight>) {
+        let mut map = self.flights.lock();
+        if map
+            .get(key)
+            .is_some_and(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(flight)))
+        {
+            map.remove(key);
+        }
     }
 
     async fn validate_inner(&self, token: &str) -> Result<AuthPrincipal, AuthError> {
@@ -351,9 +369,16 @@ impl IntrospectionValidator {
         if let Some(answer) = self.cached_answer(&key) {
             return answer;
         }
-        let sf = self.singleflight_lock(key);
-        let _sf_guard = sf.lock().await;
-        // Recheck caches after joining any in-flight introspection for the same token.
+        let flight = self.flight(key);
+        // Should the request asking be dropped, the next one waiting asks.
+        let answer = flight.get_or_init(|| self.ask(token, key)).await.clone();
+        self.landed(&key, &flight);
+        answer
+    }
+
+    /// Ask the endpoint about `token`, unless an answer landed since the
+    /// request looked, and remember what it says.
+    async fn ask(&self, token: &str, key: [u8; 32]) -> Result<AuthPrincipal, AuthError> {
         if let Some(answer) = self.cached_answer(&key) {
             return answer;
         }

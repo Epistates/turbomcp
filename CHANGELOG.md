@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `AuthError` is `Clone`.
+
 ### Fixed
+
+- `IntrospectionValidator`: concurrent requests with the same token share
+  one call to the introspection endpoint and its answer, a failure included.
+  They shared a lock instead, so while the endpoint was down each request
+  asked in turn: the tenth of ten waited for nine timeouts before its own.
 
 - The gateway keeps an upstream connection that a waiting call opened after
   the call that started opening it gave up or failed. The pool dropped the

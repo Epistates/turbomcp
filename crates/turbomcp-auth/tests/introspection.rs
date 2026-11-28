@@ -31,6 +31,8 @@ struct Endpoint {
     /// Token → the answer to give for it (or a status to fail with).
     answers: Arc<Mutex<HashMap<String, Result<Value, u16>>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// How long each answer takes.
+    takes: Arc<Mutex<Duration>>,
 }
 
 impl Endpoint {
@@ -65,6 +67,8 @@ async fn introspect(
             .map(str::to_owned),
         form: form.clone(),
     });
+    let takes = *endpoint.takes.lock().unwrap();
+    tokio::time::sleep(takes).await;
     let token = form.get("token").cloned().unwrap_or_default();
     match endpoint.answers.lock().unwrap().get(&token).cloned() {
         Some(Ok(answer)) => (StatusCode::OK, Json(answer)),
@@ -283,6 +287,30 @@ async fn an_unreachable_or_failing_endpoint_closes() {
         gone.validate("any").await,
         Err(AuthError::Unavailable(_))
     ));
+}
+
+/// Concurrent requests with one token share one call to the endpoint, its
+/// failure included: an endpoint that's down is asked once, not once per
+/// request in turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_with_one_token_share_a_call_that_fails() {
+    let (url, endpoint) = serve().await;
+    endpoint.fail("boom", 503);
+    *endpoint.takes.lock().unwrap() = Duration::from_millis(200);
+    let v = validator(&url);
+    let (a, b, c, d) = tokio::join!(
+        v.validate("boom"),
+        v.validate("boom"),
+        v.validate("boom"),
+        v.validate("boom"),
+    );
+    for answer in [a, b, c, d] {
+        assert!(
+            matches!(answer, Err(AuthError::Unavailable(_))),
+            "{answer:?}"
+        );
+    }
+    assert_eq!(endpoint.calls(), 1);
 }
 
 #[tokio::test]

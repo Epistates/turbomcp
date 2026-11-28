@@ -1,7 +1,7 @@
 //! Auth failures.
 
 /// Why a bearer token was rejected.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuthError {
     /// No `Authorization` header was presented.
