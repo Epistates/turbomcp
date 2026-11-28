@@ -2,7 +2,6 @@
 //! for it, `_meta`, log level, cancellation, and the timeout pausing while
 //! the client answers a server request.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +13,8 @@ use turbomcp::client::{
 use turbomcp::prelude::*;
 use turbomcp::{CancellationToken, LineTransport, SerdeJsonCodec};
 
-static SLOW_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The `tag`s of the `slow` calls whose cancellation reached the handler.
+static SLOW_CANCELLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Clone)]
 struct Worker;
@@ -33,20 +33,18 @@ impl Worker {
         "done".into()
     }
 
-    /// Sleep. The server cancels by dropping the handler, which the guard
-    /// records.
+    /// Sleep `ms`, recording `tag` if the call's cancellation reaches it
+    /// first (its token fires: under the default, cooperative cancellation
+    /// the handler is told rather than dropped).
     #[tool]
-    async fn slow(&self, ms: u64) -> String {
-        struct Unfinished;
-        impl Drop for Unfinished {
-            fn drop(&mut self) {
-                SLOW_CANCELLED.store(true, Ordering::SeqCst);
+    async fn slow(&self, ctx: &CallToolContext, ms: u64, tag: Option<String>) -> String {
+        tokio::select! {
+            () = ctx.base.cancellation.cancelled() => {
+                SLOW_CANCELLED.lock().unwrap().extend(tag);
+                "cancelled".into()
             }
+            () = tokio::time::sleep(Duration::from_millis(ms)) => "slept".into(),
         }
-        let guard = Unfinished;
-        tokio::time::sleep(Duration::from_millis(ms)).await;
-        std::mem::forget(guard);
-        "slept".into()
     }
 
     /// What arrived in `_meta`.
@@ -219,14 +217,19 @@ async fn cancellation_ends_the_call_and_tells_the_server() {
     let err = client
         .call_tool_with(
             "slow",
-            args(json!({ "ms": 5000 })),
+            args(json!({ "ms": 5000, "tag": "cancelled-by-token" })),
             &CallOptions::new().with_cancellation(token),
         )
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::Cancelled), "{err}");
     for _ in 0..100 {
-        if SLOW_CANCELLED.load(Ordering::SeqCst) {
+        if SLOW_CANCELLED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|tag| tag == "cancelled-by-token")
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
