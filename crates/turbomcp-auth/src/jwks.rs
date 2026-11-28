@@ -303,6 +303,10 @@ mod http {
         }
 
         /// Configure outbound network policy and a redirect-disabled HTTP client.
+        ///
+        /// Builds a fresh HTTP client, so set the policy first: a client set
+        /// earlier (`with_customized_http_client`, `with_http_client`) is replaced.
+        ///
         /// # Errors
         /// Returns an error if HTTP initialization fails.
         pub fn with_network_policy(

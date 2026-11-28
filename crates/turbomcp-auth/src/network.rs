@@ -176,10 +176,8 @@ impl NetworkPolicy {
         })
     }
 
-    /// Customize a [`reqwest::ClientBuilder`] (for custom TLS roots, client
-    /// certificates, or default headers) while guaranteeing this policy's
-    /// redirect, proxy, and DNS-resolution defenses remain enforced, returning
-    /// a [`PolicyHttpClient`].
+    /// [`build_http_client`](Self::build_http_client), returning a
+    /// [`PolicyHttpClient`].
     ///
     /// # Errors
     /// Returns an error if the TLS/HTTP client cannot be initialized.
@@ -194,8 +192,13 @@ impl NetworkPolicy {
     }
 
     /// Customize a [`reqwest::ClientBuilder`] (for custom TLS roots, client
-    /// certificates, or default headers) while guaranteeing this policy's
-    /// redirect, proxy, and DNS-resolution defenses remain enforced.
+    /// certificates, or default headers). This policy's redirect, proxy and
+    /// resolver settings are applied again after `customize`, so it can't
+    /// turn them off. It can still pin a name to an address with
+    /// [`resolve`](reqwest::ClientBuilder::resolve) or
+    /// [`resolve_to_addrs`](reqwest::ClientBuilder::resolve_to_addrs), which
+    /// reqwest consults before any resolver: an address pinned that way is
+    /// never checked against this policy.
     ///
     /// # Errors
     /// Returns an error if the TLS/HTTP client cannot be initialized.

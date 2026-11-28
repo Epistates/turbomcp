@@ -124,6 +124,9 @@ impl MachineAuthorization {
 
     /// Reach endpoints under `policy` instead.
     ///
+    /// Builds a fresh HTTP client, so set the policy first: a client set
+    /// earlier (`with_customized_http_client`, `with_http_client`) is replaced.
+    ///
     /// # Errors
     /// The HTTP client failing to build under the policy.
     pub fn with_network_policy(

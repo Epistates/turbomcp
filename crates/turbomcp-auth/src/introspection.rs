@@ -282,6 +282,9 @@ impl IntrospectionValidator {
     /// which allows a private authorization server, since the URL is the
     /// operator's own).
     ///
+    /// Builds a fresh HTTP client, so set the policy first: a client set
+    /// earlier (`with_customized_http_client`, `with_http_client`) is replaced.
+    ///
     /// # Errors
     /// [`AuthError::KeyUnavailable`] if the HTTP client can't be built.
     pub fn with_network_policy(mut self, policy: NetworkPolicy) -> Result<Self, AuthError> {

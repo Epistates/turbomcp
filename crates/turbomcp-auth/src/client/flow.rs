@@ -239,6 +239,10 @@ impl OAuthClient {
     }
 
     /// Configure outbound address policy and rebuild the redirect-disabled client.
+    ///
+    /// Builds a fresh HTTP client, so set the policy first: a client set
+    /// earlier (`with_customized_http_client`, `with_http_client`) is replaced.
+    ///
     /// # Errors
     /// Returns an error if HTTP client initialization fails.
     pub fn with_network_policy(
