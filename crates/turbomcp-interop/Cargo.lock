@@ -1004,8 +1004,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -1706,8 +1704,6 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror",
- "tokio",
- "tokio-stream",
 ]
 
 [[package]]
@@ -3215,6 +3211,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -3247,6 +3245,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
+ "serde_path_to_error",
  "sha2",
  "thiserror",
  "time",
@@ -3257,6 +3256,7 @@ dependencies = [
  "turbomcp-protocol",
  "turbomcp-service",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

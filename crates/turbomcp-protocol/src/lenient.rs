@@ -79,11 +79,20 @@ fn to_f64<E: serde::de::Error>(number: Number) -> Result<f64, E> {
 
 /// `value` as an `i64` if it is whole and exactly representable (within
 /// ±2^53, past which a double is no longer an exact integer), keeping `-0.0`
-/// a float.
+/// a float when serializing.
 fn whole(value: f64) -> Option<i64> {
+    if value == 0.0 && value.is_sign_negative() {
+        return None;
+    }
+    whole_i64(value)
+}
+
+/// `value` as an `i64` if it is whole and exactly representable, mapping
+/// `-0.0` to `0` (JSON Schema treats `-0.0` as the integer `0`).
+pub(crate) fn whole_i64(value: f64) -> Option<i64> {
     const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
     // `core` has no `f64::fract`; NaN fails the range check.
-    if !(-EXACT..=EXACT).contains(&value) || (value == 0.0 && value.is_sign_negative()) {
+    if !(-EXACT..=EXACT).contains(&value) {
         return None;
     }
     #[allow(clippy::cast_possible_truncation)] // within 2^53
@@ -113,11 +122,14 @@ pub(crate) fn option_integer<'de, D: Deserializer<'de>>(
         .transpose()
 }
 
-fn to_i64<E: serde::de::Error>(number: Number) -> Result<i64, E> {
+pub(crate) fn number_to_i64(number: &Number) -> Option<i64> {
     number
         .as_i64()
-        .or_else(|| number.as_f64().and_then(whole))
-        .ok_or_else(|| E::custom(format_args!("not an integer: {number}")))
+        .or_else(|| number.as_f64().and_then(whole_i64))
+}
+
+fn to_i64<E: serde::de::Error>(number: Number) -> Result<i64, E> {
+    number_to_i64(&number).ok_or_else(|| E::custom(format_args!("not an integer: {number}")))
 }
 
 /// Any JSON value, with a present `null` kept as `Some(Value::Null)`.
@@ -151,9 +163,16 @@ pub(crate) fn ttl_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, 
     if number.as_i64().is_some() {
         return Ok(0); // negative
     }
-    let ms = number
-        .as_f64()
-        .ok_or_else(|| D::Error::custom(format_args!("ttlMs out of range: {number}")))?;
+    let Some(ms) = number.as_f64() else {
+        // Under `arbitrary_precision`, a huge negative number like `-1e400`
+        // overflows `f64` but is still negative (SHOULD treat as 0).
+        if alloc::string::ToString::to_string(&number).starts_with('-') {
+            return Ok(0);
+        }
+        return Err(D::Error::custom(format_args!(
+            "ttlMs out of range: {number}"
+        )));
+    };
     if ms.is_nan() || ms <= 0.0 {
         return Ok(0);
     }

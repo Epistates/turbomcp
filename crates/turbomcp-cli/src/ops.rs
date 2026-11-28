@@ -5,6 +5,7 @@
 //! (the `2026-07-28` wire types), for scripts.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -14,6 +15,27 @@ use turbomcp_protocol::v2026_07_28::types as wire;
 
 use crate::Failure;
 use crate::target::Target;
+
+/// Write a line to stdout, swallowing `BrokenPipe` cleanly so piping output to
+/// tools like `head` exits cleanly instead of panicking.
+fn write_line(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{text}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Write without a trailing newline, swallowing `BrokenPipe`.
+fn write_part(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match write!(out, "{text}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// `text` from a server, safe to print: control characters (a terminal
 /// escape among them) are escaped, line breaks and tabs kept.
@@ -50,8 +72,7 @@ fn to_json<W: serde::Serialize>(value: W) -> Result<Value> {
 }
 
 fn print_json(value: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    write_line(&serde_json::to_string_pretty(value)?)
 }
 
 /// The widest the name column is padded to. The names are the server's, and
@@ -60,7 +81,7 @@ fn print_json(value: &Value) -> Result<()> {
 const MAX_NAME_COLUMN: usize = 40;
 
 /// `name — summary`, aligned.
-fn print_rows(rows: &[(String, String)]) {
+fn print_rows(rows: &[(String, String)]) -> Result<()> {
     let width = rows
         .iter()
         .map(|(name, _)| name.len())
@@ -70,11 +91,12 @@ fn print_rows(rows: &[(String, String)]) {
     for (name, summary) in rows {
         let (name, summary) = (shown(name), shown(summary));
         if summary.is_empty() {
-            println!("{name}");
+            write_line(&name)?;
         } else {
-            println!("{name:width$}  {summary}");
+            write_line(&format!("{name:width$}  {summary}"))?;
         }
     }
+    Ok(())
 }
 
 /// The first line of `text`, for a one-line summary.
@@ -86,7 +108,12 @@ fn first_line(text: Option<&str>) -> String {
 
 pub async fn tools(target: &Target, json: bool) -> Result<()> {
     let connected = target.connect().await?;
-    let tools = connected.client.list_all_tools().await;
+    let caps = connected.client.server_capabilities().clone();
+    let tools = if caps.tools.is_none() {
+        Ok(Vec::new())
+    } else {
+        connected.client.list_all_tools().await
+    };
     connected.close().await;
     let tools = tools.map_err(failed("listing tools"))?;
     if json {
@@ -100,8 +127,7 @@ pub async fn tools(target: &Target, json: bool) -> Result<()> {
             (t.name.clone(), summary)
         })
         .collect();
-    print_rows(&rows);
-    Ok(())
+    print_rows(&rows)
 }
 
 pub async fn resources(target: &Target, json: bool) -> Result<()> {
@@ -149,13 +175,17 @@ pub async fn resources(target: &Target, json: bool) -> Result<()> {
         );
         (t.uri_template.clone(), format!("(template) {summary}"))
     }));
-    print_rows(&rows);
-    Ok(())
+    print_rows(&rows)
 }
 
 pub async fn prompts(target: &Target, json: bool) -> Result<()> {
     let connected = target.connect().await?;
-    let prompts = connected.client.list_all_prompts().await;
+    let caps = connected.client.server_capabilities().clone();
+    let prompts = if caps.prompts.is_none() {
+        Ok(Vec::new())
+    } else {
+        connected.client.list_all_prompts().await
+    };
     connected.close().await;
     let prompts = prompts.map_err(failed("listing prompts"))?;
     if json {
@@ -185,13 +215,17 @@ pub async fn prompts(target: &Target, json: bool) -> Result<()> {
             (name, summary)
         })
         .collect();
-    print_rows(&rows);
-    Ok(())
+    print_rows(&rows)
 }
 
-/// `key=value` pairs as a JSON object: a value that parses as JSON (a
-/// number, `true`, an object) is that, anything else is a string.
-pub fn arguments(json_args: Option<&str>, pairs: &[String]) -> Result<Map<String, Value>> {
+/// `key=value` pairs as a JSON object: values in `pairs` that parse as JSON (a
+/// number, `true`, an object) become that JSON value, anything else a string;
+/// values in `str_pairs` are always kept as verbatim JSON strings.
+pub fn arguments(
+    json_args: Option<&str>,
+    pairs: &[String],
+    str_pairs: &[String],
+) -> Result<Map<String, Value>> {
     let mut args = match json_args {
         Some(text) => match serde_json::from_str(text).context("--args-json is not JSON")? {
             Value::Object(map) => map,
@@ -206,36 +240,45 @@ pub fn arguments(json_args: Option<&str>, pairs: &[String]) -> Result<Map<String
         let value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.into()));
         args.insert(key.to_owned(), value);
     }
+    for pair in str_pairs {
+        let (key, value) = pair
+            .split_once('=')
+            .with_context(|| format!("argument `{pair}` is not `key=value`"))?;
+        args.insert(key.to_owned(), Value::String(value.to_owned()));
+    }
     Ok(args)
 }
 
 /// Print content blocks (`content` of a tool result, a prompt message's
 /// `content`) for reading: text as is, anything else summarized.
-fn print_content(block: &Value) {
+fn print_content(block: &Value) -> Result<()> {
     match block.get("type").and_then(Value::as_str) {
-        Some("text") => println!("{}", shown(block["text"].as_str().unwrap_or_default())),
-        Some(kind @ ("image" | "audio")) => println!(
+        Some("text") => write_line(&shown(block["text"].as_str().unwrap_or_default())),
+        Some(kind @ ("image" | "audio")) => write_line(&format!(
             "[{kind} {}, {} base64 bytes]",
             shown(block["mimeType"].as_str().unwrap_or("?")),
             block["data"].as_str().map_or(0, str::len)
-        ),
-        Some("resource_link") => println!("[link {}]", shown(block["uri"].as_str().unwrap_or("?"))),
+        )),
+        Some("resource_link") => write_line(&format!(
+            "[link {}]",
+            shown(block["uri"].as_str().unwrap_or("?"))
+        )),
         Some("resource") => print_resource_contents(&block["resource"]),
         // JSON escapes control characters itself.
-        _ => println!("{block}"),
+        _ => write_line(&block.to_string()),
     }
 }
 
-fn print_resource_contents(contents: &Value) {
+fn print_resource_contents(contents: &Value) -> Result<()> {
     match (contents.get("text"), contents.get("blob")) {
-        (Some(text), _) => println!("{}", shown(text.as_str().unwrap_or_default())),
-        (None, Some(blob)) => println!(
+        (Some(text), _) => write_line(&shown(text.as_str().unwrap_or_default())),
+        (None, Some(blob)) => write_line(&format!(
             "[{} {}, {} base64 bytes]",
             shown(contents["uri"].as_str().unwrap_or("?")),
             shown(contents["mimeType"].as_str().unwrap_or("binary")),
             blob.as_str().map_or(0, str::len)
-        ),
-        _ => println!("{contents}"),
+        )),
+        _ => write_line(&contents.to_string()),
     }
 }
 
@@ -251,10 +294,10 @@ pub async fn call(target: &Target, tool: &str, args: Map<String, Value>, json: b
         print_json(&wire)?;
     } else {
         for block in wire["content"].as_array().into_iter().flatten() {
-            print_content(block);
+            print_content(block)?;
         }
         if let Some(structured) = wire.get("structuredContent") {
-            println!("{}", serde_json::to_string_pretty(structured)?);
+            write_line(&serde_json::to_string_pretty(structured)?)?;
         }
     }
     if tool_failed {
@@ -274,7 +317,7 @@ pub async fn read(target: &Target, uri: &str, json: bool) -> Result<()> {
         return print_json(&wire);
     }
     for contents in wire["contents"].as_array().into_iter().flatten() {
-        print_resource_contents(contents);
+        print_resource_contents(contents)?;
     }
     Ok(())
 }
@@ -295,8 +338,11 @@ pub async fn prompt(
         return print_json(&wire);
     }
     for message in wire["messages"].as_array().into_iter().flatten() {
-        print!("{}: ", shown(message["role"].as_str().unwrap_or("?")));
-        print_content(&message["content"]);
+        write_part(&format!(
+            "{}: ",
+            shown(message["role"].as_str().unwrap_or("?"))
+        ))?;
+        print_content(&message["content"])?;
     }
     Ok(())
 }
@@ -384,12 +430,12 @@ pub async fn probe(target: &Target, json: bool) -> Result<()> {
             .as_deref()
             .map(|t| format!(" ({t})"))
             .unwrap_or_default();
-        println!(
+        write_line(&format!(
             "server        {}",
             shown(&format!("{} {}{title}", info.name, info.version))
-        );
+        ))?;
     }
-    println!(
+    write_line(&format!(
         "negotiated    {} ({})",
         version.as_str(),
         if version.is_stateful() {
@@ -397,11 +443,14 @@ pub async fn probe(target: &Target, json: bool) -> Result<()> {
         } else {
             "stateless"
         }
-    );
+    ))?;
     for (label, outcome) in &revisions {
         match outcome {
-            Ok(version) => println!("  {label:<11} yes: {}", version.as_str()),
-            Err(e) => println!("  {label:<11} no: {}", shown(&first_line(Some(e)))),
+            Ok(version) => write_line(&format!("  {label:<11} yes: {}", version.as_str()))?,
+            Err(e) => write_line(&format!(
+                "  {label:<11} no: {}",
+                shown(&first_line(Some(e)))
+            ))?,
         }
     }
     let declared = capabilities(&caps);
@@ -410,10 +459,10 @@ pub async fn probe(target: &Target, json: bool) -> Result<()> {
         .into_iter()
         .flat_map(|m| m.keys().map(String::as_str))
         .collect();
-    println!("capabilities  {}", names.join(", "));
+    write_line(&format!("capabilities  {}", names.join(", ")))?;
     if !caps.extensions.is_empty() {
         let ids: Vec<&str> = caps.extensions.keys().map(String::as_str).collect();
-        println!("extensions    {}", shown(&ids.join(", ")));
+        write_line(&format!("extensions    {}", shown(&ids.join(", "))))?;
     }
     let count =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -429,10 +478,13 @@ pub async fn probe(target: &Target, json: bool) -> Result<()> {
         offered.push(count(n, "prompt", "prompts"));
     }
     if !offered.is_empty() {
-        println!("offers        {}", offered.join(", "));
+        write_line(&format!("offers        {}", offered.join(", ")))?;
     }
     if let Some(instructions) = instructions {
-        println!("instructions  {}", shown(&first_line(Some(&instructions))));
+        write_line(&format!(
+            "instructions  {}",
+            shown(&first_line(Some(&instructions)))
+        ))?;
     }
     Ok(())
 }

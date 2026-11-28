@@ -54,7 +54,7 @@ pub use peer::{Delivery, Peer, PeerClosed, Reserved};
 #[cfg(feature = "governor")]
 #[cfg_attr(docsrs, doc(cfg(feature = "governor")))]
 pub use ratelimit::GovernorRateLimiter;
-pub use ratelimit::{RateKey, RateLimiter};
+pub use ratelimit::{RateKey, RateLimitFuture, RateLimiter};
 pub use serve::{ServeConfig, serve, serve_with};
 pub use session::{SessionTerminator, SessionVersionFuture, TerminateFuture};
 pub use session_observer::{EndedSession, SessionEndReason, SessionObserver, StartedSession};
@@ -75,7 +75,7 @@ pub mod __private {
     pub mod mcp_headers {
         pub use crate::mcp_headers::*;
     }
-    pub use crate::network::{client_ip, client_key};
+    pub use crate::network::client_key;
     pub use crate::panic::{catch_handler_panic, catch_panic};
     pub use crate::peer::{SessionStreams, StreamGuard};
     pub use crate::serve::ReplyQueued;

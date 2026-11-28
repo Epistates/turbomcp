@@ -31,7 +31,7 @@ pub trait ScopeHierarchy: Send + Sync + fmt::Debug {
 /// which covers `files:read:public`, with `:` (or another separator) between
 /// levels. A scope covers the ones under it, never the reverse, and `files`
 /// does not cover `filesystem`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PrefixHierarchy {
     separator: char,
 }
@@ -53,16 +53,17 @@ impl Default for PrefixHierarchy {
 
 impl ScopeHierarchy for PrefixHierarchy {
     fn implies(&self, granted: &str, required: &str) -> bool {
-        required
-            .strip_prefix(granted)
-            .is_some_and(|rest| rest.starts_with(self.separator))
+        !granted.is_empty()
+            && required
+                .strip_prefix(granted)
+                .is_some_and(|rest| rest.starts_with(self.separator))
     }
 }
 
 /// A hierarchy spelled out scope by scope: `admin` implies `files:write` and
 /// `users:read`, say. Implication is transitive, so `admin` implying `write`
 /// and `write` implying `read` makes `admin` cover `read`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImpliedScopes {
     implied: BTreeMap<String, Vec<String>>,
 }
@@ -91,10 +92,16 @@ impl ImpliedScopes {
 
 impl ScopeHierarchy for ImpliedScopes {
     fn implies(&self, granted: &str, required: &str) -> bool {
+        let Some(first) = self.implied.get(granted) else {
+            return false;
+        };
+        if first.iter().any(|s| s == required) {
+            return true;
+        }
         // Depth-first over the implication graph; `seen` makes a cycle in the
         // table terminate rather than recurse forever.
-        let mut stack: Vec<&str> = alloc::vec![granted];
-        let mut seen: Vec<&str> = Vec::new();
+        let mut stack: Vec<&str> = first.iter().map(String::as_str).collect();
+        let mut seen: Vec<&str> = alloc::vec![granted];
         while let Some(scope) = stack.pop() {
             if seen.contains(&scope) {
                 continue;
@@ -122,6 +129,7 @@ pub struct ScopeRules(pub Arc<dyn ScopeHierarchy>);
 /// `scp` as a string). `claim` looks a claim up by name. The one reading of
 /// "granted" everything shares, so a resource server's baseline gate and a
 /// tool's declared scopes can't disagree about a token.
+#[must_use]
 pub fn granted_by<'a>(claim: impl Fn(&str) -> Option<&'a serde_json::Value>) -> Vec<String> {
     let mut out = Vec::new();
     for name in ["scope", "scp"] {
@@ -130,7 +138,12 @@ pub fn granted_by<'a>(claim: impl Fn(&str) -> Option<&'a serde_json::Value>) -> 
                 out.extend(s.split_whitespace().map(String::from))
             }
             Some(serde_json::Value::Array(arr)) => {
-                out.extend(arr.iter().filter_map(|v| v.as_str().map(String::from)));
+                out.extend(
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                );
             }
             _ => {}
         }
@@ -156,8 +169,40 @@ pub fn satisfies(
 ) -> bool {
     required.iter().all(|required| {
         granted.iter().any(|granted| {
-            granted == required || hierarchy.is_some_and(|h| h.implies(granted, required))
+            !granted.is_empty()
+                && (granted == required || hierarchy.is_some_and(|h| h.implies(granted, required)))
         })
+    })
+}
+
+/// Zero-allocation equivalent of [`satisfies`] reading directly from `scope`
+/// and `scp` claims via `claim`.
+#[must_use]
+pub fn satisfies_claims<'a>(
+    hierarchy: Option<&dyn ScopeHierarchy>,
+    claim: impl Fn(&str) -> Option<&'a serde_json::Value>,
+    required: &[&str],
+) -> bool {
+    if required.is_empty() {
+        return true;
+    }
+    let scope_claim = claim("scope");
+    let scp_claim = claim("scp");
+    required.iter().all(|req| {
+        let covers = |granted: &str| {
+            !granted.is_empty()
+                && (granted == *req || hierarchy.is_some_and(|h| h.implies(granted, req)))
+        };
+        [scope_claim, scp_claim]
+            .into_iter()
+            .flatten()
+            .any(|val| match val {
+                serde_json::Value::String(s) => s.split_whitespace().any(covers),
+                serde_json::Value::Array(arr) => {
+                    arr.iter().filter_map(serde_json::Value::as_str).any(covers)
+                }
+                _ => false,
+            })
     })
 }
 

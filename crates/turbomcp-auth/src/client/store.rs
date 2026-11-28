@@ -8,6 +8,7 @@
 //! bundled [`MemoryCredentialStore`] holds them for the process lifetime.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
@@ -72,11 +73,14 @@ pub trait CredentialStore: Send + Sync {
     }
 }
 
+type RefreshLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
 /// In-memory, process-lifetime credential store — the default.
 #[derive(Default)]
 pub struct MemoryCredentialStore {
     clients: Mutex<HashMap<String, ClientCredentials>>,
     tokens: Mutex<HashMap<(String, String), TokenSet>>,
+    refresh_locks: Mutex<RefreshLocks>,
 }
 
 impl core::fmt::Debug for MemoryCredentialStore {
@@ -146,6 +150,25 @@ impl CredentialStore for MemoryCredentialStore {
             self.tokens
                 .lock()
                 .remove(&(issuer.to_owned(), resource.to_owned()));
+        })
+    }
+
+    fn refresh_guard<'a>(
+        &'a self,
+        issuer: &'a str,
+        resource: &'a str,
+    ) -> BoxFuture<'a, Box<dyn Send + 'a>> {
+        let lock = {
+            let mut locks = self.refresh_locks.lock();
+            Arc::clone(
+                locks
+                    .entry((issuer.to_owned(), resource.to_owned()))
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        Box::pin(async move {
+            let guard = lock.lock_owned().await;
+            Box::new(guard) as Box<dyn Send + 'a>
         })
     }
 }

@@ -338,6 +338,28 @@ impl InMemoryEventStore {
     }
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_len(message: &JsonRpcMessage) -> usize {
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, message).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
+
 impl EventStore for InMemoryEventStore {
     fn append<'a>(
         &'a self,
@@ -347,9 +369,10 @@ impl EventStore for InMemoryEventStore {
         message: &'a JsonRpcMessage,
     ) -> EventFuture<'a, Result<(), EventStoreError>> {
         Box::pin(async move {
-            // Sized before the lock: serializing a large result is the costly
-            // part, and nothing about it needs the store.
-            let size = serde_json::to_vec(message).map_or(0, |bytes| bytes.len());
+            // Sized before the lock with a zero-allocation counting writer:
+            // serializing a large result is the costly part, and nothing about
+            // it needs the store.
+            let size = serialized_len(message);
             let mut logs = self.lock();
             let logs = &mut *logs;
             if logs.get(session, stream).is_none() {
@@ -370,9 +393,14 @@ impl EventStore for InMemoryEventStore {
                 unreachable!("inserted above");
             };
             if size > self.max_bytes {
-                // Larger than the whole store: not kept, and a resume from
-                // before it is refused rather than silently skipping it.
+                // Larger than the whole store: drop prior un-replayable events
+                // and mark `dropped_through = seq` so a resume from before it
+                // is refused rather than silently skipping it.
+                let freed = log.bytes;
+                log.events.clear();
+                log.bytes = 0;
                 log.dropped_through = seq;
+                logs.bytes = logs.bytes.saturating_sub(freed);
                 return Ok(());
             }
             log.events.push_back((
@@ -818,7 +846,12 @@ pub(super) fn resumable_stream(
                 Some((at, retry)) => tokio::select! {
                     next = rx.recv() => next,
                     () = tokio::time::sleep_until(at) => {
-                        return Some((Ok(Event::default().retry(retry).comment("poll")), None));
+                        // Include an empty `data` field so standard SSE parsers
+                        // dispatch the event and surface the `retry` directive.
+                        return Some((
+                            Ok(Event::default().retry(retry).data("").comment("poll")),
+                            None,
+                        ));
                     }
                 },
                 None => rx.recv().await,

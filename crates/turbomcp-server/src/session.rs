@@ -179,6 +179,8 @@ impl From<SessionError> for ProtocolError {
     }
 }
 
+type SessionMeta = (Option<String>, ProtocolVersion);
+
 /// The bundled in-memory session table: bounded, with an idle timeout.
 ///
 /// Built on [`moka`]: reads are lock-free, and each read refreshes the
@@ -203,6 +205,10 @@ pub struct SessionStore {
     owner_quota: Option<usize>,
     /// Live sessions per [`SessionState::quota_key`].
     owners: Arc<Mutex<HashMap<String, usize>>>,
+    /// Non-refreshing read sidecar for `(owner, version)` so ownership and
+    /// version probes (e.g. unauthorized `DELETE`) never extend a session's
+    /// idle TTL.
+    meta: Arc<Mutex<HashMap<String, SessionMeta>>>,
     expired: Arc<Mutex<Vec<ExpiredSession>>>,
 }
 
@@ -264,6 +270,8 @@ impl SessionStore {
         let reported = Arc::clone(&expired);
         let owners: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
         let counted = Arc::clone(&owners);
+        let meta: Arc<Mutex<HashMap<String, SessionMeta>>> = Arc::default();
+        let meta_evict = Arc::clone(&meta);
         let mut builder = moka::sync::Cache::builder()
             // A backstop: inserts are refused at capacity first, so this
             // only trims what concurrent `initialize`s squeeze past the check.
@@ -271,10 +279,11 @@ impl SessionStore {
             .eviction_listener(move |id: Arc<String>, state: Arc<SessionState>, cause| {
                 // A replaced session is the same session (a log level set);
                 // anything else leaving the table frees its owner's slot.
-                if cause != RemovalCause::Replaced
-                    && let Some(key) = state.quota_key()
-                {
-                    release(&mut counted.lock(), &key);
+                if cause != RemovalCause::Replaced {
+                    meta_evict.lock().remove(id.as_str());
+                    if let Some(key) = state.quota_key() {
+                        release(&mut counted.lock(), &key);
+                    }
                 }
                 if matches!(cause, RemovalCause::Expired | RemovalCause::Size) {
                     reported
@@ -291,6 +300,7 @@ impl SessionStore {
             idle_timeout,
             owner_quota,
             owners,
+            meta,
             expired,
         }
     }
@@ -302,27 +312,56 @@ impl SessionStore {
     /// [`SessionError::QuotaExceeded`] when `state`'s owner already holds its
     /// quota.
     pub fn insert(&self, id: &SessionId, state: SessionState) -> Result<(), SessionError> {
-        let id = id.as_str().to_owned();
-        if !self.cache.contains_key(&id) {
-            // The count is maintained lazily; settle it before reading it. A
-            // new session is minted once per `initialize`, so this is not on
-            // the per-request path.
-            self.cache.run_pending_tasks();
-            if self.cache.entry_count() >= self.capacity as u64 {
-                return Err(SessionError::AtCapacity(self.capacity));
-            }
-            if let Some(key) = state.quota_key() {
-                let mut owners = self.owners.lock();
-                // A quota is at least 1, so a refused owner already holds
-                // sessions and the entry is never left at zero.
-                let held = owners.entry(key).or_default();
-                if let Some(quota) = self.owner_quota.filter(|quota| *held >= *quota) {
-                    return Err(SessionError::QuotaExceeded(quota));
+        let id_str = id.as_str().to_owned();
+        let id_key = id_str.clone();
+        // Settle lazy expiry/eviction counts before capacity checks.
+        self.cache.run_pending_tasks();
+        let mut state = Some(state);
+        self.cache.entry(id_str).and_try_compute_with(
+            |existing| -> Result<moka::ops::compute::Op<Arc<SessionState>>, SessionError> {
+                let Some(next) = state.take() else {
+                    return Ok(moka::ops::compute::Op::Nop);
+                };
+                if let Some(prev) = existing {
+                    // Existing session replacement: keep owner quota consistent
+                    // if the owner key changed (unexpected, but handled safely).
+                    let old_key = prev.value().quota_key();
+                    let new_key = next.quota_key();
+                    if old_key != new_key {
+                        let mut owners = self.owners.lock();
+                        if let Some(ref k) = new_key {
+                            let held = owners.entry(k.clone()).or_default();
+                            if let Some(quota) = self.owner_quota.filter(|q| *held >= *q) {
+                                return Err(SessionError::QuotaExceeded(quota));
+                            }
+                            *held += 1;
+                        }
+                        if let Some(ref k) = old_key {
+                            release(&mut owners, k);
+                        }
+                    }
+                    self.meta
+                        .lock()
+                        .insert(id_key.clone(), (next.owner.clone(), next.version.clone()));
+                    return Ok(moka::ops::compute::Op::Put(Arc::new(next)));
                 }
-                *held += 1;
-            }
-        }
-        self.cache.insert(id, Arc::new(state));
+                if self.cache.entry_count() >= self.capacity as u64 {
+                    return Err(SessionError::AtCapacity(self.capacity));
+                }
+                if let Some(key) = next.quota_key() {
+                    let mut owners = self.owners.lock();
+                    let held = owners.entry(key).or_default();
+                    if let Some(quota) = self.owner_quota.filter(|quota| *held >= *quota) {
+                        return Err(SessionError::QuotaExceeded(quota));
+                    }
+                    *held += 1;
+                }
+                self.meta
+                    .lock()
+                    .insert(id_key.clone(), (next.owner.clone(), next.version.clone()));
+                Ok(moka::ops::compute::Op::Put(Arc::new(next)))
+            },
+        )?;
         Ok(())
     }
 
@@ -350,17 +389,37 @@ impl SessionStore {
         self.cache.contains_key(id.as_str())
     }
 
+    /// Read `(owner, version)` for a live session without refreshing its idle
+    /// clock, so unauthorized `DELETE` or version probes cannot keep a session
+    /// alive indefinitely.
+    #[must_use]
+    pub fn peek_owner_and_version(
+        &self,
+        id: &SessionId,
+    ) -> Option<(Option<String>, ProtocolVersion)> {
+        if !self.cache.contains_key(id.as_str()) {
+            return None;
+        }
+        self.meta.lock().get(id.as_str()).cloned()
+    }
+
     /// Apply `change` to a session's state. Returns whether the session
     /// exists. `change` must not change [`owner`](SessionState::owner): the
     /// per-owner quota is counted by it.
     pub fn update(&self, id: &SessionId, change: impl Fn(&mut SessionState)) -> bool {
-        let Some(state) = self.cache.get(id.as_str()) else {
-            return false;
-        };
-        let mut state = SessionState::clone(&state);
-        change(&mut state);
-        self.cache.insert(id.as_str().to_owned(), Arc::new(state));
-        true
+        let result = self
+            .cache
+            .entry_by_ref(id.as_str())
+            .and_compute_with(|entry| {
+                let Some(existing) = entry else {
+                    // Never resurrect a session that was deleted or expired.
+                    return moka::ops::compute::Op::Nop;
+                };
+                let mut next = SessionState::clone(existing.value());
+                change(&mut next);
+                moka::ops::compute::Op::Put(Arc::new(next))
+            });
+        matches!(result, moka::ops::compute::CompResult::ReplacedWith(_))
     }
 
     /// Terminate a session, returning it if it existed.
@@ -451,6 +510,18 @@ pub trait SessionBackend: Send + Sync {
     fn capacity(&self) -> Option<usize> {
         None
     }
+
+    /// Read a session's `(owner, version)` without refreshing its idle clock
+    /// when the backend supports non-refreshing reads. Defaults to [`get`](Self::get).
+    async fn peek_owner_and_version(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<(Option<String>, ProtocolVersion)>, SessionError> {
+        Ok(self
+            .get(id)
+            .await?
+            .map(|state| (state.owner.clone(), state.version.clone())))
+    }
 }
 
 #[async_trait]
@@ -481,6 +552,13 @@ impl SessionBackend for SessionStore {
 
     fn capacity(&self) -> Option<usize> {
         Some(self.capacity)
+    }
+
+    async fn peek_owner_and_version(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<(Option<String>, ProtocolVersion)>, SessionError> {
+        Ok(SessionStore::peek_owner_and_version(self, id))
     }
 }
 

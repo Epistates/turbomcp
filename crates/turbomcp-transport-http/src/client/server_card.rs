@@ -39,6 +39,21 @@ pub async fn fetch_server_card(
     if_none_match: Option<&str>,
 ) -> Result<FetchedCard, HttpClientError> {
     let http = default_http_client(reqwest::header::HeaderMap::new())?;
+    fetch_server_card_with(&http, &HttpClientLimits::default(), url, if_none_match).await
+}
+
+/// [`fetch_server_card`], using a caller-supplied [`reqwest::Client`] (for
+/// SSRF/network policies, custom TLS roots, or timeouts) and
+/// [`HttpClientLimits`].
+///
+/// # Errors
+/// As [`fetch_server_card`].
+pub async fn fetch_server_card_with(
+    http: &reqwest::Client,
+    limits: &HttpClientLimits,
+    url: &str,
+    if_none_match: Option<&str>,
+) -> Result<FetchedCard, HttpClientError> {
     let mut request = http.get(url).header(ACCEPT, MEDIA_TYPE);
     if let Some(etag) = if_none_match {
         request = request.header(IF_NONE_MATCH, etag);
@@ -55,9 +70,7 @@ pub async fn fetch_server_card(
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let body = bounded_body(response, &HttpClientLimits::default())
-        .await
-        .map_err(fail)?;
+    let body = bounded_body(response, limits).await.map_err(fail)?;
     let card: ServerCard =
         serde_json::from_slice(&body).map_err(|e| fail(format!("not a Server Card: {e}")))?;
     card.validate().map_err(|e| fail(e.to_string()))?;

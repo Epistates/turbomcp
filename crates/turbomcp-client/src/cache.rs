@@ -219,14 +219,23 @@ impl ResponseCache {
         if self.public_only && value.get("cacheScope").and_then(Value::as_str) != Some("public") {
             return;
         }
+        let key = (method.to_owned(), discriminator.map(str::to_owned));
         self.entries.insert(
-            (method.to_owned(), discriminator.map(str::to_owned)),
+            key.clone(),
             Entry {
                 value: value.clone(),
                 ttl: Duration::from_millis(ttl_ms).min(MAX_TTL),
                 weight: weight(value),
             },
         );
+        // Close the check-then-insert race: if an invalidating notification
+        // arrived after the initial generation check and before our insert
+        // landed, evict the entry so stale data cannot survive for its TTL.
+        if let (Some(family), Requested(Some(then))) = (Family::of_method(method), requested)
+            && self.generations[family as usize].load(Ordering::Acquire) != then
+        {
+            self.entries.invalidate(&key);
+        }
     }
 
     /// Invalidate the entries a server notification obsoletes: each

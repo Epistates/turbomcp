@@ -16,9 +16,13 @@ pub fn generated_types(src: &str) -> Vec<&str> {
         .collect()
 }
 
-/// typify's name for a schema definition: the same letters, re-cased
-/// (`JSONRPCMessage` is `JsonrpcMessage`).
+/// typify's name for a schema definition: prefers an exact match first, then
+/// falls back to case/punctuation-insensitive matching (`JSONRPCMessage` is
+/// `JsonrpcMessage`).
 pub fn rust_name<'a>(def: &str, types: &[&'a str]) -> Option<&'a str> {
+    if let Some(exact) = types.iter().copied().find(|ty| *ty == def) {
+        return Some(exact);
+    }
     let key = |s: &str| -> String {
         s.chars()
             .filter(char::is_ascii_alphanumeric)

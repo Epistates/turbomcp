@@ -91,6 +91,14 @@ impl ListChangedKind {
 /// so an unbounded set was memory and CPU a single peer could grow at will.
 pub(crate) const MAX_URIS_PER_SESSION: usize = 1024;
 
+/// Upper bound on total live draft (`subscriptions/listen`) subscriptions across
+/// the server.
+pub(crate) const MAX_SUBSCRIPTIONS: usize = 4096;
+
+/// Upper bound on concurrent draft (`subscriptions/listen`) subscriptions on a
+/// single connection.
+pub(crate) const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 64;
+
 /// A legacy session's delivery route: where its messages go and which
 /// resource URIs it subscribed to.
 struct LegacyRoute {
@@ -234,7 +242,7 @@ impl SubscriptionRegistry {
 
     #[cfg(test)]
     pub(crate) fn insert(&self, peer: &Peer, id: &RequestId, filter: v0728::SubscriptionFilter) {
-        self.insert_with(peer, id, filter, || {});
+        let _ = self.insert_with(peer, id, filter, || {});
     }
 
     /// [`insert`](Self::insert), queueing `ack` in the same step.
@@ -253,8 +261,8 @@ impl SubscriptionRegistry {
         filter: v0728::SubscriptionFilter,
         slot: Reserved,
         ack: JsonRpcMessage,
-    ) {
-        self.insert_with(peer, id, filter, move || slot.send(ack));
+    ) -> Result<(), McpError> {
+        self.insert_with(peer, id, filter, move || slot.send(ack))
     }
 
     fn insert_with(
@@ -263,9 +271,8 @@ impl SubscriptionRegistry {
         id: &RequestId,
         filter: v0728::SubscriptionFilter,
         under_lock: impl FnOnce(),
-    ) {
+    ) -> Result<(), McpError> {
         let mut live = self.lock();
-        under_lock();
         let mut gone = Vec::new();
         // Reclaim subscriptions whose connection has since closed. `publish`
         // does this too, but a server whose data never changes never publishes,
@@ -281,9 +288,28 @@ impl SubscriptionRegistry {
             }
             open
         });
+        let key = (peer.id().as_str().to_owned(), id.clone());
+        if !live.contains_key(&key) {
+            if live.len() >= MAX_SUBSCRIPTIONS {
+                drop(live);
+                self.watch([], gone);
+                return Err(McpError::internal(format!(
+                    "server subscription capacity reached ({MAX_SUBSCRIPTIONS})"
+                )));
+            }
+            let per_conn = live.keys().filter(|(conn, _)| conn == &key.0).count();
+            if per_conn >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
+                drop(live);
+                self.watch([], gone);
+                return Err(McpError::invalid_params(format!(
+                    "this connection already holds {MAX_SUBSCRIPTIONS_PER_CONNECTION} active subscriptions"
+                )));
+            }
+        }
+        under_lock();
         let watching = filter.resource_subscriptions.clone();
         if let Some(replaced) = live.insert(
-            (peer.id().as_str().to_owned(), id.clone()),
+            key,
             Subscription {
                 peer: peer.clone(),
                 uris: filter.resource_subscriptions.iter().cloned().collect(),
@@ -294,6 +320,7 @@ impl SubscriptionRegistry {
         }
         drop(live);
         self.watch(watching, gone);
+        Ok(())
     }
 
     /// Drop the subscription opened by `(connection, id)`, if any. Wired to
@@ -315,7 +342,14 @@ impl SubscriptionRegistry {
     /// from what the request's transport attached. Called on every legacy
     /// dispatch so the stdio fallback stays current.
     pub(crate) fn legacy_touch(&self, session: &str, ext: &Extensions) {
-        self.touch_route(&mut self.lock_legacy(), session, ext);
+        let mut gone = Vec::new();
+        {
+            let mut routes = self.lock_legacy();
+            self.touch_route(&mut routes, session, ext, &mut gone);
+        }
+        if !gone.is_empty() {
+            self.watch([], gone);
+        }
     }
 
     /// Bound the legacy route table at the session backend's capacity.
@@ -341,11 +375,15 @@ impl SubscriptionRegistry {
     /// without notifications rather than pushing out a live one's: evicting
     /// let a flood of `initialize`s silently cut every real session's
     /// `list_changed` and `resources/updated`.
+    ///
+    /// Any evicted URIs are pushed into `gone` so the caller can invoke
+    /// `self.watch([], gone)` *after* dropping the `legacy` lock.
     fn touch_route<'a>(
         &self,
         routes: &'a mut HashMap<String, LegacyRoute>,
         session: &str,
         ext: &Extensions,
+        gone: &mut Vec<String>,
     ) -> Option<&'a mut LegacyRoute> {
         let peer = ext.get::<Peer>();
         if !routes.contains_key(session) {
@@ -354,7 +392,6 @@ impl SubscriptionRegistry {
             // route would otherwise deliver every notification twice and keep
             // sending updates for URIs the new session never subscribed to.
             if let Some(peer) = peer {
-                let mut gone = Vec::new();
                 routes.retain(|_, route| {
                     let keep = route.connection.as_ref().map(Peer::id) != Some(peer.id());
                     if !keep {
@@ -362,7 +399,6 @@ impl SubscriptionRegistry {
                     }
                     keep
                 });
-                self.watch([], gone);
             }
             if routes.len() >= self.route_capacity() {
                 tracing::warn!(
@@ -398,18 +434,34 @@ impl SubscriptionRegistry {
         ext: &Extensions,
         uri: String,
     ) -> Result<(), McpError> {
-        let mut routes = self.lock_legacy();
-        let route = self.touch_route(&mut routes, session, ext).ok_or_else(|| {
-            McpError::internal("no notification route is available for this session")
-        })?;
-        if route.uris.len() >= MAX_URIS_PER_SESSION && !route.uris.contains(&uri) {
-            return Err(McpError::invalid_params(format!(
-                "this session already watches {MAX_URIS_PER_SESSION} resources; \
-                 unsubscribe from one first"
-            )));
-        }
-        if route.uris.insert(uri.clone()) {
-            self.watch([uri], []);
+        let mut gone = Vec::new();
+        let added = {
+            let mut routes = self.lock_legacy();
+            let Some(route) = self.touch_route(&mut routes, session, ext, &mut gone) else {
+                drop(routes);
+                if !gone.is_empty() {
+                    self.watch([], gone);
+                }
+                return Err(McpError::internal(
+                    "no notification route is available for this session",
+                ));
+            };
+            if route.uris.len() >= MAX_URIS_PER_SESSION && !route.uris.contains(&uri) {
+                drop(routes);
+                if !gone.is_empty() {
+                    self.watch([], gone);
+                }
+                return Err(McpError::invalid_params(format!(
+                    "this session already watches {MAX_URIS_PER_SESSION} resources; \
+                     unsubscribe from one first"
+                )));
+            }
+            route.uris.insert(uri.clone())
+        };
+        if added {
+            self.watch([uri], gone);
+        } else if !gone.is_empty() {
+            self.watch([], gone);
         }
         Ok(())
     }
@@ -564,9 +616,10 @@ impl SubscriptionRegistry {
                 "resultType": turbomcp_protocol::neutral::result_type::COMPLETE,
                 "_meta": { meta::keys::SUBSCRIPTION_ID: subscription_id_value(&id) },
             });
-            let _ = peer
-                .send(turbomcp_core::JsonRpcResponse::success(id, result).into())
-                .await;
+            // Non-blocking `offer` prevents one stalled/unreading peer from
+            // head-of-line blocking shutdown notifications to every other
+            // healthy subscriber.
+            let _ = peer.offer(turbomcp_core::JsonRpcResponse::success(id, result).into());
         }
     }
 
@@ -862,7 +915,8 @@ mod tests {
             filter(false, &["file://a"]),
             slot,
             ack.into(),
-        );
+        )
+        .unwrap();
         reg.publish_resource_updated("file://a").await;
         let methods: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|m| match m {

@@ -32,12 +32,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use turbomcp_client::{ClientError, OutboundRequest, RequestObserver, RequestScope};
 
 use crate::propagation;
-use crate::semconv::{self, Outcome, Target};
-
-/// Bucket boundaries, in seconds, as the MCP conventions specify.
-const DURATION_BOUNDARIES: [f64; 14] = [
-    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
-];
+use crate::semconv::{self, DURATION_BOUNDARIES, Outcome, Target};
 
 /// Client-side tracing and metrics, registered with
 /// [`ClientBuilder::with_observer`](turbomcp_client::ClientBuilder::with_observer).
@@ -46,6 +41,7 @@ pub struct ClientTelemetry {
     duration: Histogram<f64>,
     session_duration: Histogram<f64>,
     extra_methods: Arc<[String]>,
+    include_server_address_metrics: bool,
 }
 
 impl core::fmt::Debug for ClientTelemetry {
@@ -64,7 +60,14 @@ impl ClientTelemetry {
     /// Build it, reading the histogram from the global meter provider.
     #[must_use]
     pub fn new() -> Self {
-        let duration = global::meter("turbomcp")
+        Self::with_meter(&global::meter("turbomcp"))
+    }
+
+    /// Build against a specific [`Meter`](opentelemetry::metrics::Meter)
+    /// rather than the global meter provider.
+    #[must_use]
+    pub fn with_meter(meter: &opentelemetry::metrics::Meter) -> Self {
+        let duration = meter
             .f64_histogram("mcp.client.operation.duration")
             .with_description(
                 "Duration of an MCP request as observed by the sender, from sending it until \
@@ -73,7 +76,7 @@ impl ClientTelemetry {
             .with_unit("s")
             .with_boundaries(DURATION_BOUNDARIES.to_vec())
             .build();
-        let session_duration = global::meter("turbomcp")
+        let session_duration = meter
             .f64_histogram("mcp.client.session.duration")
             .with_description("The duration of the MCP session as observed by the MCP client.")
             .with_unit("s")
@@ -83,7 +86,17 @@ impl ClientTelemetry {
             duration,
             session_duration,
             extra_methods: Arc::from([]),
+            include_server_address_metrics: true,
         }
+    }
+
+    /// Control whether `server.address` and `server.port` are attached as
+    /// metric labels (default `true` for fixed-server clients; disable on
+    /// dynamic multi-host proxies/gateways to bound metric cardinality).
+    #[must_use]
+    pub fn with_server_address_metrics(mut self, include: bool) -> Self {
+        self.include_server_address_metrics = include;
+        self
     }
 
     /// Name these methods in `mcp.method.name` too (an extension's, say).
@@ -134,13 +147,13 @@ impl RequestObserver for ClientTelemetry {
             method.clone().into_owned(),
         )];
         if let Some(network) = request.network {
-            for label in peer_labels(network) {
+            for label in peer_labels(network, true) {
                 match &label.value {
                     opentelemetry::Value::I64(port) => span.record(label.key.as_str(), *port),
                     value => span.record(label.key.as_str(), value.as_str().as_ref()),
                 };
-                base.push(label);
             }
+            base.extend(peer_labels(network, self.include_server_address_metrics));
         }
         if let Some(version) = request.protocol_version {
             let version = semconv::version_label(version);
@@ -156,7 +169,8 @@ impl RequestObserver for ClientTelemetry {
                 span.record(semconv::GEN_AI_PROMPT_NAME, name.as_str());
             }
             Some(Target::Resource(uri)) => {
-                span.record(semconv::MCP_RESOURCE_URI, uri.as_str());
+                let sanitized = semconv::sanitize_uri(uri);
+                span.record(semconv::MCP_RESOURCE_URI, sanitized.as_ref());
             }
             None => {}
         }
@@ -177,7 +191,10 @@ impl RequestObserver for ClientTelemetry {
     }
 
     fn closed(&self, session: &turbomcp_client::ClosedSession<'_>) {
-        let mut labels = session.network.map(peer_labels).unwrap_or_default();
+        let mut labels = session
+            .network
+            .map(|n| peer_labels(n, self.include_server_address_metrics))
+            .unwrap_or_default();
         if let Some(version) = session.protocol_version {
             labels.push(KeyValue::new(
                 semconv::MCP_PROTOCOL_VERSION,
@@ -189,11 +206,10 @@ impl RequestObserver for ClientTelemetry {
     }
 }
 
-/// The network labels and the server's address. The address is no one's
-/// personal data, and the conventions list it for the metrics too.
-fn peer_labels(network: &turbomcp_service::NetworkFacts) -> Vec<KeyValue> {
+/// The network labels and optionally the server's address.
+fn peer_labels(network: &turbomcp_service::NetworkFacts, include_peer: bool) -> Vec<KeyValue> {
     let mut labels = semconv::network_labels(network);
-    if let Some(address) = &network.peer_address {
+    if include_peer && let Some(address) = &network.peer_address {
         labels.push(KeyValue::new(semconv::SERVER_ADDRESS, address.clone()));
         if let Some(port) = network.peer_port {
             labels.push(KeyValue::new(semconv::SERVER_PORT, i64::from(port)));
@@ -249,7 +265,7 @@ impl ClientScope {
         if let Some(code) = outcome.status_code {
             labels.push(KeyValue::new(
                 semconv::RPC_RESPONSE_STATUS_CODE,
-                code.to_string(),
+                semconv::status_code_label(code).into_owned(),
             ));
         }
         self.duration
@@ -291,7 +307,7 @@ impl RequestScope for ClientScope {
 impl Drop for ClientScope {
     fn drop(&mut self) {
         if !self.finished {
-            self.record(&Outcome::cancelled());
+            self.record(&Outcome::unanswered("cancelled"));
         }
     }
 }

@@ -312,9 +312,17 @@ impl HttpConfig {
     }
 
     /// Set the endpoint path (default `/mcp`).
+    ///
+    /// # Panics
+    /// If `path` does not start with `/`.
     #[must_use]
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
-        self.path = path.into();
+        let path = path.into();
+        assert!(
+            path.starts_with('/'),
+            "HttpConfig::with_path: `{path}` must start with `/`"
+        );
+        self.path = path;
         self
     }
 

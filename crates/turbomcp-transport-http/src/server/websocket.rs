@@ -19,9 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{FromRequestParts, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
@@ -48,6 +48,7 @@ pub struct WebSocketConfig {
     ping_interval: Option<Duration>,
     max_idle_pings: Option<u32>,
     max_connections: u32,
+    max_connections_per_client: usize,
     slots: Arc<Semaphore>,
     serve: ServeConfig,
 }
@@ -75,6 +76,7 @@ impl WebSocketConfig {
             ping_interval: Some(Duration::from_secs(30)),
             max_idle_pings: Some(2),
             max_connections: 1024,
+            max_connections_per_client: 64,
             slots: Arc::new(Semaphore::new(1024)),
             serve: ServeConfig::new(),
         }
@@ -118,6 +120,14 @@ impl WebSocketConfig {
     pub fn with_max_connections(mut self, max: u32) -> Self {
         self.max_connections = max.max(1);
         self.slots = Arc::new(Semaphore::new(self.max_connections as usize));
+        self
+    }
+
+    /// Hold at most `max` concurrent WebSocket connections per client identity
+    /// or IP (default 64); an upgrade past it answers `429`.
+    #[must_use]
+    pub fn with_max_connections_per_client(mut self, max: usize) -> Self {
+        self.max_connections_per_client = max.max(1);
         self
     }
 
@@ -167,8 +177,27 @@ struct WsState<H: ServerHandle> {
     server: H,
     http: HttpState<H::Service>,
     config: WebSocketConfig,
+    per_client:
+        Arc<parking_lot::Mutex<std::collections::HashMap<turbomcp_service::RateKey, usize>>>,
     max_message_bytes: usize,
     drain: Duration,
+}
+
+struct ClientWsSlot {
+    map: Arc<parking_lot::Mutex<std::collections::HashMap<turbomcp_service::RateKey, usize>>>,
+    key: turbomcp_service::RateKey,
+}
+
+impl Drop for ClientWsSlot {
+    fn drop(&mut self) {
+        let mut map = self.map.lock();
+        if let Some(count) = map.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// The upgrade route, to merge into the endpoint's router.
@@ -184,6 +213,7 @@ pub(super) fn routes<H: ServerHandle>(
             server,
             http,
             config: websocket.clone(),
+            per_client: Arc::default(),
             max_message_bytes: config.max_body_bytes,
             drain: config.shutdown_timeout,
         })
@@ -191,33 +221,52 @@ pub(super) fn routes<H: ServerHandle>(
 
 async fn upgrade<H: ServerHandle>(
     State(state): State<WsState<H>>,
-    peer: PeerIp,
-    headers: HeaderMap,
-    uri: axum::http::Uri,
-    upgrade: WebSocketUpgrade,
+    mut parts: axum::http::request::Parts,
 ) -> Response {
-    if let Some(rejection) = check_origin(&state.http.origins, &headers) {
+    // Run Origin, Host, authentication, and rate-limit checks *before*
+    // extracting `WebSocketUpgrade` so unauthorized or disallowed-origin
+    // probes always receive 403/401/429 instead of Axum's 400 upgrade error.
+    if let Some(rejection) = check_origin(&state.http.origins, &parts.headers) {
         return rejection;
     }
-    if let Some(rejection) = check_host(&state.http.hosts, &headers, &uri) {
+    if let Some(rejection) = check_host(&state.http.hosts, &parts.headers, &parts.uri) {
         return rejection;
     }
-    let authenticated = match enforce_auth(&state.http, &headers).await {
+    let authenticated = match enforce_auth(&state.http, &parts.headers).await {
         Ok(authenticated) => authenticated,
         Err(challenge) => return *challenge,
     };
+    let peer = PeerIp::from_parts(&parts);
     let subject = authenticated.as_ref().and_then(|a| a.subject.as_deref());
     let client_ip = peer.client_ip(&state.http.trusted_proxies);
-    if let Some(rejection) = enforce_rate_limit(&state.http, subject, client_ip) {
+    if let Some(rejection) = enforce_rate_limit(&state.http, subject, client_ip).await {
         return rejection;
     }
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let key = client_key(subject, client_ip);
     // That charged the upgrade; every request on the socket is charged too.
     let rate = state
         .http
         .rate_limiter
         .clone()
-        .map(|limiter| (limiter, client_key(subject, client_ip)));
+        .map(|limiter| (limiter, key.clone()));
+    let client_slot = {
+        let mut map = state.per_client.lock();
+        let count = map.entry(key.clone()).or_default();
+        if *count >= state.config.max_connections_per_client {
+            return super::reject::too_many_streams();
+        }
+        *count += 1;
+        ClientWsSlot {
+            map: Arc::clone(&state.per_client),
+            key,
+        }
+    };
     let Ok(slot) = Arc::clone(&state.config.slots).try_acquire_owned() else {
+        drop(client_slot);
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "websocket connection limit reached",
@@ -238,14 +287,19 @@ async fn upgrade<H: ServerHandle>(
         .max_message_size(max)
         .max_frame_size(max)
         .on_upgrade(move |socket| {
-            connection(
-                state,
-                socket,
-                (identity, subject_token),
-                network,
-                rate,
-                slot,
-            )
+            let _client_slot = client_slot;
+            async move {
+                connection(
+                    state,
+                    socket,
+                    (identity, subject_token),
+                    network,
+                    rate,
+                    slot,
+                )
+                .await;
+                drop(_client_slot);
+            }
         })
 }
 

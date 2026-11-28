@@ -210,7 +210,7 @@ fn connect_mode() -> ConnectMode {
 /// quiet about is a check the harness skips rather than grades. Registering is
 /// what declares now, so the two cannot disagree: each of the three is backed
 /// by a real answer on the type being passed in.
-async fn connect<H>(url: &str, handler: H) -> Client
+async fn connect<H>(url: &str, handler: H) -> Result<Client, String>
 where
     H: ElicitationHandler + SamplingHandler + RootsHandler + Clone,
 {
@@ -219,10 +219,9 @@ where
         .with_sampling(handler.clone())
         .with_roots(handler)
         .with_connect_mode(connect_mode());
-    match connect_http(builder, url).await {
-        Ok(client) => client,
-        Err(err) => fatal(format!("connect to {url}: {err}")),
-    }
+    connect_http(builder, url)
+        .await
+        .map_err(|err| format!("connect to {url}: {err}"))
 }
 
 // ─── Scenario bodies ─────────────────────────────────────────────────────────
@@ -232,13 +231,14 @@ where
 /// Enough for every scenario that scores the handshake itself, or that checks
 /// we *didn't* do something while listing (`json-schema-ref-no-deref` passes
 /// when we never fetch the network `$ref` in a tool's schema).
-async fn run_handshake_only(url: &str) {
+async fn run_handshake_only(url: &str) -> Result<(), String> {
     // Capabilities are declared even here, where nothing will exercise them:
     // `request-metadata` scores the *declaration* itself (SEP-2575), and with
     // `None` those three checks were skipped rather than graded.
-    let client = connect(url, Basic).await;
+    let client = connect(url, Basic).await?;
     report_tools(&client).await;
     close(client).await;
+    Ok(())
 }
 
 /// Connect and call the tools the scenario named — or, when it named none,
@@ -249,11 +249,15 @@ async fn run_handshake_only(url: &str) {
 /// `MCP_CONFORMANCE_CONTEXT` only for scenarios that ask for something
 /// specific, so a scenario refereeing a plain `tools/call` (`add_numbers`
 /// wants two *numbers*) is unreachable with empty arguments.
-async fn run_tool_calls(url: &str, context: &ScenarioContext, all_methods: bool) {
+async fn run_tool_calls(
+    url: &str,
+    context: &ScenarioContext,
+    all_methods: bool,
+) -> Result<(), String> {
     // Elicitation is advertised unconditionally: a tool call is exactly where a
     // server asks the client something back, and the MRTR scenarios only reach
     // their checks if we are eligible to be asked.
-    let client = connect(url, AutoAnswer).await;
+    let client = connect(url, AutoAnswer).await?;
 
     // Always list first, even when the scenario dictates the calls: listing is
     // what teaches the client which arguments a tool marks `x-mcp-header`, and
@@ -283,6 +287,7 @@ async fn run_tool_calls(url: &str, context: &ScenarioContext, all_methods: bool)
     }
 
     close(client).await;
+    Ok(())
 }
 
 /// Drive `prompts/list`, `prompts/get`, `resources/list` and `resources/read`
@@ -336,11 +341,11 @@ async fn exercise_prompts_and_resources(client: &Client) {
 /// `$anchor`, `$ref`, `if`/`then`/`else` and every other 2020-12 keyword it
 /// does not itself understand. The referee compares what it served against
 /// what we echoed, so anything we normalize away shows up as a diff.
-async fn run_schema_echo(url: &str) {
+async fn run_schema_echo(url: &str) -> Result<(), String> {
     const SUBJECT: &str = "json_schema_2020_12_tool";
     const ECHO: &str = "json_schema_echo";
 
-    let client = connect(url, Basic).await;
+    let client = connect(url, Basic).await?;
     let tools = list_tools(&client).await;
 
     match tools.iter().find(|t| t.name == SUBJECT) {
@@ -353,18 +358,20 @@ async fn run_schema_echo(url: &str) {
     }
 
     close(client).await;
+    Ok(())
 }
 
 /// Call the tool whose stream the scenario severs, so the client's SSE retry is
 /// what gets scored.
-async fn run_sse_retry(url: &str) {
-    let client = connect(url, Basic).await;
+async fn run_sse_retry(url: &str) -> Result<(), String> {
+    let client = connect(url, Basic).await?;
     for tool in report_tools(&client).await {
         if tool.contains("reconnect") {
             call(&client, &tool, Map::new()).await;
         }
     }
     close(client).await;
+    Ok(())
 }
 
 // ─── Auth ────────────────────────────────────────────────────────────────────
@@ -637,26 +644,10 @@ fn sample_value(property: &Value) -> Value {
     }
 }
 
-/// End the session and give the transport time to say so.
-///
-/// TurboMCP has no explicit `Client::close()`: teardown is drop-driven, and the
-/// connection actor sends the HTTP transport's session-terminating `DELETE`
-/// only after the last clone drops. In a long-lived program that is invisible,
-/// but this binary exits immediately afterwards and would race the runtime
-/// shutdown, so the settle below is what actually gets the `DELETE` onto the
-/// wire. Replace it with an awaited close once the client grows one.
+/// End the session cleanly so the HTTP transport sends its session-terminating
+/// `DELETE` before the scenario process exits.
 async fn close(client: Client) {
-    drop(client);
-    tokio::time::sleep(SETTLE).await;
-}
-
-/// How long to let the connection actor finish its teardown. Generous: it is
-/// paid once per scenario process and only ever shortens the harness's wait.
-const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
-
-fn fatal(message: String) -> ! {
-    eprintln!("conformance-client: {message}");
-    std::process::exit(1)
+    client.close().await;
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────
@@ -673,7 +664,7 @@ async fn main() -> ExitCode {
 
     eprintln!("scenario {scenario} against {url} ({:?})", connect_mode());
 
-    match scenario.as_str() {
+    let result = match scenario.as_str() {
         // Handshake, and the scenarios that score a plain listing.
         "initialize" | "json-schema-ref-no-deref" | "request-metadata" => {
             run_handshake_only(&url).await
@@ -692,7 +683,7 @@ async fn main() -> ExitCode {
         // than `tools/*` on the wire or the prompts and resources checks have
         // nothing to look at and report `SKIPPED`.
         "http-standard-headers" | "http-custom-headers" | "http-invalid-tool-headers" => {
-            run_tool_calls(&url, &context, true).await;
+            run_tool_calls(&url, &context, true).await
         }
 
         "sse-retry" => run_sse_retry(&url).await,
@@ -700,20 +691,22 @@ async fn main() -> ExitCode {
         // Everything namespaced `auth/` runs the same OAuth flow; what varies
         // is how the scenario's mock authorization server misbehaves, and the
         // referee scores what we did about it.
-        auth if auth.starts_with("auth/") => {
-            if let Err(err) = run_auth(&url, &context).await {
-                eprintln!("conformance-client: {auth}: {err}");
-                return ExitCode::FAILURE;
-            }
-        }
+        auth if auth.starts_with("auth/") => run_auth(&url, &context)
+            .await
+            .map_err(|err| format!("{auth}: {err}")),
 
         unknown => {
             // Not a pass. See the module docs: an unimplemented scenario that
             // exited 0 would be indistinguishable from a clean run.
-            eprintln!("conformance-client: unsupported scenario {unknown}");
-            return ExitCode::FAILURE;
+            Err(format!("unsupported scenario {unknown}"))
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("conformance-client: {err}");
+            ExitCode::FAILURE
         }
     }
-
-    ExitCode::SUCCESS
 }

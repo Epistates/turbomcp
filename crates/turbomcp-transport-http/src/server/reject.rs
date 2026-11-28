@@ -313,17 +313,29 @@ pub(super) fn unsupported_media_type_rejection() -> Response {
     (StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(body)).into_response()
 }
 
-/// A body that couldn't be read (over the size limit, or cut off), with the
-/// status axum gave it and a JSON-RPC error rather than its plain text.
-pub(super) fn body_rejection(rejection: &axum::extract::rejection::BytesRejection) -> Response {
-    let status = rejection.status();
+/// A body that couldn't be read (over the size limit, or cut off), with an
+/// HTTP status and a JSON-RPC error rather than plain text.
+pub(super) fn body_read_rejection(err: &axum::Error) -> Response {
+    // axum's `to_bytes` wraps `http_body_util::LengthLimitError` when the body
+    // exceeds `max_body_bytes`.
+    let too_large = err
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("length limit");
+    let (status, message) = if too_large {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds this server's size limit".into(),
+        )
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("request body could not be read: {err}"),
+        )
+    };
     let body = JsonRpcResponse::error_without_id(turbomcp_core::JsonRpcError {
         code: turbomcp_core::codes::INVALID_REQUEST,
-        message: if status == StatusCode::PAYLOAD_TOO_LARGE {
-            "request body exceeds this server's size limit".into()
-        } else {
-            format!("request body could not be read: {}", rejection.body_text())
-        },
+        message,
         data: None,
     });
     (status, Json(body)).into_response()

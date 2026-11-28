@@ -357,14 +357,18 @@ impl ClientHandlers {
         }
     }
 
+    /// Whether any server→client *request* handler (`elicitation`, `sampling`,
+    /// or `roots`) is registered. Excludes notification-only observers, which
+    /// cannot answer `inputRequests` or inline server requests.
+    pub(crate) fn has_request_handlers(&self) -> bool {
+        self.elicitation.is_some() || self.sampling.is_some() || self.roots.is_some()
+    }
+
     /// Whether any handler is registered (nothing answers server→client
     /// requests otherwise).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.elicitation.is_none()
-            && self.sampling.is_none()
-            && self.roots.is_none()
-            && self.notifications.is_none()
+        !self.has_request_handlers() && self.notifications.is_none()
     }
 
     /// The extension claiming `result_type`, if one does.

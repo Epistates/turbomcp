@@ -32,7 +32,7 @@ client = [
     "tokio-tungstenite?/rustls-tls-native-roots",
 ]
 # The challenge-driven OAuth 2.1 bearer source (`oauth::OAuthSession`).
-oauth = ["client", "dep:turbomcp-auth", "turbomcp-auth/oauth-client"]
+oauth = ["client", "dep:turbomcp-auth", "turbomcp-auth/oauth-client", "dep:sha2"]
 # WebSocket (not an MCP-spec transport): with `server`, a route on the HTTP
 # endpoint (`HttpConfig::with_websocket`); with `client`,
 # `WebSocketClientTransport` (`wss://` included).

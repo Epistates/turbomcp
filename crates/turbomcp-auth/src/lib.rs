@@ -52,7 +52,7 @@ pub mod network;
 #[cfg(feature = "introspection")]
 pub use introspection::{ClientAuth, IntrospectionValidator};
 #[cfg(feature = "network")]
-pub use network::NetworkPolicy;
+pub use network::{NetworkPolicy, PolicyHttpClient};
 
 /// The HTTP client this crate's network calls go through, re-exported so a
 /// client you build for [`NetworkPolicy`] (your own roots, proxy or client

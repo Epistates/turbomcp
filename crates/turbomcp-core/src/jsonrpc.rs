@@ -24,9 +24,28 @@ pub enum RequestId {
     String(String),
 }
 
+impl core::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Number(n) => write!(f, "{n}"),
+            Self::String(s) => f.write_str(s),
+        }
+    }
+}
+
 impl From<i64> for RequestId {
     fn from(n: i64) -> Self {
         Self::Number(n)
+    }
+}
+impl From<i32> for RequestId {
+    fn from(n: i32) -> Self {
+        Self::Number(i64::from(n))
+    }
+}
+impl From<u32> for RequestId {
+    fn from(n: u32) -> Self {
+        Self::Number(i64::from(n))
     }
 }
 impl From<String> for RequestId {
@@ -142,8 +161,12 @@ pub struct JsonRpcResponse {
     /// error answering a frame whose id was unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<RequestId>,
-    /// Success payload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Success payload. A present `null` is `Some(Value::Null)`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub result: Option<Value>,
     /// Error payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,52 +230,138 @@ pub enum JsonRpcMessage {
 
 impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        let value = Value::deserialize(deserializer)?;
-        let map = value
-            .as_object()
-            .ok_or_else(|| D::Error::custom("JSON-RPC frame must be an object"))?;
-        if map.get("jsonrpc").and_then(Value::as_str).is_none() {
-            return Err(D::Error::custom("JSON-RPC version is required"));
+        struct MessageVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MessageVisitor {
+            type Value = JsonRpcMessage;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON-RPC 2.0 message object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut jsonrpc: Option<String> = None;
+                let mut has_id = false;
+                let mut id: Option<RequestId> = None;
+                let mut method: Option<String> = None;
+                let mut params: Option<Value> = None;
+                let mut has_result = false;
+                let mut result: Option<Value> = None;
+                let mut has_error = false;
+                let mut error: Option<JsonRpcError> = None;
+
+                while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "jsonrpc" => {
+                            if jsonrpc.is_some() {
+                                return Err(A::Error::duplicate_field("jsonrpc"));
+                            }
+                            jsonrpc = Some(map.next_value()?);
+                        }
+                        "id" => {
+                            if has_id {
+                                return Err(A::Error::duplicate_field("id"));
+                            }
+                            has_id = true;
+                            id = map.next_value()?;
+                        }
+                        "method" => {
+                            if method.is_some() {
+                                return Err(A::Error::duplicate_field("method"));
+                            }
+                            method = Some(map.next_value()?);
+                        }
+                        "params" => {
+                            if params.is_some() {
+                                return Err(A::Error::duplicate_field("params"));
+                            }
+                            params = Some(map.next_value()?);
+                        }
+                        "result" => {
+                            if has_result {
+                                return Err(A::Error::duplicate_field("result"));
+                            }
+                            has_result = true;
+                            result = Some(map.next_value()?);
+                        }
+                        "error" => {
+                            if has_error {
+                                return Err(A::Error::duplicate_field("error"));
+                            }
+                            has_error = true;
+                            error = map.next_value()?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let jsonrpc =
+                    jsonrpc.ok_or_else(|| A::Error::custom("JSON-RPC version is required"))?;
+
+                if let Some(method) = method {
+                    if has_result || has_error {
+                        return Err(A::Error::custom("request cannot contain response fields"));
+                    }
+                    if params
+                        .as_ref()
+                        .is_some_and(|p| !p.is_object() && !p.is_array())
+                    {
+                        return Err(A::Error::custom("params must be an object or array"));
+                    }
+                    if has_id {
+                        let id = id.ok_or_else(|| {
+                            A::Error::custom("request id must be a string or integer")
+                        })?;
+                        Ok(JsonRpcMessage::Request(JsonRpcRequest {
+                            jsonrpc,
+                            id,
+                            method,
+                            params,
+                        }))
+                    } else {
+                        Ok(JsonRpcMessage::Notification(JsonRpcNotification {
+                            jsonrpc,
+                            method,
+                            params,
+                        }))
+                    }
+                } else {
+                    if has_result == has_error {
+                        return Err(A::Error::custom(
+                            "response requires exactly one of result or error",
+                        ));
+                    }
+                    if has_result {
+                        if id.is_none() {
+                            return Err(A::Error::custom("a result response requires an id"));
+                        }
+                        Ok(JsonRpcMessage::Response(JsonRpcResponse {
+                            jsonrpc,
+                            id,
+                            result,
+                            error: None,
+                        }))
+                    } else {
+                        let error = error
+                            .ok_or_else(|| A::Error::custom("error must be an error object"))?;
+                        Ok(JsonRpcMessage::Response(JsonRpcResponse {
+                            jsonrpc,
+                            id,
+                            result: None,
+                            error: Some(error),
+                        }))
+                    }
+                }
+            }
         }
-        if map.contains_key("method") {
-            if map.contains_key("result") || map.contains_key("error") {
-                return Err(D::Error::custom("request cannot contain response fields"));
-            }
-            if map
-                .get("params")
-                .is_some_and(|p| !p.is_object() && !p.is_array())
-            {
-                return Err(D::Error::custom("params must be an object or array"));
-            }
-            if map.contains_key("id") {
-                serde_json::from_value(value)
-                    .map(Self::Request)
-                    .map_err(D::Error::custom)
-            } else {
-                serde_json::from_value(value)
-                    .map(Self::Notification)
-                    .map_err(D::Error::custom)
-            }
-        } else {
-            if map.contains_key("result") == map.contains_key("error") {
-                return Err(D::Error::custom(
-                    "response requires exactly one of result or error",
-                ));
-            }
-            if map.contains_key("result") && map.get("id").is_none_or(Value::is_null) {
-                return Err(D::Error::custom("a result response requires an id"));
-            }
-            let result = map.get("result").cloned();
-            let has_error = map.contains_key("error");
-            let mut response: JsonRpcResponse =
-                serde_json::from_value(value).map_err(D::Error::custom)?;
-            if has_error && response.error.is_none() {
-                return Err(D::Error::custom("error must be an error object"));
-            }
-            response.result = result; // Preserve a legitimate JSON null result.
-            Ok(Self::Response(response))
-        }
+
+        deserializer.deserialize_map(MessageVisitor)
     }
 }
 
@@ -264,8 +373,103 @@ impl JsonRpcMessage {
     /// # Errors
     /// An [`InvalidFrame`] when `value` is JSON but not a valid message.
     pub fn from_value(value: Value) -> Result<Self, InvalidFrame> {
-        use serde::Deserialize;
-        Self::deserialize(&value).map_err(|e| InvalidFrame::invalid(&value, &e))
+        // Salvage id/response classification before consuming `value`, so the
+        // happy path moves payloads out of `value` with zero deep-cloning.
+        let salvaged = salvage_invalid(&value);
+        let Value::Object(mut map) = value else {
+            return Err(salvaged.into_frame("JSON-RPC frame must be an object"));
+        };
+        let Some(Value::String(jsonrpc)) = map.remove("jsonrpc") else {
+            return Err(salvaged.into_frame("JSON-RPC version is required"));
+        };
+        if let Some(method_val) = map.remove("method") {
+            let Value::String(method) = method_val else {
+                return Err(salvaged.into_frame("method must be a string"));
+            };
+            if map.contains_key("result") || map.contains_key("error") {
+                return Err(salvaged.into_frame("request cannot contain response fields"));
+            }
+            let params = map.remove("params");
+            if params
+                .as_ref()
+                .is_some_and(|p| !p.is_object() && !p.is_array())
+            {
+                return Err(salvaged.into_frame("params must be an object or array"));
+            }
+            if let Some(id_val) = map.remove("id") {
+                let id = match id_val {
+                    Value::String(s) => RequestId::String(s),
+                    Value::Number(n) => match n.as_i64() {
+                        Some(i) => RequestId::Number(i),
+                        None => {
+                            return Err(
+                                salvaged.into_frame("request id must be a string or integer")
+                            );
+                        }
+                    },
+                    _ => {
+                        return Err(salvaged.into_frame("request id must be a string or integer"));
+                    }
+                };
+                Ok(Self::Request(JsonRpcRequest {
+                    jsonrpc,
+                    id,
+                    method,
+                    params,
+                }))
+            } else {
+                Ok(Self::Notification(JsonRpcNotification {
+                    jsonrpc,
+                    method,
+                    params,
+                }))
+            }
+        } else {
+            let result = map.remove("result");
+            let error_val = map.remove("error");
+            if result.is_some() == error_val.is_some() {
+                return Err(salvaged.into_frame("response requires exactly one of result or error"));
+            }
+            let id = match map.remove("id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(RequestId::String(s)),
+                Some(Value::Number(n)) => match n.as_i64() {
+                    Some(i) => Some(RequestId::Number(i)),
+                    None => {
+                        return Err(salvaged.into_frame("response id must be a string or integer"));
+                    }
+                },
+                Some(_) => {
+                    return Err(salvaged.into_frame("response id must be a string or integer"));
+                }
+            };
+            if result.is_some() {
+                if id.is_none() {
+                    return Err(salvaged.into_frame("a result response requires an id"));
+                }
+                Ok(Self::Response(JsonRpcResponse {
+                    jsonrpc,
+                    id,
+                    result,
+                    error: None,
+                }))
+            } else {
+                let Some(err_val) = error_val else {
+                    return Err(salvaged.into_frame("error must be an error object"));
+                };
+                if err_val.is_null() {
+                    return Err(salvaged.into_frame("error must be an error object"));
+                }
+                let error: JsonRpcError =
+                    serde_json::from_value(err_val).map_err(|e| salvaged.into_frame(e))?;
+                Ok(Self::Response(JsonRpcResponse {
+                    jsonrpc,
+                    id,
+                    result: None,
+                    error: Some(error),
+                }))
+            }
+        }
     }
 
     /// Validate the `jsonrpc` version field, if present.
@@ -297,7 +501,7 @@ impl JsonRpcMessage {
 /// framing both resynchronize at the next frame, so the driver answers this
 /// one (when it deserves an answer) and keeps reading, instead of dropping
 /// the connection and every request in flight on it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidFrame {
     /// The frame's `id`, when it was readable as a string or integer.
     pub id: Option<RequestId>,
@@ -310,6 +514,35 @@ pub struct InvalidFrame {
     pub code: i32,
     /// What was wrong.
     pub message: String,
+}
+
+struct SalvagedMeta {
+    id: Option<RequestId>,
+    is_response: bool,
+}
+
+impl SalvagedMeta {
+    fn into_frame(self, detail: impl core::fmt::Display) -> InvalidFrame {
+        InvalidFrame {
+            id: self.id,
+            is_response: self.is_response,
+            code: crate::codes::INVALID_REQUEST,
+            message: alloc::format!("Invalid Request: {detail}"),
+        }
+    }
+}
+
+fn salvage_invalid(value: &Value) -> SalvagedMeta {
+    let map = value.as_object();
+    let field = |key: &str| map.and_then(|m| m.get(key));
+    let id = field("id").and_then(|id| match id {
+        Value::String(s) => Some(RequestId::String(s.clone())),
+        Value::Number(n) => n.as_i64().map(RequestId::Number),
+        _ => None,
+    });
+    let is_response =
+        field("method").is_none() && (field("result").is_some() || field("error").is_some());
+    SalvagedMeta { id, is_response }
 }
 
 impl InvalidFrame {
@@ -328,21 +561,7 @@ impl InvalidFrame {
     /// the id when one can be read.
     #[must_use]
     pub fn invalid(value: &Value, detail: impl core::fmt::Display) -> Self {
-        let map = value.as_object();
-        let field = |key: &str| map.and_then(|m| m.get(key));
-        let id = field("id").and_then(|id| match id {
-            Value::String(s) => Some(RequestId::String(s.clone())),
-            Value::Number(n) => n.as_i64().map(RequestId::Number),
-            _ => None,
-        });
-        let is_response =
-            field("method").is_none() && (field("result").is_some() || field("error").is_some());
-        Self {
-            id,
-            is_response,
-            code: crate::codes::INVALID_REQUEST,
-            message: alloc::format!("Invalid Request: {detail}"),
-        }
+        salvage_invalid(value).into_frame(detail)
     }
 
     /// A frame longer than the transport accepts: Invalid Request, no id

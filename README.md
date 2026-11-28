@@ -143,10 +143,11 @@ Compliance is tested, not asserted:
   misbehaving servers, and byte-level codec interchangeability
   (serde_json ↔ sonic-rs).
 - **Fuzzing + supply chain** — cargo-fuzz targets for every untrusted-input
-  decoder (JSON-RPC codec, `Mcp-Param` header sentinel, URI templates, and a
+  decoder (JSON-RPC codec, `Mcp-Param` header sentinel, URI templates, HTTP
+  headers/SSE, MRTR state/binding, auth parsers, telemetry propagation, and a
   sonic-vs-serde differential), run out of band via `just fuzz`; `cargo-deny`
   (advisories/bans/licenses/sources) runs in CI on every push.
-- **wasm-portable foundation** — `turbomcp-core`/`-codec`/`-protocol` build
+- **wasm-portable foundation** — `turbomcp-core` and `turbomcp-protocol` build
   `no_std` for `wasm32-unknown-unknown` on every gate run.
 
 ## Migrating from v3

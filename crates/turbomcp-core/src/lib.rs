@@ -24,6 +24,7 @@
 //! Per-version *semantic* wire types (`CallToolRequest`, …) are codegenned into
 //! `turbomcp-protocol`, not here.
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -42,9 +43,7 @@ pub mod meta;
 mod protocol_version;
 pub mod scopes;
 
-pub use cancellation::CancellationToken;
-#[cfg(feature = "std")]
-pub use cancellation::DropGuard;
+pub use cancellation::{CancellationToken, DropGuard};
 pub use context::{Extensions, Implementation, LogLevel, RequestContext, TraceContext};
 pub use envelope::{ConnectionClosed, ConnectionId, McpRequest, ObservedHeaders, SessionId};
 pub use error::{McpError, McpResult, codes};

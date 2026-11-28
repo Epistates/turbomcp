@@ -78,7 +78,7 @@ impl ClientAssertion {
             "sub": client_id,
             "aud": audience,
             "iat": now,
-            "exp": now + 60,
+            "exp": now.saturating_add(60),
             "jti": oauth2::CsrfToken::new_random().secret(),
         });
         jsonwebtoken::encode(&header, &claims, &self.key.0).map_err(|e| {
@@ -142,7 +142,7 @@ impl TokenResponse {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs()
-                + ttl
+                .saturating_add(ttl)
         });
         TokenSet {
             access_token: self.access_token,
@@ -190,8 +190,8 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
         }
         (Some(secret), ClientAuth::Basic) => {
             request = request.basic_auth(
-                form_urlencode(&credentials.client_id),
-                Some(form_urlencode(secret)),
+                crate::network::form_urlencode(&credentials.client_id),
+                Some(crate::network::form_urlencode(secret)),
             );
         }
         (Some(secret), ClientAuth::Post) => {
@@ -243,11 +243,6 @@ pub(crate) fn require_grant(
         }
         _ => Ok(()),
     }
-}
-
-/// RFC 6749 §2.3.1: Basic credentials are form-urlencoded before encoding.
-fn form_urlencode(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
 pub(crate) fn split_scopes(scope: &str) -> Vec<String> {

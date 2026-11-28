@@ -93,6 +93,9 @@ struct Shared {
     /// so a connection opened later subscribes to them too).
     watched: crate::link::Watched,
     pool: Pool,
+    /// Cancelled by [`RemoteServer::shutdown`] to terminate background change
+    /// forwarding and resource-update relay tasks cleanly.
+    shutdown: turbomcp_core::CancellationToken,
     /// Hashes of the upstream templates already refused and logged, up to
     /// [`MAX_REFUSALS_LOGGED`].
     refused_templates: Mutex<std::collections::HashSet<u64>>,
@@ -473,6 +476,7 @@ impl RemoteServerBuilder {
             key,
             label,
             watched,
+            shutdown: turbomcp_core::CancellationToken::new(),
             refused_templates: Mutex::default(),
             pool: {
                 // The startup connection is the gateway's own: under token
@@ -606,25 +610,33 @@ impl RemoteServer {
 
     /// Announce the upstream's changes through `notifier`, the downstream
     /// server's (`Server::notifier`), so clients connected to it refresh
-    /// their lists. Runs until the remote or the notifier's server goes
-    /// away.
+    /// their lists. Runs until [`shutdown`](Self::shutdown), the returned
+    /// handle is aborted, or the remote goes away.
     ///
     /// Changes are gathered for a moment and each announced once: with a
     /// connection per caller, one upstream change arrives once per
     /// connection, and every downstream client would otherwise re-list that
     /// many times.
-    pub fn forward_changes_to(&self, notifier: ServerNotifier) {
+    pub fn forward_changes_to(&self, notifier: ServerNotifier) -> tokio::task::JoinHandle<()> {
         let mut rx = self.changes();
+        let shutdown = self.inner.shutdown.clone();
         tokio::spawn(async move {
             loop {
                 let mut pending = Pending::default();
-                if !pending.add(rx.recv().await) {
+                let first = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    msg = rx.recv() => msg,
+                };
+                if !pending.add(first) {
                     return;
                 }
                 let window = tokio::time::sleep(COALESCE_CHANGES);
                 tokio::pin!(window);
                 let open = loop {
                     tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => return,
                         () = &mut window => break true,
                         next = rx.recv() => if !pending.add(next) { break false },
                     }
@@ -634,7 +646,7 @@ impl RemoteServer {
                     return;
                 }
             }
-        });
+        })
     }
 
     /// Serve it: a [`ServerBuilder`] with exactly the capabilities the
@@ -664,6 +676,7 @@ impl RemoteServer {
     /// the grace period, then `SIGKILL` (its whole process group, so a
     /// wrapper such as `npx` doesn't leave the real server running).
     pub async fn shutdown(&self) {
+        self.inner.shutdown.cancel();
         self.inner.pool.shutdown().await;
     }
 
@@ -739,31 +752,34 @@ impl RemoteServer {
         uri: &str,
     ) -> McpResult<Option<neutral::ResourceTemplate>> {
         let client = &link.client;
-        let all = link
-            .templates
-            .all(|| async {
-                let templates = client
-                    .list_all_resource_templates()
-                    .await
-                    .map_err(|e| self.upstream_error(link, &e))?;
-                Ok(templates
-                    .into_iter()
-                    .filter(|t| self.matchable(t))
-                    .map(|t| (t.uri_template.clone(), self.downstream_template(t)))
-                    .collect())
-            })
-            .await?;
-        // In a fixed order, so overlapping templates resolve the same way
-        // every time (the policy judges the one found).
-        let mut candidates: Vec<&neutral::ResourceTemplate> = all.values().collect();
-        candidates.sort_by(|a, b| a.uri_template.cmp(&b.uri_template));
-        Ok(candidates
-            .into_iter()
-            .find(|t| {
-                UriTemplate::cached(&t.uri_template)
-                    .is_ok_and(|compiled| compiled.matches(uri).is_some())
-            })
-            .cloned())
+        link.templates
+            .find_by(
+                |all| {
+                    // In a fixed order, so overlapping templates resolve the same way
+                    // every time (the policy judges the one found).
+                    let mut candidates: Vec<&neutral::ResourceTemplate> = all.values().collect();
+                    candidates.sort_by(|a, b| a.uri_template.cmp(&b.uri_template));
+                    candidates
+                        .into_iter()
+                        .find(|t| {
+                            UriTemplate::cached(&t.uri_template)
+                                .is_ok_and(|compiled| compiled.matches(uri).is_some())
+                        })
+                        .cloned()
+                },
+                || async {
+                    let templates = client
+                        .list_all_resource_templates()
+                        .await
+                        .map_err(|e| self.upstream_error(link, &e))?;
+                    Ok(templates
+                        .into_iter()
+                        .filter(|t| self.matchable(t))
+                        .map(|t| (t.uri_template.clone(), self.downstream_template(t)))
+                        .collect())
+                },
+            )
+            .await
     }
 
     /// Relay the `resources/updated` the upstream's connections report, each
@@ -776,13 +792,27 @@ impl RemoteServer {
         mut updates: tokio::sync::mpsc::Receiver<(std::sync::Weak<Link>, String)>,
     ) {
         let weak = Arc::downgrade(&self.inner);
+        let shutdown = self.inner.shutdown.clone();
         tokio::spawn(async move {
-            while let Some((link, uri)) = updates.recv().await {
+            loop {
+                let Some((link, uri)) = (tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    item = updates.recv() => item,
+                }) else {
+                    return;
+                };
                 let Some(inner) = weak.upgrade() else { return };
                 let Some(link) = link.upgrade() else { continue };
                 let remote = RemoteServer { inner };
-                let owned = matches!(remote.find_resource(&link, &uri).await, Ok(Some(_)))
-                    || matches!(remote.find_template(&link, &uri).await, Ok(Some(_)));
+                let owned = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    res = async {
+                        matches!(remote.find_resource(&link, &uri).await, Ok(Some(_)))
+                            || matches!(remote.find_template(&link, &uri).await, Ok(Some(_)))
+                    } => res,
+                };
                 if owned {
                     let _ = remote.inner.changes.send(Change::resource_updated(uri));
                 } else {
@@ -812,11 +842,25 @@ impl RemoteServer {
             .with_cancellation(base.cancellation.clone())
             .with_reset_timeout_on_progress(true)
             .with_max_total_timeout(self.inner.max_call);
+        if let Some(tc) = &base.trace_context {
+            use turbomcp_core::meta::keys;
+            options = options.with_meta(
+                keys::TRACEPARENT,
+                serde_json::Value::String(tc.traceparent.clone()),
+            );
+            if let Some(ts) = &tc.tracestate {
+                options =
+                    options.with_meta(keys::TRACESTATE, serde_json::Value::String(ts.clone()));
+            }
+            if let Some(bg) = &tc.baggage {
+                options = options.with_meta(keys::BAGGAGE, serde_json::Value::String(bg.clone()));
+            }
+        }
         let inputs = self.inner.inputs;
         let bridge = inputs.any().then(|| {
             Bridge::new(
                 handle.clone(),
-                base.protocol_version.clone(),
+                link.client.protocol_version().clone(),
                 link.completions.clone(),
                 self.inner
                     .attribute_questions
@@ -906,6 +950,26 @@ struct Forwarded {
     cancel: turbomcp_core::CancellationToken,
     bridge: Option<Bridge>,
     relay: Option<ProgressRelay>,
+}
+
+impl Drop for Forwarded {
+    fn drop(&mut self) {
+        if let Some(bridge) = &self.bridge {
+            bridge.close();
+        }
+    }
+}
+
+/// Race a short-lived upstream RPC against the downstream caller's cancellation.
+async fn cancellable<T>(
+    cancel: &turbomcp_core::CancellationToken,
+    fut: impl Future<Output = McpResult<T>>,
+) -> McpResult<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(McpError::transport("request cancelled")),
+        result = fut => result,
+    }
 }
 
 /// How long [`RemoteServer::forward_changes_to`] gathers changes before
@@ -1042,20 +1106,23 @@ impl WithTools for RemoteServer {
         ctx: &ListToolsContext,
         name: String,
     ) -> McpResult<Option<Arc<neutral::Tool>>> {
-        let link = self.link(&ctx.base).await?;
-        let client = &link.client;
-        link.tools
-            .find(&name, || async {
-                let tools = client
-                    .list_all_tools()
-                    .await
-                    .map_err(|e| self.upstream_error(&link, &e))?;
-                Ok(tools
-                    .into_iter()
-                    .map(|t| (t.name.clone(), Arc::new(self.downstream_tool(t))))
-                    .collect())
-            })
-            .await
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            let client = &link.client;
+            link.tools
+                .find(&name, || async {
+                    let tools = client
+                        .list_all_tools()
+                        .await
+                        .map_err(|e| self.upstream_error(&link, &e))?;
+                    Ok(tools
+                        .into_iter()
+                        .map(|t| (t.name.clone(), Arc::new(self.downstream_tool(t))))
+                        .collect())
+                })
+                .await
+        })
+        .await
     }
 
     async fn list_tools(
@@ -1063,18 +1130,21 @@ impl WithTools for RemoteServer {
         ctx: &ListToolsContext,
         params: neutral::ListParams,
     ) -> McpResult<neutral::ListToolsResult> {
-        let link = self.link(&ctx.base).await?;
-        let mut page = link
-            .client
-            .list_tools(params.cursor.as_deref())
-            .await
-            .map_err(|e| self.upstream_error(&link, &e))?;
-        page.tools = page
-            .tools
-            .into_iter()
-            .map(|t| self.downstream_tool(t))
-            .collect();
-        Ok(page)
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            let mut page = link
+                .client
+                .list_tools(params.cursor.as_deref())
+                .await
+                .map_err(|e| self.upstream_error(&link, &e))?;
+            page.tools = page
+                .tools
+                .into_iter()
+                .map(|t| self.downstream_tool(t))
+                .collect();
+            Ok(page)
+        })
+        .await
     }
 
     async fn call_tool(
@@ -1128,8 +1198,11 @@ impl WithResources for RemoteServer {
         ctx: &ListResourcesContext,
         uri: String,
     ) -> McpResult<Option<neutral::Resource>> {
-        let link = self.link(&ctx.base).await?;
-        self.find_resource(&link, &uri).await
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            self.find_resource(&link, &uri).await
+        })
+        .await
     }
 
     async fn lookup_resource_template(
@@ -1137,8 +1210,11 @@ impl WithResources for RemoteServer {
         ctx: &ListResourceTemplatesContext,
         uri: String,
     ) -> McpResult<Option<neutral::ResourceTemplate>> {
-        let link = self.link(&ctx.base).await?;
-        self.find_template(&link, &uri).await
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            self.find_template(&link, &uri).await
+        })
+        .await
     }
 
     async fn list_resources(
@@ -1146,18 +1222,21 @@ impl WithResources for RemoteServer {
         ctx: &ListResourcesContext,
         params: neutral::ListParams,
     ) -> McpResult<neutral::ListResourcesResult> {
-        let link = self.link(&ctx.base).await?;
-        let mut page = link
-            .client
-            .list_resources(params.cursor.as_deref())
-            .await
-            .map_err(|e| self.upstream_error(&link, &e))?;
-        page.resources = page
-            .resources
-            .into_iter()
-            .map(|r| self.downstream_resource(r))
-            .collect();
-        Ok(page)
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            let mut page = link
+                .client
+                .list_resources(params.cursor.as_deref())
+                .await
+                .map_err(|e| self.upstream_error(&link, &e))?;
+            page.resources = page
+                .resources
+                .into_iter()
+                .map(|r| self.downstream_resource(r))
+                .collect();
+            Ok(page)
+        })
+        .await
     }
 
     async fn read_resource(
@@ -1178,19 +1257,22 @@ impl WithResources for RemoteServer {
         ctx: &ListResourceTemplatesContext,
         params: neutral::ListParams,
     ) -> McpResult<neutral::ListResourceTemplatesResult> {
-        let link = self.link(&ctx.base).await?;
-        let mut page = link
-            .client
-            .list_resource_templates(params.cursor.as_deref())
-            .await
-            .map_err(|e| self.upstream_error(&link, &e))?;
-        page.resource_templates = page
-            .resource_templates
-            .into_iter()
-            .filter(|t| self.matchable(t))
-            .map(|t| self.downstream_template(t))
-            .collect();
-        Ok(page)
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            let mut page = link
+                .client
+                .list_resource_templates(params.cursor.as_deref())
+                .await
+                .map_err(|e| self.upstream_error(&link, &e))?;
+            page.resource_templates = page
+                .resource_templates
+                .into_iter()
+                .filter(|t| self.matchable(t))
+                .map(|t| self.downstream_template(t))
+                .collect();
+            Ok(page)
+        })
+        .await
     }
 }
 
@@ -1208,20 +1290,23 @@ impl WithPrompts for RemoteServer {
         ctx: &ListPromptsContext,
         name: String,
     ) -> McpResult<Option<neutral::Prompt>> {
-        let link = self.link(&ctx.base).await?;
-        let client = &link.client;
-        link.prompts
-            .find(&name, || async {
-                let prompts = client
-                    .list_all_prompts()
-                    .await
-                    .map_err(|e| self.upstream_error(&link, &e))?;
-                Ok(prompts
-                    .into_iter()
-                    .map(|p| (p.name.clone(), self.downstream_prompt(p)))
-                    .collect())
-            })
-            .await
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            let client = &link.client;
+            link.prompts
+                .find(&name, || async {
+                    let prompts = client
+                        .list_all_prompts()
+                        .await
+                        .map_err(|e| self.upstream_error(&link, &e))?;
+                    Ok(prompts
+                        .into_iter()
+                        .map(|p| (p.name.clone(), self.downstream_prompt(p)))
+                        .collect())
+                })
+                .await
+        })
+        .await
     }
 
     async fn list_prompts(
@@ -1229,18 +1314,21 @@ impl WithPrompts for RemoteServer {
         ctx: &ListPromptsContext,
         params: neutral::ListParams,
     ) -> McpResult<neutral::ListPromptsResult> {
-        let link = self.link(&ctx.base).await?;
-        let mut page = link
-            .client
-            .list_prompts(params.cursor.as_deref())
-            .await
-            .map_err(|e| self.upstream_error(&link, &e))?;
-        page.prompts = page
-            .prompts
-            .into_iter()
-            .map(|p| self.downstream_prompt(p))
-            .collect();
-        Ok(page)
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            let mut page = link
+                .client
+                .list_prompts(params.cursor.as_deref())
+                .await
+                .map_err(|e| self.upstream_error(&link, &e))?;
+            page.prompts = page
+                .prompts
+                .into_iter()
+                .map(|p| self.downstream_prompt(p))
+                .collect();
+            Ok(page)
+        })
+        .await
     }
 
     async fn get_prompt(
@@ -1263,11 +1351,14 @@ impl WithCompletions for RemoteServer {
         ctx: &CompleteContext,
         params: neutral::CompleteParams,
     ) -> McpResult<neutral::CompleteResult> {
-        let link = self.link(&ctx.base).await?;
-        link.client
-            .complete(params)
-            .await
-            .map_err(|e| self.upstream_error(&link, &e))
+        cancellable(&ctx.base.cancellation, async {
+            let link = self.link(&ctx.base).await?;
+            link.client
+                .complete(params)
+                .await
+                .map_err(|e| self.upstream_error(&link, &e))
+        })
+        .await
     }
 }
 

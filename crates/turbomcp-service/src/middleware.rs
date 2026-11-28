@@ -83,8 +83,8 @@ where
     }
 
     fn call(&mut self, req: McpRequest) -> Self::Future {
-        let method = req.message.method().unwrap_or("(response)").to_owned();
-        let span = tracing::debug_span!("mcp.rpc", method = %method);
+        let method = req.message.method().unwrap_or("(response)");
+        let span = tracing::debug_span!("mcp.rpc", method);
         self.inner.call(req).instrument(span)
     }
 }

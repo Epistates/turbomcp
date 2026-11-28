@@ -84,6 +84,15 @@ async fn within_deadline<T>(
     }
 }
 
+/// Bounded WebSocket message/frame configuration matching the HTTP client's
+/// 64 MiB message budget instead of relying on library defaults.
+fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(64 * 1024 * 1024);
+    cfg.max_frame_size = Some(16 * 1024 * 1024);
+    cfg
+}
+
 impl WebSocketClientTransport {
     /// Connect with `request`: a `GET` to the `ws://` or `wss://` URL,
     /// carrying headers of your own (an `Authorization` bearer, a tenant
@@ -95,8 +104,12 @@ impl WebSocketClientTransport {
     /// out.
     pub async fn connect(request: http::Request<()>) -> Result<Self, WsError> {
         let (request, network) = prepare(request)?;
-        let (socket, _response) =
-            within_deadline(tokio_tungstenite::connect_async(request)).await?;
+        let (socket, _response) = within_deadline(tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(ws_config()),
+            false,
+        ))
+        .await?;
         Ok(Self {
             link: Link::new(socket, Some(DEFAULT_KEEPALIVE)).with_network(network),
         })
@@ -115,8 +128,13 @@ impl WebSocketClientTransport {
         stream: tokio::net::TcpStream,
     ) -> Result<Self, WsError> {
         let (request, network) = prepare(request)?;
-        let (socket, _response) =
-            within_deadline(tokio_tungstenite::client_async_tls(request, stream)).await?;
+        let (socket, _response) = within_deadline(tokio_tungstenite::client_async_tls_with_config(
+            request,
+            stream,
+            Some(ws_config()),
+            None,
+        ))
+        .await?;
         Ok(Self {
             link: Link::new(socket, Some(DEFAULT_KEEPALIVE)).with_network(network),
         })

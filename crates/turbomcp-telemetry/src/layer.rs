@@ -112,20 +112,42 @@ where
     }
 
     fn call(&mut self, req: McpRequest) -> Self::Future {
+        let is_tool = matches!(Target::of(&req.message), Some(Target::Tool(_)));
         let span = self.make_span(&req);
+        // Enter the span synchronously so work performed inside `inner.call`
+        // (before the returned future is polled) inherits it too.
+        let fut = {
+            let _entered = span.enter();
+            self.inner.call(req)
+        };
         TracedFuture {
-            inner: self.inner.call(req).instrument(span.clone()),
+            inner: fut.instrument(span.clone()),
             span,
+            is_tool,
+            finished: false,
         }
     }
 }
 
 pin_project! {
-    /// Runs the request inside its span and records how it ended.
+    /// Runs the request inside its span and records how it ended — including
+    /// `cancelled` if the future is dropped before completing.
     pub struct TracedFuture<F> {
         #[pin]
         inner: tracing::instrument::Instrumented<F>,
         span: tracing::Span,
+        is_tool: bool,
+        finished: bool,
+    }
+
+    impl<F> PinnedDrop for TracedFuture<F> {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            if !*this.finished {
+                this.span.record(semconv::ERROR_TYPE, "cancelled");
+                this.span.record("otel.status_code", "ERROR");
+            }
+        }
     }
 }
 
@@ -138,7 +160,8 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let result = std::task::ready!(this.inner.poll(cx));
-        let outcome = Outcome::of(&result);
+        *this.finished = true;
+        let outcome = Outcome::of_for(&result, *this.is_tool);
         if let Some(code) = outcome.status_code {
             this.span
                 .record(semconv::RPC_RESPONSE_STATUS_CODE, code.to_string());
@@ -210,9 +233,21 @@ impl<S> TraceContextService<S> {
             Some(Target::Prompt(name)) => {
                 span.record(semconv::GEN_AI_PROMPT_NAME, name.as_str());
             }
-            Some(Target::Resource(uri)) => {
-                span.record(semconv::MCP_RESOURCE_URI, uri.as_str());
-            }
+            Some(Target::Resource(uri)) => match self.policy.resource_uri {
+                crate::ResourceUriPolicy::Sanitized => {
+                    let sanitized = semconv::sanitize_uri(uri);
+                    span.record(semconv::MCP_RESOURCE_URI, sanitized.as_ref());
+                }
+                crate::ResourceUriPolicy::Redacted => {
+                    span.record(
+                        semconv::MCP_RESOURCE_URI,
+                        self.policy.key.redact("uri", uri),
+                    );
+                }
+                crate::ResourceUriPolicy::Raw => {
+                    span.record(semconv::MCP_RESOURCE_URI, uri.as_str());
+                }
+            },
             None => {}
         }
         if let Some(network) = req.extensions.get::<NetworkFacts>() {
@@ -253,7 +288,7 @@ impl<S> TraceContextService<S> {
         // `set_parent` errors only when no `tracing-opentelemetry` layer is
         // installed, which leaves nothing to parent.
         if let Some(meta) = request_meta(msg) {
-            let parent = propagation::extract(meta);
+            let parent = propagation::extract_with_options(meta, self.policy.extract_baggage);
             if parent.span().span_context().is_valid() {
                 let ambient = tracing::Span::current().context();
                 let ambient = ambient.span().span_context().clone();

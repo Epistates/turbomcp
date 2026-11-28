@@ -18,6 +18,52 @@ pub(crate) const MCP_SESSION_ID: &str = "mcp.session.id";
 pub(crate) const MCP_RESOURCE_URI: &str = "mcp.resource.uri";
 pub(crate) const JSONRPC_REQUEST_ID: &str = "jsonrpc.request.id";
 
+/// Bucket boundaries for MCP duration histograms, in seconds: the ones the
+/// MCP semantic conventions specify. The SDK's defaults are millisecond-scale.
+pub(crate) const DURATION_BOUNDARIES: [f64; 14] = [
+    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+
+/// Maximum length of `otel.status_description` recorded on a span.
+pub(crate) const MAX_STATUS_DESCRIPTION: usize = 512;
+
+/// Metric-safe label for `rpc.response.status_code`: standard JSON-RPC and
+/// reserved server-error codes (`-32700`, `-32600..=-32603`, `-32099..=-32000`)
+/// keep their numeric code; arbitrary remote application codes are bucketed to
+/// `_OTHER` so a buggy or hostile peer cannot explode metric cardinality.
+pub(crate) fn status_code_label(code: i32) -> Cow<'static, str> {
+    match code {
+        codes::PARSE_ERROR
+        | codes::INVALID_REQUEST
+        | codes::METHOD_NOT_FOUND
+        | codes::INVALID_PARAMS
+        | codes::INTERNAL_ERROR
+        | -32099..=-32000 => Cow::Owned(code.to_string()),
+        _ => Cow::Borrowed(OTHER_METHOD),
+    }
+}
+
+/// Strip userinfo, query string, and fragment from a resource URI so credentials
+/// or tokens embedded in query parameters never leak to telemetry backends.
+pub(crate) fn sanitize_uri(uri: &str) -> Cow<'_, str> {
+    // Cut at the earliest `?` or `#` first.
+    let without_qf = uri.split(['?', '#']).next().unwrap_or(uri);
+    // Strip `userinfo@` inside an authority (`scheme://userinfo@host...`).
+    if let Some(scheme_end) = without_qf.find("://") {
+        let auth_start = scheme_end + 3;
+        let rest = &without_qf[auth_start..];
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            let mut out = String::with_capacity(without_qf.len() - (at + 1));
+            out.push_str(&without_qf[..auth_start]);
+            out.push_str(&rest[at + 1..]);
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(without_qf)
+}
+
 /// The most of a request id recorded on a span.
 const MAX_REQUEST_ID: usize = 128;
 
@@ -188,26 +234,40 @@ fn counts_as_failure(code: i32) -> bool {
 }
 
 impl Outcome {
-    /// Classify a finished request.
-    pub(crate) fn of<E>(result: &Result<Option<JsonRpcMessage>, E>) -> Self {
+    /// Classify a finished request (checking `isError` only when `is_tool` is
+    /// true, since only `CallToolResult` defines `isError`).
+    pub(crate) fn of_for<E>(result: &Result<Option<JsonRpcMessage>, E>, is_tool: bool) -> Self {
         match result {
             Err(_) => Self::unanswered("_OTHER"),
             Ok(Some(JsonRpcMessage::Response(r))) => match &r.error {
                 Some(error) => Self::rpc_error(error.code, &error.message),
-                None => r.result.as_ref().map(Self::result).unwrap_or_default(),
+                None if is_tool => r.result.as_ref().map(Self::result).unwrap_or_default(),
+                None => Self::default(),
             },
             Ok(_) => Self::default(),
         }
+    }
+
+    /// Classify a finished request (assuming a tool result may carry `isError`).
+    #[cfg(test)]
+    pub(crate) fn of<E>(result: &Result<Option<JsonRpcMessage>, E>) -> Self {
+        Self::of_for(result, true)
     }
 
     /// A JSON-RPC error response with `code`.
     pub(crate) fn rpc_error(code: i32, message: &str) -> Self {
         let failed = counts_as_failure(code);
         Self {
-            error_type: failed.then(|| Cow::Owned(code.to_string())),
+            error_type: failed.then(|| status_code_label(code)),
             status_code: Some(code),
-            message: failed.then(|| message.to_owned()),
-            unknown_target: matches!(code, codes::METHOD_NOT_FOUND | codes::INVALID_PARAMS),
+            message: failed.then(|| {
+                turbomcp_core::budget::shortened(message, MAX_STATUS_DESCRIPTION).into_owned()
+            }),
+            // Any error other than `INTERNAL_ERROR` (auth/permission/rate-limit
+            // `-32000`, invalid params `-32602`, unknown method `-32601`, etc.)
+            // may have been rejected before validating the tool/prompt target,
+            // so keep client-supplied names off metric labels to bound cardinality.
+            unknown_target: code != codes::INTERNAL_ERROR,
         }
     }
 
@@ -246,11 +306,6 @@ impl Outcome {
             unknown_target: true,
             ..Self::other(error_type)
         }
-    }
-
-    /// A request abandoned mid-flight (client disconnect, a timeout layer).
-    pub(crate) fn cancelled() -> Self {
-        Self::other("cancelled")
     }
 }
 
@@ -308,7 +363,8 @@ impl RedactionKey {
         .clone()
     }
 
-    /// `{prefix}:` and the first 64 bits of `HMAC-SHA256(key, value)`, in hex.
+    /// `{prefix}:` and the first 64 bits of domain-separated
+    /// `HMAC-SHA256(key, prefix || 0x00 || value)`, in hex.
     ///
     /// # Panics
     /// Never: HMAC takes a key of any length.
@@ -316,6 +372,8 @@ impl RedactionKey {
     pub fn redact(&self, prefix: &str, value: &str) -> String {
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts any key length");
+        mac.update(prefix.as_bytes());
+        mac.update(&[0]);
         mac.update(value.as_bytes());
         let digest = mac.finalize().into_bytes();
         let mut out = String::with_capacity(prefix.len() + 17);

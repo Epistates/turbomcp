@@ -88,30 +88,55 @@ async fn spawn_server() -> (String, CancellationToken, tokio::task::JoinHandle<(
         }
     });
 
-    // Give axum a moment to bind before the harness connects.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait until the listener is actively accepting connections rather than
+    // sleeping for a fixed duration.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "conformance server at {addr} did not become ready within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     (format!("http://{addr}/mcp"), shutdown, handle)
+}
+
+/// Guard that deletes a temporary conformance output directory on drop.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Run the harness against `url` at one spec version and return every check.
 async fn run_harness(url: &str, spec_version: &str) -> Vec<CheckResult> {
-    let out_dir = harness::tempdir("server");
-    let output = tokio::process::Command::new("bunx")
-        .args(harness::BUNX_FLAGS)
-        .arg(CONFORMANCE_PKG)
-        .arg("server")
-        .arg("--url")
-        .arg(url)
-        .arg("--suite")
-        .arg("all")
-        .arg("--spec-version")
-        .arg(spec_version)
-        .arg("--verbose")
-        .arg("--output-dir")
-        .arg(&out_dir)
-        .output()
-        .await
-        .expect("spawn bunx conformance");
+    let out_dir = TempDirGuard(harness::tempdir("server"));
+    let output = tokio::time::timeout(
+        Duration::from_secs(600),
+        tokio::process::Command::new("bunx")
+            .kill_on_drop(true)
+            .args(harness::BUNX_FLAGS)
+            .arg(CONFORMANCE_PKG)
+            .arg("server")
+            .arg("--url")
+            .arg(url)
+            .arg("--suite")
+            .arg("all")
+            .arg("--spec-version")
+            .arg(spec_version)
+            .arg("--verbose")
+            .arg("--output-dir")
+            .arg(&out_dir.0)
+            .output(),
+    )
+    .await
+    .expect("conformance server harness timed out")
+    .expect("spawn bunx conformance");
 
     assert!(
         output.status.success(),
@@ -120,7 +145,7 @@ async fn run_harness(url: &str, spec_version: &str) -> Vec<CheckResult> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    let checks = harness::parse_checks_from_dir(&out_dir, spec_version);
+    let checks = harness::parse_checks_from_dir(&out_dir.0, spec_version);
     assert!(
         !checks.is_empty(),
         "conformance harness produced no check results for {spec_version}.\n\
@@ -128,7 +153,6 @@ async fn run_harness(url: &str, spec_version: &str) -> Vec<CheckResult> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    harness::assert_inventory("server", spec_version, &checks);
     checks
 }
 
@@ -148,6 +172,8 @@ async fn conformance_server_suite() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
 
+    // Score failures before inventory/bless so `TURBOMCP_CONFORMANCE_BLESS=1`
+    // can never bless a failing run.
     assert_conformance(
         "conformance (server)",
         SPEC_VERSIONS,
@@ -155,4 +181,7 @@ async fn conformance_server_suite() {
         &load_baseline(&baseline_path()),
         MIN_PASSING_PER_VERSION,
     );
+    for spec_version in SPEC_VERSIONS {
+        harness::assert_inventory("server", spec_version, &checks);
+    }
 }

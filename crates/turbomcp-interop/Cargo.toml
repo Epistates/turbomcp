@@ -3,7 +3,7 @@ name = "turbomcp-interop"
 version = "4.0.0-beta.2"
 edition = "2024"
 rust-version = "1.95"
-description = "Cross-SDK interop smoke tests: turbomcp ↔ rmcp (the official Rust MCP SDK)."
+description = "Cross-SDK interop tests and benchmarks: turbomcp ↔ rmcp (the official Rust MCP SDK)."
 license = "MIT"
 publish = false
 
@@ -43,3 +43,8 @@ rustix = { version = "1", default-features = false, features = ["process", "std"
 [[bench]]
 name = "sdk_comparison"
 harness = false
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+uninlined_format_args = "allow"

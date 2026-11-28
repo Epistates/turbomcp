@@ -180,7 +180,7 @@ impl Upstream {
             Self::Stdio { .. } => None,
             Self::Http { url, .. } => Some(url.clone()),
             #[cfg(feature = "websocket")]
-            Self::WebSocket { url, .. } => Some(url.replacen("ws", "http", 1)),
+            Self::WebSocket { url, .. } => Some(ws_to_http_url(url)),
         }
     }
 
@@ -196,6 +196,24 @@ impl Upstream {
             #[cfg(feature = "websocket")]
             Self::WebSocket { url, .. } => redacted_url(url),
         }
+    }
+}
+
+/// Convert a `ws://` or `wss://` URL to its `http://` / `https://` equivalent
+/// case-insensitively on the scheme prefix only (never corrupting a hostname or
+/// path that contains `ws`).
+#[cfg(feature = "websocket")]
+pub(crate) fn ws_to_http_url(url: &str) -> String {
+    if let Some(rest) = url.get(6..)
+        && url[..6].eq_ignore_ascii_case("wss://")
+    {
+        format!("https://{rest}")
+    } else if let Some(rest) = url.get(5..)
+        && url[..5].eq_ignore_ascii_case("ws://")
+    {
+        format!("http://{rest}")
+    } else {
+        url.to_owned()
     }
 }
 

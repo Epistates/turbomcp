@@ -7,7 +7,7 @@
 
 use futures::future::BoxFuture;
 use jsonwebtoken::DecodingKey;
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse};
 
 use crate::error::AuthError;
 use crate::keys::{Algorithm, VerifyingKey};
@@ -35,54 +35,105 @@ pub trait JwkSource: Send + Sync {
     }
 }
 
-/// The JWK in `set` to verify a token with: by `kid`, or the sole candidate
-/// when the token names none. A key published for encryption (`use: enc`)
-/// verifies no signature (RFC 7517 §4.2), and one whose `alg` differs from
-/// the token's is for another algorithm (§4.4); neither is a candidate.
-fn select_key<'s>(
-    set: &'s JwkSet,
-    kid: Option<&str>,
-    alg: Option<Algorithm>,
-) -> Option<&'s jsonwebtoken::jwk::Jwk> {
-    let usable = |jwk: &&jsonwebtoken::jwk::Jwk| {
-        let signing = !matches!(
-            jwk.common.public_key_use,
-            Some(
-                jsonwebtoken::jwk::PublicKeyUse::Encryption
-                    | jsonwebtoken::jwk::PublicKeyUse::Other(_)
-            )
-        );
-        let same_alg = match (jwk.common.key_algorithm, alg) {
-            (Some(published), Some(alg)) => format!("{published:?}") == alg.as_str(),
-            _ => true,
-        };
-        signing && same_alg
-    };
-    match kid {
-        Some(kid) => set.find(kid).filter(usable),
-        None => match set
+/// Whether `published` (a JWK's `alg` parameter) matches `alg`.
+fn matches_key_algorithm(published: KeyAlgorithm, alg: Algorithm) -> bool {
+    matches!(
+        (published, alg),
+        (KeyAlgorithm::HS256, Algorithm::HS256)
+            | (KeyAlgorithm::HS384, Algorithm::HS384)
+            | (KeyAlgorithm::HS512, Algorithm::HS512)
+            | (KeyAlgorithm::ES256, Algorithm::ES256)
+            | (KeyAlgorithm::ES384, Algorithm::ES384)
+            | (KeyAlgorithm::RS256, Algorithm::RS256)
+            | (KeyAlgorithm::RS384, Algorithm::RS384)
+            | (KeyAlgorithm::RS512, Algorithm::RS512)
+            | (KeyAlgorithm::PS256, Algorithm::PS256)
+            | (KeyAlgorithm::PS384, Algorithm::PS384)
+            | (KeyAlgorithm::PS512, Algorithm::PS512)
+            | (KeyAlgorithm::EdDSA, Algorithm::EdDSA)
+    )
+}
+
+/// Whether `jwk` is permitted for signature verification by its `use` (RFC 7517
+/// §4.2) and `key_ops` (§4.3) parameters.
+fn usable_for_verify(jwk: &Jwk) -> bool {
+    let signing_use = !matches!(
+        jwk.common.public_key_use,
+        Some(PublicKeyUse::Encryption | PublicKeyUse::Other(_))
+    );
+    let verify_op = jwk
+        .common
+        .key_operations
+        .as_ref()
+        .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
+    signing_use && verify_op
+}
+
+/// Pre-compiled verification entry from a [`JwkSet`] so hot-path token
+/// verification avoids re-parsing JWK parameters on every request.
+struct CompiledJwk {
+    kid: Option<String>,
+    alg: Option<KeyAlgorithm>,
+    key: VerifyingKey,
+}
+
+struct CompiledJwks {
+    keys: Vec<CompiledJwk>,
+}
+
+impl CompiledJwks {
+    fn from_set(set: &JwkSet) -> Self {
+        let keys = set
             .keys
             .iter()
-            .filter(usable)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            [only] => Some(*only),
-            _ => None,
-        },
+            .filter(|jwk| usable_for_verify(jwk))
+            .filter_map(|jwk| {
+                let key = DecodingKey::from_jwk(jwk).ok()?;
+                Some(CompiledJwk {
+                    kid: jwk.common.key_id.clone(),
+                    alg: jwk.common.key_algorithm,
+                    key: VerifyingKey(key),
+                })
+            })
+            .collect();
+        Self { keys }
+    }
+
+    fn select(&self, kid: Option<&str>, alg: Option<Algorithm>) -> Option<VerifyingKey> {
+        let matches_alg = |entry: &&CompiledJwk| match (entry.alg, alg) {
+            (Some(published), Some(alg)) => matches_key_algorithm(published, alg),
+            _ => true,
+        };
+        match kid {
+            Some(kid) => self
+                .keys
+                .iter()
+                .filter(|entry| entry.kid.as_deref() == Some(kid))
+                .find(matches_alg)
+                .map(|entry| entry.key.clone()),
+            None => {
+                let mut candidates = self.keys.iter().filter(matches_alg);
+                let first = candidates.next()?;
+                if candidates.next().is_some() {
+                    None
+                } else {
+                    Some(first.key.clone())
+                }
+            }
+        }
     }
 }
 
 /// A fixed set of JWKs. Construct from a JWKS JSON document (the kind an
 /// authorization server serves at its `jwks_uri`).
 pub struct StaticJwks {
-    set: JwkSet,
+    compiled: CompiledJwks,
 }
 
 impl core::fmt::Debug for StaticJwks {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StaticJwks")
-            .field("keys", &self.set.keys.len())
+            .field("keys", &self.compiled.keys.len())
             .finish()
     }
 }
@@ -95,16 +146,16 @@ impl StaticJwks {
     pub fn from_json(json: &str) -> Result<Self, AuthError> {
         let set: JwkSet = serde_json::from_str(json)
             .map_err(|e| AuthError::KeyUnavailable(format!("malformed JWKS: {e}")))?;
-        Ok(Self { set })
+        Ok(Self {
+            compiled: CompiledJwks::from_set(&set),
+        })
     }
 
     /// Resolve `kid` (or the sole key) against this set.
     fn lookup(&self, kid: Option<&str>, alg: Option<Algorithm>) -> Result<VerifyingKey, AuthError> {
-        let jwk = select_key(&self.set, kid, alg)
-            .ok_or_else(|| AuthError::KeyUnavailable(format!("no JWK for kid {kid:?}")))?;
-        DecodingKey::from_jwk(jwk)
-            .map(VerifyingKey)
-            .map_err(|e| AuthError::KeyUnavailable(format!("bad JWK: {e}")))
+        self.compiled
+            .select(kid, alg)
+            .ok_or_else(|| AuthError::KeyUnavailable(format!("no JWK for kid {kid:?}")))
     }
 }
 
@@ -137,10 +188,9 @@ mod http {
     use std::time::{Duration, Instant};
 
     use futures::future::BoxFuture;
-    use jsonwebtoken::DecodingKey;
     use jsonwebtoken::jwk::JwkSet;
 
-    use super::JwkSource;
+    use super::{CompiledJwks, JwkSource};
     use crate::error::AuthError;
     use crate::keys::{Algorithm, VerifyingKey};
 
@@ -173,8 +223,8 @@ mod http {
     }
 
     struct Cached {
-        /// Shared, so a validation reads the set without copying it.
-        set: Arc<JwkSet>,
+        /// Pre-compiled and shared, so validation reads without parsing or copying.
+        set: Arc<CompiledJwks>,
         fetched: Instant,
     }
 
@@ -192,20 +242,31 @@ mod http {
         ///
         /// # Panics
         /// If the TLS backend can't initialize, which the HTTP client needs.
+        /// Use [`try_new`](Self::try_new) to handle initialization errors.
         #[must_use]
         pub fn new(jwks_uri: impl Into<String>, ttl: Duration) -> Self {
-            Self {
+            Self::try_new(jwks_uri, ttl).expect("HTTP client initialization")
+        }
+
+        /// Fallible counterpart to [`new`](Self::new).
+        ///
+        /// # Errors
+        /// [`AuthError::KeyUnavailable`] if the HTTP client can't be initialized.
+        pub fn try_new(jwks_uri: impl Into<String>, ttl: Duration) -> Result<Self, AuthError> {
+            let policy = crate::NetworkPolicy::default();
+            let client = policy
+                .http_client()
+                .map_err(|e| AuthError::KeyUnavailable(e.to_string()))?;
+            Ok(Self {
                 jwks_uri: jwks_uri.into(),
-                client: crate::NetworkPolicy::default()
-                    .http_client()
-                    .expect("HTTP client initialization"),
+                client,
                 ttl,
                 refresh_cooldown: Self::DEFAULT_REFRESH_COOLDOWN,
                 stale_if_error: Self::DEFAULT_STALE_IF_ERROR,
                 cache: RwLock::new(None),
                 refresh: tokio::sync::Mutex::new(None),
-                policy: crate::NetworkPolicy::default(),
-            }
+                policy,
+            })
         }
 
         /// Override how often a `kid` miss may force a refresh.
@@ -233,7 +294,7 @@ mod http {
         }
 
         /// The cached set if it is younger than `max_age`.
-        fn cached_within(&self, max_age: Duration) -> Option<Arc<JwkSet>> {
+        fn cached_within(&self, max_age: Duration) -> Option<Arc<CompiledJwks>> {
             let guard = self.cache.read();
             guard
                 .as_ref()
@@ -255,6 +316,23 @@ mod http {
             Ok(self)
         }
 
+        /// Customize the HTTP client (TLS roots, client certs, headers) while
+        /// preserving the active [`NetworkPolicy`](crate::NetworkPolicy)'s
+        /// redirect, proxy, and DNS defenses.
+        ///
+        /// # Errors
+        /// [`AuthError::KeyUnavailable`] if the HTTP client can't be built.
+        pub fn with_customized_http_client(
+            mut self,
+            customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+        ) -> Result<Self, AuthError> {
+            self.client = self
+                .policy
+                .build_http_client(customize)
+                .map_err(|e| AuthError::KeyUnavailable(e.to_string()))?;
+            Ok(self)
+        }
+
         /// Supply TLS/proxy customization. The caller must disable redirects
         /// and preserve the configured address policy on this custom client.
         #[must_use]
@@ -263,7 +341,7 @@ mod http {
             self
         }
 
-        async fn fetch(&self) -> Result<Arc<JwkSet>, AuthError> {
+        async fn fetch(&self) -> Result<Arc<CompiledJwks>, AuthError> {
             let response = self
                 .policy
                 .send(&self.client, self.client.get(&self.jwks_uri))
@@ -283,7 +361,13 @@ mod http {
                     .map_err(AuthError::Unavailable)?,
             )
             .map_err(|e| AuthError::Unavailable(format!("JWKS decode failed: {e}")))?;
-            let set = Arc::new(set);
+            let compiled = CompiledJwks::from_set(&set);
+            if compiled.keys.is_empty() {
+                return Err(AuthError::Unavailable(
+                    "JWKS document contains no usable verification keys".into(),
+                ));
+            }
+            let set = Arc::new(compiled);
             *self.cache.write() = Some(Cached {
                 set: Arc::clone(&set),
                 fetched: Instant::now(),
@@ -291,7 +375,7 @@ mod http {
             Ok(set)
         }
 
-        async fn key_set(&self, force: bool) -> Result<Arc<JwkSet>, AuthError> {
+        async fn key_set(&self, force: bool) -> Result<Arc<CompiledJwks>, AuthError> {
             // A `kid` is attacker-chosen — it is read from the token header
             // before any signature is verified — so an unconditional refresh on
             // every miss lets an unauthenticated caller drive one upstream
@@ -357,10 +441,8 @@ mod http {
             // Try the cache, then force one refresh on a miss (rotation).
             for force in [false, true] {
                 let set = self.key_set(force).await?;
-                if let Some(jwk) = super::select_key(&set, kid, alg) {
-                    return DecodingKey::from_jwk(jwk)
-                        .map(VerifyingKey)
-                        .map_err(|e| AuthError::KeyUnavailable(format!("bad JWK: {e}")));
+                if let Some(key) = set.select(kid, alg) {
+                    return Ok(key);
                 }
             }
             Err(AuthError::KeyUnavailable(format!("no JWK for kid {kid:?}")))

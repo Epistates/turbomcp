@@ -93,7 +93,7 @@ async fn main() -> McpResult<()> {
         .with_instructions("Weather lives under `weather__*`, headlines under `news__*`.")
         .mount("weather", Weather.into_server())?
         .mount("news", News.into_server())?
-        // The core keeps its own names: this one serves `ping`, not `health.ping`.
+        // The core keeps its own names: this one serves `ping`, not `health__ping`.
         .mount_flat(Health.into_server())?;
 
     // Freeze it, then catch a name two mounts both claim *now* rather than on the

@@ -21,6 +21,8 @@ turbomcp-service = { path = "../crates/turbomcp-service" }
 turbomcp-server = { path = "../crates/turbomcp-server" }
 turbomcp-protocol = { path = "../crates/turbomcp-protocol", features = ["std"] }
 turbomcp-transport-http = { path = "../crates/turbomcp-transport-http", features = ["server", "client"] }
+turbomcp-auth = { path = "../crates/turbomcp-auth", features = ["jwt", "oauth-client", "network"] }
+turbomcp-telemetry = { path = "../crates/turbomcp-telemetry", features = ["client"] }
 tokio = { version = "1", features = ["rt", "io-util"] }
 futures = { version = "0.3", features = ["executor"] }
 
@@ -125,6 +127,20 @@ bench = false
 [[bin]]
 name = "client_answers"
 path = "fuzz_targets/client_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_parsers"
+path = "fuzz_targets/auth_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "telemetry_propagation"
+path = "fuzz_targets/telemetry_propagation.rs"
 test = false
 doc = false
 bench = false

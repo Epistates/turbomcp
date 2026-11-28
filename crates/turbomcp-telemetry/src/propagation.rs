@@ -13,6 +13,8 @@
 //! global default propagates nothing), they fall back to the W3C pair, trace
 //! context and baggage.
 
+use std::sync::OnceLock;
+
 use opentelemetry::Context;
 use opentelemetry::global;
 use opentelemetry::propagation::{
@@ -21,17 +23,51 @@ use opentelemetry::propagation::{
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use serde_json::{Map, Value};
 
+/// W3C Trace Context / Baggage length limits to prevent untrusted `_meta`
+/// payloads from driving unbounded parsing or memory growth.
+const MAX_TRACEPARENT_BYTES: usize = 128;
+const MAX_TRACESTATE_BYTES: usize = 512;
+const MAX_BAGGAGE_BYTES: usize = 8192;
+const MAX_OTHER_HEADER_BYTES: usize = 1024;
+
+fn max_bytes_for(key: &str) -> usize {
+    if key.eq_ignore_ascii_case("traceparent") {
+        MAX_TRACEPARENT_BYTES
+    } else if key.eq_ignore_ascii_case("tracestate") {
+        MAX_TRACESTATE_BYTES
+    } else if key.eq_ignore_ascii_case("baggage") {
+        MAX_BAGGAGE_BYTES
+    } else {
+        MAX_OTHER_HEADER_BYTES
+    }
+}
+
 /// Adapts an MCP `_meta` object to the OTel [`Extractor`] interface (string
-/// values only — the W3C keys are all strings).
-struct MetaExtractor<'a>(&'a Map<String, Value>);
+/// values only — the W3C keys are all strings), enforcing W3C length bounds
+/// and rejecting ASCII control characters.
+struct MetaExtractor<'a> {
+    meta: &'a Map<String, Value>,
+    allow_baggage: bool,
+}
 
 impl Extractor for MetaExtractor<'_> {
     fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).and_then(Value::as_str)
+        if !self.allow_baggage && key.eq_ignore_ascii_case("baggage") {
+            return None;
+        }
+        let value = self.meta.get(key).and_then(Value::as_str)?;
+        if value.len() > max_bytes_for(key) || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        Some(value)
     }
 
     fn keys(&self) -> Vec<&str> {
-        self.0.keys().map(String::as_str).collect()
+        self.meta
+            .keys()
+            .map(String::as_str)
+            .filter(|k| self.allow_baggage || !k.eq_ignore_ascii_case("baggage"))
+            .collect()
     }
 }
 
@@ -54,8 +90,13 @@ pub fn w3c_propagator() -> TextMapCompositePropagator {
     ])
 }
 
-/// Run `f` with the configured global propagator, or the W3C pair when the
-/// global one is the default no-op (it names no fields).
+fn default_w3c_propagator() -> &'static TextMapCompositePropagator {
+    static DEFAULT: OnceLock<TextMapCompositePropagator> = OnceLock::new();
+    DEFAULT.get_or_init(w3c_propagator)
+}
+
+/// Run `f` with the configured global propagator, or the cached W3C pair when
+/// the global one is the default no-op (it names no fields).
 fn with_propagator<T>(f: impl FnOnce(&dyn TextMapPropagator) -> T) -> T {
     let mut f = Some(f);
     let configured = global::get_text_map_propagator(|p| {
@@ -66,7 +107,7 @@ fn with_propagator<T>(f: impl FnOnce(&dyn TextMapPropagator) -> T) -> T {
     });
     match configured {
         Some(out) => out,
-        None => (f.take().expect("not yet called"))(&w3c_propagator()),
+        None => (f.take().expect("not yet called"))(default_w3c_propagator()),
     }
 }
 
@@ -75,7 +116,16 @@ fn with_propagator<T>(f: impl FnOnce(&dyn TextMapPropagator) -> T) -> T {
 /// yields the default (root) context, so the server starts a fresh trace.
 #[must_use]
 pub fn extract(meta: &Map<String, Value>) -> Context {
-    let extractor = MetaExtractor(meta);
+    extract_with_options(meta, true)
+}
+
+/// Extract a parent [`Context`] from `_meta`, optionally skipping untrusted
+/// `baggage` entries.
+pub(crate) fn extract_with_options(meta: &Map<String, Value>, allow_baggage: bool) -> Context {
+    let extractor = MetaExtractor {
+        meta,
+        allow_baggage,
+    };
     with_propagator(|p| p.extract(&extractor))
 }
 

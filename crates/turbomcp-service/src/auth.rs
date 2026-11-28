@@ -105,9 +105,13 @@ impl core::fmt::Debug for SubjectToken {
 #[must_use]
 pub fn bearer_of(authorization: Option<&str>) -> Option<SubjectToken> {
     let value = authorization?.trim();
-    let (scheme, token) = value.split_once(' ')?;
-    let token = token.trim();
-    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| SubjectToken::new(token))
+    let sep = value.find([' ', '\t'])?;
+    let (scheme, rest) = value.split_at(sep);
+    let token = rest.trim_matches([' ', '\t']);
+    let valid = scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && !token.bytes().any(|b| b <= 0x20 || b == 0x7f);
+    valid.then(|| SubjectToken::new(token))
 }
 
 /// Where a request's handler says which scopes its operation needs and the

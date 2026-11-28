@@ -272,7 +272,7 @@ pub(crate) async fn upstream(
         }
         #[cfg(feature = "http")]
         Upstream::Http { url, headers } => {
-            let config = |e: &dyn std::fmt::Display| ProxyError::Config(format!("{url}: {e}"));
+            let config = |e: &dyn std::fmt::Display| ProxyError::Config(format!("{label}: {e}"));
             let mut transport = turbomcp_transport_http::HttpClientTransport::new(url.clone())
                 .map_err(|e| config(&e))?;
             let headers = header_map(headers).map_err(|e| config(&e))?;
@@ -299,19 +299,24 @@ pub(crate) async fn upstream(
             let mut request = http::Request::builder().uri(url.as_str());
             if let Some(map) = request.headers_mut() {
                 map.extend(
-                    header_map(headers).map_err(|e| ProxyError::Config(format!("{url}: {e}")))?,
+                    header_map(headers).map_err(|e| ProxyError::Config(format!("{label}: {e}")))?,
                 );
-            }
-            // One token per upgrade: a connection outliving it is closed by
-            // the server, and the next one gets a fresh token.
-            if let Some(bearer) = &bearer
-                && let Some(token) = bearer.bearer().await
-            {
-                request = request.header("authorization", format!("Bearer {}", token.as_str()));
+                // One token per upgrade: a connection outliving it is closed by
+                // the server, and the next one gets a fresh token. Marked
+                // sensitive and replaces any static `Authorization` header.
+                if let Some(bearer) = &bearer
+                    && let Some(token) = bearer.bearer().await
+                {
+                    let mut value =
+                        http::HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+                            .map_err(|e| ProxyError::Config(format!("{label}: {e}")))?;
+                    value.set_sensitive(true);
+                    map.insert(http::header::AUTHORIZATION, value);
+                }
             }
             let request = request
                 .body(())
-                .map_err(|e| ProxyError::Config(format!("{url}: {e}")))?;
+                .map_err(|e| ProxyError::Config(format!("{label}: {e}")))?;
             let unreachable = |e: &dyn std::fmt::Display| ProxyError::Dial {
                 upstream: label.clone(),
                 source: std::io::Error::other(e.to_string()),
@@ -326,30 +331,46 @@ pub(crate) async fn upstream(
                         // address the policy resolved, so it can't be rebound.
                         let parsed: http::Uri = url
                             .parse()
-                            .map_err(|e| ProxyError::Config(format!("{url}: {e}")))?;
-                        let as_http = url.replacen("ws", "http", 1);
+                            .map_err(|e| ProxyError::Config(format!("{label}: {e}")))?;
+                        let as_http = crate::upstream::ws_to_http_url(url);
                         policy
                             .validate_url(&as_http)
-                            .map_err(|e| ProxyError::Config(format!("{url}: {e}")))?;
+                            .map_err(|e| ProxyError::Config(format!("{label}: {e}")))?;
                         let host = parsed
                             .host()
-                            .ok_or_else(|| ProxyError::Config(format!("{url}: no host")))?;
-                        let port = parsed.port_u16().unwrap_or(match parsed.scheme_str() {
-                            Some("wss") => 443,
-                            _ => 80,
-                        });
+                            .ok_or_else(|| ProxyError::Config(format!("{label}: no host")))?;
+                        let port = parsed.port_u16().unwrap_or(
+                            if parsed
+                                .scheme_str()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("wss"))
+                            {
+                                443
+                            } else {
+                                80
+                            },
+                        );
                         let addresses = policy.resolve(host, port).await.map_err(|source| {
                             ProxyError::Dial {
                                 upstream: label.clone(),
                                 source,
                             }
                         })?;
-                        let stream = tokio::net::TcpStream::connect(addresses.as_slice())
-                            .await
-                            .map_err(|source| ProxyError::Dial {
-                                upstream: label.clone(),
-                                source,
-                            })?;
+                        let stream = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            tokio::net::TcpStream::connect(addresses.as_slice()),
+                        )
+                        .await
+                        .map_err(|_| ProxyError::Dial {
+                            upstream: label.clone(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "TCP connect timed out",
+                            ),
+                        })?
+                        .map_err(|source| ProxyError::Dial {
+                            upstream: label.clone(),
+                            source,
+                        })?;
                         WebSocketClientTransport::connect_over(request, stream)
                             .await
                             .map_err(|e| unreachable(&e))?

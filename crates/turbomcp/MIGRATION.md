@@ -54,8 +54,9 @@ serializing to a scalar/array is carried in the text mirror only there; the
 
 ## Error constructors
 
-`McpError::invalid_request` is gone. Use `invalid_params` for bad arguments —
-the semantically correct JSON-RPC error for input validation:
+Use `McpError::invalid_params` for bad tool arguments — the semantically
+correct JSON-RPC error (`-32602`) for input validation (`McpError::invalid_request`
+is reserved for malformed JSON-RPC request envelopes, `-32600`):
 
 ```rust
 // v3
@@ -64,9 +65,10 @@ return Err(McpError::invalid_request("age must be positive"));
 return Err(McpError::invalid_params("age must be positive"));
 ```
 
-Available constructors: `internal`, `invalid_params`, `method_not_found`,
-`tool_not_found`, `tool_execution_failed`, `resource_not_found`,
-`authentication`, `permission_denied`, `timeout`, `transport`.
+Available constructors: `internal`, `invalid_request`, `invalid_params`,
+`method_not_found`, `tool_not_found`, `tool_execution_failed`,
+`resource_not_found`, `authentication`, `permission_denied`,
+`insufficient_scope`, `timeout`, `transport`.
 
 ## Contexts
 
@@ -108,8 +110,8 @@ an icon and a title: a `2025-11-25` client sees all three, a `2025-06-18`
 client sees the title and neither of the others, and `tasks/*` answers `-32601`
 on that session. You write it once.
 
-Narrow the set with `#[server(protocols("2025-11-25", "2026-07-28"))]` — worth
-doing before the draft freezes, since its wire shapes can still change.
+Narrow the set with `#[server(protocols("2025-11-25", "2026-07-28"))]` when your
+deployment intentionally serves a subset of revisions.
 
 ## Middleware: `McpMiddleware` → `tower::Layer`
 
@@ -265,7 +267,7 @@ Namespacing differs in one place, deliberately:
 let vault = Composite::new(Implementation::new("vault", "1.0.0"))
     .mount_flat(Notes.into_server())?     // read_note stays read_note
     .mount_flat(Graph.into_server())?     // backlinks stays backlinks
-    .mount("tasks", TasksPlugin.into_server())?   // tasks.schedule
+    .mount("tasks", TasksPlugin.into_server())?   // tasks__schedule
     .into_server()
     .build();
 ```
@@ -335,7 +337,7 @@ Three differences worth knowing:
   direct, while custom providers default to bounded catalog pagination. A hidden *template's*
   URIs are refused too, since a template's URIs are not enumerable and checking
   only the concrete list would leave the whole template readable.
-- **`requiring_declared_scopes()` closes a real gap.** `#[tool(scopes("admin"))]`
+- **`with_declared_scopes_required()` closes a real gap.** `#[tool(scopes("admin"))]`
   has always refused the call, but the tool still appeared in `tools/list` for a
   caller who could never use it. Turning this on makes the catalog agree with
   the enforcement. The scopes a tool declares are published in its `_meta`
@@ -409,9 +411,9 @@ upstreams, network policy for HTTP and WebSocket upstreams, and the
 [`turbomcp-cli`](../turbomcp-cli/README.md) and the
 [`gateway` example](examples/gateway.rs).
 
-## Not yet ported from v3
+## Dropped from v3
 
-Tracked for later phases; absent in this alpha:
+Deliberately not carried over to v4:
 
 - **Transports**: TCP and Unix-socket — **dropped in v4**, not deferred. MCP
   defines stdio + Streamable HTTP; no MCP client speaks a raw socket, and those

@@ -86,11 +86,27 @@ pub use client::ClientTelemetry;
 mod otlp;
 #[cfg(feature = "otlp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "otlp")))]
-pub use otlp::{OtlpConfig, OtlpProtocol, TelemetryGuard, init_otlp};
+pub use otlp::{OtlpConfig, OtlpProtocol, TelemetryGuard, init_otlp, init_otlp_providers};
 
-/// How [`TraceContextLayer`] records the caller's identity on a span.
+/// How [`TraceContextLayer`] records `mcp.resource.uri` on a span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ResourceUriPolicy {
+    /// Strip userinfo, query parameters, and fragments while keeping scheme,
+    /// host, and path (default).
+    #[default]
+    Sanitized,
+    /// Record the URI as a keyed HMAC hash under [`SpanPolicy::key`].
+    Redacted,
+    /// Record the raw URI verbatim (bounded by `MAX_URI_BYTES`).
+    Raw,
+}
+
+/// How [`TraceContextLayer`] records the caller's identity and request metadata
+/// on a span.
 ///
-/// The default is fully redacted (keyed-hash subject, claim keys only).
+/// The default is PII-safe: keyed-hash subject/address/session, claim keys
+/// only, sanitized resource URIs, and untrusted baggage ignored.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SpanPolicy {
@@ -104,6 +120,13 @@ pub struct SpanPolicy {
     /// leave `client.port` out (default `true`). An IP address is personal
     /// data under GDPR, like the subject.
     pub redact_client_address: bool,
+    /// How `mcp.resource.uri` is recorded on spans (default:
+    /// [`ResourceUriPolicy::Sanitized`]).
+    pub resource_uri: ResourceUriPolicy,
+    /// Whether to extract W3C `baggage` from untrusted client `_meta` (default
+    /// `false`, preventing untrusted peers from injecting arbitrary baggage
+    /// entries into downstream spans/requests).
+    pub extract_baggage: bool,
     /// The key subjects and session ids are hashed under (default: random per
     /// process).
     pub key: RedactionKey,
@@ -115,6 +138,8 @@ impl Default for SpanPolicy {
             redact_subject: true,
             record_claim_keys: true,
             redact_client_address: true,
+            resource_uri: ResourceUriPolicy::Sanitized,
+            extract_baggage: false,
             key: RedactionKey::per_process(),
         }
     }
@@ -140,6 +165,50 @@ impl SpanPolicy {
     pub fn with_redaction_key(mut self, key: RedactionKey) -> Self {
         self.key = key;
         self
+    }
+
+    /// Control how `mcp.resource.uri` is recorded on server spans.
+    #[must_use]
+    pub fn with_resource_uri_policy(mut self, policy: ResourceUriPolicy) -> Self {
+        self.resource_uri = policy;
+        self
+    }
+
+    /// Enable or disable extracting W3C `baggage` from incoming `_meta`.
+    #[must_use]
+    pub fn with_baggage_extraction(mut self, allow: bool) -> Self {
+        self.extract_baggage = allow;
+        self
+    }
+}
+
+/// Fuzzing entry points for untrusted telemetry inputs (`_meta` propagation,
+/// resource URI sanitization, target extraction, and status-code bucketing).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    use serde_json::{Map, Value};
+
+    use crate::{RedactionKey, propagation, semconv};
+
+    pub fn propagation_and_semconv(
+        meta: &Map<String, Value>,
+        method: &str,
+        uri: &str,
+        code: i32,
+        key_bytes: [u8; 32],
+    ) {
+        let cx_with_baggage = propagation::extract_with_options(meta, true);
+        let cx_without_baggage = propagation::extract_with_options(meta, false);
+        let mut out = Map::new();
+        propagation::inject(&cx_with_baggage, &mut out);
+        propagation::inject(&cx_without_baggage, &mut out);
+
+        let sanitized = semconv::sanitize_uri(uri);
+        let key = RedactionKey::new(key_bytes);
+        let _ = key.redact("uri", &sanitized);
+        let _ = semconv::status_code_label(code);
+        let _ = semconv::Target::from_parts(method, Some(meta));
     }
 }
 

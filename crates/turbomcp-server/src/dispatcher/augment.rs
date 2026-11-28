@@ -22,9 +22,6 @@ use crate::router::MethodRouter;
 use crate::task_handle::{TaskHandle, TaskSlot};
 use crate::traits::McpServerCore;
 
-use super::error_response;
-use super::params::parse_call_tool_params;
-
 // ---- draft Tasks extension augmentation (SEP-2663) -----------------------------
 
 /// The Tasks extension rides the stateless wire, so its errors take that
@@ -35,11 +32,27 @@ fn wire_error(err: &McpError) -> JsonRpcError {
     err.to_jsonrpc_error(&VERSION)
 }
 
+/// Outcome of offering a draft `tools/call` to call-augmenting extensions.
+pub(super) enum AugmentOutcome {
+    /// An extension took over the call (or pre-validation rejected it).
+    Handled(JsonRpcMessage),
+    /// No extension took over; carries the already-prepared `(params, tool)` if
+    /// an extension was offered the call so the fallback path avoids re-running
+    /// lookup, visibility, and schema validation.
+    PassThrough(
+        Option<(
+            turbomcp_protocol::neutral::CallToolParams,
+            Arc<turbomcp_protocol::neutral::Tool>,
+        )>,
+    ),
+}
+
 /// Offer a draft `tools/call` to each call-augmenting extension the client
-/// declared. The first extension to take over returns the response (a
-/// `CreateTaskResult`); `None` means run the call normally. Only declared
-/// clients are offered augmentation — SEP-2663 forbids returning a
-/// `CreateTaskResult` to a client that didn't declare the extension.
+/// declared. The first extension to take over returns [`AugmentOutcome::Handled`];
+/// [`AugmentOutcome::PassThrough`] runs the call normally without repeating
+/// tool lookup or validation. Only declared clients are offered augmentation —
+/// SEP-2663 forbids returning a `CreateTaskResult` to a client that didn't
+/// declare the extension.
 pub(super) async fn try_augment_call<S: McpServerCore>(
     server: &S,
     router: &MethodRouter<S>,
@@ -48,36 +61,43 @@ pub(super) async fn try_augment_call<S: McpServerCore>(
     shared: &super::Shared,
     extensions: &[Arc<dyn Extension>],
     id: &RequestId,
-) -> Option<JsonRpcMessage> {
+) -> AugmentOutcome {
+    let mut prepared: Option<(
+        turbomcp_protocol::neutral::CallToolParams,
+        Arc<turbomcp_protocol::neutral::Tool>,
+    )> = None;
     for ext in extensions {
         if !(ext.augments_calls() && ctx.supports_extension(ext.id())) {
             continue;
         }
-        let (_, tool) = match super::capability::prepare_tool::<S, super::capability::DraftWire>(
-            server,
-            router,
-            req,
-            ctx,
-            shared,
-            id.clone(),
-        )
-        .await
-        {
-            Ok(prepared) => prepared,
-            Err(response) => return Some(*response),
+        let (params, tool) = match &prepared {
+            Some((p, t)) => (p.clone(), Arc::clone(t)),
+            None => {
+                let p = match super::capability::prepare_tool::<S, super::capability::DraftWire>(
+                    server,
+                    router,
+                    req,
+                    ctx,
+                    shared,
+                    id.clone(),
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(response) => return AugmentOutcome::Handled(*response),
+                };
+                let cloned = (p.0.clone(), Arc::clone(&p.1));
+                prepared = Some(p);
+                cloned
+            }
         };
-        let run = match build_call_runner(
+        let run = build_call_runner(
             server,
             router,
-            req,
+            params,
             ctx,
             (shared.validators.clone(), tool.output_schema.clone()),
-        ) {
-            Ok(run) => run,
-            // A malformed `tools/call` envelope is `-32602` regardless of
-            // augmentation (mirrors the normal `dispatch_capability` path).
-            Err(e) => return Some(error_response(id.clone(), &e)),
-        };
+        );
         if let Some(resp) = ext
             .augment_call(CallAugmentRequest {
                 request: req.clone(),
@@ -87,30 +107,28 @@ pub(super) async fn try_augment_call<S: McpServerCore>(
             })
             .await
         {
-            return Some(resp);
+            return AugmentOutcome::Handled(resp);
         }
     }
-    None
+    AugmentOutcome::PassThrough(prepared)
 }
 
-/// Prepare the underlying `tools/call` as a [`CallRunner`]: parse the envelope,
-/// mint the task's cancellation token, wire it into a fresh context, and build
-/// the handler future that renders to draft `CallToolResult` JSON (or the
-/// JSON-RPC error). The originating request returns `CreateTaskResult`
-/// immediately, so its stream is gone and there is no log channel; the
-/// context reaches the task instead, through one late-bound slot:
-/// `ctx.task`, `ctx.progress` (reports become the task's `statusMessage`,
-/// the only progress channel a task has), and the task-mediated
-/// `ClientHandle` (SEP-2663 in-execution `input_required` — published via
-/// `inputRequests`, answered via `tasks/update`).
+/// Prepare the underlying `tools/call` as a [`CallRunner`]: mint the task's
+/// cancellation token, wire it into a fresh context, and build the handler
+/// future that renders to draft `CallToolResult` JSON (or the JSON-RPC error).
+/// The originating request returns `CreateTaskResult` immediately, so its
+/// stream is gone and there is no log channel; the context reaches the task
+/// instead, through one late-bound slot: `ctx.task`, `ctx.progress` (reports
+/// become the task's `statusMessage`, the only progress channel a task has),
+/// and the task-mediated `ClientHandle` (SEP-2663 in-execution `input_required`
+/// — published via `inputRequests`, answered via `tasks/update`).
 fn build_call_runner<S: McpServerCore>(
     server: &S,
     router: &MethodRouter<S>,
-    req: &JsonRpcRequest,
+    params: turbomcp_protocol::neutral::CallToolParams,
     ctx: &RequestContext,
     contract: (Arc<crate::catalog::Validators>, Option<Value>),
-) -> Result<CallRunner, McpError> {
-    let params = parse_call_tool_params(req.params.as_ref())?;
+) -> CallRunner {
     let cancel = CancellationToken::new();
     let mut call_ctx = ctx.clone();
     call_ctx.cancellation = cancel.clone();
@@ -129,6 +147,7 @@ fn build_call_runner<S: McpServerCore>(
             .with_task(task),
         params,
     );
+    let mask = crate::masking::enabled(&ctx.extensions);
     let future: BoxFuture<'static, Result<Value, JsonRpcError>> = Box::pin(async move {
         match fut {
             None => Err(wire_error(&McpError::method_not_found(
@@ -139,12 +158,17 @@ fn build_call_runner<S: McpServerCore>(
                     contract
                         .0
                         .output(contract.1.as_ref(), result)
-                        .map_err(|e| wire_error(&e))?,
+                        .map_err(|e| crate::masking::mask_jsonrpc_error(wire_error(&e), mask))?,
                 ))
-                .map_err(|e| wire_error(&McpError::internal(e.to_string()))),
-                Err(e) => Err(wire_error(&e)),
+                .map_err(|e| {
+                    crate::masking::mask_jsonrpc_error(
+                        wire_error(&McpError::internal(e.to_string())),
+                        mask,
+                    )
+                }),
+                Err(e) => Err(crate::masking::mask_jsonrpc_error(wire_error(&e), mask)),
             },
         }
     });
-    Ok(CallRunner::new(future, cancel).with_task_slot(slot))
+    CallRunner::new(future, cancel).with_task_slot(slot)
 }

@@ -38,7 +38,12 @@ impl OtlpProtocol {
     /// `http/protobuf`), if it is set to one this pipeline speaks.
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        match std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL").ok()?.as_str() {
+        match std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL")
+            .ok()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "grpc" => Some(Self::Grpc),
             "http/protobuf" => Some(Self::HttpProtobuf),
             _ => None,
@@ -149,12 +154,81 @@ impl core::fmt::Debug for TelemetryGuard {
     }
 }
 
+impl TelemetryGuard {
+    /// The installed OpenTelemetry tracer provider, for composing a
+    /// `tracing_opentelemetry` layer into an existing `tracing` subscriber.
+    #[must_use]
+    pub fn tracer_provider(&self) -> &SdkTracerProvider {
+        &self.provider
+    }
+
+    /// The installed OpenTelemetry meter provider.
+    #[must_use]
+    pub fn meter_provider(&self) -> &SdkMeterProvider {
+        &self.meter_provider
+    }
+
+    /// A [`tracing_opentelemetry::OpenTelemetryLayer`] wired to this guard's
+    /// tracer, ready to compose into a host-managed `tracing_subscriber::Registry`.
+    #[must_use]
+    pub fn tracing_layer<S>(
+        &self,
+    ) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>
+    where
+        S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+    {
+        tracing_opentelemetry::layer().with_tracer(self.provider.tracer("turbomcp"))
+    }
+}
+
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         // Best-effort flush; nothing actionable if the collector is already gone.
         let _ = self.provider.shutdown();
         let _ = self.meter_provider.shutdown();
     }
+}
+
+fn build_providers(
+    config: OtlpConfig,
+) -> Result<(SdkTracerProvider, SdkMeterProvider), TelemetryError> {
+    let (exporter, metric_exporter) = exporters(&config)?;
+
+    let resource = Resource::builder()
+        .with_service_name(config.service_name)
+        .build();
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(resource.clone())
+        .build();
+
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter)
+        .with_resource(resource)
+        .build();
+
+    Ok((provider, meter_provider))
+}
+
+/// Build and register the global OTLP tracer provider, meter provider, and W3C
+/// propagators **without** installing a global `tracing` subscriber.
+///
+/// Use this when your application already manages its own `tracing_subscriber`
+/// (structured JSON logging, custom filters, Sentry, etc.) and wants to attach
+/// [`TelemetryGuard::tracing_layer`] to that registry instead of calling the
+/// turnkey [`init_otlp`].
+///
+/// # Errors
+/// - [`TelemetryError::Exporter`] if either OTLP exporter can't be built.
+pub fn init_otlp_providers(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
+    let (provider, meter_provider) = build_providers(config)?;
+    global::set_meter_provider(meter_provider.clone());
+    global::set_tracer_provider(provider.clone());
+    global::set_text_map_propagator(crate::propagation::w3c_propagator());
+    Ok(TelemetryGuard {
+        provider,
+        meter_provider,
+    })
 }
 
 /// Install the OTLP export pipeline (traces **and** metrics) and a `tracing`
@@ -166,34 +240,18 @@ impl Drop for TelemetryGuard {
 /// OpenTelemetry layer). Returns the [`TelemetryGuard`] to hold for the process
 /// lifetime.
 ///
+/// For applications that already installed a `tracing` subscriber, use
+/// [`init_otlp_providers`] and compose [`TelemetryGuard::tracing_layer`] instead.
+///
 /// # Errors
 /// - [`TelemetryError::Exporter`] if either OTLP exporter can't be built.
 /// - [`TelemetryError::Subscriber`] if a global subscriber is already installed.
 pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
-    let (exporter, metric_exporter) = exporters(&config)?;
-
-    let resource = Resource::builder()
-        .with_service_name(config.service_name)
-        .build();
-    let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(resource.clone())
-        .build();
-
-    // Metrics pipeline (periodic-reader OTLP export), globally installed so the
-    // MetricsLayer's `global::meter("turbomcp")` instruments record and export.
-    let meter_provider = SdkMeterProvider::builder()
-        .with_periodic_exporter(metric_exporter)
-        .with_resource(resource)
-        .build();
-    global::set_meter_provider(meter_provider.clone());
+    let (provider, meter_provider) = build_providers(config)?;
 
     let tracer = provider.tracer("turbomcp");
-    global::set_tracer_provider(provider.clone());
-    global::set_text_map_propagator(crate::propagation::w3c_propagator());
-
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::registry()
+    if let Err(e) = tracing_subscriber::registry()
         .with(filter)
         // stderr, never stdout: on stdio, stdout *is* the MCP channel ("The
         // server MUST NOT write anything to its stdout that is not a valid
@@ -202,7 +260,17 @@ pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
         .with(fmt::layer().with_writer(std::io::stderr))
         .with(tracing_opentelemetry::layer().with_tracer(tracer))
         .try_init()
-        .map_err(|e| TelemetryError::Subscriber(e.to_string()))?;
+    {
+        // Shut down the background exporter tasks cleanly and avoid clobbering
+        // already-installed global providers when subscriber init fails.
+        let _ = provider.shutdown();
+        let _ = meter_provider.shutdown();
+        return Err(TelemetryError::Subscriber(e.to_string()));
+    }
+
+    global::set_meter_provider(meter_provider.clone());
+    global::set_tracer_provider(provider.clone());
+    global::set_text_map_propagator(crate::propagation::w3c_propagator());
 
     Ok(TelemetryGuard {
         provider,

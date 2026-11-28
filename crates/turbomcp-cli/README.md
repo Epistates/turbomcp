@@ -132,7 +132,7 @@ A server is a URL (`http(s)://`, `ws(s)://`), a command and its arguments run
 over stdio, or `--config FILE --server NAME`. Options go before it.
 
 ```sh
-turbomcp tools https://mcp.example.com/mcp --bearer "$TOKEN"
+turbomcp tools --bearer "$TOKEN" https://mcp.example.com/mcp
 turbomcp call read_file -a path=/srv/docs/README.md npx -y @modelcontextprotocol/server-filesystem /srv/docs
 turbomcp resources --config servers.json --server files
 turbomcp read config://app ./my-server

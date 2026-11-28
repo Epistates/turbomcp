@@ -1,0 +1,1000 @@
+use super::*;
+
+impl Client {
+    // ---- subscriptions ------------------------------------------------------
+
+    /// Open a notification subscription (`subscriptions/listen`, `2026-07-28`).
+    ///
+    /// This is how a `2026-07-28` client receives server→client notifications
+    /// at all: that revision replaced both `resources/subscribe` and the HTTP
+    /// GET stream with long-lived subscriptions. The returned [`Subscription`]
+    /// carries this subscription's notifications and no other's (several may
+    /// run at once), says how it ended, and cancels it when dropped.
+    ///
+    /// [`Subscription::accepted`] is the filter the server actually **agreed**
+    /// to, which may be narrower than what you asked for (a server with no
+    /// prompts drops `promptsListChanged`). Check it rather than assuming.
+    ///
+    /// Older revisions don't have it; use
+    /// [`subscribe_resource`](Self::subscribe_resource) there instead.
+    ///
+    /// # Errors
+    /// [`ClientError::Protocol`] before `2026-07-28`; otherwise propagates RPC
+    /// failures, and [`ClientError::Timeout`] if neither an acknowledgement
+    /// nor an error arrives within the request timeout.
+    pub async fn listen(&self, filter: neutral::SubscriptionFilter) -> ClientResult<Subscription> {
+        self.require_stateless(
+            request::SUBSCRIPTIONS_LISTEN,
+            "use `subscribe_resource`, and list-changed notifications arrive unasked",
+        )?;
+        let wire: v0728::SubscriptionFilter = filter.into();
+        let mut params = Map::new();
+        params.insert(
+            "notifications".into(),
+            serde_json::to_value(wire).map_err(|e| ClientError::Decode(e.to_string()))?,
+        );
+        let mut facts = Extensions::new();
+        self.stamp_version(&mut params, &mut facts);
+        // The subscription's id is its listen request's, and its notifications
+        // may follow the acknowledgement before this call returns: route them
+        // before the request goes out.
+        let id = self.conn.mint_id();
+        let route = self.conn.subscriptions().register(id.clone());
+        // Answered by the acknowledgement (only a failure answers in band).
+        let ack = self
+            .conn
+            .request_as(
+                id.clone(),
+                request::SUBSCRIPTIONS_LISTEN,
+                Some(Value::Object(params)),
+                facts,
+                Wait::default(),
+            )
+            .await?;
+        let accepted = match ack.get("notifications") {
+            Some(filter) => {
+                crate::error::decode::<v0728::SubscriptionFilter>(filter.clone())?.into()
+            }
+            None => neutral::SubscriptionFilter::default(),
+        };
+        Ok(Subscription::new(id, accepted, route, self.conn.clone()))
+    }
+
+    /// Subscribe to updates for one resource (`resources/subscribe`,
+    /// `2025-11-25`).
+    ///
+    /// `notifications/resources/updated` for `uri` then arrive at
+    /// [`NotificationHandler::on_notification`]. The draft dropped this method in
+    /// favor of [`listen`](Self::listen) with
+    /// [`SubscriptionFilter::with_resource`](neutral::SubscriptionFilter::with_resource),
+    /// and this refuses locally there.
+    ///
+    /// # Errors
+    /// [`ClientError::Protocol`] on `2026-07-28`, or if the server never
+    /// declared `resources.subscribe`; otherwise propagates RPC failures.
+    pub async fn subscribe_resource(&self, uri: impl Into<String>) -> ClientResult<()> {
+        self.require_stateful(request::RESOURCES_SUBSCRIBE, LISTEN_INSTEAD)?;
+        self.require_server_capability("resources.subscribe", request::RESOURCES_SUBSCRIBE)?;
+        let mut params = Map::new();
+        params.insert("uri".into(), json!(uri.into()));
+        self.versioned_request(request::RESOURCES_SUBSCRIBE, params)
+            .await
+            .map(drop)
+    }
+
+    /// Drop a [`subscribe_resource`](Self::subscribe_resource) subscription
+    /// (`resources/unsubscribe`, `2025-11-25`).
+    ///
+    /// # Errors
+    /// [`ClientError::Protocol`] on `2026-07-28`, or if the server never
+    /// declared `resources.subscribe`; otherwise propagates RPC failures.
+    pub async fn unsubscribe_resource(&self, uri: impl Into<String>) -> ClientResult<()> {
+        self.require_stateful(request::RESOURCES_UNSUBSCRIBE, LISTEN_INSTEAD)?;
+        self.require_server_capability("resources.subscribe", request::RESOURCES_UNSUBSCRIBE)?;
+        let mut params = Map::new();
+        params.insert("uri".into(), json!(uri.into()));
+        self.versioned_request(request::RESOURCES_UNSUBSCRIBE, params)
+            .await
+            .map(drop)
+    }
+
+    // ---- logging ------------------------------------------------------------
+
+    /// Set the minimum severity of `notifications/message` the server sends
+    /// (`logging/setLevel`, `2025-11-25`).
+    ///
+    /// Until a client calls this the server sends no log messages at all, so
+    /// on `2025-11-25` this is the opt-in for server logging; messages arrive
+    /// at [`NotificationHandler::on_log_message`]. `2026-07-28` replaced the
+    /// RPC with a per-request level, which
+    /// [`ClientBuilder::with_log_level`] sets on every revision.
+    ///
+    /// `2026-07-28` deprecates logging (SEP-2577); on the stateful revisions
+    /// it is first-class, so this carries no `#[deprecated]` mark, which would
+    /// warn every client using it where it isn't.
+    ///
+    /// # Errors
+    /// [`ClientError::Protocol`] on `2026-07-28`, or if the server never
+    /// declared `logging`; otherwise propagates RPC failures.
+    pub async fn set_level(&self, level: LogLevel) -> ClientResult<()> {
+        self.require_stateful(
+            request::LOGGING_SET_LEVEL,
+            "set the level per request with `ClientBuilder::with_log_level`",
+        )?;
+        self.require_server_capability("logging", request::LOGGING_SET_LEVEL)?;
+        let mut params = Map::new();
+        params.insert("level".into(), json!(level));
+        self.versioned_request(request::LOGGING_SET_LEVEL, params)
+            .await
+            .map(drop)
+    }
+
+    /// Tell the server this client's root list changed
+    /// (`notifications/roots/list_changed`).
+    ///
+    /// Call this whenever the set of roots a
+    /// [`RootsHandler`](crate::RootsHandler) would return changes — the server
+    /// re-reads them with `roots/list` when it cares. Only meaningful if that
+    /// handler reports [`list_changed`](crate::RootsHandler::list_changed),
+    /// since a server told otherwise will not have stopped polling.
+    ///
+    /// `2026-07-28` dropped the `roots.listChanged` capability, so this is a
+    /// no-op there rather than a frame the peer has no rule for.
+    ///
+    /// # Errors
+    /// [`ClientError::Closed`] if the connection is gone.
+    pub async fn notify_roots_changed(&self) -> ClientResult<()> {
+        if matches!(self.version, ProtocolVersion::V2026_07_28) {
+            return Ok(());
+        }
+        self.conn
+            .notify(notification::ROOTS_LIST_CHANGED, None)
+            .await
+    }
+
+    /// A task's current state (`tasks/get`, on either revision): on
+    /// `2026-07-28` with what its status calls for inlined (`input_requests`
+    /// while `input_required`, `result` once `completed`, `error` once
+    /// `failed`).
+    ///
+    /// # Errors
+    /// Propagates RPC failures (`-32602` for an unknown task), and
+    /// [`ClientError::Decode`] for a task that isn't one.
+    pub async fn task_get(&self, task_id: &str) -> ClientResult<TaskInfo> {
+        TaskInfo::from_wire(&self.task_get_raw(task_id).await?)
+    }
+
+    pub(super) async fn task_get_raw(&self, task_id: &str) -> ClientResult<Value> {
+        let mut params = Map::new();
+        params.insert("taskId".into(), json!(task_id));
+        self.versioned_request(request::TASKS_GET, params).await
+    }
+
+    /// Answer a task's outstanding `inputRequests` (`tasks/update`). Each key
+    /// must name a currently-outstanding request from `tasks/get`; the server
+    /// ignores unknown/already-answered keys and accepts partial sets.
+    ///
+    /// `2026-07-28` (SEP-2663) only: on `2025-11-25` the server delivers a
+    /// task's input requests over the ordinary server→client channel instead.
+    ///
+    /// # Errors
+    /// [`ClientError::Protocol`] before `2026-07-28`; otherwise propagates RPC
+    /// failures (`-32602` for an unknown task).
+    pub async fn task_update(
+        &self,
+        task_id: &str,
+        input_responses: Map<String, Value>,
+    ) -> ClientResult<Value> {
+        self.require_stateless(
+            request::TASKS_UPDATE,
+            "input for a task arrives as an ordinary server request there",
+        )?;
+        let mut params = Map::new();
+        params.insert("taskId".into(), json!(task_id));
+        params.insert("inputResponses".into(), Value::Object(input_responses));
+        self.versioned_request(request::TASKS_UPDATE, params).await
+    }
+
+    /// Request cooperative cancellation of a task (`tasks/cancel`). The ack is
+    /// eventually consistent — the task MAY still finish, and client-side task
+    /// state can be dropped immediately after this returns.
+    ///
+    /// # Errors
+    /// Propagates RPC failures (`-32602` for an unknown task).
+    pub async fn task_cancel(&self, task_id: &str) -> ClientResult<()> {
+        let mut params = Map::new();
+        params.insert("taskId".into(), json!(task_id));
+        self.versioned_request(request::TASKS_CANCEL, params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Enumerate this session's tasks (`tasks/list`), one page at a time.
+    ///
+    /// `2025-11-25` only: the `2026-07-28` Tasks
+    /// extension removed enumeration, so a task is reachable only through
+    /// the handle its creator was given. Use
+    /// [`list_all_tasks`](Self::list_all_tasks) unless you are driving the
+    /// cursor yourself.
+    ///
+    /// # Errors
+    /// [`ClientError::Protocol`] on `2026-07-28`; otherwise propagates RPC
+    /// failures (`-32601` if the server has no Tasks support).
+    pub async fn task_list(&self, cursor: Option<&str>) -> ClientResult<TaskPage> {
+        self.require_stateful(
+            request::TASKS_LIST,
+            "keep the task ids your calls were handed",
+        )?;
+        let page = self
+            .versioned_request(request::TASKS_LIST, list_params(cursor))
+            .await?;
+        let tasks = page
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(|tasks| tasks.iter().map(TaskInfo::from_wire).collect())
+            .transpose()?
+            .unwrap_or_default();
+        Ok(TaskPage {
+            tasks,
+            next_cursor: page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+
+    /// Every task in this session, following pagination to the last page.
+    ///
+    /// # Errors
+    /// Propagates RPC failures, and rejects a server whose cursor doesn't
+    /// advance (see [`list_all_tools`](Self::list_all_tools)).
+    pub async fn list_all_tasks(&self) -> ClientResult<Vec<TaskInfo>> {
+        self.collect_pages(request::TASKS_LIST, |cursor| async move {
+            let page = self.task_list(cursor.as_deref()).await?;
+            Ok((page.tasks, page.next_cursor))
+        })
+        .await
+    }
+
+    /// Drive a `CreateTaskResult` to its terminal state (SEP-2663): poll
+    /// `tasks/get` at the server's suggested interval, answer `input_required`
+    /// requests through the registered handlers (deduplicating keys across
+    /// polls, per spec) via `tasks/update`, and return the task's final
+    /// `result` value. A `failed` task surfaces its JSON-RPC error; a
+    /// `cancelled` task is a protocol error; a finite `ttlMs` acts as the
+    /// spec's polling backstop. With `cancel_on_drop`, giving up on it
+    /// (dropping the future, a failing input handler, the TTL) sends
+    /// `tasks/cancel`.
+    pub(super) async fn drive_task(
+        &self,
+        mut current: Value,
+        cancel_on_drop: bool,
+        input: Option<&ClientHandlers>,
+    ) -> ClientResult<Value> {
+        let task_id = current
+            .get("taskId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::Decode("CreateTaskResult without a taskId".into()))?
+            .to_owned();
+        let mut guard = CancelTaskOnDrop::new(self, &task_id);
+        if !cancel_on_drop {
+            guard.disarm();
+        }
+        // TTL backstop (spec: the client MAY consider the task unusable after
+        // `createdAt + ttlMs`). Measured from when we first saw it — at or
+        // after `createdAt`, so never stricter than the spec allows — and
+        // from each poll's TTL, which "MAY change over the lifetime of a
+        // task". `null` ⇒ poll indefinitely.
+        let first_seen = std::time::Instant::now();
+        let mut ttl = None;
+        let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            match current.get("status").and_then(Value::as_str) {
+                Some("completed") => {
+                    guard.disarm();
+                    return current.get("result").cloned().ok_or_else(|| {
+                        ClientError::Decode("completed task without a result".into())
+                    });
+                }
+                Some("failed") => {
+                    guard.disarm();
+                    let err = current.get("error");
+                    return Err(ClientError::Rpc(turbomcp_core::JsonRpcError {
+                        code: err
+                            .and_then(|e| e.get("code"))
+                            .and_then(Value::as_i64)
+                            .and_then(|c| i32::try_from(c).ok())
+                            .unwrap_or(turbomcp_core::codes::INTERNAL_ERROR),
+                        message: err
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("task failed")
+                            .to_owned(),
+                        data: err.and_then(|e| e.get("data")).cloned(),
+                    }));
+                }
+                Some("cancelled") => {
+                    guard.disarm();
+                    return Err(ClientError::Protocol(format!(
+                        "task {task_id} was cancelled"
+                    )));
+                }
+                Some("input_required") => {
+                    let handler = &match input {
+                        Some(call) => call.over(&self.handler),
+                        None => self.handler.clone(),
+                    };
+                    if !handler.has_request_handlers() {
+                        return Err(ClientError::Protocol(
+                            "task requires input but the client registered no handler".into(),
+                        ));
+                    }
+                    // Answer each outstanding request exactly once (the spec
+                    // has clients dedup keys across consecutive polls; keys
+                    // are unique over the task's lifetime).
+                    let mut responses = Map::new();
+                    if let Some(requests) = current.get("inputRequests").and_then(Value::as_object)
+                    {
+                        for (key, req) in requests {
+                            if answered.contains(key) {
+                                continue;
+                            }
+                            // Every new key runs a handler, and a task can
+                            // name new ones for as long as it runs.
+                            if answered.len() >= MAX_TASK_INPUTS {
+                                return Err(ClientError::Protocol(format!(
+                                    "task {task_id} asked for more than \
+                                     {MAX_TASK_INPUTS} inputs; giving up"
+                                )));
+                            }
+                            let req_method = req
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let req_params = req.get("params").cloned();
+                            // Fires if this call is cancelled or dropped mid-handler.
+                            let cancel = turbomcp_core::CancellationToken::new();
+                            let _cancel_on_drop = cancel.clone().drop_guard();
+                            let ctx = HandlerContext::new(
+                                self.version.clone(),
+                                req_params.as_ref(),
+                                cancel,
+                            )
+                            .with_input_key(key.clone());
+                            let answer =
+                                dispatch_server_request(handler, &ctx, req_method, req_params)
+                                    .await
+                                    .map_err(|e| {
+                                        ClientError::Protocol(format!(
+                                            "input handler for `{key}` ({req_method}) failed: {}",
+                                            e.message
+                                        ))
+                                    })?;
+                            answered.insert(key.clone());
+                            responses.insert(key.clone(), answer);
+                        }
+                    }
+                    if !responses.is_empty() {
+                        self.task_update(&task_id, responses).await?;
+                    }
+                }
+                // `working` (or a status from a newer revision) → keep polling.
+                _ => {}
+            }
+            refresh_ttl(&mut ttl, &current, "ttlMs");
+            if ttl.is_some_and(|ttl| first_seen.elapsed() >= ttl) {
+                return Err(ClientError::Timeout);
+            }
+            let interval = current
+                .get("pollIntervalMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_TASK_POLL_MS)
+                .max(MIN_TASK_POLL_MS);
+            tokio::time::sleep(until_next_poll(interval, ttl, first_seen)).await;
+            current = self.task_get_raw(&task_id).await?;
+        }
+    }
+
+    /// Drive a `2025-11-25` core-Tasks handle to its terminal state (spec
+    /// §Polling and §Result Retrieval): poll `tasks/get` at the
+    /// server-suggested `pollInterval`, then fetch the outcome via
+    /// `tasks/result`, which answers exactly what the underlying request
+    /// would have, so a `failed` task surfaces its original JSON-RPC error
+    /// through normal RPC propagation. A `cancelled` task is a protocol
+    /// error; a finite `ttl` is the polling backstop.
+    ///
+    /// `input_required` calls `tasks/result` straight away ("the requestor
+    /// SHOULD preemptively call `tasks/result`"): a server may deliver the
+    /// pending elicitation on that request's stream, and the connection actor
+    /// answers it there. Polling carries on alongside, so a `tasks/result`
+    /// that outlives the request timeout just gets issued again.
+    pub(super) async fn drive_legacy_task(
+        &self,
+        mut current: Value,
+        cancel_on_drop: bool,
+        input: Option<&ClientHandlers>,
+    ) -> ClientResult<Value> {
+        let task_id = current
+            .get("taskId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::Decode("CreateTaskResult without a taskId".into()))?
+            .to_owned();
+        let mut guard = CancelTaskOnDrop::new(self, &task_id);
+        if !cancel_on_drop {
+            guard.disarm();
+        }
+        // Its input requests name it (`related-task`); they are this call's.
+        let _input = input.map(|handlers| self.conn.route_task_input(&task_id, handlers.clone()));
+        // TTL backstop, measured from when we first saw it (at or after
+        // `createdAt`, so never stricter than the spec allows), against each
+        // poll's TTL. Legacy types it `ttl` (ms); `null` ⇒ poll indefinitely.
+        let first_seen = std::time::Instant::now();
+        let mut ttl = None;
+        let mut early: Option<futures::future::BoxFuture<'_, ClientResult<Value>>> = None;
+        loop {
+            match current.get("status").and_then(Value::as_str) {
+                // Terminal either way: `tasks/result` answers the underlying
+                // call's success value or its JSON-RPC error verbatim.
+                Some("completed" | "failed") => {
+                    guard.disarm();
+                    return match early {
+                        Some(pending) => pending.await,
+                        None => self.task_result(&task_id, input).await,
+                    };
+                }
+                Some("cancelled") => {
+                    guard.disarm();
+                    return Err(ClientError::Protocol(format!(
+                        "task {task_id} was cancelled"
+                    )));
+                }
+                Some("input_required") if early.is_none() => {
+                    early = Some(Box::pin(self.task_result(&task_id, input)));
+                }
+                // `working`, or a status from a newer revision → keep polling.
+                _ => {}
+            }
+            refresh_ttl(&mut ttl, &current, "ttl");
+            if ttl.is_some_and(|ttl| first_seen.elapsed() >= ttl) {
+                return Err(ClientError::Timeout);
+            }
+            let interval = current
+                .get("pollInterval")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_TASK_POLL_MS)
+                .max(MIN_TASK_POLL_MS);
+            let nap = tokio::time::sleep(until_next_poll(interval, ttl, first_seen));
+            if let Some(pending) = early.as_mut() {
+                tokio::select! {
+                    outcome = pending => match outcome {
+                        // Our own request timeout, not the task's: ask again
+                        // on the next `input_required`.
+                        Err(ClientError::Timeout) => early = None,
+                        outcome => {
+                            guard.disarm();
+                            return outcome;
+                        }
+                    },
+                    () = nap => {}
+                }
+            } else {
+                nap.await;
+            }
+            current = self.task_get_raw(&task_id).await?;
+        }
+    }
+
+    /// `tasks/result` (`2025-11-25`): blocks until the task is terminal, then
+    /// answers what the underlying request would have. The task's input
+    /// requests arrive on its stream, so the call's own handlers (`input`)
+    /// answer them.
+    pub(super) async fn task_result(
+        &self,
+        task_id: &str,
+        input: Option<&ClientHandlers>,
+    ) -> ClientResult<Value> {
+        let mut params = Map::new();
+        params.insert("taskId".into(), json!(task_id));
+        let wait = Wait {
+            input: input.cloned(),
+            ..Wait::default()
+        };
+        self.versioned_request_waiting(request::TASKS_RESULT, params, Extensions::new(), wait)
+            .await
+    }
+
+    /// Issue an MRTR-capable request (`tools/call`, `resources/read`,
+    /// `prompts/get`), driving the draft input-required loop.
+    ///
+    /// On the modern path a server can answer `{ resultType: "input_required",
+    /// inputRequests, requestState }`; this gathers each packaged request via the
+    /// registered handlers and re-issue the call with `inputResponses` + the echoed
+    /// `requestState`, until a real result comes back. On the legacy path the
+    /// server elicits inline (handled by the connection actor), so the first
+    /// result is final and the loop runs exactly once.
+    ///
+    /// `facts` go to the transport on every round, and `per` (one call's
+    /// options) applies to each.
+    pub(super) async fn mrtr_request_with(
+        &self,
+        method: &str,
+        original: Map<String, Value>,
+        facts: Extensions,
+        per: &Prepared,
+    ) -> ClientResult<Value> {
+        self.mrtr_rounds(method, original, facts, per)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// [`mrtr_request_with`](Self::mrtr_request_with), and whether the final
+    /// result answered a retry (one carrying `inputResponses` or
+    /// `requestState`), which caching.mdx says MUST NOT be cached.
+    pub(super) async fn mrtr_rounds(
+        &self,
+        method: &str,
+        mut original: Map<String, Value>,
+        facts: Extensions,
+        per: &Prepared,
+    ) -> ClientResult<(Value, bool)> {
+        per.stamp(&mut original);
+        let mut params = original.clone();
+        let mut state_only_rounds = 0u32;
+        for round in 0..MAX_MRTR_ROUNDS {
+            let result = self
+                .versioned_request_waiting(method, params, facts.clone(), per.wait())
+                .await?;
+            if !self.result_is_input_required(&result)? {
+                return Ok((self.settle_claimed(method, result).await?, round > 0));
+            }
+
+            // Each retry is the original request plus what *this* round
+            // asked for, and nothing from an earlier one: "If the
+            // `InputRequiredResult` does not contain a `requestState` field,
+            // the client MUST NOT include one in the retry." Keeping the last
+            // round's state echoed a token the server had stopped issuing,
+            // which it must reject.
+            params = original.clone();
+            let requests = result
+                .get("inputRequests")
+                .and_then(Value::as_object)
+                .filter(|requests| !requests.is_empty());
+            if let Some(requests) = requests {
+                // The call's own handlers answer what it asks, over the
+                // client's.
+                let handlers = match &per.input {
+                    Some(call) => call.over(&self.handler),
+                    None => self.handler.clone(),
+                };
+                if !handlers.has_request_handlers() {
+                    return Err(ClientError::Protocol(
+                        "server requires input (MRTR) but the client registered no handler".into(),
+                    ));
+                }
+                if requests.len() > MAX_INPUT_REQUESTS {
+                    return Err(ClientError::Protocol(format!(
+                        "server asked for {} inputs in one round; the client answers at most \
+                         {MAX_INPUT_REQUESTS} at once",
+                        requests.len()
+                    )));
+                }
+                // Answered concurrently: they are independent by construction,
+                // and one slow human should not serialize the rest.
+                let answers = futures::future::try_join_all(requests.iter().map(|(key, req)| {
+                    let handler = &handlers;
+                    let version = &self.version;
+                    async move {
+                        let req_method = req
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let req_params = req.get("params").cloned();
+                        // Fires if the call is cancelled or dropped mid-round.
+                        let cancel = turbomcp_core::CancellationToken::new();
+                        let _cancel_on_drop = cancel.clone().drop_guard();
+                        let ctx = HandlerContext::new(version.clone(), req_params.as_ref(), cancel)
+                            .with_input_key(key.clone());
+                        dispatch_server_request(handler, &ctx, req_method, req_params)
+                            .await
+                            .map(|answer| (key.clone(), answer))
+                            .map_err(|e| {
+                                ClientError::Protocol(format!(
+                                    "input handler for `{key}` ({req_method}) failed: {}",
+                                    e.message
+                                ))
+                            })
+                    }
+                }))
+                .await?;
+                params.insert(
+                    "inputResponses".into(),
+                    Value::Object(answers.into_iter().collect()),
+                );
+            } else {
+                // No questions, only a token to bring back: the server is
+                // shedding load or pacing a long operation. "The client MAY
+                // retry the original request immediately", but a back-to-back
+                // loop is exactly the load it is shedding.
+                state_only_rounds += 1;
+                let backoff = Duration::from_millis(50 << state_only_rounds.min(6));
+                tokio::time::sleep(backoff).await;
+            }
+            if let Some(state) = result.get("requestState") {
+                params.insert("requestState".into(), state.clone());
+            }
+        }
+        Err(ClientError::Protocol(format!(
+            "MRTR did not converge after {MAX_MRTR_ROUNDS} rounds"
+        )))
+    }
+
+    /// Hand a result whose `resultType` a client extension claims to that
+    /// extension to settle; any other result is final as it is.
+    pub(super) async fn settle_claimed(&self, method: &str, result: Value) -> ClientResult<Value> {
+        let claimed = result
+            .get("resultType")
+            .and_then(Value::as_str)
+            .and_then(|kind| self.handler.claiming_result(kind))
+            .cloned();
+        match claimed {
+            Some(extension) => extension.settle(self, method, result).await,
+            None => Ok(result),
+        }
+    }
+
+    /// Classify a 2026-07-28 result by its `resultType`.
+    ///
+    /// "A `resultType` of any value unrecognized by the client MUST be
+    /// considered invalid", and an absent one MUST be treated as `"complete"`.
+    /// A value that isn't a string is unrecognized too, never absent.
+    /// `"task"` is recognized only by a client that declared the Tasks
+    /// extension, the only one a server may send it to. The stateful
+    /// revisions have no `resultType`, so nothing is checked there.
+    pub(super) fn result_is_input_required(&self, result: &Value) -> ClientResult<bool> {
+        if self.version.is_stateful() {
+            return Ok(false);
+        }
+        let kind = match result.get("resultType") {
+            None => return Ok(false),
+            Some(Value::String(kind)) => kind.as_str(),
+            Some(_) => {
+                return Err(ClientError::Protocol(
+                    "server answered with a resultType that isn't a string".into(),
+                ));
+            }
+        };
+        match kind {
+            neutral::result_type::COMPLETE => Ok(false),
+            neutral::result_type::INPUT_REQUIRED => Ok(true),
+            RESULT_TYPE_TASK if self.declares_extension(TASKS_EXTENSION) => Ok(false),
+            other if self.handler.claiming_result(other).is_some() => Ok(false),
+            other => Err(ClientError::Protocol(format!(
+                "server answered with an unrecognized resultType `{other}`"
+            ))),
+        }
+    }
+
+    /// Whether this client declared the extension `id`.
+    pub(super) fn declares_extension(&self, id: &str) -> bool {
+        self.request_meta
+            .get(keys::CLIENT_CAPABILITIES)
+            .and_then(|caps| caps.get("extensions"))
+            .and_then(Value::as_object)
+            .is_some_and(|extensions| extensions.contains_key(id))
+    }
+
+    /// Issue a request stamped with the negotiated version: the modern
+    /// `_meta` envelope on `2026-07-28`, and on every revision a
+    /// [`WireVersion`] fact for transports that state it outside the message
+    /// (Streamable HTTP's `MCP-Protocol-Version`, required on all
+    /// post-negotiation requests by both revisions' transports specs).
+    pub(super) async fn versioned_request(
+        &self,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> ClientResult<Value> {
+        self.versioned_request_with(method, params, Extensions::new())
+            .await
+    }
+
+    /// [`versioned_request`](Self::versioned_request), plus facts of the
+    /// caller's for the transport (the `Mcp-Param-*` mirrors of a
+    /// `tools/call`).
+    pub(super) async fn versioned_request_with(
+        &self,
+        method: &str,
+        params: Map<String, Value>,
+        facts: Extensions,
+    ) -> ClientResult<Value> {
+        self.versioned_request_waiting(method, params, facts, Wait::default())
+            .await
+    }
+
+    /// [`versioned_request_with`](Self::versioned_request_with), waiting as
+    /// `wait` says.
+    pub(super) async fn versioned_request_waiting(
+        &self,
+        method: &str,
+        mut params: Map<String, Value>,
+        mut facts: Extensions,
+        wait: Wait,
+    ) -> ClientResult<Value> {
+        self.stamp_version(&mut params, &mut facts);
+        let params = Value::Object(params);
+        let result = match self
+            .conn
+            .request_waiting(method, Some(params.clone()), facts.clone(), wait.clone())
+            .await
+        {
+            // The stream carrying the response broke first. `Connection` mints
+            // a fresh id per request, which is what "re-issue it as a new
+            // request with a new request ID" asks for; once is enough to ride
+            // out a proxy or load balancer dropping one stream.
+            Err(ClientError::StreamLost) if REISSUABLE.contains(&method) => {
+                tracing::debug!(method, "response stream lost; re-issuing once");
+                self.conn
+                    .request_waiting(method, Some(params), facts, wait)
+                    .await
+            }
+            other => other,
+        }?;
+        // Every result, not only the three that can ask for input: an
+        // unrecognized `resultType` "MUST be considered invalid" wherever it
+        // turns up, and an invalid list result was otherwise decoded (and
+        // cached) as if it were complete.
+        if self.result_is_input_required(&result)? && !MRTR_METHODS.contains(&method) {
+            return Err(ClientError::Protocol(format!(
+                "server answered `{method}` with `input_required`, which only \
+                 tools/call, resources/read and prompts/get may return"
+            )));
+        }
+        Ok(result)
+    }
+
+    /// Stamp a request with the negotiated version: the `2026-07-28` `_meta`
+    /// envelope, merged into any `_meta` the caller set (a progress token)
+    /// rather than clobbering it, and on every revision a [`WireVersion`]
+    /// fact for the transport.
+    pub(super) fn stamp_version(&self, params: &mut Map<String, Value>, facts: &mut Extensions) {
+        if self.version == ProtocolVersion::V2026_07_28
+            && let Some(meta) = params
+                .entry("_meta")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+        {
+            for (key, value) in &self.request_meta {
+                meta.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        facts.insert(WireVersion(self.version.clone()));
+    }
+
+    /// Resolve one call's options against this session.
+    pub(super) fn prepare(&self, options: &CallOptions) -> ClientResult<Prepared> {
+        let mut meta = options.checked_meta()?;
+        if let Some(level) = options.log_level {
+            if !self.version.is_stateless() {
+                return Err(ClientError::Protocol(format!(
+                    "a per-call log level needs 2026-07-28; this {} session sets its level with `set_level`",
+                    self.version.as_str()
+                )));
+            }
+            meta.insert(keys::LOG_LEVEL.into(), json!(level));
+        }
+        let progress = options.wants_progress().then(|| {
+            self.conn
+                .progress_routes()
+                .register(options.on_progress.clone())
+        });
+        if let Some(registration) = &progress {
+            meta.insert(keys::PROGRESS_TOKEN.into(), json!(registration.token));
+        }
+        Ok(Prepared {
+            meta,
+            timeout: options.timeout,
+            reset_on_progress: options.reset_timeout_on_progress,
+            progress,
+            input: options.input.clone(),
+        })
+    }
+
+    /// Run one call under its options' overall limit and cancellation. Either
+    /// drops the call, which tells the server to stop.
+    pub(super) async fn run<T>(
+        &self,
+        options: &CallOptions,
+        call: impl std::future::Future<Output = ClientResult<T>>,
+    ) -> ClientResult<T> {
+        let bounded = async {
+            match options.max_total_timeout {
+                Some(max) => tokio::time::timeout(max, call)
+                    .await
+                    .unwrap_or(Err(ClientError::Timeout)),
+                None => call.await,
+            }
+        };
+        match &options.cancel {
+            Some(token) => tokio::select! {
+                result = bounded => result,
+                () = token.cancelled() => Err(ClientError::Cancelled),
+            },
+            None => bounded.await,
+        }
+    }
+
+    /// Decode a result into a [`neutral`] type via the negotiated version's wire
+    /// shape: deserialize as `D` (draft) or `L` (legacy), then convert.
+    /// [`decode`](Self::decode) for a list result, leaving out the items
+    /// under `key` that don't decode when [`ClientBuilder::with_lenient_lists`]
+    /// is on.
+    pub(super) fn decode_list<D, L, DI, LI, N>(
+        &self,
+        value: Value,
+        method: &str,
+        key: &str,
+    ) -> ClientResult<N>
+    where
+        D: DeserializeOwned + Into<N>,
+        L: DeserializeOwned + Into<N>,
+        DI: DeserializeOwned,
+        LI: DeserializeOwned,
+    {
+        if !self.lenient_lists {
+            return self.decode::<D, L, N>(value);
+        }
+        // Zero-clone fast path: deserialize by reference so we only touch
+        // `value` when strict decoding actually fails.
+        let strict: ClientResult<N> = if self.version == ProtocolVersion::V2026_07_28 {
+            D::deserialize(&value)
+                .map(Into::into)
+                .map_err(|e| ClientError::Decode(e.to_string()))
+        } else {
+            L::deserialize(&value)
+                .map(Into::into)
+                .map_err(|e| ClientError::Decode(e.to_string()))
+        };
+        let mut value = value;
+        let Err(error) = strict else {
+            return strict;
+        };
+        let Some(Value::Array(items)) = value.get_mut(key) else {
+            return Err(error);
+        };
+        let stateless = self.version == ProtocolVersion::V2026_07_28;
+        let before = items.len();
+        let mut index = 0usize;
+        items.retain(|item| {
+            let decoded = if stateless {
+                DI::deserialize(item).map(drop)
+            } else {
+                LI::deserialize(item).map(drop)
+            };
+            let keep = match decoded {
+                Ok(()) => true,
+                Err(why) => {
+                    tracing::warn!(
+                        method,
+                        index,
+                        name = item.get("name").and_then(serde_json::Value::as_str),
+                        error = %why,
+                        "left out a list item this client can't decode"
+                    );
+                    false
+                }
+            };
+            index += 1;
+            keep
+        });
+        if items.len() == before {
+            // No item was at fault.
+            return Err(error);
+        }
+        self.decode::<D, L, N>(value)
+    }
+
+    pub(super) fn decode<D, L, N>(&self, value: Value) -> ClientResult<N>
+    where
+        D: DeserializeOwned + Into<N>,
+        L: DeserializeOwned + Into<N>,
+    {
+        if self.version == ProtocolVersion::V2026_07_28 {
+            crate::error::decode::<D>(value).map(Into::into)
+        } else {
+            crate::error::decode::<L>(value).map(Into::into)
+        }
+    }
+}
+
+/// The id of the task a `tools/call` answer says the call became, on either
+/// revision: a `resultType: "task"` result (`2026-07-28`), or a
+/// `CreateTaskResult`'s `task` (`2025-11-25`; `content` is required on a real
+/// `CallToolResult`, so its absence next to a `task` is unambiguous).
+pub(super) fn created_task(answer: &Value) -> Option<String> {
+    let task = if answer.get("resultType").and_then(Value::as_str) == Some(RESULT_TYPE_TASK) {
+        answer
+    } else if answer.get("content").is_none() {
+        answer.get("task")?
+    } else {
+        return None;
+    };
+    task.get("taskId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Take a task's TTL from its latest description: a number replaces it,
+/// `null` makes it unlimited, and a description that leaves it out (which the
+/// spec doesn't allow) keeps the last one seen.
+pub(super) fn refresh_ttl(ttl: &mut Option<Duration>, task: &Value, key: &str) {
+    match task.get(key) {
+        Some(Value::Null) => *ttl = None,
+        Some(value) => {
+            if let Some(ms) = value.as_u64() {
+                *ttl = Some(Duration::from_millis(ms));
+            }
+        }
+        None => {}
+    }
+}
+
+/// Build `*/list` params from an optional pagination cursor.
+pub(super) fn list_params(cursor: Option<&str>) -> Map<String, Value> {
+    let mut params = Map::new();
+    if let Some(cursor) = cursor {
+        params.insert("cursor".into(), json!(cursor));
+    }
+    params
+}
+
+/// Sends `tasks/cancel` for a task its driver stopped waiting on.
+///
+/// "For task-augmented requests, the `tasks/cancel` request MUST be used
+/// instead of the `notifications/cancelled` notification", so the ordinary
+/// abandon path (which rightly withholds the notification for these) leaves
+/// the server running the task to its TTL. Dropping the call's future, a
+/// failed input handler, and the TTL backstop all end up here; a task that
+/// reached a terminal state disarms it.
+pub(super) struct CancelTaskOnDrop<'a> {
+    pub(super) client: &'a Client,
+    pub(super) task_id: Option<String>,
+}
+
+impl<'a> CancelTaskOnDrop<'a> {
+    pub(super) fn new(client: &'a Client, task_id: &str) -> Self {
+        Self {
+            client,
+            task_id: Some(task_id.to_owned()),
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.task_id = None;
+    }
+}
+
+impl Drop for CancelTaskOnDrop<'_> {
+    fn drop(&mut self) {
+        let Some(task_id) = self.task_id.take() else {
+            return;
+        };
+        // `Drop` can't await, so the cancel goes out on its own task: at most
+        // `MAX_ABANDONED_CANCELS` at once, each bounded by the request
+        // timeout, and nothing to do outside a runtime (the connection is
+        // going with it). Past the bound the task is left to its TTL rather
+        // than spawning without limit in a storm of abandoned calls.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(permit) = Arc::clone(&self.client.abandoned).try_acquire_owned() else {
+            tracing::debug!(%task_id, "too many abandoned tasks being cancelled; left to its TTL");
+            return;
+        };
+        let client = self.client.clone();
+        runtime.spawn(async move {
+            let _permit = permit;
+            if let Err(error) = client.task_cancel(&task_id).await {
+                tracing::debug!(%task_id, %error, "tasks/cancel for an abandoned task failed");
+            }
+        });
+    }
+}

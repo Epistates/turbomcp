@@ -12,9 +12,7 @@ cargo bench --manifest-path crates/turbomcp-interop/Cargo.toml --bench sdk_compa
 pipe on `2025-11-25` and `2026-07-28`, with handshake outside timing and
 successful result assertions before measurement, and repeats the round trip
 over Streamable HTTP on loopback for TurboMCP. The comparison pins rmcp in its
-separate lockfile. Root `benches/integration/` files are historical,
-unregistered v3 experiments; they are not v4 coverage or executable benchmark
-targets.
+separate lockfile.
 
 `just perf-sweep` runs both benchmarks and the concurrency load test
 (`crates/turbomcp-interop/tests/load.rs`) and records the machine beside the

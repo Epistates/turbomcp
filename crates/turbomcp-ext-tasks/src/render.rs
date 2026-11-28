@@ -27,11 +27,25 @@ pub(crate) fn detailed(snapshot: TaskSnapshot) -> DetailedTask {
         (TaskStatus::InputRequired, _) => {
             detailed.input_requests = Some(snapshot.input_requests);
         }
-        (TaskStatus::Completed | TaskStatus::Failed, Some(Ok(result))) => {
+        (TaskStatus::Completed, Some(Ok(result))) => {
             detailed.result = Some(result);
         }
         (TaskStatus::Failed, Some(Err(error))) => {
             detailed.error = serde_json::to_value(error).ok();
+        }
+        // A shared `TaskBackend` serving `2025-11-25` too can store a
+        // `FailedResult` (`status == Failed`, `outcome == Ok(result)`).
+        // SEP-2663 reserves `result` for `completed` and `error` for `failed`,
+        // so project it to a valid JSON-RPC error object here.
+        (TaskStatus::Failed, Some(Ok(_))) => {
+            let err = turbomcp_core::JsonRpcError {
+                code: turbomcp_core::codes::INTERNAL_ERROR,
+                message: snapshot
+                    .status_message
+                    .unwrap_or_else(|| "the task failed".to_owned()),
+                data: None,
+            };
+            detailed.error = serde_json::to_value(err).ok();
         }
         _ => {}
     }

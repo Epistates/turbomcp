@@ -214,6 +214,18 @@ impl SubscriptionRoutes {
         }
     }
 
+    /// The underlying stream for listen request `id` broke without a graceful
+    /// server close response: mark it [`SubscriptionEnd::Lost`].
+    pub(crate) fn lose(&self, id: &RequestId) -> bool {
+        match self.remove(id) {
+            Some(route) => {
+                let _ = route.end.send(SubscriptionEnd::Lost);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The connection is gone: every subscription on it is lost.
     pub(crate) fn lose_all(&self) {
         let routes = std::mem::take(&mut *self.routes.lock());

@@ -60,6 +60,13 @@ pub(crate) struct TaskSubscriptions {
     inner: Mutex<HashMap<String, Topic>>,
 }
 
+/// Cap subscribers per task to prevent unbounded memory and notification
+/// fan-out amplification from repeated `subscriptions/listen` calls.
+const MAX_SUBSCRIBERS_PER_TASK: usize = 64;
+
+/// Cap total `(task, subscription)` bindings per connection.
+const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 1024;
+
 impl TaskSubscriptions {
     /// Record that the listen request `subscription_id` on `peer`, whose
     /// caller is `owner` and owns each of `task_ids`, wants status
@@ -76,48 +83,36 @@ impl TaskSubscriptions {
             subscription_id: subscription_id.clone(),
         };
         let mut map = self.lock();
-        // Reclaim subscribers whose connection has since closed. `push_status`
-        // does this too, but only for tasks that actually change: a subscriber
-        // to a task that then goes quiet is never revisited, so without this a
-        // server accumulates one entry per client that ever subscribed and went
-        // away. A closed peer is what dead means, so a live subscriber is
-        // never disturbed.
+        // Reclaim subscribers whose connection has since closed.
         map.retain(|_, topic| {
             topic.subscribers.retain(|s| s.peer.is_open());
             !topic.subscribers.is_empty()
         });
+        let mut conn_count: usize = map
+            .values()
+            .flat_map(|t| t.subscribers.iter())
+            .filter(|s| s.peer.id() == peer.id())
+            .count();
         for task_id in task_ids {
+            if conn_count >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
+                break;
+            }
             let topic = map.entry(task_id.clone()).or_insert_with(|| Topic {
                 owner: owner.clone(),
                 subscribers: Vec::new(),
             });
-            if !topic.subscribers.iter().any(|s| s.same(&subscriber)) {
+            if !topic.subscribers.iter().any(|s| s.same(&subscriber))
+                && topic.subscribers.len() < MAX_SUBSCRIBERS_PER_TASK
+            {
                 topic.subscribers.push(subscriber.clone());
+                conn_count += 1;
             }
         }
     }
 
-    /// Forget every subscribed task the backend no longer has: an expired
-    /// task is never pushed again, so its subscribers would otherwise stay
-    /// for as long as their connection does.
-    pub(crate) async fn forget_gone(&self, store: &dyn TaskBackend) {
-        let topics: Vec<(String, TaskOwner)> = self
-            .lock()
-            .iter()
-            .map(|(id, topic)| (id.clone(), topic.owner.clone()))
-            .collect();
-        let mut gone = Vec::new();
-        for (id, owner) in topics {
-            if store.get(&owner, &id).await.is_err() {
-                gone.push(id);
-            }
-        }
-        if !gone.is_empty() {
-            let mut map = self.lock();
-            for id in gone {
-                map.remove(&id);
-            }
-        }
+    /// Forget a single task topic (gone or terminal).
+    pub(crate) fn remove_topic(&self, task_id: &str) {
+        self.lock().remove(task_id);
     }
 
     /// Forget listen request `subscription_id` on `connection` (the client
@@ -161,9 +156,18 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
     let Some((owner, subscribers)) = subs.topic(task_id) else {
         return;
     };
-    let Ok(snapshot) = store.get(&owner, task_id).await else {
-        return;
+    let snapshot = match store.get(&owner, task_id).await {
+        Ok(snapshot) => snapshot,
+        Err(turbomcp_server::TaskError::NotFound) => {
+            subs.remove_topic(task_id);
+            return;
+        }
+        Err(_) => {
+            // Transient backend unavailability: never wipe live subscriptions.
+            return;
+        }
     };
+    let terminal = snapshot.status.is_terminal();
     let base = notification_params(&render::detailed(snapshot));
     for subscriber in subscribers {
         let params = stamp_subscription_id(base.clone(), &subscriber.subscription_id);
@@ -172,6 +176,10 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
         if subscriber.peer.offer(note.into()) == Delivery::Closed {
             subs.drop_connection(&subscriber.peer);
         }
+    }
+    if terminal {
+        // A terminal task never transitions again; reclaim its topic now.
+        subs.remove_topic(task_id);
     }
 }
 

@@ -43,17 +43,30 @@ async fn turbomcp_keeps_pace_with_rmcp() {
             adders::rmcp_call(&rmcp).await;
         }
         let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-        for _ in 0..BATCHES {
-            let start = Instant::now();
-            for _ in 0..PER_BATCH {
-                adders::turbomcp_call(&turbo).await;
+        for batch in 0..BATCHES {
+            if batch % 2 == 0 {
+                let start = Instant::now();
+                for _ in 0..PER_BATCH {
+                    adders::turbomcp_call(&turbo).await;
+                }
+                ours.push(start.elapsed() / PER_BATCH as u32);
+                let start = Instant::now();
+                for _ in 0..PER_BATCH {
+                    adders::rmcp_call(&rmcp).await;
+                }
+                theirs.push(start.elapsed() / PER_BATCH as u32);
+            } else {
+                let start = Instant::now();
+                for _ in 0..PER_BATCH {
+                    adders::rmcp_call(&rmcp).await;
+                }
+                theirs.push(start.elapsed() / PER_BATCH as u32);
+                let start = Instant::now();
+                for _ in 0..PER_BATCH {
+                    adders::turbomcp_call(&turbo).await;
+                }
+                ours.push(start.elapsed() / PER_BATCH as u32);
             }
-            ours.push(start.elapsed() / PER_BATCH as u32);
-            let start = Instant::now();
-            for _ in 0..PER_BATCH {
-                adders::rmcp_call(&rmcp).await;
-            }
-            theirs.push(start.elapsed() / PER_BATCH as u32);
         }
         let (ours, theirs) = (median(ours), median(theirs));
         let ratio = ours.as_secs_f64() / theirs.as_secs_f64();

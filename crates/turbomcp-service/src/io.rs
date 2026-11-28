@@ -147,15 +147,32 @@ fn writer_stopped() -> StdioError {
     ))
 }
 
-/// Write queued frames until the queue closes. Flushes whenever the queue runs
-/// dry, so a burst goes out in one flush and a lone frame isn't held back.
+/// Write queued frames until the queue closes. Each frame and its trailing
+/// `\n` go out in a single `write_all` call, coalescing back-to-back queued
+/// frames up to 64 KiB before flushing whenever the queue runs dry.
 async fn write_frames<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut frames: mpsc::Receiver<Bytes>,
 ) -> std::io::Result<()> {
+    const BATCH_LIMIT: usize = 64 * 1024;
+    let mut out = Vec::with_capacity(4096);
     while let Some(frame) = frames.recv().await {
-        writer.write_all(&frame).await?;
-        writer.write_all(b"\n").await?;
+        out.extend_from_slice(&frame);
+        out.push(b'\n');
+        while out.len() < BATCH_LIMIT {
+            match frames.try_recv() {
+                Ok(next) => {
+                    out.extend_from_slice(&next);
+                    out.push(b'\n');
+                }
+                Err(_) => break,
+            }
+        }
+        writer.write_all(&out).await?;
+        out.clear();
+        if out.capacity() > BATCH_LIMIT {
+            out.shrink_to(BATCH_LIMIT);
+        }
         if frames.is_empty() {
             writer.flush().await?;
         }
@@ -310,6 +327,9 @@ where
                 LineRead::Eof => return Ok(None),
                 LineRead::TooLong => {
                     self.buf.clear();
+                    if self.buf.capacity() > 64 * 1024 {
+                        self.buf.shrink_to(64 * 1024);
+                    }
                     self.discarding = true;
                     return Err(StdioError::LineTooLong {
                         max: self.max_line_bytes,
@@ -317,13 +337,16 @@ where
                 }
                 LineRead::Line => {
                     // Decode before clearing, so the line leaves the buffer on
-                    // every path out of here and the accumulator keeps its
-                    // allocation for the next one.
+                    // every path out of here; shrink back after oversized lines
+                    // so one large frame doesn't pin multi-MiB capacity forever.
                     let decoded = match self.buf.trim_ascii() {
                         [] => None, // tolerate blank keep-alive lines
                         trimmed => Some(decode_message(&self.codec, trimmed)),
                     };
                     self.buf.clear();
+                    if self.buf.capacity() > 64 * 1024 {
+                        self.buf.shrink_to(64 * 1024);
+                    }
                     match decoded {
                         None => continue,
                         Some(Ok(msg)) => return Ok(Some(msg)),
@@ -379,12 +402,12 @@ impl core::fmt::Debug for StdinReader {
 }
 
 impl StdinReader {
-    /// Start reading the process's stdin.
+    /// Start reading the process's stdin, returning an I/O error if the OS
+    /// refuses to spawn the reader thread.
     ///
-    /// # Panics
-    /// If the OS refuses to start a thread.
-    #[must_use]
-    pub fn new() -> Self {
+    /// # Errors
+    /// Returns the OS error if spawning the dedicated stdin thread fails.
+    pub fn try_new() -> std::io::Result<Self> {
         let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
         std::thread::Builder::new()
             .name("turbomcp-stdin".into())
@@ -404,12 +427,21 @@ impl StdinReader {
                         break;
                     }
                 }
-            })
-            .expect("start the stdin reader thread");
+            })?;
         let chunks = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (chunk, rx))
         });
-        Self(StreamReader::new(Box::pin(chunks)))
+        Ok(Self(StreamReader::new(Box::pin(chunks))))
+    }
+
+    /// Start reading the process's stdin.
+    ///
+    /// # Panics
+    /// If the OS refuses to start a thread; use [`try_new`](Self::try_new) to
+    /// handle that error without panicking.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::try_new().expect("start the stdin reader thread")
     }
 }
 

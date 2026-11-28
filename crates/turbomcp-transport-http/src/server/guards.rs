@@ -87,7 +87,10 @@ impl PeerIp {
     /// trusted proxy, walk `X-Forwarded-For` from the right to the first hop that
     /// isn't itself trusted; otherwise use the socket peer as-is.
     pub(super) fn client_ip(&self, trusted: &[IpNet]) -> Option<IpAddr> {
-        let socket = self.socket?.ip();
+        // Canonicalize IPv4-mapped IPv6 (`::ffff:10.0.0.1` -> `10.0.0.1`) so
+        // dual-stack listeners match IPv4 trusted proxy CIDRs and share
+        // per-client rate-limit buckets consistently.
+        let socket = self.socket?.ip().to_canonical();
         let is_trusted = |ip: &IpAddr| trusted.iter().any(|net| net.contains(ip));
         if !is_trusted(&socket) {
             return Some(socket);
@@ -98,6 +101,7 @@ impl PeerIp {
             let Ok(hop) = raw.trim().parse::<IpAddr>() else {
                 return Some(socket);
             };
+            let hop = hop.to_canonical();
             candidate = hop;
             if !is_trusted(&hop) {
                 return Some(hop);
@@ -182,13 +186,14 @@ pub(super) fn client_key(subject: Option<&str>, peer_ip: Option<IpAddr>) -> Rate
 /// Enforce the rate limit when configured. Charges the request against an
 /// identity-derived [`RateKey`] — per authenticated `subject`, else per source
 /// IP, else a single global bucket — and returns `Some(429)` if over budget.
-pub(super) fn enforce_rate_limit<S>(
+pub(super) async fn enforce_rate_limit<S>(
     state: &HttpState<S>,
     subject: Option<&str>,
     peer_ip: Option<IpAddr>,
 ) -> Option<Response> {
     let limiter = state.rate_limiter.as_ref()?;
-    match limiter.check(&client_key(subject, peer_ip)) {
+    let key = client_key(subject, peer_ip);
+    match limiter.check(&key).await {
         Ok(()) => None,
         Err(retry_after) => Some(too_many_requests(retry_after)),
     }
@@ -228,7 +233,7 @@ pub(super) fn expires_at(identity: &turbomcp_core::Identity) -> Option<tokio::ti
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(exp.saturating_sub(now)))
+    tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(exp.saturating_sub(now)))
 }
 
 /// Whether the request's `Content-Type` is `application/json` (parameters
@@ -241,12 +246,16 @@ pub(super) fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|m| m.type_() == mime::APPLICATION && m.subtype() == mime::JSON)
 }
 
-/// Returns `Some(rejection)` if the request's `Origin` is disallowed, else `None`.
+/// Returns `Some(rejection)` if the request's `Origin` is disallowed (or duplicated), else `None`.
 pub(super) fn check_origin(policy: &OriginPolicy, headers: &HeaderMap) -> Option<Response> {
-    let origin = headers.get(header::ORIGIN)?; // no Origin → non-browser → allowed
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next()?; // no Origin → non-browser → allowed
     match policy {
         OriginPolicy::Any => None,
         OriginPolicy::Allowlist(list) => {
+            if origins.next().is_some() {
+                return Some(forbidden("duplicate Origin header"));
+            }
             let origin = origin.to_str().ok().and_then(normalized_origin);
             (!origin.is_some_and(|origin| list.contains(&origin)))
                 .then(|| forbidden("origin not allowed"))
@@ -293,11 +302,34 @@ pub(super) fn check_host(
     match policy {
         HostPolicy::Any => None,
         HostPolicy::Allowlist(list) => {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .or_else(|| uri.authority().map(axum::http::uri::Authority::as_str))
-                .unwrap_or_default();
+            let mut host_headers = headers.get_all(header::HOST).iter();
+            let header_host = match host_headers.next() {
+                Some(h) => {
+                    if host_headers.next().is_some() {
+                        return Some(forbidden("duplicate Host header"));
+                    }
+                    let Ok(s) = h.to_str() else {
+                        return Some(forbidden("host not allowed"));
+                    };
+                    Some(s)
+                }
+                None => None,
+            };
+            let uri_host = uri.authority().map(axum::http::uri::Authority::as_str);
+            // If both `Host` and request-URI authority are present, they must
+            // agree so a smuggling mismatch cannot pass the allowlist.
+            if let (Some(h), Some(u)) = (header_host, uri_host) {
+                let (Ok(ha), Ok(ua)) = (
+                    h.parse::<axum::http::uri::Authority>(),
+                    u.parse::<axum::http::uri::Authority>(),
+                ) else {
+                    return Some(forbidden("host not allowed"));
+                };
+                if !ha.host().eq_ignore_ascii_case(ua.host()) || ha.port_u16() != ua.port_u16() {
+                    return Some(forbidden("host header disagrees with request authority"));
+                }
+            }
+            let host = header_host.or(uri_host).unwrap_or_default();
             (!list.iter().any(|allowed| host_matches(allowed, host)))
                 .then(|| forbidden("host not allowed"))
         }

@@ -24,6 +24,7 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
 # Typed elicitation: a form schema from the type the answer parses into.
 schemars = { workspace = true }
 thiserror = { workspace = true }
@@ -39,6 +40,7 @@ base64 = { workspace = true }
 getrandom = { workspace = true }
 regex = { workspace = true }
 percent-encoding = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # Checks every response the server sends against the official schema.

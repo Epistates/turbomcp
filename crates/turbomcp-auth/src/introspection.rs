@@ -21,10 +21,13 @@
 //! Failure closes: an endpoint that can't be reached, answers an error, or
 //! answers something that isn't an introspection response rejects the token.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -147,7 +150,10 @@ pub struct IntrospectionValidator {
     /// Bounds introspection calls in flight: each request carrying an
     /// unknown token costs one, and those are what an unauthenticated caller
     /// controls.
-    in_flight: std::sync::Arc<tokio::sync::Semaphore>,
+    in_flight: Arc<tokio::sync::Semaphore>,
+    /// Per-token-digest singleflight locks: concurrent misses for the same
+    /// token share one upstream call instead of multiplying load.
+    singleflight: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     client: reqwest::Client,
     policy: NetworkPolicy,
 }
@@ -176,15 +182,35 @@ impl IntrospectionValidator {
     /// authorization server.
     pub const MAX_IN_FLIGHT: usize = 64;
 
+    /// Maximum time a request waits for an introspection concurrency slot
+    /// before returning `503 Service Unavailable`.
+    pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
     /// Introspect at `endpoint`, authenticated with `auth`, accepting tokens
     /// issued for `audience` (this resource's canonical URI).
     ///
     /// # Panics
-    /// If the TLS backend can't initialize, which the HTTP client needs.
+    /// If the TLS backend can't initialize, which the HTTP client needs. Use
+    /// [`try_new`](Self::try_new) to handle initialization errors without panicking.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, audience: impl Into<String>, auth: ClientAuth) -> Self {
+        Self::try_new(endpoint, audience, auth).expect("HTTP client initialization")
+    }
+
+    /// Fallible counterpart to [`new`](Self::new).
+    ///
+    /// # Errors
+    /// [`AuthError::KeyUnavailable`] if the HTTP client can't be initialized.
+    pub fn try_new(
+        endpoint: impl Into<String>,
+        audience: impl Into<String>,
+        auth: ClientAuth,
+    ) -> Result<Self, AuthError> {
         let policy = NetworkPolicy::default();
-        Self {
+        let client = policy
+            .http_client()
+            .map_err(|e| AuthError::KeyUnavailable(e.to_string()))?;
+        Ok(Self {
             endpoint: endpoint.into(),
             auth,
             audiences: vec![audience.into()],
@@ -196,10 +222,11 @@ impl IntrospectionValidator {
                 .max_capacity(Self::CACHE_CAPACITY)
                 .time_to_live(Self::NEGATIVE_TTL)
                 .build(),
-            in_flight: std::sync::Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT)),
-            client: policy.http_client().expect("HTTP client initialization"),
+            in_flight: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT)),
+            singleflight: Mutex::new(HashMap::new()),
+            client,
             policy,
-        }
+        })
     }
 
     fn build_cache(ttl: Duration) -> moka::sync::Cache<[u8; 32], Cached> {
@@ -260,6 +287,23 @@ impl IntrospectionValidator {
         Ok(self)
     }
 
+    /// Customize the HTTP client (TLS roots, client certs, headers) while
+    /// preserving the active [`NetworkPolicy`]'s redirect, proxy, and DNS
+    /// defenses. Prefer this over [`with_http_client`](Self::with_http_client).
+    ///
+    /// # Errors
+    /// [`AuthError::KeyUnavailable`] if the HTTP client can't be built.
+    pub fn with_customized_http_client(
+        mut self,
+        customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Self, AuthError> {
+        self.client = self
+            .policy
+            .build_http_client(customize)
+            .map_err(|e| AuthError::KeyUnavailable(e.to_string()))?;
+        Ok(self)
+    }
+
     /// Use `client` (TLS or proxy settings). It must not follow redirects,
     /// and must keep the network policy's address restrictions itself.
     #[must_use]
@@ -268,28 +312,58 @@ impl IntrospectionValidator {
         self
     }
 
+    fn cached_answer(&self, key: &[u8; 32]) -> Option<Result<AuthPrincipal, AuthError>> {
+        if let Some(cached) = self.cache.get(key) {
+            if cached
+                .exp
+                .is_none_or(|exp| exp.saturating_add(self.leeway) > now())
+            {
+                return Some(Ok(cached.principal));
+            }
+            self.cache.invalidate(key);
+        }
+        if !self.cache_ttl.is_zero() && self.rejected.contains_key(key) {
+            return Some(Err(AuthError::InvalidToken(
+                "the token was refused recently".into(),
+            )));
+        }
+        None
+    }
+
+    fn singleflight_lock(&self, key: [u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.singleflight.lock();
+        if map.len() > 256 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
     async fn validate_inner(&self, token: &str) -> Result<AuthPrincipal, AuthError> {
         if token.len() > 64 * 1024 {
             return Err(AuthError::InvalidToken("token exceeds byte limit".into()));
         }
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        if let Some(cached) = self.cache.get(&key) {
-            if cached
-                .exp
-                .is_none_or(|exp| exp.saturating_add(self.leeway) > now())
-            {
-                return Ok(cached.principal);
-            }
-            self.cache.invalidate(&key);
+        if let Some(answer) = self.cached_answer(&key) {
+            return answer;
         }
-        if !self.cache_ttl.is_zero() && self.rejected.contains_key(&key) {
-            return Err(AuthError::InvalidToken(
-                "the token was refused recently".into(),
-            ));
+        let sf = self.singleflight_lock(key);
+        let _sf_guard = sf.lock().await;
+        // Recheck caches after joining any in-flight introspection for the same token.
+        if let Some(answer) = self.cached_answer(&key) {
+            return answer;
         }
         let claims = {
-            // Closed never: the semaphore lives as long as `self`.
-            let _turn = self.in_flight.acquire().await.ok();
+            let _turn = tokio::time::timeout(Self::ACQUIRE_TIMEOUT, self.in_flight.acquire())
+                .await
+                .map_err(|_| {
+                    AuthError::Unavailable("introspection concurrency limit reached".into())
+                })?
+                .map_err(|_| AuthError::Unavailable("introspection closed".into()))?;
             self.introspect(token).await?
         };
         let (principal, exp) = match self.accept(claims) {
@@ -328,12 +402,17 @@ impl IntrospectionValidator {
                 client_secret,
             } => {
                 // RFC 6749 §2.3.1: each part form-encoded before Base64.
-                let encode = |s: &str| {
-                    url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>()
-                };
-                let credentials = format!("{}:{}", encode(client_id), encode(client_secret));
-                let basic = base64::engine::general_purpose::STANDARD.encode(credentials);
-                request = request.header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"));
+                let encode = |s: &str| Zeroizing::new(crate::network::form_urlencode(s));
+                let credentials = Zeroizing::new(format!(
+                    "{}:{}",
+                    encode(client_id).as_str(),
+                    encode(client_secret).as_str()
+                ));
+                let basic = Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes()),
+                );
+                let header = Zeroizing::new(format!("Basic {}", basic.as_str()));
+                request = request.header(reqwest::header::AUTHORIZATION, header.as_str());
             }
             ClientAuth::Post {
                 client_id,
@@ -373,12 +452,20 @@ impl IntrospectionValidator {
             return invalid("the token is not active");
         }
         let now = now();
-        let time = |name: &str| claims.get(name).and_then(Value::as_u64);
-        let exp = time("exp");
+        let parse_time = |name: &str| -> Result<Option<u64>, AuthError> {
+            match claims.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| AuthError::InvalidToken(format!("malformed `{name}` claim"))),
+            }
+        };
+        let exp = parse_time("exp")?;
         if exp.is_some_and(|exp| exp.saturating_add(self.leeway) <= now) {
             return invalid("the token has expired");
         }
-        if time("nbf").is_some_and(|nbf| nbf > now.saturating_add(self.leeway)) {
+        if parse_time("nbf")?.is_some_and(|nbf| nbf > now.saturating_add(self.leeway)) {
             return invalid("the token is not yet valid");
         }
         let audiences: Vec<&str> = match claims.get("aud") {

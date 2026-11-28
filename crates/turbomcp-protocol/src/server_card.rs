@@ -38,8 +38,13 @@ pub const PATH_SUFFIX: &str = "/server-card";
 /// default.
 #[must_use]
 pub fn default_url(endpoint: &str) -> String {
-    let mut url = endpoint.trim_end_matches('/').to_string();
+    let (base, suffix) = match endpoint.find(['?', '#']) {
+        Some(idx) => (&endpoint[..idx], &endpoint[idx..]),
+        None => (endpoint, ""),
+    };
+    let mut url = base.trim_end_matches('/').to_string();
     url.push_str(PATH_SUFFIX);
+    url.push_str(suffix);
     url
 }
 
@@ -497,10 +502,17 @@ fn valid_remote_url(url: &str) -> bool {
 /// "Version ranges are rejected (e.g., `^1.2.3`, `~1.2.3`, `>=1.2.3`, `1.x`,
 /// `1.*`)."
 fn is_version_range(version: &str) -> bool {
-    version.starts_with(['^', '~', '>', '<', '='])
-        || version
-            .split(['.', '-', '+'])
-            .any(|part| matches!(part, "x" | "X" | "*"))
+    if version.starts_with(['^', '~', '>', '<', '='])
+        || version.contains("||")
+        || version.contains(" - ")
+        || version.contains('*')
+    {
+        return true;
+    }
+    // Check only the numeric core (before `-prerelease` / `+build`) for `x`/`X`
+    // wildcards so valid semver tags like `1.0.0-x` or `1.0.0+x` are accepted.
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    core.split('.').any(|part| matches!(part, "x" | "X" | "*"))
 }
 
 /// A scheme, then something: what `format: uri` asks for.

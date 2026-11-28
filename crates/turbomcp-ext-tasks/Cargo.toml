@@ -19,12 +19,9 @@ turbomcp-server = { workspace = true }
 turbomcp-service = { workspace = true }
 turbomcp-protocol = { workspace = true }
 async-trait = { workspace = true }
-futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-time = { workspace = true, features = ["std", "formatting"] }
-uuid = { workspace = true, features = ["v4"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

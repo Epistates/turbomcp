@@ -65,14 +65,12 @@ impl Identity {
     /// Stable issuer-and-subject key for identity-bound sessions and quotas.
     /// Token rotation and scope changes preserve this key. Anonymous callers
     /// have no key; callers must not log the returned identity data.
-    ///
-    /// # Panics
-    /// Never: serializing a pair of strings can't fail.
     #[must_use]
     pub fn principal_key(&self) -> Option<String> {
         self.subject().map(|subject| {
-            serde_json::to_string(&(self.claim("iss").and_then(Value::as_str), subject))
-                .expect("string identity serialization")
+            let iss = self.claim("iss").and_then(Value::as_str);
+            serde_json::to_string(&(iss, subject))
+                .unwrap_or_else(|_| alloc::format!("{iss:?}:{subject}"))
         })
     }
 
@@ -138,7 +136,7 @@ impl Identity {
     /// which applies the one its authenticator declared.
     #[must_use]
     pub fn has_scopes(&self, required: &[&str]) -> bool {
-        required.is_empty() || crate::scopes::satisfies(None, &self.granted_scopes(), required)
+        crate::scopes::satisfies_claims(None, |claim| self.claim(claim), required)
     }
 }
 

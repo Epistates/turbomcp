@@ -96,9 +96,8 @@ pub struct ProxyArgs {
     #[arg(long = "allow-host", value_name = "HOST", requires = "http")]
     pub allow_hosts: Vec<String>,
 
-    /// Upstream connections the gateway keeps open at most, over all
-    /// servers' callers; past it a call is refused, not someone else's
-    /// connection closed.
+    /// Upstream connections the gateway keeps open per server; past it a call
+    /// is refused, not someone else's connection closed.
     #[arg(long, value_name = "N", default_value_t = 1000)]
     pub max_connections: u64,
 
@@ -116,11 +115,27 @@ pub struct ProxyArgs {
     pub drain: u64,
 }
 
-/// Refuse an `--http` front door the command line can't serve: an open
-/// gateway beyond loopback, an `--auth-jwks` over plain HTTP, or every
-/// address with no `--auth-audience`. Checked before anything is bound, so a
-/// port the system refuses doesn't hide a mistake in the command.
+/// Fan-out [`turbomcp::SessionObserver`] so every mounted [`RemoteServer`]
+/// releases its `UpstreamKey::Session` connection when a downstream session ends.
+struct ProxySessionObserver(Vec<RemoteServer>);
+
+impl turbomcp::SessionObserver for ProxySessionObserver {
+    fn session_ended(&self, session: &turbomcp::EndedSession<'_>) {
+        for remote in &self.0 {
+            remote.session_ended(session);
+        }
+    }
+}
+
+/// Refuse an `--http` front door the command line can't serve: an invalid
+/// `--path`, an open gateway beyond loopback, an `--auth-jwks` over plain
+/// HTTP, a relative `--auth-audience`, or every address with no
+/// `--auth-audience`. Checked before anything is bound, so a port the system
+/// refuses doesn't hide a mistake in the command.
 fn front_door(args: &ProxyArgs, requested: SocketAddr) -> Result<()> {
+    if !args.path.starts_with('/') {
+        bail!("--path `{}` must start with `/`", args.path);
+    }
     let (Some(_), Some(jwks)) = (&args.auth_issuer, &args.auth_jwks) else {
         if !requested.ip().is_loopback() && !args.insecure {
             bail!(
@@ -131,13 +146,25 @@ fn front_door(args: &ProxyArgs, requested: SocketAddr) -> Result<()> {
         }
         return Ok(());
     };
-    if jwks.starts_with("http://") && !args.insecure && !is_loopback_url(jwks) {
+    if jwks
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        && !args.insecure
+        && !is_loopback_url(jwks)
+    {
         bail!(
             "--auth-jwks `{jwks}` is plain HTTP: whoever is on the path could hand the gateway \
              their own keys (use https, or --insecure)"
         );
     }
-    if args.auth_audience.is_none() && requested.ip().is_unspecified() {
+    if let Some(audience) = &args.auth_audience {
+        let parsed: http::Uri = audience
+            .parse()
+            .with_context(|| format!("--auth-audience `{audience}` is not a valid URL"))?;
+        if parsed.scheme_str().is_none() || parsed.authority().is_none() {
+            bail!("--auth-audience `{audience}` must be an absolute URL with scheme and host");
+        }
+    } else if requested.ip().is_unspecified() {
         bail!(
             "bound to every address, the gateway can't tell which URL clients reach it by: \
              give it with --auth-audience"
@@ -240,7 +267,13 @@ async fn connect(
         if !retryable || tokio::time::Instant::now() + backoff > deadline {
             return (server.name, outcome);
         }
-        tracing::info!(server = %server.name, "not reachable yet; retrying");
+        if let Err(ref err) = outcome {
+            tracing::info!(
+                server = %server.name,
+                error = %err,
+                "not reachable yet; retrying"
+            );
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(5));
     }
@@ -285,6 +318,7 @@ fn terminated() -> impl std::future::Future<Output = ()> {
 pub async fn run(args: ProxyArgs) -> Result<()> {
     // Before anything binds or spawns: see `terminated`.
     let terminated = terminated();
+    tokio::pin!(terminated);
     let loaded = crate::config::load(&args.config, &args.only).context(Failure::Usage)?;
     for (name, reason) in &loaded.skipped {
         if args.strict {
@@ -317,7 +351,8 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
             // gateway advertises names the port it got.
             let listener = tokio::net::TcpListener::bind(requested)
                 .await
-                .with_context(|| format!("binding {requested}"))?;
+                .with_context(|| format!("binding {requested}"))
+                .context(Failure::Connect)?;
             let addr = listener.local_addr().context("reading the bound address")?;
             let authenticator = authenticator(&args, addr, exchanging).context(Failure::Usage)?;
             Some((listener, addr, authenticator))
@@ -325,13 +360,25 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
         None => None,
     };
 
-    // Every upstream at once: a slow one doesn't hold up the rest.
+    // Every upstream at once: a slow one doesn't hold up the rest. Race
+    // startup against SIGINT/SIGTERM so Ctrl-C exits immediately instead of
+    // waiting out the retry window.
     let retry_for = Duration::from_secs(args.retry_for);
-    let connecting = servers
-        .into_iter()
-        .map(|server| connect(server, &args, retry_for));
+    let connecting = futures::future::join_all(
+        servers
+            .into_iter()
+            .map(|server| connect(server, &args, retry_for)),
+    );
+    let results = tokio::select! {
+        biased;
+        () = &mut terminated => {
+            tracing::info!("shutdown signal received during startup");
+            return Ok(());
+        }
+        results = connecting => results,
+    };
     let mut remotes = Vec::new();
-    for (name, connected) in futures::future::join_all(connecting).await {
+    for (name, connected) in results {
         match connected {
             Ok(remote) => remotes.push((name, remote)),
             Err(e) if !args.strict => {
@@ -342,6 +389,8 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
                 );
             }
             Err(e) => {
+                futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown()))
+                    .await;
                 return Err(anyhow::Error::new(e)
                     .context(Failure::Connect)
                     .context(format!("server `{name}`")));
@@ -352,11 +401,18 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
         return Err(anyhow::anyhow!("no server could be reached").context(Failure::Connect));
     }
 
-    let mut gateway = Composite::new(Implementation::new(
+    let mut gateway = match Composite::new(Implementation::new(
         "turbomcp-proxy",
         env!("CARGO_PKG_VERSION"),
     ))
-    .separator(args.separator.clone())?;
+    .separator(args.separator.clone())
+    {
+        Ok(g) => g,
+        Err(e) => {
+            futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown())).await;
+            return Err(anyhow::Error::new(e).context(Failure::Usage));
+        }
+    };
     let instructions: Vec<String> = remotes
         .iter()
         .filter_map(|(name, remote)| {
@@ -369,11 +425,27 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
         gateway = gateway.with_instructions(instructions.join("\n\n"));
     }
     for (name, remote) in &remotes {
-        gateway = gateway
+        match gateway
             .mount(name, remote.clone().into_server())
-            .with_context(|| format!("server `{name}`"))?;
+            .with_context(|| format!("server `{name}`"))
+        {
+            Ok(g) => gateway = g,
+            Err(e) => {
+                futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown()))
+                    .await;
+                return Err(e.context(Failure::Usage));
+            }
+        }
     }
-    let server = turbomcp::Server::new(gateway.into_server().build());
+    let observer = std::sync::Arc::new(ProxySessionObserver(
+        remotes.iter().map(|(_, r)| r.clone()).collect(),
+    ));
+    let server = turbomcp::Server::new(
+        gateway
+            .into_server()
+            .with_session_observer(observer)
+            .build(),
+    );
     for (_, remote) in &remotes {
         remote.forward_changes_to(server.notifier());
     }
@@ -409,7 +481,6 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
         }
     };
     tokio::pin!(serving);
-    tokio::pin!(terminated);
     let result = tokio::select! {
         result = &mut serving => result,
         () = &mut terminated => {

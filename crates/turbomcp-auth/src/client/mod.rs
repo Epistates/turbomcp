@@ -91,7 +91,7 @@ impl TokenSet {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        now + skew.as_secs() >= expires_at
+        now.saturating_add(skew.as_secs()) >= expires_at
     }
 }
 

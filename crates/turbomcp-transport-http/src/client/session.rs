@@ -1,0 +1,270 @@
+use super::*;
+
+/// Re-establish an expired session — once, however many requests noticed it.
+///
+/// Returns whether the caller should retry: `true` when a live session is now
+/// in place (this call established it, or a concurrent one already had) and
+/// `false` when there is no handshake to replay.
+/// The state a `2025-11-25` session holds besides its handshake: the log
+/// level the client chose and the resources it subscribed to. A replacement
+/// session starts without them, so recovery sets them up again; without it,
+/// `resources/updated` and log messages silently stopped after the server
+/// expired a session.
+#[derive(Default)]
+pub(super) struct SessionReplay {
+    pub(super) log_level: Option<serde_json::Value>,
+    pub(super) subscriptions: std::collections::BTreeMap<String, Option<serde_json::Value>>,
+}
+
+/// Maximum resource subscriptions recorded for session-recovery replay.
+pub(super) const MAX_REPLAY_SUBSCRIPTIONS: usize = 1024;
+
+/// Case-insensitive `Content-Type: text/event-stream` check (ignoring parameters
+/// such as `; charset=utf-8`).
+pub(super) fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+impl SessionReplay {
+    pub(super) fn record(&mut self, method: &str, params: Option<&serde_json::Value>) {
+        let uri = || {
+            params
+                .and_then(|p| p.get("uri"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        match method {
+            request::LOGGING_SET_LEVEL => self.log_level = params.cloned(),
+            request::RESOURCES_SUBSCRIBE => {
+                if let Some(uri) = uri()
+                    && (self.subscriptions.contains_key(&uri)
+                        || self.subscriptions.len() < MAX_REPLAY_SUBSCRIPTIONS)
+                {
+                    self.subscriptions.insert(uri, params.cloned());
+                }
+            }
+            request::RESOURCES_UNSUBSCRIBE => {
+                if let Some(uri) = uri() {
+                    self.subscriptions.remove(&uri);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The requests that set this state up on a new session.
+    pub(super) fn requests(&self) -> Vec<JsonRpcMessage> {
+        let level = self
+            .log_level
+            .iter()
+            .map(|params| (request::LOGGING_SET_LEVEL, Some(params.clone())));
+        let subscriptions = self
+            .subscriptions
+            .values()
+            .map(|params| (request::RESOURCES_SUBSCRIBE, params.clone()));
+        level
+            .chain(subscriptions)
+            .enumerate()
+            .map(|(n, (method, params))| {
+                // Ids of the transport's own, apart from the client's integers.
+                JsonRpcMessage::Request(turbomcp_core::JsonRpcRequest::new(
+                    format!("turbomcp-session-replay-{n}"),
+                    method,
+                    params,
+                ))
+            })
+            .collect()
+    }
+}
+
+pub(super) async fn recover_session(
+    shared: &Arc<Shared>,
+    sent: Option<&str>,
+) -> Result<bool, String> {
+    let _single_flight = shared.recovery.lock().await;
+    // Whoever held the lock first may have replaced the session already, in
+    // which case this request only needs re-sending against the new one.
+    let current = shared.session.lock().clone();
+    if let Some(current) = &current
+        && Some(current.as_str()) != sent
+    {
+        return Ok(true);
+    }
+    let Some(handshake) = shared.handshake.lock().clone() else {
+        return Ok(false);
+    };
+    // The dead id stays until the new one replaces it in one step. Clearing
+    // it first sent every request started during the re-handshake without a
+    // session, and the server's `400` for that is final; with the old id they
+    // get a `404` and queue behind this recovery instead.
+    reinitialize(shared, &handshake).await?;
+    Ok(true)
+}
+
+/// Re-establish an expired session by replaying the handshake, with no session
+/// id attached.
+///
+/// Deliberately bypasses `pump`: this POST must not itself attempt session
+/// recovery, and its response frames are the handshake's, which the typed
+/// client above already saw the first time and must not see again. Only the
+/// new `Mcp-Session-Id` is kept.
+pub(super) async fn reinitialize(
+    shared: &Arc<Shared>,
+    handshake: &JsonRpcMessage,
+) -> Result<(), String> {
+    let body = serde_json::to_string(handshake).map_err(|e| format!("encode failed: {e}"))?;
+    let mut attempts = 0u8;
+    let resp = loop {
+        let token = match &shared.bearer {
+            Some(source) => source.bearer().await,
+            None => None,
+        };
+        let mut req = shared
+            .http
+            .post(&shared.url)
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json")
+            .timeout(shared.limits.body_timeout)
+            .body(body.clone());
+        if let Some(token) = &token {
+            req = req.bearer_auth(token.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("re-initialize failed: {e}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            break resp;
+        }
+        if matches!(status.as_u16(), 401 | 403)
+            && attempts < 2
+            && let Some(source) = &shared.bearer
+        {
+            let challenge = www_authenticate(resp.headers());
+            if matches!(
+                source
+                    .on_challenge(
+                        status.as_u16(),
+                        challenge.as_deref(),
+                        token.as_deref().map(String::as_str),
+                    )
+                    .await,
+                Ok(true)
+            ) {
+                attempts += 1;
+                continue;
+            }
+        }
+        return Err(format!("re-initialize answered {status}"));
+    };
+    let Some(sid) = resp
+        .headers()
+        .get(headers::SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return Err("re-initialize established no session".into());
+    };
+    let is_sse = is_event_stream(resp.headers());
+    // The frames are a repeat of a handshake the client has already
+    // processed, except for one thing: a server that negotiates a different
+    // revision this time has changed the wire under the client, which was
+    // told the first answer. Refuse it rather than speak the wrong shape.
+    let body = bounded_body(resp, &shared.limits).await.unwrap_or_default();
+    let negotiated = handshake_version(&body, is_sse);
+    let expected = shared.version.lock().clone();
+    if let (Some(negotiated), Some(expected)) = (&negotiated, &expected)
+        && negotiated != expected
+    {
+        return Err(format!(
+            "the replacement session negotiated {negotiated}, not {expected}"
+        ));
+    }
+    // "After successful initialization, the client MUST send an `initialized`
+    // notification." A new session is a new initialization, and a server may
+    // refuse everything until it arrives. Commit `shared.session` *after* this
+    // succeeds so concurrent waiters never see a half-initialized session id.
+    let initialized = serde_json::to_string(&JsonRpcMessage::Notification(
+        turbomcp_core::JsonRpcNotification::new(notification::INITIALIZED, None),
+    ))
+    .map_err(|e| format!("encode failed: {e}"))?;
+    let mut req = shared
+        .http
+        .post(&shared.url)
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .header(headers::SESSION_ID, sid.as_str())
+        .timeout(shared.limits.body_timeout)
+        .body(initialized);
+    if let Some(version) = shared.version.lock().clone() {
+        req = req.header(headers::PROTOCOL_VERSION, version);
+    }
+    if let Some(source) = &shared.bearer
+        && let Some(token) = source.bearer().await
+    {
+        req = req.bearer_auth(token.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("initialized notification failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "initialized notification answered {}",
+            resp.status()
+        ));
+    }
+    *shared.session.lock() = Some(sid.clone());
+    // The session's own state, set up again. Best effort: a refusal (a
+    // resource that no longer exists) is the server's answer to give, and
+    // the session itself is fine.
+    let replay = shared.replay.lock().requests();
+    for request in replay {
+        let Ok(body) = serde_json::to_string(&request) else {
+            continue;
+        };
+        let mut req = shared
+            .http
+            .post(&shared.url)
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json")
+            .header(headers::SESSION_ID, sid.as_str())
+            .body(body);
+        if let Some(version) = shared.version.lock().clone() {
+            req = req.header(headers::PROTOCOL_VERSION, version);
+        }
+        let req = shared.authorize(req).await;
+        match req.send().await {
+            Ok(resp) => {
+                let _ = bounded_body(resp, &shared.limits).await;
+            }
+            Err(e) => tracing::debug!(error = %e, "could not restore session state"),
+        }
+    }
+    Ok(())
+}
+
+/// The `protocolVersion` a handshake answer carries, in a JSON body or an
+/// SSE stream's `data` lines.
+pub(super) fn handshake_version(body: &[u8], is_sse: bool) -> Option<String> {
+    let version = |frame: serde_json::Value| {
+        frame
+            .get("result")?
+            .get("protocolVersion")?
+            .as_str()
+            .map(str::to_owned)
+    };
+    if !is_sse {
+        return serde_json::from_slice(body).ok().and_then(version);
+    }
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str(data.trim()).ok())
+        .find_map(version)
+}

@@ -16,11 +16,6 @@
 //! is a *compile error* here until someone decides what the other revision
 //! does with it. That is the property the whole arrangement exists for.
 //!
-//! This is not the shape v3 used. v3's `VersionAdapter::filter_result` deleted
-//! JSON keys by string name, per method, with a `_ => result` fallthrough that
-//! passed anything unrecognized through untouched. These are typed, total, and
-//! compiler-checked; nothing passes through unconsidered.
-//!
 //! Both revisions are frozen published specs, so this couples two fixed points.
 //! The draft — which still moves — has its own direct conversions from the
 //! neutral types and does not participate here.
@@ -36,12 +31,10 @@ use crate::v2025_11_25::types as v11;
 /// it back out; the server never sends one (see the step-down below).
 const SCHEMA_KEYWORD: &str = "$schema";
 
-// ---- shared shapes -------------------------------------------------------------
+// ---- exhaustive bidirectional conversion macros --------------------------------
 
-/// Each wire module generates its own one-variant tag enum per tagged shape
-/// (`type: "text"` → `TextContentType::Text`). They mean the same thing on both
-/// revisions; the match is exhaustive so a variant added on either side fails
-/// to compile here.
+/// Bidirectional `From` between identical one-variant tag enums. Exhaustive:
+/// adding a variant on either side is a compile error.
 macro_rules! same_tag {
     ($($ty:ident :: $variant:ident),* $(,)?) => {$(
         impl From<v11::$ty> for v06::$ty {
@@ -60,6 +53,149 @@ macro_rules! same_tag {
         }
     )*};
 }
+
+/// Bidirectional `From` between enums with matching unit or single-field tuple
+/// variants. Exhaustive match in both directions.
+macro_rules! bi_enum {
+    ($ty:ident { $($variant:ident),* $(,)? }) => {
+        impl From<v11::$ty> for v06::$ty {
+            fn from(v: v11::$ty) -> Self {
+                match v {
+                    $(v11::$ty::$variant => Self::$variant,)*
+                }
+            }
+        }
+        impl From<v06::$ty> for v11::$ty {
+            fn from(v: v06::$ty) -> Self {
+                match v {
+                    $(v06::$ty::$variant => Self::$variant,)*
+                }
+            }
+        }
+    };
+    ($ty:ident { $($variant:ident(into)),* $(,)? }) => {
+        impl From<v11::$ty> for v06::$ty {
+            fn from(v: v11::$ty) -> Self {
+                match v {
+                    $(v11::$ty::$variant(x) => Self::$variant(x.into()),)*
+                }
+            }
+        }
+        impl From<v06::$ty> for v11::$ty {
+            fn from(v: v06::$ty) -> Self {
+                match v {
+                    $(v06::$ty::$variant(x) => Self::$variant(x.into()),)*
+                }
+            }
+        }
+    };
+}
+
+/// Field conversion expression used by [`bi_struct!`].
+macro_rules! bi_field {
+    ($name:ident, pass) => {
+        $name
+    };
+    ($name:ident, into) => {
+        $name.into()
+    };
+    ($name:ident, opt) => {
+        $name.map(Into::into)
+    };
+    ($name:ident, vec) => {
+        $name.into_iter().map(Into::into).collect()
+    };
+    ($name:ident, extra) => {
+        crate::neutral::undeclared($name, Self::DECLARED)
+    };
+}
+
+/// Exhaustive bidirectional `From` between `v11::$ty` and `v06::$ty`.
+///
+/// Every field is destructured by name with no `..` pattern so adding a field
+/// to either generated wire type is a compile error. Optional `v11_only` fields
+/// are dropped when stepping down (`v11 -> v06`) and filled with their default
+/// when stepping up (`v06 -> v11`).
+macro_rules! bi_struct {
+    (
+        $(#[$meta:meta])*
+        $ty:ident {
+            $($field:ident : $kind:ident),* $(,)?
+        }
+        $(v11_only { $($only:ident : $default:expr),* $(,)? })?
+    ) => {
+        impl From<v11::$ty> for v06::$ty {
+            $(#[$meta])*
+            fn from(src: v11::$ty) -> Self {
+                let v11::$ty {
+                    $($field,)*
+                    $($($only: _,)*)?
+                } = src;
+                Self {
+                    $($field: bi_field!($field, $kind),)*
+                }
+            }
+        }
+        impl From<v06::$ty> for v11::$ty {
+            fn from(src: v06::$ty) -> Self {
+                let v06::$ty {
+                    $($field,)*
+                } = src;
+                Self {
+                    $($field: bi_field!($field, $kind),)*
+                    $($($only: $default,)*)?
+                }
+            }
+        }
+    };
+}
+
+/// Bidirectional `From` for `ToolInputSchema` / `ToolOutputSchema`: drops
+/// `$schema` on `2025-06-18` (SEP-1613 defaults to 2020-12 which draft-07
+/// validators reject) and lifts it back out of `extra` when stepping up.
+macro_rules! bi_tool_schema {
+    ($($ty:ident),* $(,)?) => {$(
+        impl From<v11::$ty> for v06::$ty {
+            fn from(s: v11::$ty) -> Self {
+                let v11::$ty {
+                    properties,
+                    required,
+                    schema: _,
+                    type_,
+                    extra,
+                } = s;
+                Self {
+                    properties: properties.map(Into::into),
+                    required,
+                    type_,
+                    extra,
+                }
+            }
+        }
+        impl From<v06::$ty> for v11::$ty {
+            fn from(s: v06::$ty) -> Self {
+                let v06::$ty {
+                    properties,
+                    required,
+                    type_,
+                    mut extra,
+                } = s;
+                let schema = extra
+                    .remove(SCHEMA_KEYWORD)
+                    .and_then(|v| v.as_str().map(String::from));
+                Self {
+                    properties: properties.map(Into::into),
+                    required,
+                    schema,
+                    type_,
+                    extra,
+                }
+            }
+        }
+    )*};
+}
+
+// ---- shared shapes -------------------------------------------------------------
 
 same_tag!(
     TextContentType::Text,
@@ -83,1281 +219,297 @@ impl From<v06::JsonObject> for v11::JsonObject {
 
 // ---- leaves ------------------------------------------------------------------
 
-impl From<v11::Role> for v06::Role {
-    fn from(role: v11::Role) -> Self {
-        match role {
-            v11::Role::Assistant => Self::Assistant,
-            v11::Role::User => Self::User,
-        }
-    }
-}
+bi_enum!(Role { Assistant, User });
 
-impl From<v06::Role> for v11::Role {
-    fn from(role: v06::Role) -> Self {
-        match role {
-            v06::Role::Assistant => Self::Assistant,
-            v06::Role::User => Self::User,
-        }
-    }
-}
+bi_struct!(Annotations {
+    audience: vec,
+    last_modified: pass,
+    priority: pass,
+});
 
-impl From<v11::Annotations> for v06::Annotations {
-    fn from(a: v11::Annotations) -> Self {
-        let v11::Annotations {
-            audience,
-            last_modified,
-            priority,
-        } = a;
-        Self {
-            audience: audience.into_iter().map(Into::into).collect(),
-            last_modified,
-            priority,
-        }
-    }
-}
-
-impl From<v06::Annotations> for v11::Annotations {
-    fn from(a: v06::Annotations) -> Self {
-        let v06::Annotations {
-            audience,
-            last_modified,
-            priority,
-        } = a;
-        Self {
-            audience: audience.into_iter().map(Into::into).collect(),
-            last_modified,
-            priority,
-        }
-    }
-}
-
-impl From<v11::ToolAnnotations> for v06::ToolAnnotations {
-    fn from(a: v11::ToolAnnotations) -> Self {
-        let v11::ToolAnnotations {
-            destructive_hint,
-            idempotent_hint,
-            open_world_hint,
-            read_only_hint,
-            title,
-        } = a;
-        Self {
-            destructive_hint,
-            idempotent_hint,
-            open_world_hint,
-            read_only_hint,
-            title,
-        }
-    }
-}
-
-impl From<v06::ToolAnnotations> for v11::ToolAnnotations {
-    fn from(a: v06::ToolAnnotations) -> Self {
-        let v06::ToolAnnotations {
-            destructive_hint,
-            idempotent_hint,
-            open_world_hint,
-            read_only_hint,
-            title,
-        } = a;
-        Self {
-            destructive_hint,
-            idempotent_hint,
-            open_world_hint,
-            read_only_hint,
-            title,
-        }
-    }
-}
+bi_struct!(ToolAnnotations {
+    destructive_hint: pass,
+    idempotent_hint: pass,
+    open_world_hint: pass,
+    read_only_hint: pass,
+    title: pass,
+});
 
 // ---- resource contents ---------------------------------------------------------
 
-impl From<v11::TextResourceContents> for v06::TextResourceContents {
-    fn from(c: v11::TextResourceContents) -> Self {
-        let v11::TextResourceContents {
-            meta,
-            mime_type,
-            text,
-            uri,
-        } = c;
-        Self {
-            meta,
-            mime_type,
-            text,
-            uri,
-        }
-    }
-}
+bi_struct!(TextResourceContents {
+    meta: pass,
+    mime_type: pass,
+    text: pass,
+    uri: pass,
+});
 
-impl From<v06::TextResourceContents> for v11::TextResourceContents {
-    fn from(c: v06::TextResourceContents) -> Self {
-        let v06::TextResourceContents {
-            meta,
-            mime_type,
-            text,
-            uri,
-        } = c;
-        Self {
-            meta,
-            mime_type,
-            text,
-            uri,
-        }
-    }
-}
+bi_struct!(BlobResourceContents {
+    blob: pass,
+    meta: pass,
+    mime_type: pass,
+    uri: pass,
+});
 
-impl From<v11::BlobResourceContents> for v06::BlobResourceContents {
-    fn from(c: v11::BlobResourceContents) -> Self {
-        let v11::BlobResourceContents {
-            blob,
-            meta,
-            mime_type,
-            uri,
-        } = c;
-        Self {
-            blob,
-            meta,
-            mime_type,
-            uri,
-        }
-    }
-}
+bi_enum!(ReadResourceResultContentsItem {
+    TextResourceContents(into),
+    BlobResourceContents(into),
+});
 
-impl From<v06::BlobResourceContents> for v11::BlobResourceContents {
-    fn from(c: v06::BlobResourceContents) -> Self {
-        let v06::BlobResourceContents {
-            blob,
-            meta,
-            mime_type,
-            uri,
-        } = c;
-        Self {
-            blob,
-            meta,
-            mime_type,
-            uri,
-        }
-    }
-}
-
-impl From<v11::ReadResourceResultContentsItem> for v06::ReadResourceResultContentsItem {
-    fn from(c: v11::ReadResourceResultContentsItem) -> Self {
-        match c {
-            v11::ReadResourceResultContentsItem::TextResourceContents(t) => {
-                Self::TextResourceContents(t.into())
-            }
-            v11::ReadResourceResultContentsItem::BlobResourceContents(b) => {
-                Self::BlobResourceContents(b.into())
-            }
-        }
-    }
-}
-
-impl From<v06::ReadResourceResultContentsItem> for v11::ReadResourceResultContentsItem {
-    fn from(c: v06::ReadResourceResultContentsItem) -> Self {
-        match c {
-            v06::ReadResourceResultContentsItem::TextResourceContents(t) => {
-                Self::TextResourceContents(t.into())
-            }
-            v06::ReadResourceResultContentsItem::BlobResourceContents(b) => {
-                Self::BlobResourceContents(b.into())
-            }
-        }
-    }
-}
-
-impl From<v11::EmbeddedResourceResource> for v06::EmbeddedResourceResource {
-    fn from(r: v11::EmbeddedResourceResource) -> Self {
-        match r {
-            v11::EmbeddedResourceResource::TextResourceContents(t) => {
-                Self::TextResourceContents(t.into())
-            }
-            v11::EmbeddedResourceResource::BlobResourceContents(b) => {
-                Self::BlobResourceContents(b.into())
-            }
-        }
-    }
-}
-
-impl From<v06::EmbeddedResourceResource> for v11::EmbeddedResourceResource {
-    fn from(r: v06::EmbeddedResourceResource) -> Self {
-        match r {
-            v06::EmbeddedResourceResource::TextResourceContents(t) => {
-                Self::TextResourceContents(t.into())
-            }
-            v06::EmbeddedResourceResource::BlobResourceContents(b) => {
-                Self::BlobResourceContents(b.into())
-            }
-        }
-    }
-}
+bi_enum!(EmbeddedResourceResource {
+    TextResourceContents(into),
+    BlobResourceContents(into),
+});
 
 // ---- content blocks ------------------------------------------------------------
 
-impl From<v11::TextContent> for v06::TextContent {
-    fn from(c: v11::TextContent) -> Self {
-        let v11::TextContent {
-            annotations,
-            meta,
-            text,
-            type_,
-        } = c;
-        Self {
-            annotations: annotations.map(Into::into),
-            meta,
-            text,
-            type_: type_.into(),
-        }
-    }
-}
+bi_struct!(TextContent {
+    annotations: opt,
+    meta: pass,
+    text: pass,
+    type_: into,
+});
 
-impl From<v06::TextContent> for v11::TextContent {
-    fn from(c: v06::TextContent) -> Self {
-        let v06::TextContent {
-            annotations,
-            meta,
-            text,
-            type_,
-        } = c;
-        Self {
-            annotations: annotations.map(Into::into),
-            meta,
-            text,
-            type_: type_.into(),
-        }
-    }
-}
+bi_struct!(ImageContent {
+    annotations: opt,
+    data: pass,
+    meta: pass,
+    mime_type: pass,
+    type_: into,
+});
 
-impl From<v11::ImageContent> for v06::ImageContent {
-    fn from(c: v11::ImageContent) -> Self {
-        let v11::ImageContent {
-            annotations,
-            data,
-            meta,
-            mime_type,
-            type_,
-        } = c;
-        Self {
-            annotations: annotations.map(Into::into),
-            data,
-            meta,
-            mime_type,
-            type_: type_.into(),
-        }
-    }
-}
+bi_struct!(AudioContent {
+    annotations: opt,
+    data: pass,
+    meta: pass,
+    mime_type: pass,
+    type_: into,
+});
 
-impl From<v06::ImageContent> for v11::ImageContent {
-    fn from(c: v06::ImageContent) -> Self {
-        let v06::ImageContent {
-            annotations,
-            data,
-            meta,
-            mime_type,
-            type_,
-        } = c;
-        Self {
-            annotations: annotations.map(Into::into),
-            data,
-            meta,
-            mime_type,
-            type_: type_.into(),
-        }
-    }
-}
-
-impl From<v11::AudioContent> for v06::AudioContent {
-    fn from(c: v11::AudioContent) -> Self {
-        let v11::AudioContent {
-            annotations,
-            data,
-            meta,
-            mime_type,
-            type_,
-        } = c;
-        Self {
-            annotations: annotations.map(Into::into),
-            data,
-            meta,
-            mime_type,
-            type_: type_.into(),
-        }
-    }
-}
-
-impl From<v06::AudioContent> for v11::AudioContent {
-    fn from(c: v06::AudioContent) -> Self {
-        let v06::AudioContent {
-            annotations,
-            data,
-            meta,
-            mime_type,
-            type_,
-        } = c;
-        Self {
-            annotations: annotations.map(Into::into),
-            data,
-            meta,
-            mime_type,
-            type_: type_.into(),
-        }
-    }
-}
-
-impl From<v11::ResourceLink> for v06::ResourceLink {
+bi_struct!(
     /// Drops `icons` — `2025-06-18` has no field for them.
-    fn from(l: v11::ResourceLink) -> Self {
-        let v11::ResourceLink {
-            annotations,
-            description,
-            icons: _,
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            type_,
-            uri,
-        } = l;
-        Self {
-            annotations: annotations.map(Into::into),
-            description,
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            type_: type_.into(),
-            uri,
-        }
+    ResourceLink {
+        annotations: opt,
+        description: pass,
+        meta: pass,
+        mime_type: pass,
+        name: pass,
+        size: pass,
+        title: pass,
+        type_: into,
+        uri: pass,
     }
-}
+    v11_only { icons: Vec::new() }
+);
 
-impl From<v06::ResourceLink> for v11::ResourceLink {
-    fn from(l: v06::ResourceLink) -> Self {
-        let v06::ResourceLink {
-            annotations,
-            description,
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            type_,
-            uri,
-        } = l;
-        Self {
-            annotations: annotations.map(Into::into),
-            description,
-            icons: Vec::new(),
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            type_: type_.into(),
-            uri,
-        }
-    }
-}
+bi_struct!(EmbeddedResource {
+    annotations: opt,
+    meta: pass,
+    resource: into,
+    type_: into,
+});
 
-impl From<v11::EmbeddedResource> for v06::EmbeddedResource {
-    fn from(e: v11::EmbeddedResource) -> Self {
-        let v11::EmbeddedResource {
-            annotations,
-            meta,
-            resource,
-            type_,
-        } = e;
-        Self {
-            annotations: annotations.map(Into::into),
-            meta,
-            resource: resource.into(),
-            type_: type_.into(),
-        }
-    }
-}
-
-impl From<v06::EmbeddedResource> for v11::EmbeddedResource {
-    fn from(e: v06::EmbeddedResource) -> Self {
-        let v06::EmbeddedResource {
-            annotations,
-            meta,
-            resource,
-            type_,
-        } = e;
-        Self {
-            annotations: annotations.map(Into::into),
-            meta,
-            resource: resource.into(),
-            type_: type_.into(),
-        }
-    }
-}
-
-impl From<v11::ContentBlock> for v06::ContentBlock {
-    fn from(b: v11::ContentBlock) -> Self {
-        match b {
-            v11::ContentBlock::TextContent(c) => Self::TextContent(c.into()),
-            v11::ContentBlock::ImageContent(c) => Self::ImageContent(c.into()),
-            v11::ContentBlock::AudioContent(c) => Self::AudioContent(c.into()),
-            v11::ContentBlock::ResourceLink(c) => Self::ResourceLink(c.into()),
-            v11::ContentBlock::EmbeddedResource(c) => Self::EmbeddedResource(c.into()),
-        }
-    }
-}
-
-impl From<v06::ContentBlock> for v11::ContentBlock {
-    fn from(b: v06::ContentBlock) -> Self {
-        match b {
-            v06::ContentBlock::TextContent(c) => Self::TextContent(c.into()),
-            v06::ContentBlock::ImageContent(c) => Self::ImageContent(c.into()),
-            v06::ContentBlock::AudioContent(c) => Self::AudioContent(c.into()),
-            v06::ContentBlock::ResourceLink(c) => Self::ResourceLink(c.into()),
-            v06::ContentBlock::EmbeddedResource(c) => Self::EmbeddedResource(c.into()),
-        }
-    }
-}
+bi_enum!(ContentBlock {
+    TextContent(into),
+    ImageContent(into),
+    AudioContent(into),
+    ResourceLink(into),
+    EmbeddedResource(into),
+});
 
 // ---- tools ---------------------------------------------------------------------
 
-impl From<v11::ToolInputSchema> for v06::ToolInputSchema {
-    /// Drops `$schema`. `2025-11-25` (SEP-1613) defaults tool schemas to
-    /// JSON Schema 2020-12 and schemars names it; `2025-06-18` names no
-    /// dialect, and a client validating with a draft-07 default (Ajv's) fails
-    /// to compile a schema that points at the 2020-12 meta-schema. Without the
-    /// marker the client reads the schema in its own dialect; the keywords a
-    /// generated schema uses (`$ref` by JSON pointer into `$defs`, `oneOf`,
-    /// `const`) mean the same in both.
-    fn from(s: v11::ToolInputSchema) -> Self {
-        let v11::ToolInputSchema {
-            properties,
-            required,
-            schema: _,
-            type_,
-            extra,
-        } = s;
-        Self {
-            properties: properties.map(Into::into),
-            required,
-            type_,
-            extra,
-        }
-    }
-}
+bi_tool_schema!(ToolInputSchema, ToolOutputSchema);
 
-impl From<v06::ToolInputSchema> for v11::ToolInputSchema {
-    fn from(s: v06::ToolInputSchema) -> Self {
-        let v06::ToolInputSchema {
-            properties,
-            required,
-            type_,
-            mut extra,
-        } = s;
-        let schema = extra
-            .remove(SCHEMA_KEYWORD)
-            .and_then(|v| v.as_str().map(String::from));
-        Self {
-            properties: properties.map(Into::into),
-            required,
-            schema,
-            type_,
-            extra,
-        }
-    }
-}
-
-impl From<v11::ToolOutputSchema> for v06::ToolOutputSchema {
-    /// Drops `$schema`, as the input schema does.
-    fn from(s: v11::ToolOutputSchema) -> Self {
-        let v11::ToolOutputSchema {
-            properties,
-            required,
-            schema: _,
-            type_,
-            extra,
-        } = s;
-        Self {
-            properties: properties.map(Into::into),
-            required,
-            type_,
-            extra,
-        }
-    }
-}
-
-impl From<v06::ToolOutputSchema> for v11::ToolOutputSchema {
-    fn from(s: v06::ToolOutputSchema) -> Self {
-        let v06::ToolOutputSchema {
-            properties,
-            required,
-            type_,
-            mut extra,
-        } = s;
-        let schema = extra
-            .remove(SCHEMA_KEYWORD)
-            .and_then(|v| v.as_str().map(String::from));
-        Self {
-            properties: properties.map(Into::into),
-            required,
-            schema,
-            type_,
-            extra,
-        }
-    }
-}
-
-impl From<v11::Tool> for v06::Tool {
+bi_struct!(
     /// Drops `icons` and `execution`. `execution` carries a tool's task
     /// support, and `2025-06-18` has no Tasks at all — a client on it could not
     /// act on the field even if it were sent.
-    fn from(t: v11::Tool) -> Self {
-        let v11::Tool {
-            extra,
-            annotations,
-            description,
-            execution: _,
-            icons: _,
-            input_schema,
-            meta,
-            name,
-            output_schema,
-            title,
-        } = t;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            annotations: annotations.map(Into::into),
-            description,
-            input_schema: input_schema.into(),
-            meta,
-            name,
-            output_schema: output_schema.map(Into::into),
-            title,
-        }
+    Tool {
+        extra: extra,
+        annotations: opt,
+        description: pass,
+        input_schema: into,
+        meta: pass,
+        name: pass,
+        output_schema: opt,
+        title: pass,
     }
-}
-
-impl From<v06::Tool> for v11::Tool {
-    fn from(t: v06::Tool) -> Self {
-        let v06::Tool {
-            extra,
-            annotations,
-            description,
-            input_schema,
-            meta,
-            name,
-            output_schema,
-            title,
-        } = t;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            annotations: annotations.map(Into::into),
-            description,
-            execution: None,
-            icons: Vec::new(),
-            input_schema: input_schema.into(),
-            meta,
-            name,
-            output_schema: output_schema.map(Into::into),
-            title,
-        }
+    v11_only {
+        execution: None,
+        icons: Vec::new(),
     }
-}
+);
 
 // ---- resources -----------------------------------------------------------------
 
-impl From<v11::Resource> for v06::Resource {
+bi_struct!(
     /// Drops `icons`.
-    fn from(r: v11::Resource) -> Self {
-        let v11::Resource {
-            extra,
-            annotations,
-            description,
-            icons: _,
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            uri,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            annotations: annotations.map(Into::into),
-            description,
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            uri,
-        }
+    Resource {
+        extra: extra,
+        annotations: opt,
+        description: pass,
+        meta: pass,
+        mime_type: pass,
+        name: pass,
+        size: pass,
+        title: pass,
+        uri: pass,
     }
-}
+    v11_only { icons: Vec::new() }
+);
 
-impl From<v06::Resource> for v11::Resource {
-    fn from(r: v06::Resource) -> Self {
-        let v06::Resource {
-            extra,
-            annotations,
-            description,
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            uri,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            annotations: annotations.map(Into::into),
-            description,
-            icons: Vec::new(),
-            meta,
-            mime_type,
-            name,
-            size,
-            title,
-            uri,
-        }
-    }
-}
-
-impl From<v11::ResourceTemplate> for v06::ResourceTemplate {
+bi_struct!(
     /// Drops `icons`.
-    fn from(t: v11::ResourceTemplate) -> Self {
-        let v11::ResourceTemplate {
-            extra,
-            annotations,
-            description,
-            icons: _,
-            meta,
-            mime_type,
-            name,
-            title,
-            uri_template,
-        } = t;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            annotations: annotations.map(Into::into),
-            description,
-            meta,
-            mime_type,
-            name,
-            title,
-            uri_template,
-        }
+    ResourceTemplate {
+        extra: extra,
+        annotations: opt,
+        description: pass,
+        meta: pass,
+        mime_type: pass,
+        name: pass,
+        title: pass,
+        uri_template: pass,
     }
-}
-
-impl From<v06::ResourceTemplate> for v11::ResourceTemplate {
-    fn from(t: v06::ResourceTemplate) -> Self {
-        let v06::ResourceTemplate {
-            extra,
-            annotations,
-            description,
-            meta,
-            mime_type,
-            name,
-            title,
-            uri_template,
-        } = t;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            annotations: annotations.map(Into::into),
-            description,
-            icons: Vec::new(),
-            meta,
-            mime_type,
-            name,
-            title,
-            uri_template,
-        }
-    }
-}
+    v11_only { icons: Vec::new() }
+);
 
 // ---- prompts -------------------------------------------------------------------
 
-impl From<v11::PromptArgument> for v06::PromptArgument {
-    fn from(a: v11::PromptArgument) -> Self {
-        let v11::PromptArgument {
-            description,
-            name,
-            required,
-            title,
-        } = a;
-        Self {
-            description,
-            name,
-            required,
-            title,
-        }
-    }
-}
+bi_struct!(PromptArgument {
+    description: pass,
+    name: pass,
+    required: pass,
+    title: pass,
+});
 
-impl From<v06::PromptArgument> for v11::PromptArgument {
-    fn from(a: v06::PromptArgument) -> Self {
-        let v06::PromptArgument {
-            description,
-            name,
-            required,
-            title,
-        } = a;
-        Self {
-            description,
-            name,
-            required,
-            title,
-        }
-    }
-}
-
-impl From<v11::Prompt> for v06::Prompt {
+bi_struct!(
     /// Drops `icons`.
-    fn from(p: v11::Prompt) -> Self {
-        let v11::Prompt {
-            extra,
-            arguments,
-            description,
-            icons: _,
-            meta,
-            name,
-            title,
-        } = p;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            arguments: arguments.into_iter().map(Into::into).collect(),
-            description,
-            meta,
-            name,
-            title,
-        }
+    Prompt {
+        extra: extra,
+        arguments: vec,
+        description: pass,
+        meta: pass,
+        name: pass,
+        title: pass,
     }
-}
+    v11_only { icons: Vec::new() }
+);
 
-impl From<v06::Prompt> for v11::Prompt {
-    fn from(p: v06::Prompt) -> Self {
-        let v06::Prompt {
-            extra,
-            arguments,
-            description,
-            meta,
-            name,
-            title,
-        } = p;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            arguments: arguments.into_iter().map(Into::into).collect(),
-            description,
-            icons: Vec::new(),
-            meta,
-            name,
-            title,
-        }
-    }
-}
-
-impl From<v11::PromptMessage> for v06::PromptMessage {
-    fn from(m: v11::PromptMessage) -> Self {
-        let v11::PromptMessage { content, role } = m;
-        Self {
-            content: content.into(),
-            role: role.into(),
-        }
-    }
-}
-
-impl From<v06::PromptMessage> for v11::PromptMessage {
-    fn from(m: v06::PromptMessage) -> Self {
-        let v06::PromptMessage { content, role } = m;
-        Self {
-            content: content.into(),
-            role: role.into(),
-        }
-    }
-}
+bi_struct!(PromptMessage {
+    content: into,
+    role: into,
+});
 
 // ---- results -------------------------------------------------------------------
 
-impl From<v11::ListToolsResult> for v06::ListToolsResult {
-    fn from(r: v11::ListToolsResult) -> Self {
-        let v11::ListToolsResult {
-            extra,
-            meta,
-            next_cursor,
-            tools,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            tools: tools.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+bi_struct!(ListToolsResult {
+    extra: extra,
+    meta: pass,
+    next_cursor: pass,
+    tools: vec,
+});
 
-impl From<v06::ListToolsResult> for v11::ListToolsResult {
-    fn from(r: v06::ListToolsResult) -> Self {
-        let v06::ListToolsResult {
-            extra,
-            meta,
-            next_cursor,
-            tools,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            tools: tools.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+bi_struct!(CallToolResult {
+    extra: extra,
+    content: vec,
+    is_error: pass,
+    meta: pass,
+    structured_content: opt,
+});
 
-impl From<v11::CallToolResult> for v06::CallToolResult {
-    fn from(r: v11::CallToolResult) -> Self {
-        let v11::CallToolResult {
-            extra,
-            content,
-            is_error,
-            meta,
-            structured_content,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            content: content.into_iter().map(Into::into).collect(),
-            is_error,
-            meta,
-            structured_content: structured_content.map(Into::into),
-        }
-    }
-}
+bi_struct!(ListResourcesResult {
+    extra: extra,
+    meta: pass,
+    next_cursor: pass,
+    resources: vec,
+});
 
-impl From<v06::CallToolResult> for v11::CallToolResult {
-    fn from(r: v06::CallToolResult) -> Self {
-        let v06::CallToolResult {
-            extra,
-            content,
-            is_error,
-            meta,
-            structured_content,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            content: content.into_iter().map(Into::into).collect(),
-            is_error,
-            meta,
-            structured_content: structured_content.map(Into::into),
-        }
-    }
-}
+bi_struct!(ListResourceTemplatesResult {
+    extra: extra,
+    meta: pass,
+    next_cursor: pass,
+    resource_templates: vec,
+});
 
-impl From<v11::ListResourcesResult> for v06::ListResourcesResult {
-    fn from(r: v11::ListResourcesResult) -> Self {
-        let v11::ListResourcesResult {
-            extra,
-            meta,
-            next_cursor,
-            resources,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            resources: resources.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+bi_struct!(ReadResourceResult {
+    extra: extra,
+    contents: vec,
+    meta: pass,
+});
 
-impl From<v06::ListResourcesResult> for v11::ListResourcesResult {
-    fn from(r: v06::ListResourcesResult) -> Self {
-        let v06::ListResourcesResult {
-            extra,
-            meta,
-            next_cursor,
-            resources,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            resources: resources.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+bi_struct!(ListPromptsResult {
+    extra: extra,
+    meta: pass,
+    next_cursor: pass,
+    prompts: vec,
+});
 
-impl From<v11::ListResourceTemplatesResult> for v06::ListResourceTemplatesResult {
-    fn from(r: v11::ListResourceTemplatesResult) -> Self {
-        let v11::ListResourceTemplatesResult {
-            extra,
-            meta,
-            next_cursor,
-            resource_templates,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            resource_templates: resource_templates.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+bi_struct!(GetPromptResult {
+    extra: extra,
+    description: pass,
+    messages: vec,
+    meta: pass,
+});
 
-impl From<v06::ListResourceTemplatesResult> for v11::ListResourceTemplatesResult {
-    fn from(r: v06::ListResourceTemplatesResult) -> Self {
-        let v06::ListResourceTemplatesResult {
-            extra,
-            meta,
-            next_cursor,
-            resource_templates,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            resource_templates: resource_templates.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+bi_struct!(CompleteResultCompletion {
+    has_more: pass,
+    total: pass,
+    values: pass,
+});
 
-impl From<v11::ReadResourceResult> for v06::ReadResourceResult {
-    fn from(r: v11::ReadResourceResult) -> Self {
-        let v11::ReadResourceResult {
-            contents,
-            meta,
-            extra,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            contents: contents.into_iter().map(Into::into).collect(),
-            meta,
-        }
-    }
-}
-
-impl From<v06::ReadResourceResult> for v11::ReadResourceResult {
-    fn from(r: v06::ReadResourceResult) -> Self {
-        let v06::ReadResourceResult {
-            contents,
-            meta,
-            extra,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            contents: contents.into_iter().map(Into::into).collect(),
-            meta,
-        }
-    }
-}
-
-impl From<v11::ListPromptsResult> for v06::ListPromptsResult {
-    fn from(r: v11::ListPromptsResult) -> Self {
-        let v11::ListPromptsResult {
-            extra,
-            meta,
-            next_cursor,
-            prompts,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            prompts: prompts.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<v06::ListPromptsResult> for v11::ListPromptsResult {
-    fn from(r: v06::ListPromptsResult) -> Self {
-        let v06::ListPromptsResult {
-            extra,
-            meta,
-            next_cursor,
-            prompts,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            meta,
-            next_cursor,
-            prompts: prompts.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<v11::GetPromptResult> for v06::GetPromptResult {
-    fn from(r: v11::GetPromptResult) -> Self {
-        let v11::GetPromptResult {
-            extra,
-            description,
-            messages,
-            meta,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            description,
-            messages: messages.into_iter().map(Into::into).collect(),
-            meta,
-        }
-    }
-}
-
-impl From<v06::GetPromptResult> for v11::GetPromptResult {
-    fn from(r: v06::GetPromptResult) -> Self {
-        let v06::GetPromptResult {
-            extra,
-            description,
-            messages,
-            meta,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            description,
-            messages: messages.into_iter().map(Into::into).collect(),
-            meta,
-        }
-    }
-}
-
-impl From<v11::CompleteResultCompletion> for v06::CompleteResultCompletion {
-    fn from(c: v11::CompleteResultCompletion) -> Self {
-        let v11::CompleteResultCompletion {
-            has_more,
-            total,
-            values,
-        } = c;
-        Self {
-            has_more,
-            total,
-            values,
-        }
-    }
-}
-
-impl From<v06::CompleteResultCompletion> for v11::CompleteResultCompletion {
-    fn from(c: v06::CompleteResultCompletion) -> Self {
-        let v06::CompleteResultCompletion {
-            has_more,
-            total,
-            values,
-        } = c;
-        Self {
-            has_more,
-            total,
-            values,
-        }
-    }
-}
-
-impl From<v11::CompleteResult> for v06::CompleteResult {
-    fn from(r: v11::CompleteResult) -> Self {
-        let v11::CompleteResult {
-            completion,
-            meta,
-            extra,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            completion: completion.into(),
-            meta,
-        }
-    }
-}
-
-impl From<v06::CompleteResult> for v11::CompleteResult {
-    fn from(r: v06::CompleteResult) -> Self {
-        let v06::CompleteResult {
-            completion,
-            meta,
-            extra,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            completion: completion.into(),
-            meta,
-        }
-    }
-}
+bi_struct!(CompleteResult {
+    extra: extra,
+    completion: into,
+    meta: pass,
+});
 
 // ---- handshake -----------------------------------------------------------------
 
-impl From<v11::Implementation> for v06::Implementation {
+bi_struct!(
     /// Drops `description`, `icons`, and `websiteUrl` — all `2025-11-25`
     /// additions to `Implementation`.
-    fn from(i: v11::Implementation) -> Self {
-        let v11::Implementation {
-            extra,
-            description: _,
-            icons: _,
-            name,
-            title,
-            version,
-            website_url: _,
-        } = i;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            name,
-            title,
-            version,
-        }
+    Implementation {
+        extra: extra,
+        name: pass,
+        title: pass,
+        version: pass,
     }
-}
-
-impl From<v06::Implementation> for v11::Implementation {
-    fn from(i: v06::Implementation) -> Self {
-        let v06::Implementation {
-            extra,
-            name,
-            title,
-            version,
-        } = i;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            description: None,
-            icons: Vec::new(),
-            name,
-            title,
-            version,
-            website_url: None,
-        }
+    v11_only {
+        description: None,
+        icons: Vec::new(),
+        website_url: None,
     }
-}
+);
 
-impl From<v11::ServerCapabilitiesPrompts> for v06::ServerCapabilitiesPrompts {
-    fn from(c: v11::ServerCapabilitiesPrompts) -> Self {
-        let v11::ServerCapabilitiesPrompts { list_changed } = c;
-        Self { list_changed }
-    }
-}
+bi_struct!(ServerCapabilitiesPrompts { list_changed: pass });
 
-impl From<v06::ServerCapabilitiesPrompts> for v11::ServerCapabilitiesPrompts {
-    fn from(c: v06::ServerCapabilitiesPrompts) -> Self {
-        let v06::ServerCapabilitiesPrompts { list_changed } = c;
-        Self { list_changed }
-    }
-}
+bi_struct!(ServerCapabilitiesResources {
+    list_changed: pass,
+    subscribe: pass,
+});
 
-impl From<v11::ServerCapabilitiesResources> for v06::ServerCapabilitiesResources {
-    fn from(c: v11::ServerCapabilitiesResources) -> Self {
-        let v11::ServerCapabilitiesResources {
-            list_changed,
-            subscribe,
-        } = c;
-        Self {
-            list_changed,
-            subscribe,
-        }
-    }
-}
+bi_struct!(ServerCapabilitiesTools { list_changed: pass });
 
-impl From<v06::ServerCapabilitiesResources> for v11::ServerCapabilitiesResources {
-    fn from(c: v06::ServerCapabilitiesResources) -> Self {
-        let v06::ServerCapabilitiesResources {
-            list_changed,
-            subscribe,
-        } = c;
-        Self {
-            list_changed,
-            subscribe,
-        }
-    }
-}
-
-impl From<v11::ServerCapabilitiesTools> for v06::ServerCapabilitiesTools {
-    fn from(c: v11::ServerCapabilitiesTools) -> Self {
-        let v11::ServerCapabilitiesTools { list_changed } = c;
-        Self { list_changed }
-    }
-}
-
-impl From<v06::ServerCapabilitiesTools> for v11::ServerCapabilitiesTools {
-    fn from(c: v06::ServerCapabilitiesTools) -> Self {
-        let v06::ServerCapabilitiesTools { list_changed } = c;
-        Self { list_changed }
-    }
-}
-
-impl From<v11::ServerCapabilities> for v06::ServerCapabilities {
+bi_struct!(
     /// Drops `tasks`: `2025-06-18` has no Tasks methods, so advertising the
     /// capability would invite calls the server can only answer `-32601`.
-    fn from(c: v11::ServerCapabilities) -> Self {
-        let v11::ServerCapabilities {
-            completions,
-            experimental,
-            logging,
-            prompts,
-            resources,
-            tasks: _,
-            tools,
-        } = c;
-        Self {
-            completions: completions.map(Into::into),
-            experimental,
-            logging: logging.map(Into::into),
-            prompts: prompts.map(Into::into),
-            resources: resources.map(Into::into),
-            tools: tools.map(Into::into),
-        }
+    ServerCapabilities {
+        completions: opt,
+        experimental: pass,
+        logging: opt,
+        prompts: opt,
+        resources: opt,
+        tools: opt,
     }
-}
+    v11_only { tasks: None }
+);
 
-impl From<v06::ServerCapabilities> for v11::ServerCapabilities {
-    fn from(c: v06::ServerCapabilities) -> Self {
-        let v06::ServerCapabilities {
-            completions,
-            experimental,
-            logging,
-            prompts,
-            resources,
-            tools,
-        } = c;
-        Self {
-            completions: completions.map(Into::into),
-            experimental,
-            logging: logging.map(Into::into),
-            prompts: prompts.map(Into::into),
-            resources: resources.map(Into::into),
-            tasks: None,
-            tools: tools.map(Into::into),
-        }
-    }
-}
-
-impl From<v11::InitializeResult> for v06::InitializeResult {
-    fn from(r: v11::InitializeResult) -> Self {
-        let v11::InitializeResult {
-            extra,
-            capabilities,
-            instructions,
-            meta,
-            protocol_version,
-            server_info,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            capabilities: capabilities.into(),
-            instructions,
-            meta,
-            protocol_version,
-            server_info: server_info.into(),
-        }
-    }
-}
-
-impl From<v06::InitializeResult> for v11::InitializeResult {
-    fn from(r: v06::InitializeResult) -> Self {
-        let v06::InitializeResult {
-            extra,
-            capabilities,
-            instructions,
-            meta,
-            protocol_version,
-            server_info,
-        } = r;
-        Self {
-            extra: crate::neutral::undeclared(extra, Self::DECLARED),
-            capabilities: capabilities.into(),
-            instructions,
-            meta,
-            protocol_version,
-            server_info: server_info.into(),
-        }
-    }
-}
+bi_struct!(InitializeResult {
+    extra: extra,
+    capabilities: into,
+    instructions: pass,
+    meta: pass,
+    protocol_version: pass,
+    server_info: into,
+});

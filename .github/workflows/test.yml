@@ -74,6 +74,9 @@ jobs:
     - name: Clippy
       run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+    - name: Clippy (default features on facade)
+      run: cargo clippy -p turbomcp -- -D warnings
+
     - name: Renamed facade dependency
       run: cargo check --locked --manifest-path crates/turbomcp/tests/renamed_dependency/Cargo.toml
       env:
@@ -111,6 +114,14 @@ jobs:
     # especially, since they are the API contract users read first.
     - name: Doc tests
       run: cargo test --workspace --all-features --doc --exclude turbomcp-protocol
+
+    - name: Doc tests (default features on facade)
+      run: cargo test -p turbomcp --doc --no-default-features
+
+    - name: Rustdoc warnings check
+      env:
+        RUSTDOCFLAGS: "-D warnings"
+      run: cargo doc --workspace --all-features --no-deps --exclude turbomcp-protocol
 
     - name: Cleanup
       if: always()
@@ -339,6 +350,9 @@ jobs:
 
     - name: No numeric JSON-RPC codes
       run: just codes-check
+
+    - name: No internal plan references in source
+      run: just plan-refs-check
 
   wasm:
     name: WASM

@@ -374,9 +374,9 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
             Ok(self
                 .shared
                 .sessions
-                .get(session_id)
+                .peek_owner_and_version(session_id)
                 .await?
-                .is_some_and(|state| state.owner.as_deref() == owner))
+                .is_some_and(|(session_owner, _)| session_owner.as_deref() == owner))
         })
     }
     fn terminate<'a>(
@@ -403,11 +403,11 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
         Box::pin(async move {
             self.shared
                 .sessions
-                .get(session_id)
+                .peek_owner_and_version(session_id)
                 .await
                 .ok()
                 .flatten()
-                .map(|state| state.version.clone())
+                .map(|(_, version)| version)
         })
     }
 }
@@ -518,7 +518,9 @@ impl<S: McpServerCore> VersionDispatcher<S> {
             (None, false) => None,
         };
         let mut sealer = match &config.state_keys {
-            Some((current, previous)) => StateSealer::from_keys(*current, previous.iter().copied()),
+            Some((current, previous)) => {
+                StateSealer::from_keys(**current, previous.iter().map(|k| **k))
+            }
             None => StateSealer::new(),
         };
         if let Some(limit) = config.request_state_limit {
@@ -688,7 +690,12 @@ impl<S: McpServerCore> Service<McpRequest> for VersionDispatcher<S> {
         // whichever the transport identified; see [`cancel_scope`] for why
         // that is the session where there is one.
         let tracked = match &msg {
-            JsonRpcMessage::Request(req) if msg.has_valid_version() => {
+            // MCP lifecycle spec: "The initialize request MUST NOT be cancelled
+            // by clients." Skip registering `initialize` in `inflight` so a
+            // `notifications/cancelled` targeting it cannot cancel the handshake.
+            JsonRpcMessage::Request(req)
+                if msg.has_valid_version() && req.method != methods::request::INITIALIZE =>
+            {
                 // A child of the connection's own: when the peer hangs up,
                 // every call it left in flight stops with it.
                 let cancel = ext
@@ -795,14 +802,39 @@ async fn handle<S: McpServerCore>(
                 // handler off at whatever `.await` it had reached. Its task
                 // takes the request's admission slot, so a handler running
                 // on after its request was abandoned still counts against
-                // the transport's in-flight limit until it ends.
+                // the transport's in-flight limit until it ends. If the
+                // handler ignores the token past the grace window, the
+                // watchdog aborts it so detached tasks cannot leak unboundedly.
                 // The request's span goes with it, so its logs and
                 // telemetry stay the request's.
+                const DEFAULT_COOPERATIVE_CANCEL_GRACE: std::time::Duration =
+                    std::time::Duration::from_secs(30);
+                struct CooperativeGuard {
+                    cancel: CancellationToken,
+                    detached:
+                        Option<(tokio::task::AbortHandle, tokio::sync::oneshot::Receiver<()>)>,
+                    grace: std::time::Duration,
+                }
+                impl Drop for CooperativeGuard {
+                    fn drop(&mut self) {
+                        if let Some((abort, done_rx)) = self.detached.take() {
+                            self.cancel.cancel();
+                            let grace = self.grace;
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    _ = done_rx => {}
+                                    () = tokio::time::sleep(grace) => abort.abort(),
+                                }
+                            });
+                        }
+                    }
+                }
                 let mut call = Box::pin(tracing::Instrument::instrument(
                     call,
                     tracing::Span::current(),
                 ));
-                let abandoned = cancel.clone().drop_guard();
+                let grace = call_timeout.unwrap_or(DEFAULT_COOPERATIVE_CANCEL_GRACE);
+                let cancel_for_guard = cancel.clone();
                 let id = id.clone();
                 Box::pin(async move {
                     // Polled once here first: the request starts as it
@@ -810,16 +842,22 @@ async fn handle<S: McpServerCore>(
                     // later `logging/setLevel`), and one that finishes
                     // without waiting never pays for a task.
                     if let std::task::Poll::Ready(out) = futures::poll!(call.as_mut()) {
-                        abandoned.disarm();
                         return out;
                     }
                     let held = admission.as_ref().and_then(|slot| slot.take());
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
                     let task = tokio::spawn(async move {
                         let _held = held;
+                        let _done = done_tx;
                         call.await
                     });
+                    let mut guard = CooperativeGuard {
+                        cancel: cancel_for_guard,
+                        detached: Some((task.abort_handle(), done_rx)),
+                        grace,
+                    };
                     let out = task.await;
-                    abandoned.disarm();
+                    guard.detached = None;
                     match out {
                         Ok(out) => out,
                         // A panicking handler reaches the transport's panic
@@ -883,7 +921,13 @@ async fn handle<S: McpServerCore>(
                 .into_iter()
                 .flatten()
                 .collect();
-            if !shared.pending.complete(resp, &from) {
+            let principal = ext
+                .get::<turbomcp_core::Identity>()
+                .and_then(turbomcp_core::Identity::principal_key);
+            if !shared
+                .pending
+                .complete_for(resp, &from, principal.as_deref())
+            {
                 tracing::debug!("ignoring unsolicited client->server response");
             }
             Ok(None)
@@ -1022,7 +1066,7 @@ async fn handle_request<S: McpServerCore>(
             })
             .cloned()
     {
-        let ctx = if matches!(route, VersionRoute::Legacy(_)) {
+        let mut ctx = if matches!(route, VersionRoute::Legacy(_)) {
             match legacy_context(sessions.as_ref(), &req, ext).await? {
                 Ok(ctx) => ctx,
                 Err(response) => return Ok(response),
@@ -1030,6 +1074,12 @@ async fn handle_request<S: McpServerCore>(
         } else {
             build_context(&req, ext)
         };
+        ctx.cancellation = cancel;
+        if matches!(route, VersionRoute::Legacy(_))
+            && let Some(sid) = session_id(ext)
+        {
+            subs.legacy_touch(sid, ext);
+        }
         if !ctx.supports_extension(extension.id()) {
             // "Servers MUST return this error [-32021] for non-declaring
             // clients issuing `tasks/get`, `tasks/update`, and `tasks/cancel`
@@ -1097,7 +1147,12 @@ async fn handle_request<S: McpServerCore>(
                 shared.cache.discover,
             ))
         }
-        methods::request::PING => Ok(JsonRpcResponse::success(id, serde_json::json!({})).into()),
+        methods::request::PING => {
+            if !supported.iter().any(ProtocolVersion::is_stateful) {
+                return Ok(error_response(id, &McpError::method_not_found(method)));
+            }
+            Ok(JsonRpcResponse::success(id, serde_json::json!({})).into())
+        }
 
         // Stateful handshake (2025-11-25 and earlier).
         methods::request::INITIALIZE => {
@@ -1139,8 +1194,8 @@ async fn handle_request<S: McpServerCore>(
                     // converted into a task (`CreateTaskResult`) instead of
                     // running synchronously. The extension decides per call; a
                     // `None` here falls through to the normal dispatch.
-                    if method == methods::request::TOOLS_CALL
-                        && let Some(resp) = try_augment_call(
+                    if method == methods::request::TOOLS_CALL {
+                        match try_augment_call(
                             &server,
                             router,
                             &req,
@@ -1150,8 +1205,21 @@ async fn handle_request<S: McpServerCore>(
                             &id,
                         )
                         .await
-                    {
-                        return Ok(resp);
+                        {
+                            augment::AugmentOutcome::Handled(resp) => return Ok(resp),
+                            augment::AugmentOutcome::PassThrough(Some((params, tool))) => {
+                                return Ok(capability::call_prepared_tool::<S, DraftWire>(
+                                    server,
+                                    router,
+                                    &req,
+                                    &ctx,
+                                    shared,
+                                    capability::PreparedToolCall { id, params, tool },
+                                )
+                                .await);
+                            }
+                            augment::AugmentOutcome::PassThrough(None) => {}
+                        }
                     }
                     Ok(
                         dispatch_capability::<S, DraftWire>(server, router, &req, &ctx, shared, id)
@@ -1217,21 +1285,28 @@ async fn handle_request<S: McpServerCore>(
                             ));
                         }
                         if as_task {
-                            let contract = (shared.validators.clone(), tool.output_schema.clone());
                             return Ok(task_augmented_call(
                                 server,
                                 router,
                                 (store, &shared.task_input),
-                                ctx,
                                 &req,
-                                id,
-                                params,
-                                contract,
+                                legacy_tasks::LegacyTaskCall {
+                                    ctx,
+                                    id,
+                                    params,
+                                    validators: shared.validators.clone(),
+                                    output_schema: tool.output_schema.clone(),
+                                },
                             )
                             .await);
                         }
                         return Ok(capability::call_prepared_tool::<S, LegacyWire>(
-                            server, router, &req, &ctx, shared, id, params, tool,
+                            server,
+                            router,
+                            &req,
+                            &ctx,
+                            shared,
+                            capability::PreparedToolCall { id, params, tool },
                         )
                         .await);
                     }
@@ -1263,9 +1338,10 @@ async fn handle_request<S: McpServerCore>(
             match classify_version(req.params.as_ref(), supported) {
                 VersionRoute::Legacy(revision) => {
                     let version = revision.version();
-                    if let Err(response) = legacy_context(sessions.as_ref(), &req, ext).await? {
-                        return Ok(response);
-                    }
+                    let ctx = match legacy_context(sessions.as_ref(), &req, ext).await? {
+                        Ok(ctx) => ctx,
+                        Err(response) => return Ok(response),
+                    };
                     // Served exactly when `resources.subscribe` is advertised.
                     if !router.capability_flags(&server).resources_subscribe {
                         return Ok(error_response_for(
@@ -1289,7 +1365,6 @@ async fn handle_request<S: McpServerCore>(
                         // is — subscribe never checks existence, so that is a
                         // plain success — or the refusal itself enumerates
                         // what is hidden. So it succeeds and records nothing.
-                        let ctx = build_context(&req, ext);
                         match resource_hidden(shared, router, &server, &ctx, &uri).await {
                             Ok(true) => {}
                             Ok(false) => {
@@ -1329,9 +1404,12 @@ async fn handle_request<S: McpServerCore>(
                     };
                     // `legacy_context` proved the session id is present.
                     if let Some(sid) = ext.get::<SessionId>() {
-                        sessions
+                        let updated = sessions
                             .update(sid, &|state| state.log_level = Some(level))
                             .await?;
+                        if !updated {
+                            return Err(ProtocolError::UnknownSession(sid.as_str().to_owned()));
+                        }
                     }
                     Ok(JsonRpcResponse::success(id, serde_json::json!({})).into())
                 }
@@ -1466,6 +1544,9 @@ fn classify_version(params: Option<&Value>, supported: &[ProtocolVersion]) -> Ve
 /// rather than half-honored. Recursing only through `properties` is what
 /// enforces that.
 fn collect_header_params(schema: &Value, path: &mut Vec<String>, out: &mut Vec<HeaderParam>) {
+    if path.len() >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
+        return;
+    }
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return;
     };

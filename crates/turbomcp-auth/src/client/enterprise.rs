@@ -29,7 +29,7 @@ use super::challenge::BearerChallenge;
 use super::discovery::{AuthorizationServerMetadata, discover_with_policy};
 use super::flow::Discovered;
 use super::registration::ClientCredentials;
-use super::token_endpoint::{ClientAuth, TokenResponse, post_form, split_scopes};
+use super::token_endpoint::{ClientAuth, TokenResponse, post_form, require_grant, split_scopes};
 
 /// The extension's identifier, declared in the client's capabilities.
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/enterprise-managed-authorization";
@@ -191,15 +191,48 @@ impl EnterpriseAuthorization {
         idp: IdentityProvider,
         credentials: ClientCredentials,
     ) -> Self {
+        Self::try_new(resource, issuer, idp, credentials).expect("HTTP client initialization")
+    }
+
+    /// Fallible counterpart to [`new`](Self::new).
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Discovery`] if HTTP client initialization fails.
+    pub fn try_new(
+        resource: impl Into<String>,
+        issuer: impl Into<String>,
+        idp: IdentityProvider,
+        credentials: ClientCredentials,
+    ) -> Result<Self, OAuthClientError> {
         let network = crate::NetworkPolicy::public_only();
-        Self {
+        let http = network
+            .http_client()
+            .map_err(|e| OAuthClientError::Discovery(format!("http client: {e}")))?;
+        Ok(Self {
             resource: resource.into(),
             issuer: issuer.into(),
             idp,
             credentials,
-            http: network.http_client().expect("HTTP client initialization"),
+            http,
             network,
-        }
+        })
+    }
+
+    /// Customize the HTTP client (TLS roots, client certs, headers) while
+    /// preserving the active [`NetworkPolicy`](crate::NetworkPolicy)'s
+    /// redirect, proxy, and DNS defenses.
+    ///
+    /// # Errors
+    /// The HTTP client failing to build under the policy.
+    pub fn with_customized_http_client(
+        mut self,
+        customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Self, OAuthClientError> {
+        self.http = self
+            .network
+            .build_http_client(customize)
+            .map_err(|e| OAuthClientError::Discovery(format!("http client: {e}")))?;
+        Ok(self)
     }
 
     /// Reach endpoints under `policy` instead.
@@ -314,9 +347,11 @@ impl EnterpriseAuthorization {
         discovered: &Discovered,
         id_jag: &IdJag,
     ) -> Result<TokenSet, OAuthClientError> {
+        require_grant(&discovered.server, JWT_BEARER_GRANT)?;
         let form = vec![
             ("grant_type", JWT_BEARER_GRANT),
             ("assertion", id_jag.token.as_str()),
+            ("resource", discovered.resource.resource.as_str()),
         ];
         let auth = ClientAuth::for_server(&discovered.server);
         let response: TokenResponse = self

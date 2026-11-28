@@ -201,10 +201,10 @@ impl SessionStreams {
     ) -> StreamGuard {
         let session = session.into();
         let id = peer.id().clone();
-        if let Some(old) = self
+        let old = self
             .lock()
-            .insert(session.clone(), Registered { peer, close })
-        {
+            .insert(session.clone(), Registered { peer, close });
+        if let Some(old) = old {
             old.close.cancel();
         }
         StreamGuard {
@@ -228,7 +228,8 @@ impl SessionStreams {
     /// deleted it, or it expired), and a stream left open would hold its
     /// connection with nothing ever to deliver.
     pub fn close(&self, session: &str) {
-        if let Some(old) = self.lock().remove(session) {
+        let old = self.lock().remove(session);
+        if let Some(old) = old {
             old.close.cancel();
         }
     }

@@ -5,7 +5,7 @@ do not need to ask permission before opening either.
 
 ## Which branch
 
-- **`main` is v4** (`4.0.0-alpha.x`), a ground-up rewrite. New work goes here.
+- **`main` is v4** (`4.0.0-beta.2`), a ground-up rewrite. New work goes here.
 - **`v3.x`** is the stable line. Fixes for `3.x` target that branch.
 
 If you are not sure which your change belongs on, open the PR against `main` and

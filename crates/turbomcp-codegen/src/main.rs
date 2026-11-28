@@ -75,6 +75,9 @@ use ::alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, v
     let body = format!("{intro}\n{no_std_prelude}\n{}", type_space.to_stream());
     let mut file = syn::parse_file(&body).context("parsing generated tokens as a Rust file")?;
     let lenient_fields = lenient::apply(&mut file);
+    if lenient_fields == 0 {
+        bail!("lenient::apply matched 0 fields; typify output shape may have changed");
+    }
     let pretty = docs::scrub(&to_no_std(&prettyplease::unparse(&file)), &defs);
     let pretty = format!("{pretty}{}", declared_fields(&value, &pretty));
     // typify's shape for an `anyOf` it cannot discriminate: a struct with one
@@ -100,10 +103,10 @@ use ::alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, v
 //! Source: schema.json for {label}, from modelcontextprotocol/modelcontextprotocol.\n\n"
     );
 
-    std::fs::write(output, format!("{header}{pretty}"))
+    write_atomic(output, format!("{header}{pretty}"))
         .with_context(|| format!("writing {output}"))?;
     if let Some(path) = args.get(4) {
-        std::fs::write(path, registry::render(&defs, &pretty, label))
+        write_atomic(path, registry::render(&defs, &pretty, label))
             .with_context(|| format!("writing {path}"))?;
     }
 
@@ -111,6 +114,23 @@ use ::alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, v
         "turbomcp-codegen: wrote {output} ({} lines) from {input}\n  {report:?}\n  lenient fields: {lenient_fields}",
         pretty.lines().count()
     );
+    Ok(())
+}
+
+/// Write `contents` to a sibling temp file and atomically rename it into
+/// `path`, so an interrupted codegen run cannot leave a truncated file behind.
+fn write_atomic(path: &str, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let dest = std::path::Path::new(path);
+    let tmp = dest.with_extension(format!(
+        "{}.tmp.{}",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("gen"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, contents)?;
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 

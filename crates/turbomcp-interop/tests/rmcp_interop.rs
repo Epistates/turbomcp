@@ -17,8 +17,8 @@
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ProtocolVersion,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResult, ContentBlock, GetPromptRequestParams, Implementation,
+    ProtocolVersion, ReadResourceRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
 use rmcp::{
@@ -67,6 +67,13 @@ impl RmcpAdder {
             (a + b).to_string(),
         )]))
     }
+
+    #[tool(description = "Return a tool-level error")]
+    fn fail(&self) -> Result<CallToolResult, RmcpError> {
+        Ok(CallToolResult::error(vec![ContentBlock::text(
+            "rmcp intentional error",
+        )]))
+    }
 }
 
 #[tool_handler]
@@ -78,7 +85,13 @@ impl ServerHandler for RmcpAdder {
     }
 }
 
-// ---- a turbomcp server with one `add` tool --------------------------------
+// ---- a turbomcp server with tools, resources, prompts, structured output ---
+
+#[derive(serde::Serialize, turbomcp::schemars::JsonSchema)]
+struct InteropStats {
+    count: u64,
+    sum: i64,
+}
 
 #[derive(Clone)]
 struct TurboAdder;
@@ -89,6 +102,33 @@ impl TurboAdder {
     #[tool(description = "Add two integers")]
     async fn add(&self, a: i64, b: i64) -> McpResult<String> {
         Ok((a + b).to_string())
+    }
+
+    /// Always return a tool-level error (`isError: true`).
+    #[tool(description = "Return a tool-level error")]
+    async fn fail(&self) -> McpResult<String> {
+        Err(McpError::tool_execution_failed(
+            "fail",
+            "turbomcp intentional error",
+        ))
+    }
+
+    /// Return structured JSON output with an `outputSchema`.
+    #[tool(description = "Return structured statistics")]
+    async fn stats(&self, count: u64, sum: i64) -> Json<InteropStats> {
+        Json(InteropStats { count, sum })
+    }
+
+    /// Static text resource for cross-SDK `resources/list` + `resources/read`.
+    #[resource("note://hello", mime_type = "text/plain")]
+    async fn hello_note(&self) -> McpResult<String> {
+        Ok("hello from turbomcp resource".to_string())
+    }
+
+    /// Parameterized prompt for cross-SDK `prompts/list` + `prompts/get`.
+    #[prompt(description = "Greet a user by name")]
+    async fn greet(&self, name: String) -> String {
+        format!("Welcome, {name}!")
     }
 }
 
@@ -140,6 +180,16 @@ async fn turbomcp_client_drives_rmcp_server() {
     let result = client.call_tool("add", args).await.expect("call_tool");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "5"));
 
+    let err_result = client
+        .call_tool("fail", serde_json::Map::new())
+        .await
+        .expect("tool error decodes as isError CallToolResult");
+    assert!(err_result.is_error, "rmcp tool error sets isError");
+    assert_eq!(
+        err_result.text_content().as_deref(),
+        Some("rmcp intentional error")
+    );
+
     drop(client); // closes the pipe; the rmcp server's `waiting()` returns.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
 }
@@ -165,6 +215,59 @@ async fn rmcp_client_drives_turbomcp_server() {
         .await
         .expect("rmcp call_tool against turbomcp");
     assert_eq!(rmcp_text(&result), "5");
+
+    // Tool-level error (`isError: true`).
+    let fail = client
+        .call_tool(CallToolRequestParams::new("fail"))
+        .await
+        .expect("rmcp call_tool fail against turbomcp");
+    assert_eq!(fail.is_error, Some(true));
+
+    // Structured output (`structuredContent`).
+    let stats = client
+        .call_tool(
+            CallToolRequestParams::new("stats").with_arguments(object!({ "count": 4, "sum": 10 })),
+        )
+        .await
+        .expect("rmcp call_tool stats against turbomcp");
+    assert_eq!(
+        stats.structured_content,
+        Some(serde_json::json!({ "count": 4, "sum": 10 }))
+    );
+
+    // Resources (`list` + `read`).
+    let resources = client
+        .list_all_resources()
+        .await
+        .expect("rmcp list_all_resources");
+    assert!(resources.iter().any(|r| r.uri == "note://hello"));
+    let read = client
+        .read_resource(ReadResourceRequestParams::new("note://hello"))
+        .await
+        .expect("rmcp read_resource");
+    let read_json = serde_json::to_value(&read).expect("serialize read_resource");
+    assert_eq!(
+        read_json["contents"][0]["text"].as_str(),
+        Some("hello from turbomcp resource")
+    );
+
+    // Prompts (`list` + `get`).
+    let prompts = client
+        .list_all_prompts()
+        .await
+        .expect("rmcp list_all_prompts");
+    assert!(prompts.iter().any(|p| p.name == "greet"));
+    let prompt = client
+        .get_prompt(
+            GetPromptRequestParams::new("greet").with_arguments(object!({ "name": "Rust" })),
+        )
+        .await
+        .expect("rmcp get_prompt");
+    let prompt_json = serde_json::to_value(&prompt).expect("serialize get_prompt");
+    assert_eq!(
+        prompt_json["messages"][0]["content"]["text"].as_str(),
+        Some("Welcome, Rust!")
+    );
 
     let _ = client.cancel().await;
 }
@@ -246,5 +349,141 @@ async fn rmcp_client_drives_turbomcp_server_on_2026_07_28() {
         .expect("rmcp call_tool against turbomcp on 2026-07-28");
     assert_eq!(rmcp_text(&result), "5");
 
+    let stats = client
+        .call_tool(
+            CallToolRequestParams::new("stats").with_arguments(object!({ "count": 2, "sum": 9 })),
+        )
+        .await
+        .expect("rmcp call_tool stats on 2026-07-28");
+    assert_eq!(
+        stats.structured_content,
+        Some(serde_json::json!({ "count": 2, "sum": 9 }))
+    );
+
+    let read = client
+        .read_resource(ReadResourceRequestParams::new("note://hello"))
+        .await
+        .expect("rmcp read_resource on 2026-07-28");
+    let read_json = serde_json::to_value(&read).expect("serialize read_resource");
+    assert_eq!(
+        read_json["contents"][0]["text"].as_str(),
+        Some("hello from turbomcp resource")
+    );
+
+    let prompt = client
+        .get_prompt(
+            GetPromptRequestParams::new("greet").with_arguments(object!({ "name": "2026" })),
+        )
+        .await
+        .expect("rmcp get_prompt on 2026-07-28");
+    let prompt_json = serde_json::to_value(&prompt).expect("serialize get_prompt");
+    assert_eq!(
+        prompt_json["messages"][0]["content"]["text"].as_str(),
+        Some("Welcome, 2026!")
+    );
+
     let _ = client.cancel().await;
+}
+
+// ---- Streamable HTTP interop, both directions ------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turbomcp_http_client_drives_rmcp_http_server() {
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    for (version, mode) in [
+        (ProtocolVersion::V_2025_11_25, ConnectMode::Stateful),
+        (ProtocolVersion::V_2026_07_28, ConnectMode::Stateless),
+    ] {
+        let server_version = version.clone();
+        let service = StreamableHttpService::new(
+            move || Ok(RmcpAdder::new(server_version.clone())),
+            std::sync::Arc::new(LocalSessionManager::default()),
+            {
+                let mut config = StreamableHttpServerConfig::default();
+                config.json_response = true;
+                config.legacy_session_mode = matches!(mode, ConnectMode::Stateful);
+                config
+            },
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().nest_service("/mcp", service);
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = turbomcp::client::connect_http(
+            ClientBuilder::new("turbomcp-http-interop", "1.0.0").with_connect_mode(mode),
+            &format!("http://{addr}/mcp"),
+        )
+        .await
+        .expect("turbomcp HTTP connects to rmcp HTTP server");
+
+        let mut args = serde_json::Map::new();
+        args.insert("a".into(), serde_json::json!(7));
+        args.insert("b".into(), serde_json::json!(8));
+        let result = client.call_tool("add", args).await.expect("HTTP call_tool");
+        assert_eq!(result.text_content().as_deref(), Some("15"));
+
+        client.close().await;
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rmcp_http_client_drives_turbomcp_http_server() {
+    use rmcp::transport::StreamableHttpClientTransport;
+    use turbomcp::http::{Http, HttpConfig};
+
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shutdown = turbomcp::CancellationToken::new();
+    let config = HttpConfig::new().with_shutdown(shutdown.clone());
+    let server = tokio::spawn(
+        TurboAdder
+            .into_server()
+            .serve(Http::listener(listener).with_config(config)),
+    );
+
+    let url = format!("http://{addr}/mcp");
+
+    // 2025-11-25 stateful over HTTP.
+    let legacy =
+        ().serve(StreamableHttpClientTransport::from_uri(url.clone()))
+            .await
+            .expect("rmcp HTTP handshake (2025-11-25)");
+    let r = legacy
+        .call_tool(CallToolRequestParams::new("add").with_arguments(object!({ "a": 10, "b": 20 })))
+        .await
+        .expect("rmcp HTTP add (2025-11-25)");
+    assert_eq!(rmcp_text(&r), "30");
+    let _ = legacy.cancel().await;
+
+    // 2026-07-28 stateless over HTTP.
+    let modern = ()
+        .serve_with_lifecycle(
+            StreamableHttpClientTransport::from_uri(url),
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .expect("rmcp HTTP discover (2026-07-28)");
+    let r = modern
+        .call_tool(CallToolRequestParams::new("add").with_arguments(object!({ "a": 11, "b": 22 })))
+        .await
+        .expect("rmcp HTTP add (2026-07-28)");
+    assert_eq!(rmcp_text(&r), "33");
+    let _ = modern.cancel().await;
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
 }

@@ -387,20 +387,28 @@ impl Link {
         };
         let mut watching = self.watching.lock().await;
         if self.client.protocol_version().is_stateful() {
-            for uri in target.difference(&watching.uris) {
-                if let Err(e) = self.client.subscribe_resource(uri.clone()).await {
-                    tracing::warn!(upstream = %self.label, uri, error = %e, "upstream subscribe failed");
+            let to_subscribe: Vec<String> = target.difference(&watching.uris).cloned().collect();
+            for uri in to_subscribe {
+                match self.client.subscribe_resource(uri.clone()).await {
+                    Ok(()) => {
+                        watching.uris.insert(uri);
+                    }
+                    Err(e) => {
+                        tracing::warn!(upstream = %self.label, uri, error = %e, "upstream subscribe failed");
+                    }
                 }
             }
-            for uri in watching.uris.difference(&target) {
+            let to_unsubscribe: Vec<String> = watching.uris.difference(&target).cloned().collect();
+            for uri in to_unsubscribe {
                 if let Err(e) = self.client.unsubscribe_resource(uri.clone()).await {
                     tracing::debug!(upstream = %self.label, uri, error = %e, "upstream unsubscribe failed");
                 }
+                watching.uris.remove(&uri);
             }
-            watching.uris = target;
             return;
         }
-        if !opening && watching.uris == target {
+        let listener_alive = watching.listener.as_ref().is_some_and(|h| !h.is_finished());
+        if !opening && watching.uris == target && listener_alive {
             return;
         }
         let mut filter = neutral::SubscriptionFilter::new();
@@ -631,9 +639,20 @@ impl<T: Clone> Catalog<T> {
         F: Fn() -> Fut,
         Fut: Future<Output = McpResult<HashMap<String, T>>>,
     {
+        self.find_by(|map| map.get(key).cloned(), fetch).await
+    }
+
+    /// Find an entry matching `select`, refetching once if a catalogue older
+    /// than [`MISS_REFETCH_AFTER`] lacks a match.
+    pub(crate) async fn find_by<R, S, F, Fut>(&self, select: S, fetch: F) -> McpResult<Option<R>>
+    where
+        S: Fn(&HashMap<String, T>) -> Option<R>,
+        F: Fn() -> Fut,
+        Fut: Future<Output = McpResult<HashMap<String, T>>>,
+    {
         let map = self.all(&fetch).await?;
-        if let Some(found) = map.get(key) {
-            return Ok(Some(found.clone()));
+        if let Some(found) = select(&map) {
+            return Ok(Some(found));
         }
         // A miss refetches only a catalogue older than a second, so a caller
         // naming components that don't exist can't turn each request into an
@@ -647,7 +666,8 @@ impl<T: Clone> Catalog<T> {
             return Ok(None);
         }
         self.invalidate();
-        Ok(self.all(&fetch).await?.get(key).cloned())
+        let refreshed = self.all(&fetch).await?;
+        Ok(select(&refreshed))
     }
 }
 

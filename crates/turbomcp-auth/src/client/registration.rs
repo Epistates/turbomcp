@@ -259,20 +259,13 @@ struct RegistrationResponse {
 /// [`OAuthClientError::Registration`] when no mechanism is available for this
 /// AS or the registration request is rejected.
 ///
-/// Under [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only),
-/// as the engines default to.
+/// Uses the [`NetworkPolicy`](crate::NetworkPolicy) bound into `http`.
 pub async fn obtain_credentials(
-    http: &reqwest::Client,
+    http: &crate::PolicyHttpClient,
     as_meta: &AuthorizationServerMetadata,
     strategy: &RegistrationStrategy,
 ) -> Result<ClientCredentials, OAuthClientError> {
-    obtain_credentials_with_policy(
-        http,
-        as_meta,
-        strategy,
-        &crate::NetworkPolicy::public_only(),
-    )
-    .await
+    obtain_credentials_with_policy(http.client(), as_meta, strategy, http.policy()).await
 }
 pub(crate) fn obtain_credentials_with_policy<'a>(
     http: &'a reqwest::Client,
@@ -354,9 +347,11 @@ async fn obtain_one(
             let status = resp.status();
             if !status.is_success() {
                 // MCP: surface registration failures meaningfully (the AS may
-                // enforce application_type/redirect constraints).
-                let body = String::from_utf8_lossy(&policy.body(resp).await.unwrap_or_default())
-                    .into_owned();
+                // enforce application_type/redirect constraints), bounded so a
+                // large upstream error page doesn't bloat logs or error strings.
+                let raw = policy.body(resp).await.unwrap_or_default();
+                let lossy = String::from_utf8_lossy(&raw);
+                let body = turbomcp_core::budget::shortened(&lossy, 512);
                 return Err(OAuthClientError::Registration(format!(
                     "dynamic registration rejected (HTTP {status}): {body}"
                 )));
@@ -445,7 +440,7 @@ mod chain_tests {
             "authorization_endpoint": "https://as.example/authorize",
             "token_endpoint": "https://as.example/token",
         }));
-        let http = reqwest::Client::new();
+        let http = crate::NetworkPolicy::public_only().policy_client().unwrap();
         let chain = RegistrationStrategy::in_spec_order(
             Some((
                 ClientCredentials::public("pre"),

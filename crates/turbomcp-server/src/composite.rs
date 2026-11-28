@@ -138,8 +138,16 @@ trait Mounted: Send + Sync + 'static {
     fn has_resources(&self) -> bool;
     fn has_prompts(&self) -> bool;
     fn has_completions(&self) -> bool;
+    fn has_logging(&self) -> bool;
     fn capability_flags(&self) -> crate::router::CapabilityFlags;
     fn watch(&self, uri: String, start: bool) -> Option<BoxFuture<'static, ()>>;
+    fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>>;
+    fn on_cancelled(
+        &self,
+        ctx: &crate::CancelledContext,
+        request_id: &turbomcp_core::RequestId,
+        reason: Option<&str>,
+    );
 
     fn list_tools(
         &self,
@@ -235,11 +243,26 @@ impl<S: McpServerCore> Mounted for Erased<S> {
     fn has_completions(&self) -> bool {
         self.router.has_completions()
     }
+    fn has_logging(&self) -> bool {
+        self.router.has_logging()
+    }
     fn capability_flags(&self) -> crate::router::CapabilityFlags {
         self.router.capability_flags(&self.server)
     }
     fn watch(&self, uri: String, start: bool) -> Option<BoxFuture<'static, ()>> {
         self.router.dispatch_watch(self.server.clone(), uri, start)
+    }
+    fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>> {
+        let server = self.server.clone();
+        Box::pin(async move { server.on_initialize(&ctx).await })
+    }
+    fn on_cancelled(
+        &self,
+        ctx: &crate::CancelledContext,
+        request_id: &turbomcp_core::RequestId,
+        reason: Option<&str>,
+    ) {
+        self.server.on_cancelled(ctx, request_id, reason);
     }
 
     forward!(
@@ -647,11 +670,12 @@ impl CompositeServer {
     /// which would register none.
     #[must_use]
     pub fn into_server(self) -> ServerBuilder<Self> {
-        let (tools, resources, prompts, completions) = (
+        let (tools, resources, prompts, completions, logging) = (
             self.any(Mounted::has_tools),
             self.any(Mounted::has_resources),
             self.any(Mounted::has_prompts),
             self.any(Mounted::has_completions),
+            self.any(Mounted::has_logging),
         );
         let mut builder = ServerBuilder::new(self);
         if tools {
@@ -665,6 +689,9 @@ impl CompositeServer {
         }
         if completions {
             builder = builder.with_completions();
+        }
+        if logging {
+            builder = builder.with_logging();
         }
         builder
     }
@@ -717,7 +744,8 @@ impl CompositeServer {
                 let ctx = $ctx;
                 let mut seen: BTreeMap<String, String> = BTreeMap::new();
                 for $mount in &self.inner.mounts {
-                    let mut cursor = None;
+                    let mut cursor: Option<String> = None;
+                    let mut seen_cursors = std::collections::HashSet::new();
                     for page in 0.. {
                         if page == MAX_PAGES {
                             return Err(McpError::internal(format!(
@@ -737,7 +765,16 @@ impl CompositeServer {
                             claim(&mut seen, &$id, $mount, $kind)?;
                         }
                         match result.next_cursor {
-                            Some(next) => cursor = Some(next),
+                            Some(next) => {
+                                if !seen_cursors.insert(next.clone()) {
+                                    return Err(McpError::internal(format!(
+                                        "`{}` repeated pagination cursor while listing {}",
+                                        $mount.label(),
+                                        $label
+                                    )));
+                                }
+                                cursor = Some(next);
+                            }
                             None => break,
                         }
                     }
@@ -1003,6 +1040,24 @@ impl McpServerCore for CompositeServer {
 
     fn instructions(&self) -> Option<String> {
         self.inner.instructions.clone()
+    }
+
+    async fn on_initialize(&self, ctx: &crate::InitializeContext) -> McpResult<()> {
+        for mount in &self.inner.mounts {
+            mount.server.on_initialize(ctx.clone()).await?;
+        }
+        Ok(())
+    }
+
+    fn on_cancelled(
+        &self,
+        ctx: &crate::CancelledContext,
+        request_id: &turbomcp_core::RequestId,
+        reason: Option<&str>,
+    ) {
+        for mount in &self.inner.mounts {
+            mount.server.on_cancelled(ctx, request_id, reason);
+        }
     }
 }
 

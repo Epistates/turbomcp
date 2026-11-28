@@ -1,14 +1,12 @@
 //! # Resources & prompts (v4)
 //!
 //! The non-tool half of the handler surface. `#[resource("uri")]` exposes
-//! readable content at a fixed URI (`resources/list` + `resources/read`);
+//! readable content at a fixed URI (`resources/list` + `resources/read`) or an
+//! RFC 6570 URI template (`resources/templates/list`, e.g. `"file://{+path}"`);
 //! `#[prompt]` exposes a reusable prompt template whose arguments come straight
 //! from the function signature (`prompts/list` + `prompts/get`). Capabilities are
 //! derived from which markers are present — declaring a `#[resource]` is what
 //! advertises the `resources` capability, so they can't drift from the impl.
-//!
-//! (v4 today serves fixed-URI resources; RFC 6570 templated URIs like
-//! `file://{path}` are a tracked follow-up.)
 //!
 //! Run with: `cargo run -p turbomcp --example resources_prompts`
 

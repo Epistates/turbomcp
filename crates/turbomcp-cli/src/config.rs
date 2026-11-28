@@ -272,11 +272,22 @@ impl Entry {
                 Ok(upstream)
             }
             (None, Some(url)) => {
-                if !self.env.is_empty() || self.turbomcp.inherit.is_some() {
-                    bail!("has `env` or `inherit`, which only a command server takes");
+                if !self.env.is_empty()
+                    || self.turbomcp.inherit.is_some()
+                    || !self.args.is_empty()
+                    || self.cwd.is_some()
+                {
+                    bail!(
+                        "has `env`, `inherit`, `args` or `cwd`, which only a command server takes"
+                    );
                 }
                 let url = interpolate(&url)?;
-                let websocket = url.starts_with("ws://") || url.starts_with("wss://");
+                let websocket = url
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("ws://"))
+                    || url
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("wss://"));
                 let mut upstream = match kind.as_deref() {
                     None if websocket => Upstream::websocket(url),
                     None | Some("http" | "streamable-http" | "streamablehttp") => {
@@ -299,14 +310,21 @@ impl Entry {
     }
 }
 
-/// `text` with its `${…}` variables replaced (see the module docs). A
-/// variable that isn't set, with no fallback, is an error naming it, not an
-/// empty string. Errors never quote `text`: it may hold a secret around the
-/// variable.
+/// `text` with its `${…}` variables replaced (see the module docs). Write
+/// `$${…}` for a literal `${…}`. A variable that isn't set, with no fallback,
+/// is an error naming it, not an empty string. Errors never quote `text`: it
+/// may hold a secret around the variable.
 pub fn interpolate(text: &str) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${") {
+        // `$${...}` escapes a literal `${...}`.
+        if start > 0 && rest.as_bytes()[start - 1] == b'$' {
+            out.push_str(&rest[..start - 1]);
+            out.push_str("${");
+            rest = &rest[start + 2..];
+            continue;
+        }
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let Some(end) = after.find('}') else {
@@ -343,6 +361,8 @@ fn variable(body: &str) -> Result<String> {
         _ => std::env::var(name.strip_prefix("env:").unwrap_or(name)).ok(),
     };
     match (found, fallback) {
+        // POSIX `${VAR:-fallback}` falls back when unset OR empty.
+        (Some(value), Some(fallback)) if value.is_empty() => Ok(fallback.to_owned()),
         (Some(value), _) => Ok(value),
         (None, Some(fallback)) => Ok(fallback.to_owned()),
         (None, None) => bail!(

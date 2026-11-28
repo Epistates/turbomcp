@@ -5,12 +5,8 @@
 //! `2025-11-25`, and `2026-07-28`.
 //!
 //! `2026-07-28` **froze** on 2026-07-28 (upstream tag `2026-07-28`, dated
-//! directory `schema/2026-07-28/`), so it is now a dated variant like every
-//! other revision: [`ProtocolVersion::V2026_07_28`]. Until then it was modeled
-//! as a slip-proof *channel* named `Draft`, which survives as a deprecated
-//! alias — same wire string, same dispatch — so existing code keeps compiling.
-//! `schema/draft/` currently holds a byte-identical copy of the frozen schema;
-//! when a genuinely new draft opens upstream, it gets its own channel again.
+//! directory `schema/2026-07-28/`), so it is a dated variant like every other
+//! revision: [`ProtocolVersion::V2026_07_28`].
 
 use alloc::string::{String, ToString};
 
@@ -20,8 +16,7 @@ use alloc::string::{String, ToString};
 /// Serializes to / deserializes from the wire string (e.g. `"2025-11-25"`,
 /// `"2026-07-28"`); unrecognized strings round-trip through
 /// [`ProtocolVersion::Unknown`] rather than failing to parse.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(from = "String", into = "String")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProtocolVersion {
     /// `2024-11-05` — first stable revision.
@@ -30,14 +25,43 @@ pub enum ProtocolVersion {
     V2025_03_26,
     /// `2025-06-18` — removed batches.
     V2025_06_18,
-    /// `2025-11-25` — current stable; stateful, core Tasks, `initialize`/`ping`.
+    /// `2025-11-25` — stateful, core Tasks, `initialize`/`ping`.
     V2025_11_25,
     /// `2026-07-28` — stateless model (`server/discover`,
     /// `subscriptions/listen`, MRTR), Tasks moved out to an extension.
-    /// Frozen 2026-07-28; before that this was the `Draft` channel.
     V2026_07_28,
     /// Any version string this build does not recognize.
     Unknown(String),
+}
+
+impl serde::Serialize for ProtocolVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ProtocolVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct VersionVisitor;
+
+        impl serde::de::Visitor<'_> for VersionVisitor {
+            type Value = ProtocolVersion;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("an MCP protocol version string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ProtocolVersion::from_wire(v))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ProtocolVersion::from(v))
+            }
+        }
+
+        deserializer.deserialize_str(VersionVisitor)
+    }
 }
 
 impl ProtocolVersion {
@@ -54,15 +78,15 @@ impl ProtocolVersion {
         &[Self::V2025_06_18, Self::V2025_11_25, Self::V2026_07_28];
 
     /// The stateful revisions: those that negotiate with an `initialize`
-    /// handshake and carry per-session state, as opposed to the draft's
+    /// handshake and carry per-session state, as opposed to the stateless
     /// per-request model.
     pub const STATEFUL: &'static [Self] = &[Self::V2025_06_18, Self::V2025_11_25];
 
     /// Whether this version uses the `initialize` handshake and per-session
     /// state (see [`STATEFUL`](Self::STATEFUL)).
     #[must_use]
-    pub fn is_stateful(&self) -> bool {
-        Self::STATEFUL.contains(self)
+    pub const fn is_stateful(&self) -> bool {
+        matches!(self, Self::V2025_06_18 | Self::V2025_11_25)
     }
 
     /// The stateless revisions: version and client state ride every request's
@@ -73,17 +97,17 @@ impl ProtocolVersion {
     /// [`STATELESS`](Self::STATELESS)). An unknown version is neither stateful
     /// nor stateless: ask the positive question you mean.
     #[must_use]
-    pub fn is_stateless(&self) -> bool {
-        Self::STATELESS.contains(self)
+    pub const fn is_stateless(&self) -> bool {
+        matches!(self, Self::V2026_07_28)
     }
 
     /// Whether this version has **core** Tasks: the `tasks/*` methods, the
     /// `tasks` server capability, and `Tool.execution`.
     ///
-    /// Only `2025-11-25`. `2025-06-18` predates Tasks entirely, and the draft
+    /// Only `2025-11-25`. `2025-06-18` predates Tasks entirely, and `2026-07-28`
     /// moved them out into an extension.
     #[must_use]
-    pub fn has_core_tasks(&self) -> bool {
+    pub const fn has_core_tasks(&self) -> bool {
         matches!(self, Self::V2025_11_25)
     }
 
@@ -116,8 +140,11 @@ impl ProtocolVersion {
 
     /// Whether this build supports `self` as a first-class dispatch target.
     #[must_use]
-    pub fn is_supported(&self) -> bool {
-        Self::SUPPORTED.contains(self)
+    pub const fn is_supported(&self) -> bool {
+        matches!(
+            self,
+            Self::V2025_06_18 | Self::V2025_11_25 | Self::V2026_07_28
+        )
     }
 
     /// Whether `self` names a *published* MCP protocol version this build
@@ -128,7 +155,7 @@ impl ProtocolVersion {
     /// transport can tolerate a recognized version header (letting a session's
     /// negotiated version govern) while still rejecting an unrecognized string.
     #[must_use]
-    pub fn is_recognized(&self) -> bool {
+    pub const fn is_recognized(&self) -> bool {
         !matches!(self, Self::Unknown(_))
     }
 }

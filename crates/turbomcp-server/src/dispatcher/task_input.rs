@@ -170,9 +170,15 @@ impl TaskInputRelay {
         };
         for (key, request) in sends {
             let id = RequestId::from(format!("srv-{}", uuid::Uuid::new_v4()));
-            // Any of the owner's streams may carry the answer: a task's
-            // `tasks/result` call can come from a later session.
-            let (answer, guard) = self.pending.register(id.clone(), None);
+            // Scope the pending answer strictly to the task's owner so another
+            // tenant or session can never hijack this task's elicitation or
+            // sampling request even if it learns `id`.
+            let scope = match &owner {
+                TaskOwner::Principal(p) => crate::mrtr::PendingScope::Principal(p.clone()),
+                TaskOwner::Session(s) => crate::mrtr::PendingScope::Stream(s.clone()),
+                TaskOwner::Anonymous => crate::mrtr::PendingScope::Anonymous,
+            };
+            let (answer, guard) = self.pending.register(id.clone(), scope);
             if stream
                 .send(related_request(id, &request, task_id))
                 .await
@@ -226,11 +232,23 @@ impl TaskInputRelay {
                 }
                 self.release(&a.task_id, &a.key);
             }
-            _ => tracing::warn!(
-                task = %a.task_id,
-                key = %a.key,
-                "the client answered a task's input request with an empty response",
-            ),
+            _ => {
+                tracing::warn!(
+                    task = %a.task_id,
+                    key = %a.key,
+                    "the client answered a task's input request with an empty response",
+                );
+                let empty_err = turbomcp_core::JsonRpcError {
+                    code: turbomcp_core::codes::INTERNAL_ERROR,
+                    message: "client answered task input request with an empty response".to_owned(),
+                    data: None,
+                };
+                let _ = a
+                    .store
+                    .fail_input(&a.owner, &a.task_id, &a.key, empty_err)
+                    .await;
+                self.release(&a.task_id, &a.key);
+            }
         }
     }
 

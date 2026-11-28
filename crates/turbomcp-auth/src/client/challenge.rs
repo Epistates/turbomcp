@@ -91,9 +91,31 @@ pub fn parse_bearer_challenges<'a>(
     lines.into_iter().find_map(parse_bearer_challenge)
 }
 
+/// RFC 9110 §5.6.2 `tchar`.
+fn is_tchar(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
 /// Parse `name=value` / `name="value"` pairs until the next challenge scheme
 /// (or end of input). Stops at a bare token that isn't followed by `=` — that
-/// is the next challenge's scheme name per RFC 7235's grammar.
+/// is the next challenge's scheme name per RFC 7235/9110's grammar.
 fn parse_auth_params(input: &str) -> (BTreeMap<String, String>, &str) {
     let mut params = BTreeMap::new();
     let mut rest = input;
@@ -102,12 +124,17 @@ fn parse_auth_params(input: &str) -> (BTreeMap<String, String>, &str) {
         if rest.is_empty() {
             break;
         }
-        // token
-        let name_end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .unwrap_or(rest.len());
+        // token (RFC 9110 tchar+)
+        let name_end = rest.find(|c: char| !is_tchar(c)).unwrap_or(rest.len());
         let name = &rest[..name_end];
         if name.is_empty() {
+            // Skip past malformed non-token junk until the next comma outside quotes
+            // so a preceding challenge can't smuggle a fake scheme.
+            if let Some(comma) = rest.find(',') {
+                rest = &rest[comma + 1..];
+                continue;
+            }
+            rest = "";
             break;
         }
         let after = rest[name_end..].trim_start();

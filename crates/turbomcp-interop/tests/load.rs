@@ -106,6 +106,7 @@ async fn load() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
+    assert!(secs >= 1, "TURBOMCP_LOAD_SECS must be >= 1");
     let levels: Vec<usize> = std::env::var("TURBOMCP_LOAD_CONCURRENCY")
         .unwrap_or_else(|_| "1,16,64".into())
         .split(',')
@@ -114,8 +115,12 @@ async fn load() {
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let out_path = std::env::var("TURBOMCP_LOAD_OUT")
-        .unwrap_or_else(|_| format!("../../target/load/{started}.csv"));
+    let out_path = std::env::var("TURBOMCP_LOAD_OUT").unwrap_or_else(|_| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/load/{started}.csv"))
+            .to_string_lossy()
+            .into_owned()
+    });
     if let Some(dir) = std::path::Path::new(&out_path).parent() {
         std::fs::create_dir_all(dir).expect("output directory");
     }
@@ -142,9 +147,12 @@ async fn load() {
                 }
                 let sdk = match (name.as_str(), transport) {
                     ("turbomcp", "pipe") => Sdk::Turbo(Arc::new(adders::turbomcp(era).await)),
-                    ("turbomcp", _) => Sdk::Turbo(Arc::new(adders::turbomcp_http(era).await)),
-                    (_, "pipe") => Sdk::Rmcp(Arc::new(adders::rmcp(era).await)),
-                    _ => Sdk::Rmcp(Arc::new(adders::rmcp_http(era).await)),
+                    ("turbomcp", "http") => Sdk::Turbo(Arc::new(adders::turbomcp_http(era).await)),
+                    ("rmcp", "pipe") => Sdk::Rmcp(Arc::new(adders::rmcp(era).await)),
+                    ("rmcp", "http") => Sdk::Rmcp(Arc::new(adders::rmcp_http(era).await)),
+                    (other_sdk, other_transport) => {
+                        panic!("unknown SDK/transport pair: ({other_sdk}, {other_transport})");
+                    }
                 };
                 clients.push((name.clone(), Arc::new(sdk)));
             }

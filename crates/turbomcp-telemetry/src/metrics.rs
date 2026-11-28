@@ -34,13 +34,7 @@ use pin_project_lite::pin_project;
 use tower::{Layer, Service};
 use turbomcp_core::{JsonRpcMessage, McpRequest};
 
-use crate::semconv::{self, Outcome, Target};
-
-/// Bucket boundaries for the duration histogram, in seconds: the ones the
-/// MCP conventions specify. The SDK's defaults are millisecond-scale.
-const DURATION_BOUNDARIES: [f64; 14] = [
-    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
-];
+use crate::semconv::{self, DURATION_BOUNDARIES, Outcome, Target};
 
 /// The instruments, built once and shared (cheap clones — the OTel handles are
 /// `Arc`-backed).
@@ -52,8 +46,7 @@ struct Instruments {
 }
 
 impl Instruments {
-    fn new() -> Self {
-        let meter = global::meter("turbomcp");
+    fn from_meter(meter: &opentelemetry::metrics::Meter) -> Self {
         Self {
             duration: meter
                 .f64_histogram("mcp.server.operation.duration")
@@ -78,6 +71,10 @@ impl Instruments {
                 .build(),
         }
     }
+
+    fn new() -> Self {
+        Self::from_meter(&global::meter("turbomcp"))
+    }
 }
 
 /// A [`tower::Layer`] recording per-request OpenTelemetry metrics. Compose it
@@ -95,6 +92,16 @@ impl MetricsLayer {
     pub fn new() -> Self {
         Self {
             instruments: Arc::new(Instruments::new()),
+            extra_methods: Arc::from([]),
+        }
+    }
+
+    /// Build the layer against a specific [`Meter`](opentelemetry::metrics::Meter)
+    /// rather than the global meter provider.
+    #[must_use]
+    pub fn with_meter(meter: &opentelemetry::metrics::Meter) -> Self {
+        Self {
+            instruments: Arc::new(Instruments::from_meter(meter)),
             extra_methods: Arc::from([]),
         }
     }
@@ -278,7 +285,7 @@ fn record(instruments: &Instruments, pending: Pending, outcome: &Outcome, start:
     if let Some(code) = outcome.status_code {
         labels.push(KeyValue::new(
             semconv::RPC_RESPONSE_STATUS_CODE,
-            code.to_string(),
+            semconv::status_code_label(code).into_owned(),
         ));
     }
     instruments.duration.record(elapsed, &labels);
@@ -294,10 +301,11 @@ where
         let this = self.project();
         let result = std::task::ready!(this.inner.poll(cx));
         if let Some(pending) = this.pending.take() {
+            let is_tool = matches!(pending.target, Some(Target::Tool(_)));
             record(
                 this.instruments,
                 pending,
-                &Outcome::of(&result),
+                &Outcome::of_for(&result, is_tool),
                 *this.start,
             );
         }

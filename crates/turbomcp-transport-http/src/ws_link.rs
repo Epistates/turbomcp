@@ -115,7 +115,7 @@ const WRITE_QUEUE: usize = 64;
 pub(crate) struct Link<M, R> {
     frames: R,
     out: mpsc::Sender<M>,
-    writer: JoinHandle<Result<(), BoxError>>,
+    writer: Option<JoinHandle<Result<(), BoxError>>>,
     codec: DefaultCodec,
     keepalive: Option<Keepalive>,
     last_inbound: Instant,
@@ -129,6 +129,18 @@ pub(crate) struct Link<M, R> {
         Arc<dyn turbomcp_service::RateLimiter>,
         turbomcp_service::RateKey,
     )>,
+    /// Decoded inbound message waiting on an async rate-limit check, kept on
+    /// `self` so cancelling `recv()` mid-check never silently drops a frame.
+    #[cfg(feature = "server")]
+    pending_inbound: Option<JsonRpcMessage>,
+}
+
+impl<M, R> Drop for Link<M, R> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
+    }
 }
 
 impl<M, S, E> Link<M, SplitStream<S>>
@@ -144,7 +156,7 @@ where
         Self {
             frames,
             out,
-            writer: tokio::spawn(write(sink, queue)),
+            writer: Some(tokio::spawn(write(sink, queue))),
             codec: DefaultCodec::default(),
             keepalive,
             last_inbound: Instant::now(),
@@ -154,6 +166,8 @@ where
             network: turbomcp_service::NetworkFacts::websocket(),
             #[cfg(feature = "server")]
             rate: None,
+            #[cfg(feature = "server")]
+            pending_inbound: None,
         }
     }
 }
@@ -185,24 +199,6 @@ impl<M, R> Link<M, R> {
         self
     }
 
-    /// The answer to `msg` when it's a request over the rate limit: the
-    /// error HTTP sends with its `429`, with the wait in `data`.
-    #[cfg(feature = "server")]
-    fn over_budget(&self, msg: &JsonRpcMessage) -> Option<JsonRpcMessage> {
-        let (JsonRpcMessage::Request(req), Some((limiter, key))) = (msg, &self.rate) else {
-            return None;
-        };
-        let retry_after = limiter.check(key).err()?;
-        let error = turbomcp_core::JsonRpcError {
-            code: turbomcp_core::codes::SERVER_ERROR,
-            message: "rate limit exceeded".into(),
-            data: Some(serde_json::json!({
-                "retryAfterMs": u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
-            })),
-        };
-        Some(turbomcp_core::JsonRpcResponse::error(req.id.clone(), error).into())
-    }
-
     /// Where to set the code this link closes with.
     #[cfg(feature = "server")]
     pub(crate) fn close_with(&self) -> CloseWith {
@@ -218,15 +214,44 @@ impl<M, R> Link<M, R> {
     }
 }
 
+/// The answer to `msg` when it's a request over the rate limit: the error HTTP
+/// sends with its `429`, with the wait in `data`. Free function (rather than
+/// `&self`) so `Link::recv` stays `Send` without requiring `R: Sync`.
+#[cfg(feature = "server")]
+async fn over_budget(
+    rate: Option<&(
+        Arc<dyn turbomcp_service::RateLimiter>,
+        turbomcp_service::RateKey,
+    )>,
+    msg: &JsonRpcMessage,
+) -> Option<JsonRpcMessage> {
+    let (JsonRpcMessage::Request(req), Some((limiter, key))) = (msg, rate) else {
+        return None;
+    };
+    let retry_after = limiter.check(key).await.err()?;
+    let error = turbomcp_core::JsonRpcError {
+        code: turbomcp_core::codes::SERVER_ERROR,
+        message: "rate limit exceeded".into(),
+        data: Some(serde_json::json!({
+            "retryAfterMs": u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+        })),
+    };
+    Some(turbomcp_core::JsonRpcResponse::error(req.id.clone(), error).into())
+}
+
 async fn write<M, K>(mut sink: K, mut queue: mpsc::Receiver<M>) -> Result<(), BoxError>
 where
     K: Sink<M> + Unpin,
     K::Error: std::error::Error + Send + Sync + 'static,
 {
+    const MAX_BATCH: usize = 32;
+    let mut pending = 0usize;
     while let Some(frame) = queue.recv().await {
         sink.feed(frame).await?;
-        if queue.is_empty() {
+        pending += 1;
+        if pending >= MAX_BATCH || queue.is_empty() {
             sink.flush().await?;
+            pending = 0;
         }
     }
     sink.close().await?;
@@ -244,8 +269,17 @@ where
             let next = match self.keepalive {
                 None => self.frames.next().await,
                 Some(keepalive) => {
-                    let deadline = self.last_inbound + keepalive.interval * (self.idle_pings + 1);
-                    match tokio::time::timeout_at(deadline, self.frames.next()).await {
+                    let deadline = keepalive
+                        .interval
+                        .checked_mul(self.idle_pings.saturating_add(1))
+                        .and_then(|d| self.last_inbound.checked_add(d));
+                    let waited = match deadline {
+                        Some(deadline) => {
+                            tokio::time::timeout_at(deadline, self.frames.next()).await
+                        }
+                        None => Ok(self.frames.next().await),
+                    };
+                    match waited {
                         Ok(next) => next,
                         Err(_idle) => {
                             if keepalive
@@ -258,7 +292,7 @@ where
                                 );
                                 return Ok(None);
                             }
-                            self.idle_pings += 1;
+                            self.idle_pings = self.idle_pings.saturating_add(1);
                             // A full queue means the writer is busy; the next
                             // interval probes again.
                             let _ = self.out.try_send(M::ping());
@@ -310,21 +344,31 @@ where
     /// the keepalive's deadline and count live in the link.
     async fn recv(&mut self) -> Result<Option<JsonRpcMessage>, WsError> {
         loop {
+            #[cfg(feature = "server")]
+            if let Some(msg) = self.pending_inbound.as_ref() {
+                if let Some(refusal) = over_budget(self.rate.as_ref(), msg).await {
+                    self.pending_inbound = None;
+                    let _ = self.out.try_send(M::text(self.codec.encode(&refusal)?)?);
+                    continue;
+                }
+                return Ok(self.pending_inbound.take());
+            }
             let Some(frame) = self.next_frame().await? else {
                 return Ok(None);
             };
             match frame.read() {
                 Read::Data(bytes) => {
                     let msg = decode_message(&self.codec, bytes).map_err(WsError::InvalidFrame)?;
-                    // Queued without waiting, so `recv` stays cancel-safe; a
-                    // peer flooding past a full queue loses the refusal, not
-                    // the connection.
+                    // Keep `msg` in `pending_inbound` across the async rate-limit
+                    // check so cancelling `recv` mid-check never drops a frame.
                     #[cfg(feature = "server")]
-                    if let Some(refusal) = self.over_budget(&msg) {
-                        let _ = self.out.try_send(M::text(self.codec.encode(&refusal)?)?);
-                        continue;
+                    {
+                        self.pending_inbound = Some(msg);
                     }
-                    return Ok(Some(msg));
+                    #[cfg(not(feature = "server"))]
+                    {
+                        return Ok(Some(msg));
+                    }
                 }
                 Read::Close => return Ok(None),
                 Read::Skip => {}
@@ -334,7 +378,7 @@ where
 
     /// Best-effort: a peer that already closed gets nothing more, and that is
     /// not a failure of this side.
-    async fn close(self) -> Result<(), WsError> {
+    async fn close(mut self) -> Result<(), WsError> {
         let (code, reason) = self.close_with.get().unwrap_or_else(|| {
             if self
                 .going_away
@@ -347,8 +391,13 @@ where
             }
         });
         let _ = self.out.send(M::close(code, reason)).await;
-        drop(self.out);
-        if let Ok(Err(e)) = self.writer.await {
+        // Take the writer handle before dropping `self` so `Drop` won't abort
+        // it while we wait for the Close frame to flush cleanly.
+        let writer = self.writer.take();
+        drop(self);
+        if let Some(writer) = writer
+            && let Ok(Err(e)) = writer.await
+        {
             tracing::debug!(error = %e, "websocket close did not complete cleanly");
         }
         Ok(())

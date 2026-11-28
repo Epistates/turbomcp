@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
@@ -228,6 +229,55 @@ pub async fn ttl_elapsed(ttl_ms: Option<i64>) {
     }
 }
 
+/// Spawn background work for a task with unified cancellation, TTL expiry,
+/// panic catching, completion recording, and status notification.
+///
+/// Both `2025-11-25` core Tasks and `2026-07-28` `turbomcp-ext-tasks` run
+/// detached tool calls through this helper so TTL enforcement, panic handling,
+/// `tracing` span parenting, and terminal notifications stay identical across
+/// protocol revisions.
+pub fn spawn_task_work<F, M, N, NFut>(
+    store: Arc<dyn TaskBackend>,
+    task_id: String,
+    ttl_ms: Option<i64>,
+    cancel: CancellationToken,
+    work: F,
+    map_result: M,
+    on_terminal: N,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+    M: FnOnce(Result<F::Output, String>) -> TaskOutcome + Send + 'static,
+    N: FnOnce(String) -> NFut + Send + 'static,
+    NFut: Future<Output = ()> + Send + 'static,
+{
+    let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
+    let fut = async move {
+        let outcome = tokio::select! {
+            // `tasks/cancel`, expiry purge in `TaskStore::live()`, or session
+            // teardown already transitioned the record; still notify subscribers.
+            () = cancel.cancelled() => {
+                on_terminal(task_id).await;
+                return;
+            }
+            // Out of time: stop the work and fail the task now.
+            () = ttl_elapsed(ttl_ms) => {
+                cancel.cancel();
+                TaskOutcome::expired(ttl_ms.unwrap_or_default())
+            }
+            // Catch panics so a panicking handler never leaves the task
+            // permanently `working`.
+            out = turbomcp_service::__private::catch_panic(work) => {
+                map_result(out)
+            }
+        };
+        store.complete(&task_id, outcome).await;
+        on_terminal(task_id).await;
+    };
+    tokio::spawn(tracing::Instrument::instrument(fut, span))
+}
+
 /// Resolves to the client's answer to one input request (its result, or the
 /// JSON-RPC error it answered with), or `None` when the task ends (or is
 /// forgotten) first.
@@ -389,6 +439,9 @@ impl Inputs {
 }
 
 struct Entry {
+    /// Monotonic insertion sequence, immune to wall-clock adjustments, used
+    /// for stable `tasks/list` keyset pagination.
+    seq: u64,
     owner: TaskOwner,
     /// What its running slot counts against, when not its owner.
     quota_key: Option<String>,
@@ -401,7 +454,7 @@ struct Entry {
     finished: Option<Instant>,
     ttl_ms: Option<i64>,
     poll_interval_ms: Option<i64>,
-    outcome: Option<Result<Value, JsonRpcError>>,
+    outcome: Option<Arc<Result<Value, JsonRpcError>>>,
     cancel: CancellationToken,
     /// Wakes `wait_result` on every transition; dropped with the entry.
     notify: watch::Sender<()>,
@@ -414,14 +467,15 @@ impl Entry {
             .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
     }
 
-    /// When a running task runs out its TTL.
+    /// When a running task runs out its TTL (`None` if unlimited or beyond
+    /// representable `Instant`).
     fn deadline(&self) -> Option<Instant> {
-        self.ttl().map(|ttl| self.created + ttl)
+        self.ttl().and_then(|ttl| self.created.checked_add(ttl))
     }
 
     /// Past its TTL while still running.
     fn overdue(&self, now: Instant) -> bool {
-        !self.status.is_terminal() && self.deadline().is_some_and(|deadline| now > deadline)
+        !self.status.is_terminal() && self.deadline().is_some_and(|deadline| now >= deadline)
     }
 
     /// Finished, and kept for a full TTL since.
@@ -456,7 +510,7 @@ impl Entry {
     ) {
         self.status = status;
         self.status_message = message;
-        self.outcome = Some(outcome);
+        self.outcome = Some(Arc::new(outcome));
         self.finished = Some(Instant::now());
         self.inputs.clear();
         self.touch();
@@ -472,7 +526,23 @@ impl Entry {
             ttl_ms: self.ttl_ms,
             poll_interval_ms: self.poll_interval_ms,
             input_requests: self.inputs.outstanding.clone(),
-            outcome: self.outcome.clone(),
+            outcome: self.outcome.as_deref().cloned(),
+        }
+    }
+
+    /// Snapshot without cloning the potentially multi-MiB `outcome` payload,
+    /// for `tasks/list` which never emits outcomes on the wire.
+    fn snapshot_summary(&self, id: &str) -> TaskSnapshot {
+        TaskSnapshot {
+            task_id: id.to_owned(),
+            status: self.status,
+            status_message: self.status_message.clone(),
+            created_at: rfc3339(self.created_wall),
+            last_updated_at: rfc3339(self.updated_wall),
+            ttl_ms: self.ttl_ms,
+            poll_interval_ms: self.poll_interval_ms,
+            input_requests: self.inputs.outstanding.clone(),
+            outcome: None,
         }
     }
 }
@@ -488,6 +558,7 @@ type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 /// wires.
 pub struct TaskStore {
     inner: Mutex<HashMap<String, Entry>>,
+    next_seq: AtomicU64,
     capacity: usize,
     owner_limit: usize,
     poll_interval_ms: Option<i64>,
@@ -511,6 +582,7 @@ impl Default for TaskStore {
     fn default() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            next_seq: AtomicU64::new(1),
             capacity: Self::DEFAULT_CAPACITY,
             owner_limit: Self::DEFAULT_OWNER_LIMIT,
             poll_interval_ms: Some(Self::DEFAULT_POLL_INTERVAL_MS),
@@ -600,6 +672,29 @@ impl TaskStore {
     }
 }
 
+/// Whether serializing `value` as JSON produces more than `limit` bytes,
+/// without allocating a buffer and stopping as soon as `limit` is exceeded.
+fn serialized_exceeds(value: &Value, limit: usize) -> bool {
+    struct CountingSink {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for CountingSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written = self.written.saturating_add(buf.len());
+            if self.written > self.limit {
+                return Err(std::io::Error::other("limit exceeded"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = CountingSink { written: 0, limit };
+    serde_json::to_writer(&mut sink, value).is_err()
+}
+
 /// `id`'s entry, if `owner` holds it.
 fn owned<'a>(
     map: &'a mut HashMap<String, Entry>,
@@ -654,7 +749,9 @@ impl TaskBackend for TaskStore {
             ));
         }
         let now_wall = OffsetDateTime::now_utc();
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let entry = Entry {
+            seq,
             owner: owner.clone(),
             quota_key: task.quota_key,
             status: TaskStatus::Working,
@@ -676,16 +773,12 @@ impl TaskBackend for TaskStore {
     }
 
     async fn complete(&self, task_id: &str, outcome: TaskOutcome) {
-        let mut map = self.lock();
-        let Some(entry) = map.get_mut(task_id) else {
-            return;
-        };
-        if entry.status.is_terminal() {
-            return;
-        }
+        // Measure serialized result size *before* acquiring the global mutex
+        // using a zero-allocation counting sink that aborts immediately past
+        // `max_result_bytes`.
         let too_big = match &outcome {
             TaskOutcome::Completed(v) | TaskOutcome::FailedResult { result: v, .. } => {
-                serde_json::to_vec(v).map_or(usize::MAX, |b| b.len()) > self.max_result_bytes
+                serialized_exceeds(v, self.max_result_bytes)
             }
             TaskOutcome::Error(_) => false,
         };
@@ -708,6 +801,15 @@ impl TaskBackend for TaskStore {
             }
             TaskOutcome::Error(e) => (TaskStatus::Failed, Some(e.message.clone()), Err(e)),
         };
+        let mut map = self.lock();
+        let now = Instant::now();
+        map.retain(|id, entry| id == task_id || !entry.collectable(now));
+        let Some(entry) = map.get_mut(task_id) else {
+            return;
+        };
+        if entry.status.is_terminal() {
+            return;
+        }
         entry.finish(status, message, outcome);
     }
 
@@ -747,23 +849,21 @@ impl TaskBackend for TaskStore {
         cursor: Option<&str>,
         page_size: usize,
     ) -> Result<(Vec<TaskSnapshot>, Option<String>), TaskError> {
-        // A keyset cursor, `{created-nanos}:{id}` of the last task returned:
-        // an offset shifted whenever a task was collected between pages, and
-        // skipped the one behind it ("tasks/list MUST include every
-        // retrievable task").
+        // A monotonic keyset cursor, `{seq}:{id}` of the last task returned:
+        // immune to wall-clock adjustments and timestamp ties, and stable when
+        // an earlier task is collected between pages ("tasks/list MUST include
+        // every retrievable task").
         let after = match cursor {
             None => None,
             Some(c) => {
-                let (nanos, id) = c.split_once(':').ok_or(TaskError::InvalidCursor)?;
-                let nanos = nanos
-                    .parse::<i128>()
-                    .map_err(|_| TaskError::InvalidCursor)?;
-                Some((nanos, id.to_owned()))
+                let (seq, id) = c.split_once(':').ok_or(TaskError::InvalidCursor)?;
+                let seq = seq.parse::<u64>().map_err(|_| TaskError::InvalidCursor)?;
+                Some((seq, id.to_owned()))
             }
         };
         let map = self.live();
-        let key = |id: &String, e: &Entry| (e.created_wall.unix_timestamp_nanos(), id.clone());
-        let mut all: Vec<((i128, String), &Entry)> = map
+        let key = |id: &String, e: &Entry| (e.seq, id.clone());
+        let mut all: Vec<((u64, String), &Entry)> = map
             .iter()
             .filter(|(_, e)| &e.owner == owner)
             .map(|(id, e)| (key(id, e), e))
@@ -773,9 +873,12 @@ impl TaskBackend for TaskStore {
         let more = all.len() > page_size;
         all.truncate(page_size);
         let next = more
-            .then(|| all.last().map(|((nanos, id), _)| format!("{nanos}:{id}")))
+            .then(|| all.last().map(|((seq, id), _)| format!("{seq}:{id}")))
             .flatten();
-        let page = all.iter().map(|((_, id), e)| e.snapshot(id)).collect();
+        let page = all
+            .iter()
+            .map(|((_, id), e)| e.snapshot_summary(id))
+            .collect();
         Ok((page, next))
     }
 
@@ -813,7 +916,7 @@ impl TaskBackend for TaskStore {
                 let mut map = self.live();
                 let entry = owned(&mut map, owner, task_id)?;
                 if entry.status.is_terminal() {
-                    return Ok(entry.outcome.clone().unwrap_or_else(|| {
+                    return Ok(entry.outcome.as_deref().cloned().unwrap_or_else(|| {
                         Err(JsonRpcError {
                             code: turbomcp_core::codes::INTERNAL_ERROR,
                             message: "task finished without an outcome".to_owned(),

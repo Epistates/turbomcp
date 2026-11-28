@@ -286,21 +286,113 @@ where
 
     // Invalid frames this peer has sent, for the log (see below).
     let mut invalid_frames = 0u64;
+    // Buffered reader-synthesized error replies (`-32700`, `-32600`, capacity
+    // refusals) when `tx` is temporarily full: keeps healthy in-flight work
+    // alive instead of tearing down the connection, while bounding memory and
+    // pausing `transport.recv()` once full.
+    const MAX_PENDING_REPLIES: usize = 64;
+    let mut pending_replies: std::collections::VecDeque<JsonRpcMessage> =
+        std::collections::VecDeque::new();
+    // A control message waiting for a control permit: parked outside `recv` so
+    // the outer `select!` keeps draining `rx` (preventing single-writer actor
+    // deadlock when handlers hold control permits across `out_tx.send`).
+    let mut pending_control: Option<JsonRpcMessage> = None;
+
+    macro_rules! dispatch_frame {
+        ($msg:expr, $permit:expr) => {{
+            let msg: JsonRpcMessage = $msg;
+            let permit = $permit;
+            let mut ready = svc.clone();
+            let out_tx = tx.clone();
+            // Kept for the error and panic paths: a request whose handler fails
+            // or unwinds is still owed a response.
+            let reply_id = match &msg {
+                JsonRpcMessage::Request(r) => Some(r.id.clone()),
+                _ => None,
+            };
+            // `call` runs here, on the reader, whenever the service is ready
+            // without waiting (the dispatcher always is): that keeps the
+            // service seeing frames in arrival order, so a cancellation can't
+            // overtake the request it cancels. Synchronous panics in
+            // `poll_ready` or `call` are caught here so they never tear down
+            // the connection.
+            let queued = ReplyQueued::default();
+            let mut request = McpRequest::new(msg)
+                .with(queued.clone())
+                .with(connection_id.clone())
+                .with(peer.clone())
+                .with(turbomcp_core::ConnectionClosed(closed.clone()));
+            if let Some(identity) = &identity {
+                request.extensions.insert(identity.clone());
+            }
+            if let Some(token) = &subject_token {
+                request.extensions.insert(token.clone());
+            }
+            if let Some(rules) = &scope_rules {
+                request.extensions.insert(rules.clone());
+            }
+            if let Some(network) = &network {
+                request.extensions.insert(network.clone());
+            }
+            let sync_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                match poll_fn(|cx| ready.poll_ready(cx)).now_or_never() {
+                    Some(Ok(())) => {
+                        let fut = ready.call(request);
+                        Box::pin(fut) as futures::future::BoxFuture<'static, _>
+                    }
+                    Some(Err(e)) => Box::pin(async move { Err(e) }),
+                    None => Box::pin(async move {
+                        poll_fn(|cx| ready.poll_ready(cx)).await?;
+                        ready.call(request).await
+                    }),
+                }
+            }));
+            let call: futures::future::BoxFuture<'static, _> = match sync_outcome {
+                Ok(fut) => fut,
+                Err(payload) => {
+                    let detail = crate::panic::unwind_detail(&*payload).to_owned();
+                    let reply = crate::panic::panic_reply(reply_id.clone(), &detail);
+                    Box::pin(async move { Ok(reply) })
+                }
+            };
+            handlers.spawn(async move {
+                let _permit = permit; // released when the handler ends
+                // Marked on every path, so nothing waits forever.
+                let _queued = MarkOnDrop(queued);
+                match catch_handler_panic(reply_id.clone(), call).await {
+                    Ok(Some(reply)) => {
+                        let _ = out_tx.send(reply).await;
+                    }
+                    Ok(None) => {} // notification: no reply
+                    // "The Server MUST reply with a Response, except for in
+                    // the case of Notifications": a service error is still an
+                    // answer.
+                    Err(e) => {
+                        tracing::warn!(error = %e, "rpc handler failed");
+                        if let Some(id) = reply_id {
+                            let _ = out_tx.send(e.into_response(id).into()).await;
+                        }
+                    }
+                }
+            });
+        }};
+    }
+
     let result = loop {
+        // Flush any buffered reader-synthesized error replies into `tx` when
+        // space opens up.
+        while let Some(front) = pending_replies.pop_front() {
+            if let Err(mpsc::error::TrySendError::Full(back)) = tx.try_send(front) {
+                pending_replies.push_front(back);
+                break;
+            }
+        }
         // Unbiased on purpose. Polling outbound first let a handler that
         // emits notifications faster than the peer reads keep this branch
         // winning, so the reader never ran and the peer's
         // `notifications/cancelled` for that very handler sat unread.
         tokio::select! {
             // Writes stay ordered: this is the only branch that writes.
-            //
-            // Once a frame is out of `rx` it has to be written: nothing else
-            // holds a copy. Racing the shutdown token against the write here
-            // dropped it instead, and — since an abandoned write may have
-            // emitted a partial frame — also marked the stream unusable, which
-            // skips the drain and aborts every other in-flight handler. The
-            // write is bounded by `write_timeout`, so shutdown loses little by
-            // letting it finish.
             Some(out) = rx.recv() => {
                 match tokio::time::timeout(write_timeout, transport.send(out)).await {
                     Ok(Ok(())) => {}
@@ -310,21 +402,23 @@ where
             }
             // Reap finished handlers so the JoinSet can't grow unbounded.
             Some(_joined) = handlers.join_next(), if !handlers.is_empty() => {}
+            // Dispatch a parked control frame as soon as a control permit frees.
+            permit = Arc::clone(&controls).acquire_owned(), if pending_control.is_some() => {
+                let permit = permit.expect("the control budget is never closed");
+                if let Some(msg) = pending_control.take() {
+                    dispatch_frame!(msg, permit);
+                }
+            }
             // Begin graceful shutdown.
             () = shutdown.cancelled() => break Ok(()),
-            // Read the next inbound frame.
-            frame = transport.recv() => {
+            // Read the next inbound frame (paused while a control frame waits
+            // for a permit or reader-synthesized error replies reach cap).
+            frame = transport.recv(), if pending_control.is_none() && pending_replies.len() < MAX_PENDING_REPLIES => {
                 match frame {
                     // One bad frame is the peer's bug, not a dead stream:
                     // answer it (unless it was a response) and read on.
-                    // Tearing down here used to abort every request in flight
-                    // on the connection over one malformed line.
                     Err(e) => match T::invalid_frame(e) {
                         Ok(bad) => {
-                            // The peer chooses how often this happens and
-                            // what the error quotes: one warning per
-                            // connection, the rest at debug, each bounded and
-                            // with control characters escaped.
                             invalid_frames += 1;
                             let shown: String = bad.to_string().chars().take(256).collect();
                             if invalid_frames == 1 {
@@ -335,10 +429,11 @@ where
                             } else {
                                 tracing::debug!(error = ?shown, count = invalid_frames, "invalid frame from peer");
                             }
-                            if let Some(reply) = bad.response()
-                                && tx.try_send(reply.into()).is_err()
-                            {
-                                break Err(ProtocolError::Transport("outbound capacity exceeded".into()));
+                            if let Some(reply) = bad.response() {
+                                let reply: JsonRpcMessage = reply.into();
+                                if let Err(mpsc::error::TrySendError::Full(reply)) = tx.try_send(reply) {
+                                    pending_replies.push_back(reply);
+                                }
                             }
                         }
                         Err(e) => break Err(ProtocolError::Transport(e.to_string())),
@@ -356,102 +451,29 @@ where
                         // busy with long calls has exhausted.
                         let application = matches!(&msg, JsonRpcMessage::Request(r)
                             if r.method != "ping");
-                        let permit = if application {
+                        if application {
                             match Arc::clone(&limiter).try_acquire_owned() {
-                                Ok(permit) => permit,
+                                Ok(permit) => dispatch_frame!(msg, permit),
                                 Err(_) => {
                                     let JsonRpcMessage::Request(req) = msg else { unreachable!() };
-                                    let reply = turbomcp_core::JsonRpcResponse::error(req.id,
+                                    let reply: JsonRpcMessage = turbomcp_core::JsonRpcResponse::error(req.id,
                                         turbomcp_core::JsonRpcError { code: turbomcp_core::codes::SERVER_ERROR,
                                             message: "server at capacity".into(), data: None }).into();
-                                    // Never park the reader behind its own writer queue.
-                                    if tx.try_send(reply).is_err() {
-                                        break Err(ProtocolError::Transport("outbound capacity exceeded".into()));
+                                    if let Err(mpsc::error::TrySendError::Full(reply)) = tx.try_send(reply) {
+                                        pending_replies.push_back(reply);
                                     }
-                                    continue;
                                 }
                             }
                         } else {
-                            // A control message (a cancellation, the answer a
-                            // handler is waiting on) is what frees capacity, so
-                            // a full budget waits for one to finish. Ending the
-                            // connection here, as it used to, killed every call
-                            // the client had *not* cancelled, at the moment it
-                            // cancelled the rest.
-                            tokio::select! {
-                                permit = Arc::clone(&controls).acquire_owned() => {
-                                    permit.expect("the control budget is never closed")
-                                }
-                                () = shutdown.cancelled() => break Ok(()),
-                            }
-                        };
-                        let mut ready = svc.clone();
-                        let out_tx = tx.clone();
-                        // Kept for the error and panic paths: a request whose
-                        // handler fails or unwinds is still owed a response.
-                        let reply_id = match &msg {
-                            JsonRpcMessage::Request(r) => Some(r.id.clone()),
-                            _ => None,
-                        };
-                        // `call` runs here, on the reader, whenever the service
-                        // is ready without waiting (the dispatcher always is):
-                        // that keeps the service seeing frames in arrival
-                        // order, so a cancellation can't overtake the request
-                        // it cancels. A service that isn't ready yet is driven
-                        // to readiness on the handler task instead, never on
-                        // the reader, which also has to keep writing.
-                        let queued = ReplyQueued::default();
-                        let mut request = McpRequest::new(msg)
-                            .with(queued.clone())
-                            .with(connection_id.clone())
-                            .with(peer.clone())
-                            .with(turbomcp_core::ConnectionClosed(closed.clone()));
-                        if let Some(identity) = &identity {
-                            request.extensions.insert(identity.clone());
-                        }
-                        if let Some(token) = &subject_token {
-                            request.extensions.insert(token.clone());
-                        }
-                        if let Some(rules) = &scope_rules {
-                            request.extensions.insert(rules.clone());
-                        }
-                        if let Some(network) = &network {
-                            request.extensions.insert(network.clone());
-                        }
-                        let call: futures::future::BoxFuture<'static, _> =
-                            match poll_fn(|cx| ready.poll_ready(cx)).now_or_never() {
-                                Some(Ok(())) => {
-                                    let fut = ready.call(request);
-                                    Box::pin(fut)
-                                }
-                                Some(Err(e)) => Box::pin(async move { Err(e) }),
-                                None => Box::pin(async move {
-                                    poll_fn(|cx| ready.poll_ready(cx)).await?;
-                                    ready.call(request).await
-                                }),
-                            };
-                        handlers.spawn(async move {
-                            let _permit = permit; // released when the handler ends
-                            // Marked on every path, so nothing waits forever.
-                            let _queued = MarkOnDrop(queued);
-                            match catch_handler_panic(reply_id.clone(), call).await {
-                                Ok(Some(reply)) => {
-                                    let _ = out_tx.send(reply).await;
-                                }
-                                Ok(None) => {} // notification: no reply
-                                // "The Server MUST reply with a Response,
-                                // except for in the case of Notifications":
-                                // a service error is still an answer. It used
-                                // to be logged and dropped, leaving the peer
-                                // to wait out its timeout.
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "rpc handler failed");
-                                    if let Some(id) = reply_id {
-                                        let _ = out_tx.send(e.into_response(id).into()).await;
-                                    }
+                            match Arc::clone(&controls).try_acquire_owned() {
+                                Ok(permit) => dispatch_frame!(msg, permit),
+                                Err(_) => {
+                                    // Park outside `recv` so `rx.recv()` keeps
+                                    // draining and handlers can release permits.
+                                    pending_control = Some(msg);
                                 }
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -476,6 +498,9 @@ where
     // replies and reaping handlers until the set is empty or the deadline
     // forces an abort.
     let deadline = Instant::now() + drain_timeout;
+    let drain_deadline = tokio::time::sleep_until(deadline);
+    tokio::pin!(drain_deadline);
+    let mut write_broken = false;
     loop {
         if handlers.is_empty() {
             break;
@@ -484,6 +509,7 @@ where
             biased;
             Some(out) = rx.recv() => {
                 if !matches!(tokio::time::timeout_at(deadline, transport.send(out)).await, Ok(Ok(()))) {
+                    write_broken = true;
                     handlers.abort_all();
                     break;
                 }
@@ -493,20 +519,31 @@ where
                 graced = true;
                 closed.cancel();
             }
-            () = tokio::time::sleep_until(deadline) => {
+            () = &mut drain_deadline => {
                 handlers.abort_all();
                 break;
             }
         }
     }
 
+    // Never append another frame to a stream whose Phase 1 write failed or timed out.
+    if write_broken {
+        return Err(ProtocolError::Transport("write failed during drain".into()));
+    }
+
     // Drain, phase 2: drop our own sender, the only strong one (every `Peer`
     // is weak), so `rx` reports closure once the queue empties; flush what's
-    // left.
+    // left (including any buffered reader-synthesized error replies).
     drop(peer);
     drop(tx);
     let close = tokio::time::timeout_at(deadline, async {
         while let Some(out) = rx.recv().await {
+            transport
+                .send(out)
+                .await
+                .map_err(|e| ProtocolError::Transport(e.to_string()))?;
+        }
+        while let Some(out) = pending_replies.pop_front() {
             transport
                 .send(out)
                 .await

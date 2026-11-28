@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 let root;
 for (const entry of process.env.PATH.split(delimiter)) {
-  if (!existsSync(join(entry, 'conformance'))) continue;
+  if (!existsSync(join(entry, 'conformance')) && !existsSync(join(entry, 'conformance.cmd'))) continue;
   try { root = dirname(createRequire(join(entry, 'probe.cjs')).resolve('@modelcontextprotocol/conformance/package.json')); break; } catch {}
 }
 if (!root) throw new Error('Run with bunx --package @modelcontextprotocol/conformance@0.2.0-alpha.12 node');

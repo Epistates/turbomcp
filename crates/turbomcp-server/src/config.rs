@@ -21,6 +21,9 @@ use crate::tasks::TaskBackend;
 /// by default.
 pub(crate) const DEFAULT_INLINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// A 32-byte MRTR sealing key that zeroes itself on drop.
+type StateKeyBytes = zeroize::Zeroizing<[u8; 32]>;
+
 /// Every setting a server takes. Start from [`ServerConfig::new`] (the
 /// defaults) and set what differs with the `with_*` methods.
 #[derive(Clone)]
@@ -42,7 +45,7 @@ pub struct ServerConfig {
     pub(crate) cancellation: Cancellation,
     pub(crate) schema_cache_capacity: Option<u64>,
     pub(crate) mask_internal_errors: bool,
-    pub(crate) state_keys: Option<([u8; 32], Vec<[u8; 32]>)>,
+    pub(crate) state_keys: Option<(StateKeyBytes, Vec<StateKeyBytes>)>,
     pub(crate) request_state_limit: Option<usize>,
     pub(crate) request_state_ttl: Option<Duration>,
     pub(crate) inline_request_timeout: Duration,
@@ -334,7 +337,10 @@ impl ServerConfig {
         current: [u8; 32],
         previous: impl IntoIterator<Item = [u8; 32]>,
     ) -> Self {
-        self.state_keys = Some((current, previous.into_iter().collect()));
+        self.state_keys = Some((
+            zeroize::Zeroizing::new(current),
+            previous.into_iter().map(zeroize::Zeroizing::new).collect(),
+        ));
         self.mark("with_state_keys")
     }
 

@@ -195,11 +195,11 @@ fn collect_dir(dir: &Path, spec_version: &str, prefix: &str, out: &mut Vec<Check
         let checks_json = path.join("checks.json");
         if checks_json.is_file() {
             let scenario = format!("{prefix}{}", strip_run_suffix(dir_name));
-            if let Ok(text) = std::fs::read_to_string(&checks_json)
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-            {
-                collect_checks(spec_version, &scenario, &value, out);
-            }
+            let text = std::fs::read_to_string(&checks_json)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", checks_json.display()));
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("corrupt JSON in {}: {e}", checks_json.display()));
+            collect_checks(spec_version, &scenario, &value, out);
             continue;
         }
 
@@ -304,14 +304,20 @@ fn collect_checks(
 }
 
 /// Load an expected-failures baseline: a JSON array of
-/// `"<spec>::<scenario>::<check>"` ids. A missing file is an empty baseline.
+/// `"<spec>::<scenario>::<check>"` ids. A missing file is an empty baseline;
+/// an unreadable or corrupt baseline file fails loudly.
+///
+/// # Panics
+/// If the baseline file exists but cannot be read or parsed as a JSON array of strings.
 #[must_use]
 pub fn load_baseline(path: &Path) -> BTreeSet<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeSet::new();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(e) => panic!("failed to read baseline {}: {e}", path.display()),
     };
     serde_json::from_str::<Vec<String>>(&text)
-        .unwrap_or_default()
+        .unwrap_or_else(|e| panic!("corrupt baseline JSON in {}: {e}", path.display()))
         .into_iter()
         .collect()
 }
@@ -485,6 +491,12 @@ pub fn assert_inventory(suite: &str, version: &str, checks: &[CheckResult]) {
 /// leave the other versions' entries alone. For a harness update only; the
 /// diff is what gets reviewed.
 fn bless_inventory(suite: &str, version: &str, checks: &[CheckResult]) {
+    assert!(
+        !checks
+            .iter()
+            .any(|c| c.spec_version == version && c.is_fail()),
+        "refusing to bless {suite} {version} inventory while checks are failing"
+    );
     let file = match suite {
         "client" if raw_upstream() => "conformance-inventory-client-upstream.json",
         "client" => "conformance-inventory-client.json",
@@ -522,7 +534,9 @@ fn bless_inventory(suite: &str, version: &str, checks: &[CheckResult]) {
     }
     let mut text = serde_json::to_string_pretty(&inventory).expect("inventory JSON");
     text.push('\n');
-    std::fs::write(&path, text).expect("write inventory");
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, text).expect("write temp inventory");
+    std::fs::rename(&tmp, &path).expect("rename temp inventory into place");
     eprintln!("blessed {suite} {version} into {}", path.display());
 }
 

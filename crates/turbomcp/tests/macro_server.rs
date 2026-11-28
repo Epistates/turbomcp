@@ -3,6 +3,7 @@
 //! through the real `VersionDispatcher`, and its generated tool schemas are
 //! snapshot-tested with `insta`.
 
+mod support;
 use serde_json::json;
 use tower::{Service, ServiceExt};
 use turbomcp::prelude::*;
@@ -66,12 +67,7 @@ impl Demo {
     }
 }
 
-fn draft_meta() -> serde_json::Value {
-    serde_json::json!({
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities": {},
-    })
-}
+use support::draft_meta;
 
 async fn call(req: JsonRpcRequest) -> serde_json::Value {
     let mut svc = Demo.into_server().build();

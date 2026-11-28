@@ -15,16 +15,10 @@ categories = ["encoding", "no-std", "api-bindings"]
 # against; half a megabyte nobody downloading the crate needs.
 exclude = ["tests/fixtures/"]
 
-[lib]
-# The generated per-version `types` modules carry the spec's prose docs
-# verbatim; rustdoc misreads their indented/backticked text as Rust doctests.
-# These are @generated and reviewed on regen — run real tests, not doc prose.
-doctest = false
-
 [dependencies]
 turbomcp-core = { workspace = true, default-features = false }
-serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 jsonschema = { workspace = true }

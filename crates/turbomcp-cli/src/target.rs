@@ -112,6 +112,20 @@ impl Connected {
     }
 }
 
+/// Case-insensitive `http://` or `https://` scheme prefix check.
+fn is_http_url(s: &str) -> bool {
+    s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || s.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// Case-insensitive `ws://` or `wss://` scheme prefix check.
+fn is_ws_url(s: &str) -> bool {
+    s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ws://"))
+        || s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("wss://"))
+}
+
 impl Target {
     /// The upstream this target names, and what to authenticate there with.
     pub fn upstream(&self) -> Result<(Upstream, OutboundAuth)> {
@@ -129,11 +143,18 @@ impl Target {
                     .with_context(|| format!("no enabled server `{name}` in {}", path.display()))?;
                 (server.upstream, server.settings.auth)
             }
-            (None, [url]) if url.starts_with("http://") || url.starts_with("https://") => {
-                (Upstream::http(url.clone()), OutboundAuth::None)
-            }
-            (None, [url]) if url.starts_with("ws://") || url.starts_with("wss://") => {
+            (None, [url]) if is_http_url(url) => (Upstream::http(url.clone()), OutboundAuth::None),
+            (None, [url]) if is_ws_url(url) => {
                 (Upstream::websocket(url.clone()), OutboundAuth::None)
+            }
+            (None, [url, extra @ ..])
+                if !extra.is_empty() && (is_http_url(url) || is_ws_url(url)) =>
+            {
+                bail!(
+                    "unexpected arguments after URL `{url}` ({}); put CLI options such as \
+                     `--bearer` or `--header` before the server URL",
+                    extra.join(" ")
+                );
             }
             (None, [command, args @ ..]) => (
                 Upstream::stdio(command.clone(), args.iter().cloned())

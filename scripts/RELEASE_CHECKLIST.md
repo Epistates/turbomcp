@@ -1,8 +1,9 @@
 # v4 release checklist
 
 1. Review the candidate diff, public API changes, and supported protocol scope.
-2. Align publishable manifests, internal version requirements, and all five
-   lockfiles (root, conformance, interop, fuzz, renamed-dependency fixture).
+2. Align publishable manifests, internal version requirements, and all six
+   lockfiles (root, conformance, interop, fuzz, renamed-dependency fixture,
+   arbitrary-precision fixture).
 3. Update CHANGELOG.md, README status, migration guidance, and ROADMAP.md.
 4. Run `just test`, excluded conformance/interop tests and Clippy, and
    `cargo deny --all-features check advisories bans licenses sources`.

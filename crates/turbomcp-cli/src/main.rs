@@ -1,5 +1,6 @@
 //! The `turbomcp` command: serve the servers in an mcpServers configuration
 //! as one MCP server, and run protocol operations against any server.
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -104,7 +105,11 @@ enum Command {
         /// repeatable).
         #[arg(short = 'a', long = "arg", value_name = "KEY=VALUE")]
         args: Vec<String>,
-        /// All the arguments, as a JSON object (`--arg` adds to it).
+        /// A verbatim string argument, as `key=value` (never parsed as JSON;
+        /// repeatable).
+        #[arg(long = "arg-str", value_name = "KEY=VALUE")]
+        str_args: Vec<String>,
+        /// All the arguments, as a JSON object (`--arg`/`--arg-str` add to it).
         #[arg(long = "args-json", value_name = "JSON")]
         json_args: Option<String>,
         /// Print the protocol's JSON.
@@ -169,11 +174,13 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Call {
             tool,
             args,
+            str_args,
             json_args,
             json,
             target,
         } => {
-            let args = ops::arguments(json_args.as_deref(), &args).context(Failure::Usage)?;
+            let args =
+                ops::arguments(json_args.as_deref(), &args, &str_args).context(Failure::Usage)?;
             ops::call(&target, &tool, args, json).await
         }
         Command::Read { uri, json, target } => ops::read(&target, &uri, json).await,

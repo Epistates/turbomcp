@@ -48,6 +48,7 @@ use crate::subscriptions::Route;
 fn with_cache_default<N>(
     fut: Option<BoxFuture<'static, Result<N, McpError>>>,
     policy: neutral::CachePolicy,
+    clamp_private: bool,
 ) -> Option<BoxFuture<'static, Result<N, McpError>>>
 where
     N: neutral::Cacheable + Send + 'static,
@@ -55,7 +56,10 @@ where
     fut.map(|f| {
         async move {
             f.await.map(|mut n| {
-                n.cache_policy_mut().get_or_insert(policy);
+                let effective = n.cache_policy_mut().get_or_insert(policy);
+                if clamp_private && effective.scope == neutral::CacheScope::Public {
+                    effective.scope = neutral::CacheScope::Private;
+                }
                 n
             })
         }
@@ -515,7 +519,7 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     None => fut,
                 });
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_tools);
-            let fut = with_cache_default(fut, shared.cache.tools_list);
+            let fut = with_cache_default(fut, shared.cache.tools_list, shared.visibility.is_some());
             finish::<_, W::ListTools>(id, method, &W::VERSION, fut).await
         }
         methods::request::TOOLS_CALL => {
@@ -524,15 +528,15 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     Ok(prepared) => prepared,
                     Err(response) => return *response,
                 };
-            // On 2026-07-28 a call reaches this path only once every
-            // call-augmenting extension has passed on it, so a tool that can
-            // only run as a task has nowhere to go.
-            if W::VERSION.is_stateless()
-                && tool.task_support == Some(neutral::TaskSupport::Required)
-            {
-                return super::task_required_refusal(shared, &ctx, id, &tool.name);
-            }
-            call_prepared_tool::<S, W>(server, router, req, &ctx, shared, id, params, tool).await
+            call_prepared_tool::<S, W>(
+                server,
+                router,
+                req,
+                &ctx,
+                shared,
+                PreparedToolCall { id, params, tool },
+            )
+            .await
         }
         methods::request::RESOURCES_LIST => {
             let fut = router.dispatch_list_resources(
@@ -541,7 +545,11 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                 list_params,
             );
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_resources);
-            let fut = with_cache_default(fut, shared.cache.resources_list);
+            let fut = with_cache_default(
+                fut,
+                shared.cache.resources_list,
+                shared.visibility.is_some(),
+            );
             finish::<_, W::ListResources>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_TEMPLATES_LIST => {
@@ -551,7 +559,11 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                 list_params,
             );
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_resource_templates);
-            let fut = with_cache_default(fut, shared.cache.resource_templates_list);
+            let fut = with_cache_default(
+                fut,
+                shared.cache.resource_templates_list,
+                shared.visibility.is_some(),
+            );
             finish::<_, W::ListResourceTemplates>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_READ => {
@@ -621,7 +633,11 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     }
                     .boxed()
                 });
-            let fut = with_cache_default(fut, shared.cache.resources_read);
+            let fut = with_cache_default(
+                fut,
+                shared.cache.resources_read,
+                shared.visibility.is_some(),
+            );
             finish_mrtr::<_, W::ReadResource>(
                 id,
                 MrtrTurn {
@@ -643,7 +659,8 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                 list_params,
             );
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_prompts);
-            let fut = with_cache_default(fut, shared.cache.prompts_list);
+            let fut =
+                with_cache_default(fut, shared.cache.prompts_list, shared.visibility.is_some());
             finish::<_, W::ListPrompts>(id, method, &W::VERSION, fut).await
         }
         methods::request::PROMPTS_GET => {
@@ -733,19 +750,30 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
     }
 }
 
+/// Resolved `tools/call` inputs passed from [`prepare_tool`] into [`call_prepared_tool`].
+pub(super) struct PreparedToolCall {
+    pub(super) id: RequestId,
+    pub(super) params: neutral::CallToolParams,
+    pub(super) tool: Arc<neutral::Tool>,
+}
+
 /// Run a `tools/call` whose tool [`prepare_tool`] already resolved and whose
 /// arguments it already validated.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn call_prepared_tool<S: McpServerCore, W: WireFamily>(
     server: S,
     router: &MethodRouter<S>,
     req: &JsonRpcRequest,
     ctx: &RequestContext,
     shared: &Shared,
-    id: RequestId,
-    params: neutral::CallToolParams,
-    tool: Arc<neutral::Tool>,
+    call: PreparedToolCall,
 ) -> JsonRpcMessage {
+    let PreparedToolCall { id, params, tool } = call;
+    // On 2026-07-28 a call reaches inline execution only once every
+    // call-augmenting extension has passed on it, so a tool that can only run
+    // as a task has nowhere to go.
+    if W::VERSION.is_stateless() && tool.task_support == Some(neutral::TaskSupport::Required) {
+        return super::task_required_refusal(shared, ctx, id, &tool.name);
+    }
     let sealer = &shared.sealer;
     let pending = &shared.pending;
     let ctx = ctx.clone();
@@ -910,9 +938,10 @@ pub(crate) fn request_binding(req: &JsonRpcRequest) -> String {
     }
     use sha2::{Digest, Sha256};
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let encoded =
-        serde_json_canonicalizer::to_vec(&serde_json::json!([req.method.as_str(), params]))
-            .expect("JSON request binding");
+    let tuple = serde_json::json!([req.method.as_str(), params]);
+    let encoded = serde_json_canonicalizer::to_vec(&tuple)
+        .or_else(|_| serde_json::to_vec(&tuple))
+        .unwrap_or_default();
     let digest = Sha256::digest(encoded);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {

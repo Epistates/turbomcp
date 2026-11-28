@@ -69,7 +69,7 @@ pub const MAX_PATTERN_DFA_BYTES: usize = 1024 * 1024;
 pub const MAX_PATTERN_BACKTRACK: usize = 1_000_000;
 
 /// The schema budget, as messages quote it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SchemaBudget;
 
 impl core::fmt::Display for SchemaBudget {
@@ -102,7 +102,16 @@ fn within_structure(schema: &Value) -> bool {
             return false;
         }
         match value {
-            Value::Array(items) => stack.extend(items.iter().map(|v| (v, depth + 1))),
+            Value::Array(items) => {
+                if nodes
+                    .saturating_add(stack.len())
+                    .saturating_add(items.len())
+                    > MAX_SCHEMA_NODES
+                {
+                    return false;
+                }
+                stack.extend(items.iter().map(|v| (v, depth + 1)));
+            }
             Value::Object(map) => {
                 if map.get("pattern").is_some_and(Value::is_string) {
                     patterns += 1;
@@ -111,6 +120,9 @@ fn within_structure(schema: &Value) -> bool {
                     patterns += by_pattern.len();
                 }
                 if patterns > MAX_SCHEMA_PATTERNS {
+                    return false;
+                }
+                if nodes.saturating_add(stack.len()).saturating_add(map.len()) > MAX_SCHEMA_NODES {
                     return false;
                 }
                 stack.extend(map.values().map(|v| (v, depth + 1)));
@@ -152,7 +164,7 @@ fn expansion(schema: &Value) -> u64 {
         sized: BTreeMap::new(),
         sizing: Vec::new(),
     };
-    sizer.size(schema, 0)
+    sizer.size(schema, 0).0
 }
 
 /// Works out [`expansion`], remembering each target's size by address.
@@ -168,54 +180,82 @@ impl<'a> Sizer<'a> {
     /// references; past it the schema is over budget.
     const MAX_NESTING: usize = 4 * MAX_SCHEMA_DEPTH;
 
-    fn size(&mut self, value: &'a Value, nesting: usize) -> u64 {
+    /// Returns `(expanded_size, min_active_cycle_index)`. When the second
+    /// component is `Some(idx)` with `idx < self.sizing.len()`, a back-edge to
+    /// an active ancestor contributed to `total`, so the truncated size must
+    /// not be memoized for later non-cyclic visits.
+    fn size(&mut self, value: &'a Value, nesting: usize) -> (u64, Option<usize>) {
         if nesting > Self::MAX_NESTING {
-            return u64::MAX;
+            return (u64::MAX, None);
         }
         let address = core::ptr::from_ref(value) as usize;
         if let Some(&known) = self.sized.get(&address) {
-            return known;
+            return (known, None);
         }
-        if self.sizing.contains(&address) {
-            return 1;
+        if let Some(cycle_idx) = self.sizing.iter().position(|&a| a == address) {
+            return (1, Some(cycle_idx));
         }
+        let my_idx = self.sizing.len();
         self.sizing.push(address);
         let mut total: u64 = 1;
+        let mut min_cycle: Option<usize> = None;
+        let mut merge = |res: (u64, Option<usize>), total: &mut u64| {
+            *total = total.saturating_add(res.0);
+            if let Some(idx) = res.1 {
+                min_cycle = Some(min_cycle.map_or(idx, |m| m.min(idx)));
+            }
+        };
         match value {
             Value::Object(map) => {
                 for (key, child) in map {
-                    total = total.saturating_add(self.size(child, nesting + 1));
-                    if key == "$ref"
+                    let res = self.size(child, nesting + 1);
+                    merge(res, &mut total);
+                    if (key == "$ref" || key == "$dynamicRef")
                         && let Value::String(reference) = child
                         && let Some(target) = self.resolve(reference)
                     {
-                        total = total.saturating_add(self.size(target, nesting + 1));
+                        let res = self.size(target, nesting + 1);
+                        merge(res, &mut total);
                     }
                 }
             }
             Value::Array(items) => {
                 for child in items {
-                    total = total.saturating_add(self.size(child, nesting + 1));
+                    let res = self.size(child, nesting + 1);
+                    merge(res, &mut total);
                 }
             }
             _ => {}
         }
         self.sizing.pop();
-        self.sized.insert(address, total);
-        total
+        let depends_on_ancestor = min_cycle.is_some_and(|idx| idx < my_idx);
+        if !depends_on_ancestor {
+            self.sized.insert(address, total);
+        }
+        let propagated = min_cycle.filter(|&idx| idx < my_idx);
+        (total, propagated)
     }
 
     /// The value `reference` names in this document, if it names one.
     fn resolve(&self, reference: &str) -> Option<&'a Value> {
-        let Some(fragment) = reference.strip_prefix('#') else {
-            return self.named.get(reference).copied();
+        let (base, fragment) = match reference.split_once('#') {
+            Some((base, fragment)) => {
+                let start = if base.is_empty() {
+                    self.root
+                } else {
+                    *self.named.get(base)?
+                };
+                (start, fragment)
+            }
+            None => return self.named.get(reference).copied(),
         };
         if !fragment.is_empty() && !fragment.starts_with('/') {
             return self.named.get(fragment).copied();
         }
-        let mut at = self.root;
+        let mut at = base;
         for segment in fragment.split('/').skip(1) {
-            let segment = segment.replace("~1", "/").replace("~0", "~");
+            let decoded = percent_decode(segment);
+            let segment = decoded.replace("~1", "/").replace("~0", "~");
             at = match at {
                 Value::Object(map) => map.get(&segment)?,
                 Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
@@ -223,6 +263,41 @@ impl<'a> Sizer<'a> {
             };
         }
         Some(at)
+    }
+}
+
+/// Percent-decode an RFC 6901 §6 URI fragment segment (no_std).
+fn percent_decode(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match alloc::string::String::from_utf8(out) {
+        Ok(s) => Cow::Owned(s),
+        Err(e) => Cow::Owned(alloc::string::String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    }
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -278,6 +353,40 @@ mod tests {
         anchored.insert("d30".into(), json!({ "$anchor": "a30", "type": "string" }));
         assert!(!schema_within_budget(
             &json!({ "$defs": anchored, "$ref": "#a0" })
+        ));
+
+        // `$dynamicAnchor` + `$dynamicRef` diamond must also be caught.
+        let mut dyn_anchored = Map::new();
+        for i in 0..30 {
+            let mut def = json!({
+                "allOf": [
+                    { "$dynamicRef": format!("#da{}", i + 1) },
+                    { "$dynamicRef": format!("#da{}", i + 1) }
+                ]
+            });
+            def["$dynamicAnchor"] = json!(format!("da{i}"));
+            dyn_anchored.insert(format!("d{i}"), def);
+        }
+        dyn_anchored.insert(
+            "d30".into(),
+            json!({ "$dynamicAnchor": "da30", "type": "string" }),
+        );
+        assert!(!schema_within_budget(
+            &json!({ "$defs": dyn_anchored, "$dynamicRef": "#da0" })
+        ));
+
+        // Percent-encoded RFC 6901 fragment pointers (`%24defs` == `$defs`).
+        let mut encoded = Map::new();
+        for i in 0..30 {
+            let next = format!("#/%24defs/d{}", i + 1);
+            encoded.insert(
+                format!("d{i}"),
+                json!({ "allOf": [ { "$ref": next }, { "$ref": next } ] }),
+            );
+        }
+        encoded.insert("d30".into(), json!({ "type": "string" }));
+        assert!(!schema_within_budget(
+            &json!({ "$defs": encoded, "$ref": "#/%24defs/d0" })
         ));
     }
 

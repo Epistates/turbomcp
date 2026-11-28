@@ -143,8 +143,11 @@ pub(super) fn sse_response(
         |(live, codec, close)| async move {
             let (mut rx, registration) = live?;
             let msg = tokio::select! {
-                () = close.cancelled() => None,
+                // Prefer draining queued messages (such as graceful close
+                // responses) before ending the stream on `close`.
+                biased;
                 m = rx.recv() => m,
+                () = close.cancelled() => None,
             }?;
             let event = sse_event(&codec, &msg);
             // A JSON-RPC *response* ends the stream — the per-POST stream

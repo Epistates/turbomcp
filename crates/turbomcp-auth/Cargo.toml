@@ -49,7 +49,7 @@ tracing = { workspace = true }
 futures = { workspace = true }
 
 reqwest = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["sync", "time"], optional = true }
+tokio = { workspace = true, features = ["net", "sync", "time"], optional = true }
 oauth2 = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }

@@ -41,22 +41,33 @@ where
 {
     match catch_panic(fut).await {
         Ok(outcome) => outcome,
-        Err(detail) => match id {
-            Some(id) => {
-                tracing::error!(
-                    panic = detail,
-                    request_id = ?id,
-                    "handler panicked; answering -32603"
-                );
-                let err = ProtocolError::Internal("handler panicked".to_owned());
-                Ok(Some(err.into_response(id).into()))
-            }
-            None => {
-                tracing::error!(panic = detail, "handler panicked on a notification");
-                Ok(None)
-            }
-        },
+        Err(detail) => Ok(panic_reply(id, &detail)),
     }
+}
+
+/// Log a caught panic payload and synthesize the `-32603` error response for
+/// a request (or `None` for a notification).
+pub(crate) fn panic_reply(id: Option<RequestId>, detail: &str) -> Option<JsonRpcMessage> {
+    match id {
+        Some(id) => {
+            tracing::error!(
+                panic = detail,
+                request_id = ?id,
+                "handler panicked; answering -32603"
+            );
+            let err = ProtocolError::Internal("handler panicked".to_owned());
+            Some(err.into_response(id).into())
+        }
+        None => {
+            tracing::error!(panic = detail, "handler panicked on a notification");
+            None
+        }
+    }
+}
+
+/// Extract a readable message from an arbitrary unwind payload.
+pub(crate) fn unwind_detail(payload: &(dyn Any + Send)) -> &str {
+    panic_detail(payload)
 }
 
 /// Run `fut`, returning the rendered panic payload instead of unwinding.

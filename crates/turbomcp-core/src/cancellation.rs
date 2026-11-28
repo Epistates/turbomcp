@@ -6,15 +6,15 @@
 //!
 //! On `std` this is a thin newtype over `tokio_util::sync::CancellationToken`
 //! (hierarchical, awaitable via [`CancellationToken::cancelled`]). On
-//! `no_std`/`wasm32` it degrades to a shared atomic flag — pollable but not
-//! awaitable, and `child_token` shares the parent's flag (the wasm path does
-//! not drive long-running cancellable work).
+//! `no_std`/`wasm32` it uses a lightweight hierarchical atomic chain — pollable
+//! (not awaitable), with the same unidirectional parent-to-child propagation
+//! and [`DropGuard`] support.
 
 #[cfg(feature = "std")]
 pub use std_impl::{CancellationToken, DropGuard};
 
 #[cfg(not(feature = "std"))]
-pub use no_std_impl::CancellationToken;
+pub use no_std_impl::{CancellationToken, DropGuard};
 
 #[cfg(feature = "std")]
 mod std_impl {
@@ -87,32 +87,78 @@ mod no_std_impl {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    /// Atomic-flag cancellation for `no_std`/`wasm32`. Pollable, not awaitable.
+    #[derive(Debug, Default)]
+    struct Node {
+        cancelled: AtomicBool,
+        parent: Option<Arc<Node>>,
+    }
+
+    /// Hierarchical atomic-flag cancellation for `no_std`/`wasm32`. Pollable,
+    /// not awaitable.
     #[derive(Clone, Debug, Default)]
-    pub struct CancellationToken(Arc<AtomicBool>);
+    pub struct CancellationToken(Arc<Node>);
 
     impl CancellationToken {
-        /// Create a new token.
+        /// Create a new root token.
         #[must_use]
         pub fn new() -> Self {
-            Self(Arc::new(AtomicBool::new(false)))
+            Self(Arc::new(Node::default()))
         }
 
-        /// Returns a token sharing this one's flag (flat, not hierarchical).
+        /// Create a child token that is cancelled when this token (or the
+        /// child itself) is cancelled, but not vice versa.
         #[must_use]
         pub fn child_token(&self) -> Self {
-            Self(Arc::clone(&self.0))
+            Self(Arc::new(Node {
+                cancelled: AtomicBool::new(false),
+                parent: Some(Arc::clone(&self.0)),
+            }))
         }
 
-        /// Request cancellation.
+        /// Cancel this token (and, transitively, its children).
         pub fn cancel(&self) {
-            self.0.store(true, Ordering::Release);
+            self.0.cancelled.store(true, Ordering::Release);
         }
 
-        /// Whether cancellation has been requested.
+        /// Whether cancellation has been requested on this token or any
+        /// ancestor.
         #[must_use]
         pub fn is_cancelled(&self) -> bool {
-            self.0.load(Ordering::Acquire)
+            let mut cursor = Some(&self.0);
+            while let Some(node) = cursor {
+                if node.cancelled.load(Ordering::Acquire) {
+                    return true;
+                }
+                cursor = node.parent.as_ref();
+            }
+            false
+        }
+
+        /// A guard that cancels this token when it is dropped, unless it is
+        /// [`disarm`](DropGuard::disarm)ed first.
+        pub fn drop_guard(self) -> DropGuard {
+            DropGuard(Some(self))
+        }
+    }
+
+    /// Cancels its token when dropped, unless [`disarm`](Self::disarm)ed. From
+    /// [`CancellationToken::drop_guard`].
+    #[derive(Debug)]
+    #[must_use = "dropping the guard cancels its token at once"]
+    pub struct DropGuard(Option<CancellationToken>);
+
+    impl DropGuard {
+        /// Keep the token uncancelled, and hand it back.
+        pub fn disarm(mut self) -> CancellationToken {
+            self.0.take().unwrap_or_default()
+        }
+    }
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            if let Some(token) = &self.0 {
+                token.cancel();
+            }
         }
     }
 }
@@ -142,9 +188,7 @@ mod no_std_tests {
     use super::CancellationToken;
 
     #[test]
-    fn no_std_token_is_flat_shared_flag() {
-        // Documented divergence from std: `child_token` shares the parent's
-        // flag, so cancellation propagates in BOTH directions.
+    fn no_std_token_is_hierarchical_and_supports_drop_guard() {
         let parent = CancellationToken::new();
         let child = parent.child_token();
         assert!(!parent.is_cancelled() && !child.is_cancelled());
@@ -154,6 +198,18 @@ mod no_std_tests {
         let parent2 = CancellationToken::new();
         let child2 = parent2.child_token();
         child2.cancel();
-        assert!(parent2.is_cancelled()); // flat, not hierarchical
+        assert!(!parent2.is_cancelled());
+
+        let guarded = CancellationToken::new();
+        {
+            let _g = guarded.clone().drop_guard();
+            assert!(!guarded.is_cancelled());
+        }
+        assert!(guarded.is_cancelled());
+
+        let disarmed = CancellationToken::new();
+        let guard = disarmed.clone().drop_guard();
+        let _ = guard.disarm();
+        assert!(!disarmed.is_cancelled());
     }
 }

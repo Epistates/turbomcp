@@ -48,12 +48,11 @@
 //! `no_std + alloc`: the generated types use only `core`/`alloc` paths (the
 //! codegen remaps typify's `::std::` output), so this crate is wasm-portable.
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;
-
-use turbomcp_core as _;
 
 mod lenient;
 pub mod methods;
@@ -67,4 +66,5 @@ pub mod v2025_06_18;
 pub mod v2025_11_25;
 #[doc(hidden)]
 pub mod v2026_07_28;
+#[doc(hidden)]
 pub mod version;

@@ -30,7 +30,7 @@ use crate::{InvalidFrame, JsonRpcMessage};
 ///
 /// A transport decoding a *message* uses [`decode_message`] instead, which
 /// says which of the two JSON-RPC errors a bad frame is owed.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CodecError {
     /// The value could not be serialized to the wire format.
@@ -95,7 +95,7 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
 
 /// `serde_json`-backed codec. The portable baseline: available on every target,
 /// including `wasm32`, with no SIMD requirement.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SerdeJsonCodec;
 
 impl Codec for SerdeJsonCodec {
@@ -113,7 +113,8 @@ impl Codec for SerdeJsonCodec {
 /// SIMD-accelerated JSON codec (`sonic-rs`). Native `x86_64`/`aarch64` only;
 /// gated behind the `simd` feature.
 #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
-#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(docsrs, doc(cfg(feature = "simd")))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SonicRsCodec;
 
 #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]

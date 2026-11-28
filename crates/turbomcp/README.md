@@ -212,6 +212,7 @@ backward compatibility, and the macro generates the tool's `outputSchema` from
 
 ```rust,ignore
 #[derive(serde::Serialize, turbomcp::schemars::JsonSchema)]
+#[schemars(crate = "turbomcp::schemars")] // needed when `schemars` is not a direct dependency
 struct Stats { count: u64, mean: f64 }
 
 #[tool(description = "Compute stats")]
@@ -223,12 +224,15 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | Feature | Enables |
 |---|---|
 | *(default)* | stdio transport (always linked) |
-| `http` | Streamable HTTP transport (axum); the client's HTTP transport when `client` is on |
+| `http-server` | Streamable HTTP server endpoint (axum), without pulling in the HTTP client |
+| `http-client` | Streamable HTTP client transport (reqwest), without pulling in axum (implies `client`) |
+| `http` | Streamable HTTP: enables `http-server`, plus the client's HTTP transport when `client` is on |
 | `websocket` | WebSocket (bidirectional, non-spec) as a route on the HTTP endpoint (`http::WebSocketConfig`; implies `http`), and with `client` the client transport (`client::connect_websocket`) |
 | `client` | the typed `Client` + `ConnectMode` negotiation |
 | `auth` | OAuth 2.1 resource-server auth (bearer validation, RFC 9728 metadata) |
 | `client-oauth` | the OAuth 2.1 *client* flow (auth-code + PKCE, discovery, registration, refresh) → `turbomcp::client::oauth::OAuthSession` |
 | `telemetry` | OpenTelemetry tracing + metrics (`TraceContextLayer`, `MetricsLayer`, W3C `_meta` propagation, PII-safe spans) |
+| `otlp` | OpenTelemetry OTLP export pipeline (traces + metrics; implies `telemetry`) |
 | `ext-tasks` | the draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) |
 | `proxy` | the gateway: `proxy::RemoteServer` serves an upstream server as a local, mountable one (HTTP and WebSocket upstreams with `http` / `websocket`) |
 | `simd` | SIMD JSON (sonic-rs) as the default codec on native x86_64/aarch64; byte-compatible with the serde_json baseline |
@@ -240,6 +244,7 @@ In [`examples/`](examples/) — run with `cargo run -p turbomcp --example <name>
 | Example | Shows |
 |---|---|
 | `hello_world` | the minimal one-tool server |
+| `graceful_shutdown` | signal handling + draining in-flight calls cleanly |
 | `calculator` | several tools; infallible vs fallible returns |
 | `stateful` | shared `Arc<RwLock<…>>` state across requests |
 | `validation` | handler-body validation → tool-level errors |

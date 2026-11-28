@@ -37,7 +37,6 @@ zeroize = { workspace = true }
 # any `tracing` subscriber and pull no network/runtime deps.
 opentelemetry-otlp = { workspace = true, optional = true, features = ["metrics"] }
 tracing-subscriber = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -46,6 +45,7 @@ default = []
 client = ["dep:turbomcp-client"]
 otlp = [
     "dep:opentelemetry-otlp",
+    "opentelemetry_sdk/rt-tokio",
     "opentelemetry-otlp/grpc-tonic",
     # OTLP/HTTP (protobuf): the async reqwest client the rest of the stack
     # already links, with rustls for an https collector.
@@ -53,7 +53,6 @@ otlp = [
     "opentelemetry-otlp/reqwest-client",
     "opentelemetry-otlp/reqwest-rustls",
     "dep:tracing-subscriber",
-    "dep:tokio",
 ]
 
 [dev-dependencies]

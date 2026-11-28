@@ -26,11 +26,19 @@ fn baseline_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("conformance-baseline-client.json")
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Run the client suite at one spec version and return every check.
 async fn run_harness(spec_version: &str) -> Vec<CheckResult> {
-    let out_dir = harness::tempdir("client");
+    let out_dir = TempDirGuard(harness::tempdir("client"));
     let mut command = tokio::process::Command::new("bunx");
-    command.args(harness::BUNX_FLAGS);
+    command.kill_on_drop(true).args(harness::BUNX_FLAGS);
     if harness::raw_upstream() {
         command.arg(CONFORMANCE_PKG);
     } else {
@@ -42,21 +50,25 @@ async fn run_harness(spec_version: &str) -> Vec<CheckResult> {
             .arg("node")
             .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/corrected-client.mjs"));
     }
-    let output = command
-        .arg("client")
-        .arg("--command")
-        .arg(CLIENT_BIN)
-        .arg("--suite")
-        .arg("all")
-        .arg("--spec-version")
-        .arg(spec_version)
-        .arg("--output-dir")
-        .arg(&out_dir)
-        .output()
-        .await
-        .expect("spawn bunx conformance client");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        command
+            .arg("client")
+            .arg("--command")
+            .arg(CLIENT_BIN)
+            .arg("--suite")
+            .arg("all")
+            .arg("--spec-version")
+            .arg(spec_version)
+            .arg("--output-dir")
+            .arg(&out_dir.0)
+            .output(),
+    )
+    .await
+    .expect("conformance client harness timed out")
+    .expect("spawn bunx conformance client");
 
-    let checks = harness::parse_checks_from_dir(&out_dir, spec_version);
+    let checks = harness::parse_checks_from_dir(&out_dir.0, spec_version);
     assert!(
         !checks.is_empty(),
         "conformance client harness produced no check results for {spec_version}.\n\
@@ -133,9 +145,8 @@ async fn conformance_client_suite() {
             "Client fixture corrections v2 active; unmodified upstream mode: TURBOMCP_CONFORMANCE_UPSTREAM=1"
         );
     }
-    for version in SPEC_VERSIONS {
-        harness::assert_inventory("client", version, &checks);
-    }
+    // Score failures before inventory/bless so `TURBOMCP_CONFORMANCE_BLESS=1`
+    // can never bless a failing run.
     assert_conformance(
         "conformance (client)",
         SPEC_VERSIONS,
@@ -143,4 +154,7 @@ async fn conformance_client_suite() {
         &load_baseline(&baseline_path()),
         MIN_PASSING_PER_VERSION,
     );
+    for version in SPEC_VERSIONS {
+        harness::assert_inventory("client", version, &checks);
+    }
 }

@@ -102,6 +102,9 @@ impl OAuthSession {
         }
     }
 
+    /// How many distinct scope-set buckets `prompts` tracks within [`PROMPT_WINDOW`].
+    const MAX_PROMPT_BUCKETS: usize = 256;
+
     /// Count a prompt for `scopes`, refusing past [`MAX_PROMPTS`].
     fn count_prompt(&self, scopes: &[String]) -> Result<(), String> {
         let mut key = scopes.to_vec();
@@ -111,6 +114,12 @@ impl OAuthSession {
         // A count from before the window has nothing left to limit; dropping
         // it keeps a server naming new scope sets from growing the map.
         prompts.retain(|_, (_, since)| now.duration_since(*since) <= PROMPT_WINDOW);
+        if !prompts.contains_key(&key) && prompts.len() >= Self::MAX_PROMPT_BUCKETS {
+            return Err(format!(
+                "too many distinct authorization prompts within {:?}",
+                PROMPT_WINDOW
+            ));
+        }
         let (count, _) = prompts.entry(key).or_insert((0, now));
         if *count >= MAX_PROMPTS {
             return Err(format!(
@@ -172,11 +181,15 @@ impl crate::BearerSource for OAuthSession {
                 .as_ref()
                 .is_none_or(|c| c.scopes().iter().all(|s| tokens.scopes.contains(s)))
         };
+        // Serialize discovery, registration, stored-token refresh, and
+        // interactive authorization across concurrent challenges so a 401/403
+        // burst does not stampede DCR or redeem a rotating refresh token twice.
+        let _prompting = self.interactive.lock().await;
         {
             let mut state = self.state.lock().await;
             if let Some(current) = state.as_mut() {
                 // Another request replaced the token while this one was in
-                // flight.
+                // flight or waiting on `interactive`.
                 if Some(current.tokens.access_token.as_str()) != rejected
                     && !current.tokens.expires_within(EXPIRY_SKEW)
                     && covered(&current.tokens)
@@ -243,16 +256,6 @@ impl crate::BearerSource for OAuthSession {
             }
         }
 
-        // The user, once, however many requests were refused.
-        let _prompting = self.interactive.lock().await;
-        // Another request finished an authorization while this one waited.
-        if let Some(current) = self.state.lock().await.as_ref()
-            && Some(current.tokens.access_token.as_str()) != rejected
-            && !current.tokens.expires_within(EXPIRY_SKEW)
-            && covered(&current.tokens)
-        {
-            return Ok(true);
-        }
         self.count_prompt(&asked)?;
         let pending = self
             .engine
@@ -290,31 +293,28 @@ const EXPIRY_SKEW: Duration = Duration::from_secs(30);
 /// A grant that can be repeated with no user in the loop.
 #[async_trait::async_trait]
 trait Grant: Send + Sync + 'static {
-    /// A fresh token set, for `challenge` when the server sent one, given
-    /// the `previous` set (whose scopes a step-up widens).
+    /// A fresh token set (together with the basis fingerprint of the exact
+    /// credential that produced it), for `challenge` when the server sent one,
+    /// given the `previous` set (whose scopes a step-up widens).
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
         previous: Option<&TokenSet>,
-    ) -> Result<TokenSet, String>;
+    ) -> Result<(TokenSet, Option<[u8; 32]>), String>;
 
     /// A fingerprint of what the grant is made from (the user token it
     /// exchanges, the assertion it presents), when it is made from something
-    /// that can change. A token granted from an older one is replaced: the
-    /// newest the user presented governs, so one narrowed or replaced
-    /// downstream doesn't keep working upstream until the grant expires.
-    async fn basis(&self) -> Option<u64> {
+    /// that can change.
+    async fn basis(&self) -> Option<[u8; 32]> {
         None
     }
 }
 
-/// An in-process fingerprint of a credential, to tell when it changed.
-/// Never stored or sent anywhere.
-fn fingerprint(secret: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    secret.hash(&mut hasher);
-    hasher.finish()
+/// Cryptographic in-process fingerprint (SHA-256) of a credential, to detect
+/// credential changes without collision risk. Never stored or sent anywhere.
+fn fingerprint(secret: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(secret.as_bytes()).into()
 }
 
 /// A bearer source over a repeatable [`Grant`]: an expiring token is
@@ -323,7 +323,7 @@ fn fingerprint(secret: &str) -> u64 {
 struct Regranting<G> {
     grant: G,
     /// The token set, and the [basis](Grant::basis) it was granted from.
-    tokens: tokio::sync::Mutex<Option<(TokenSet, Option<u64>)>>,
+    tokens: tokio::sync::Mutex<Option<(TokenSet, Option<[u8; 32]>)>>,
 }
 
 impl<G: Grant> Regranting<G> {
@@ -343,7 +343,7 @@ impl<G: Grant> Regranting<G> {
         if !live {
             let previous = tokens.as_ref().map(|(t, _)| t);
             match self.grant.grant(None, previous).await {
-                Ok(fresh) => *tokens = Some((fresh, basis)),
+                Ok((fresh, actual_basis)) => *tokens = Some((fresh, actual_basis)),
                 Err(e) => {
                     tracing::warn!(error = %e, "could not obtain an access token");
                     *tokens = None;
@@ -380,12 +380,11 @@ impl<G: Grant> Regranting<G> {
         {
             return Ok(true);
         }
-        let basis = self.grant.basis().await;
-        let fresh = self
+        let (fresh, actual_basis) = self
             .grant
             .grant(challenge.as_ref(), tokens.as_ref().map(|(t, _)| t))
             .await?;
-        *tokens = Some((fresh, basis));
+        *tokens = Some((fresh, actual_basis));
         Ok(true)
     }
 }
@@ -439,19 +438,22 @@ impl Grant for EnterpriseGrant {
         &self,
         challenge: Option<&BearerChallenge>,
         _previous: Option<&TokenSet>,
-    ) -> Result<TokenSet, String> {
+    ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
         let assertion = self
             .assertions
             .identity_assertion()
             .await
             .ok_or("no identity assertion: the user is not signed in")?;
-        self.engine
+        let basis = Some(fingerprint(assertion.secret()));
+        let tokens = self
+            .engine
             .authorize(&assertion, challenge)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok((tokens, basis))
     }
 
-    async fn basis(&self) -> Option<u64> {
+    async fn basis(&self) -> Option<[u8; 32]> {
         let assertion = self.assertions.identity_assertion().await?;
         Some(fingerprint(assertion.secret()))
     }
@@ -548,7 +550,7 @@ impl Grant for MachineGrant {
         &self,
         challenge: Option<&BearerChallenge>,
         previous: Option<&TokenSet>,
-    ) -> Result<TokenSet, String> {
+    ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
         let discovered = {
             let mut cached = self.discovered.lock().await;
             // A challenge naming its metadata is fresher word than ours.
@@ -573,22 +575,31 @@ impl Grant for MachineGrant {
             Some(previous) => OAuthClient::step_up_scopes(&previous.scopes, &selected),
             None => selected,
         };
-        let granted = match &self.subject {
-            None => self.engine.client_credentials(&discovered, &scopes).await,
+        let (granted, basis) = match &self.subject {
+            None => (
+                self.engine.client_credentials(&discovered, &scopes).await,
+                None,
+            ),
             Some(subject) => {
                 let token = subject
                     .subject_token()
                     .await
                     .ok_or("no user token to exchange")?;
-                self.engine.exchange(&discovered, &token, &scopes).await
+                let basis = Some(fingerprint(token.as_str()));
+                (
+                    self.engine.exchange(&discovered, &token, &scopes).await,
+                    basis,
+                )
             }
         };
-        granted.map_err(|e| e.to_string())
+        granted
+            .map(|tokens| (tokens, basis))
+            .map_err(|e| e.to_string())
     }
 
     /// The user's token, when this exchanges one: a token the user replaced
     /// (a narrower one, a re-login) is exchanged anew.
-    async fn basis(&self) -> Option<u64> {
+    async fn basis(&self) -> Option<[u8; 32]> {
         let token = self.subject.as_ref()?.subject_token().await?;
         Some(fingerprint(token.as_str()))
     }

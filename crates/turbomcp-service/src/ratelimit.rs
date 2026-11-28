@@ -14,9 +14,11 @@
 //! limiter ([`governor`]); the trait is the seam a distributed (e.g. Redis)
 //! limiter would implement for multi-instance deployments.
 
+use std::future::Future;
 use std::net::IpAddr;
 #[cfg(feature = "governor")]
 use std::num::NonZeroU32;
+use std::pin::Pin;
 #[cfg(feature = "governor")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -54,8 +56,16 @@ impl RateKey {
     }
 }
 
+/// Boxed future returned by [`RateLimiter::check`] (keeps the trait
+/// dyn-compatible for `Arc<dyn RateLimiter>`, mirroring [`AuthFuture`](crate::AuthFuture)).
+pub type RateLimitFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Duration>> + Send + 'a>>;
+
 /// A pluggable rate limiter (HTTP transport-level; mirrors
 /// [`HttpAuthenticator`](crate::HttpAuthenticator)).
+///
+/// Async so distributed backends (Redis, Memcached, Envoy RLS) can check
+/// shared buckets without blocking Tokio worker threads; in-process limiters
+/// like [`GovernorRateLimiter`] resolve immediately via `std::future::ready`.
 pub trait RateLimiter: Send + Sync {
     /// Charge one request against `key`. `Ok(())` admits it; `Err(retry_after)`
     /// rejects it, carrying the soonest a retry could succeed — the HTTP
@@ -63,7 +73,7 @@ pub trait RateLimiter: Send + Sync {
     ///
     /// # Errors
     /// The soonest a retry could succeed, when the request is over budget.
-    fn check(&self, key: &RateKey) -> Result<(), Duration>;
+    fn check<'a>(&'a self, key: &'a RateKey) -> RateLimitFuture<'a>;
 }
 
 /// How often (in checks) [`GovernorRateLimiter`] opportunistically shrinks its
@@ -73,18 +83,27 @@ pub trait RateLimiter: Send + Sync {
 #[cfg(feature = "governor")]
 const SHRINK_EVERY: usize = 1024;
 
+/// Default upper bound on distinct keys tracked simultaneously by
+/// [`GovernorRateLimiter`]. When full after reclaiming idle buckets, excess
+/// distinct keys fall back to [`RateKey::Global`] so slow-period quotas cannot
+/// grow memory unboundedly under an IP/subject flood.
+#[cfg(feature = "governor")]
+const DEFAULT_MAX_KEYS: usize = 65_536;
+
 /// An in-process [GCRA](governor) rate limiter, keyed by [`RateKey`].
 ///
 /// Each key gets an independent token bucket; the constructor sets the
 /// steady-state rate and the burst allowance. Memory is bounded by opportunistic
-/// [`retain_recent`](DefaultKeyedRateLimiter::retain_recent) — idle keys are
-/// reclaimed once their bucket refills.
+/// [`retain_recent`](DefaultKeyedRateLimiter::retain_recent) +
+/// [`shrink_to_fit`](DefaultKeyedRateLimiter::shrink_to_fit) and a key ceiling
+/// ([`with_max_keys`](Self::with_max_keys), default 65,536).
 #[cfg(feature = "governor")]
 #[cfg_attr(docsrs, doc(cfg(feature = "governor")))]
 pub struct GovernorRateLimiter {
     inner: DefaultKeyedRateLimiter<RateKey>,
     clock: DefaultClock,
     checks: AtomicUsize,
+    max_keys: usize,
 }
 
 #[cfg(feature = "governor")]
@@ -92,6 +111,7 @@ impl core::fmt::Debug for GovernorRateLimiter {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("GovernorRateLimiter")
             .field("tracked_keys", &self.inner.len())
+            .field("max_keys", &self.max_keys)
             .field(
                 "checks",
                 &self.checks.load(core::sync::atomic::Ordering::Relaxed),
@@ -107,7 +127,17 @@ impl GovernorRateLimiter {
             inner: DefaultKeyedRateLimiter::keyed(quota),
             clock: DefaultClock::default(),
             checks: AtomicUsize::new(0),
+            max_keys: DEFAULT_MAX_KEYS,
         }
+    }
+
+    /// Cap the maximum number of distinct keys tracked in memory. When the
+    /// table stays full after reclaiming idle keys, overflow traffic is charged
+    /// against [`RateKey::Global`] so memory remains bounded.
+    #[must_use]
+    pub fn with_max_keys(mut self, max_keys: usize) -> Self {
+        self.max_keys = max_keys.max(1);
+        self
     }
 
     /// A limiter allowing `rate` requests per second per key, with a burst
@@ -131,20 +161,40 @@ impl GovernorRateLimiter {
     pub fn per_period(period: Duration, burst: NonZeroU32) -> Option<Self> {
         Quota::with_period(period).map(|quota| Self::from_quota(quota.allow_burst(burst)))
     }
+    /// Synchronous in-process bucket check (zero-allocation fast path).
+    ///
+    /// # Errors
+    /// The soonest a retry could succeed, when the request is over budget.
+    pub fn check_now(&self, key: &RateKey) -> Result<(), Duration> {
+        // Bound the keyed state map: `governor` doesn't evict, so periodically
+        // reclaim keys whose buckets have refilled (idle clients) and release
+        // excess bucket capacity.
+        if (self.checks.fetch_add(1, Ordering::Relaxed)).is_multiple_of(SHRINK_EVERY) {
+            self.inner.retain_recent();
+            self.inner.shrink_to_fit();
+        }
+        let target = if self.inner.len() >= self.max_keys {
+            self.inner.retain_recent();
+            self.inner.shrink_to_fit();
+            if self.inner.len() >= self.max_keys {
+                &RateKey::Global
+            } else {
+                key
+            }
+        } else {
+            key
+        };
+        match self.inner.check_key(target) {
+            Ok(()) => Ok(()),
+            Err(not_until) => Err(not_until.wait_time_from(self.clock.now())),
+        }
+    }
 }
 
 #[cfg(feature = "governor")]
 impl RateLimiter for GovernorRateLimiter {
-    fn check(&self, key: &RateKey) -> Result<(), Duration> {
-        // Bound the keyed state map: `governor` doesn't evict, so periodically
-        // reclaim keys whose buckets have refilled (idle clients).
-        if (self.checks.fetch_add(1, Ordering::Relaxed)).is_multiple_of(SHRINK_EVERY) {
-            self.inner.retain_recent();
-        }
-        match self.inner.check_key(key) {
-            Ok(()) => Ok(()),
-            Err(not_until) => Err(not_until.wait_time_from(self.clock.now())),
-        }
+    fn check<'a>(&'a self, key: &'a RateKey) -> RateLimitFuture<'a> {
+        Box::pin(std::future::ready(self.check_now(key)))
     }
 }
 
@@ -156,25 +206,25 @@ mod tests {
         NonZeroU32::new(n).unwrap()
     }
 
-    #[test]
-    fn admits_within_budget_then_rejects() {
+    #[tokio::test]
+    async fn admits_within_budget_then_rejects() {
         // burst of 2: two immediate checks pass, the third is over budget.
         let limiter = GovernorRateLimiter::per_second_burst(nz(1), nz(2));
         let key = RateKey::Ip("127.0.0.1".parse().unwrap());
-        assert!(limiter.check(&key).is_ok());
-        assert!(limiter.check(&key).is_ok());
-        let retry = limiter.check(&key).expect_err("third over budget");
+        assert!(limiter.check(&key).await.is_ok());
+        assert!(limiter.check(&key).await.is_ok());
+        let retry = limiter.check(&key).await.expect_err("third over budget");
         assert!(retry > Duration::ZERO);
     }
 
-    #[test]
-    fn keys_have_independent_buckets() {
+    #[tokio::test]
+    async fn keys_have_independent_buckets() {
         let limiter = GovernorRateLimiter::per_second_burst(nz(1), nz(1));
         let a = RateKey::Subject("alice".into());
         let b = RateKey::Subject("bob".into());
-        assert!(limiter.check(&a).is_ok());
+        assert!(limiter.check(&a).await.is_ok());
         // alice is now exhausted, but bob has his own bucket.
-        assert!(limiter.check(&a).is_err());
-        assert!(limiter.check(&b).is_ok());
+        assert!(limiter.check(&a).await.is_err());
+        assert!(limiter.check(&b).await.is_ok());
     }
 }

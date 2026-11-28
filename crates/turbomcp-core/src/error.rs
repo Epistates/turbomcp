@@ -248,6 +248,27 @@ impl McpError {
     pub fn invalid_request(msg: impl Into<String>) -> Self {
         Self::InvalidRequest(msg.into())
     }
+    /// Construct an [`McpError::MissingRequiredCapability`].
+    #[must_use]
+    pub fn missing_required_capability(capability: impl Into<String>) -> Self {
+        Self::MissingRequiredCapability(capability.into())
+    }
+    /// Construct an [`McpError::HeaderMismatch`].
+    #[must_use]
+    pub fn header_mismatch(msg: impl Into<String>) -> Self {
+        Self::HeaderMismatch(msg.into())
+    }
+    /// Construct an [`McpError::UnsupportedProtocolVersion`].
+    #[must_use]
+    pub fn unsupported_protocol_version(
+        requested: Option<impl Into<String>>,
+        supported: Vec<String>,
+    ) -> Self {
+        Self::UnsupportedProtocolVersion {
+            requested: requested.map(Into::into),
+            supported,
+        }
+    }
     /// Construct an [`McpError::Rpc`] with no `data`; add it with
     /// [`with_data`](Self::with_data).
     pub fn rpc(code: i32, message: impl Into<String>) -> Self {
@@ -461,6 +482,7 @@ impl McpError {
             Self::MissingRequiredCapability(capability) => {
                 let required = capability
                     .split('.')
+                    .filter(|segment| !segment.is_empty())
                     .rev()
                     .fold(json!({}), |acc, segment| json!({ segment: acc }));
                 Some(json!({ "requiredCapabilities": required }))
@@ -573,7 +595,7 @@ fn capability_path(required: &serde_json::Value) -> Option<String> {
     loop {
         let mut keys = node.iter();
         let (key, child) = keys.next()?;
-        if keys.next().is_some() || key.contains('.') {
+        if keys.next().is_some() || key.is_empty() || key.contains('.') {
             return None;
         }
         if !path.is_empty() {

@@ -151,11 +151,18 @@ impl<V: BearerValidator> ResourceServer<V> {
     }
 
     fn insufficient_scope_challenge(&self, scopes: &[String]) -> String {
-        www_authenticate(&[
-            ("error".to_owned(), "insufficient_scope".to_owned()),
-            ("scope".to_owned(), scopes.join(" ")),
-            ("resource_metadata".to_owned(), self.metadata_url.clone()),
-        ])
+        let mut params = vec![("error".to_owned(), "insufficient_scope".to_owned())];
+        let scope = scopes
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !scope.is_empty() {
+            params.push(("scope".to_owned(), scope));
+        }
+        params.push(("resource_metadata".to_owned(), self.metadata_url.clone()));
+        www_authenticate(&params)
     }
 }
 
@@ -220,28 +227,43 @@ impl<V: BearerValidator> HttpAuthenticator for ResourceServer<V> {
 }
 
 /// Extract the token from an `Authorization: Bearer <token>` header value. The
-/// scheme is matched case-insensitively (RFC 7235); the token is taken verbatim.
+/// scheme is matched case-insensitively (RFC 7235 / RFC 6750); internal
+/// whitespace and control characters are rejected.
 fn bearer_token(authorization: Option<&str>) -> Result<&str, AuthError> {
     let header = authorization.ok_or(AuthError::MissingToken)?;
-    let (scheme, token) = header.split_once(' ').ok_or(AuthError::MalformedHeader)?;
+    let (scheme, rest) = header
+        .split_once([' ', '\t'])
+        .ok_or(AuthError::MalformedHeader)?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return Err(AuthError::MalformedHeader);
     }
-    let token = token.trim();
-    if token.is_empty() {
+    let token = rest.trim_matches([' ', '\t']);
+    if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(AuthError::MalformedHeader);
     }
     Ok(token)
 }
 
-/// Build a `Bearer <k>="<v>", …` header value. Values are quoted; the spec
-/// values here (errors, scopes, URLs) don't contain quotes, so no escaping is
-/// needed.
+/// Build a `Bearer <k>="<v>", …` header value. Values are quoted and stripped
+/// of ASCII control characters (including CR/LF) so no value can inject headers
+/// or break HTTP serialization.
 fn www_authenticate(params: &[(String, String)]) -> String {
     // Quoted-string escaping (RFC 9110 §5.6.4): a `"` or `\\` in a value
-    // would otherwise end it early, and the header then fails to parse, or
-    // to become a header value at all, losing `insufficient_scope`.
-    let quote = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+    // would otherwise end it early, and control characters (CR/LF/NUL) would
+    // make the header value unserializable or smuggle another header.
+    let quote = |v: &str| {
+        let mut out = String::with_capacity(v.len());
+        for c in v.chars() {
+            if c.is_ascii_control() {
+                continue;
+            }
+            if c == '\\' || c == '"' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
     let body = params
         .iter()
         .map(|(k, v)| format!("{k}=\"{}\"", quote(v)))

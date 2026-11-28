@@ -28,14 +28,14 @@ pub mod request {
     pub const PROMPTS_GET: &str = "prompts/get";
     /// `completion/complete` — argument autocompletion.
     pub const COMPLETION_COMPLETE: &str = "completion/complete";
-    /// `tasks/list` — enumerate tasks (core in `2025-11-25`; extension in draft).
+    /// `tasks/list` — enumerate tasks (core in `2025-11-25`; extension in `2026-07-28`).
     pub const TASKS_LIST: &str = "tasks/list";
     /// `tasks/get` — poll a task's status (core in `2025-11-25`).
     pub const TASKS_GET: &str = "tasks/get";
     /// `tasks/cancel` — request cancellation of a task (core in `2025-11-25`).
     pub const TASKS_CANCEL: &str = "tasks/cancel";
     /// `tasks/update` — answer a task's outstanding `inputRequests`
-    /// (SEP-2663; the draft extension only — `2025-11-25` core Tasks has no
+    /// (SEP-2663; `2026-07-28` extension only — `2025-11-25` core Tasks has no
     /// in-execution input).
     pub const TASKS_UPDATE: &str = "tasks/update";
     /// `tasks/result` — retrieve a task's final result, blocking until the task
@@ -47,19 +47,19 @@ pub mod request {
     /// message is `notifications/subscriptions/acknowledged`.
     pub const SUBSCRIPTIONS_LISTEN: &str = "subscriptions/listen";
     /// `resources/subscribe` — subscribe to one resource's updates
-    /// (`2025-11-25`; the draft uses `subscriptions/listen` instead).
+    /// (`2025-11-25`; `2026-07-28` uses `subscriptions/listen` instead).
     pub const RESOURCES_SUBSCRIBE: &str = "resources/subscribe";
     /// `resources/unsubscribe` — drop a `resources/subscribe` subscription
     /// (`2025-11-25`).
     pub const RESOURCES_UNSUBSCRIBE: &str = "resources/unsubscribe";
     /// `logging/setLevel` — per-session minimum log severity (`2025-11-25`;
-    /// the draft replaced it with the per-request `_meta` `logLevel` key).
+    /// `2026-07-28` replaced it with the per-request `_meta` `logLevel` key).
     pub const LOGGING_SET_LEVEL: &str = "logging/setLevel";
 
     // ---- server → client ----------------------------------------------------
     //
     // These travel the other way: the *server* issues them and the *client*
-    // answers. They ride MRTR `inputRequests` on the draft and inline bidi
+    // answers. They ride MRTR `inputRequests` on `2026-07-28` and inline bidi
     // requests on `2025-11-25`, so both the server's request builder and the
     // client's dispatcher must name them identically — which is why they live
     // here rather than as literals at each end.

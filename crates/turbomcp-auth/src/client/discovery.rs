@@ -67,24 +67,29 @@ pub struct AuthorizationServerMetadata {
 
 /// Fetch Protected Resource Metadata: from the challenge's
 /// `resource_metadata` URL when present, else the RFC 9728 well-known
-/// fallbacks in spec order (path-inserted, then root).
+/// Discover a resource server's Protected Resource Metadata (RFC 9728).
 ///
-/// Under [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only),
-/// as the engines default to: these URLs come from a server, and a
-/// private-address fetch is how a hostile one reaches the inside network.
+/// Follows the `resource_metadata` URL from a `WWW-Authenticate` challenge
+/// when present, otherwise probes the well-known URLs derived from
+/// `resource_url` in spec order (path-inserted, then root).
+///
+/// Uses the [`NetworkPolicy`](crate::NetworkPolicy) bound into `http`
+/// (construct `http` via [`NetworkPolicy::policy_client`](crate::NetworkPolicy::policy_client),
+/// defaulting to [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only)
+/// for untrusted server URLs).
 ///
 /// # Errors
 /// [`OAuthClientError::Discovery`] when no document can be fetched or parsed.
 pub async fn discover_protected_resource(
-    http: &reqwest::Client,
+    http: &crate::PolicyHttpClient,
     resource_url: &str,
     challenge_metadata_url: Option<&str>,
 ) -> Result<ProtectedResourceMetadata, OAuthClientError> {
     discover_protected_resource_with_policy(
-        http,
+        http.client(),
         resource_url,
         challenge_metadata_url,
-        &crate::NetworkPolicy::public_only(),
+        http.policy(),
     )
     .await
 }
@@ -177,6 +182,9 @@ pub(crate) fn require_secure_url(url: &str, what: &str) -> Result<(), OAuthClien
         url: url.to_owned(),
     };
     let parsed = Url::parse(url).map_err(|_| insecure())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(insecure());
+    }
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if is_loopback(&parsed) => Ok(()),
@@ -279,14 +287,12 @@ fn protected_resource_wellknown_candidates(
 /// [`OAuthClientError::PkceUnsupported`] when the metadata omits
 /// `code_challenge_methods_supported` (the MCP MUST-refuse rule).
 ///
-/// Under [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only),
-/// as the engines default to.
+/// Uses the [`NetworkPolicy`](crate::NetworkPolicy) bound into `http`.
 pub async fn discover_authorization_server(
-    http: &reqwest::Client,
+    http: &crate::PolicyHttpClient,
     issuer: &str,
 ) -> Result<AuthorizationServerMetadata, OAuthClientError> {
-    discover_authorization_server_with_policy(http, issuer, &crate::NetworkPolicy::public_only())
-        .await
+    discover_authorization_server_with_policy(http.client(), issuer, http.policy()).await
 }
 
 pub(crate) async fn discover_authorization_server_with_policy(

@@ -86,6 +86,23 @@ impl Sdk {
             return false;
         }
         if matches!(self, Self::TypeScript) {
+            if !self.dir().join("node_modules").exists() {
+                let has_bun = Command::new("bun")
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+                if !has_bun {
+                    assert!(
+                        std::env::var_os("TURBOMCP_INTEROP_REQUIRE").is_none(),
+                        "{self:?}: `bun` is required to install TypeScript dependencies"
+                    );
+                    eprintln!("skipping {self:?}: `bun` not found");
+                    return false;
+                }
+            }
             // Both TypeScript tests start at once. Without the cell, each sees
             // no `node_modules` and installs into it, and one can run Node
             // while the other is still rewriting the tree.
@@ -122,7 +139,7 @@ impl Sdk {
             }
             Self::Python => {
                 let mut c = Command::new("uv");
-                c.args(["run", "--quiet", &format!("{role}.py")]);
+                c.args(["run", "--locked", "--quiet", &format!("{role}.py")]);
                 c
             }
             Self::Go => {

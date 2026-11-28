@@ -127,7 +127,7 @@ pub(super) fn parse_call_tool_params(
     params: Option<&Value>,
 ) -> Result<neutral::CallToolParams, McpError> {
     let params = params.ok_or_else(|| McpError::invalid_params("tools/call requires params"))?;
-    let raw: RawCallToolParams = serde_json::from_value(params.clone())
+    let raw = RawCallToolParams::deserialize(params)
         .map_err(|e| McpError::invalid_params(format!("invalid tools/call params: {e}")))?;
     Ok(neutral::CallToolParams::new(raw.name, raw.arguments))
 }
@@ -157,7 +157,7 @@ pub(super) fn parse_set_level_params(
     let level = params
         .and_then(|p| p.get("level"))
         .ok_or_else(|| McpError::invalid_params("logging/setLevel requires a level"))?;
-    serde_json::from_value(level.clone())
+    turbomcp_core::LogLevel::deserialize(level)
         .map_err(|_| McpError::invalid_params(format!("invalid log level: {level}")))
 }
 
@@ -173,7 +173,7 @@ pub(super) fn extract_log_level(
     else {
         return Ok(None);
     };
-    serde_json::from_value(value.clone())
+    turbomcp_core::LogLevel::deserialize(value)
         .map(Some)
         .map_err(|_| McpError::invalid_params(format!("invalid logLevel: {value}")))
 }
@@ -182,7 +182,7 @@ pub(super) fn extract_log_level(
 pub(super) fn parse_uri_param(params: Option<&Value>, method: &str) -> Result<String, McpError> {
     let params =
         params.ok_or_else(|| McpError::invalid_params(format!("{method} requires params")))?;
-    let raw: RawReadResourceParams = serde_json::from_value(params.clone())
+    let raw = RawReadResourceParams::deserialize(params)
         .map_err(|e| McpError::invalid_params(format!("invalid {method} params: {e}")))?;
     check_uri(&raw.uri)?;
     Ok(raw.uri)
@@ -219,7 +219,7 @@ pub(super) fn parse_get_prompt_params(
     params: Option<&Value>,
 ) -> Result<neutral::GetPromptParams, McpError> {
     let params = params.ok_or_else(|| McpError::invalid_params("prompts/get requires params"))?;
-    let raw: RawGetPromptParams = serde_json::from_value(params.clone())
+    let raw = RawGetPromptParams::deserialize(params)
         .map_err(|e| McpError::invalid_params(format!("invalid prompts/get params: {e}")))?;
     Ok(neutral::GetPromptParams::new(raw.name, raw.arguments))
 }
@@ -260,7 +260,7 @@ pub(super) fn parse_complete_params(
 ) -> Result<neutral::CompleteParams, McpError> {
     let params =
         params.ok_or_else(|| McpError::invalid_params("completion/complete requires params"))?;
-    let raw: RawCompleteParams = serde_json::from_value(params.clone()).map_err(|e| {
+    let raw = RawCompleteParams::deserialize(params).map_err(|e| {
         McpError::invalid_params(format!("invalid completion/complete params: {e}"))
     })?;
 

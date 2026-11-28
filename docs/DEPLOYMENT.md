@@ -1,4 +1,4 @@
-# Deploying v4 and migrating during the alpha
+# Deploying TurboMCP v4
 
 v4 remains a prerelease. The supported core revisions are `2025-06-18`,
 `2025-11-25`, and `2026-07-28`. Stdio and Streamable HTTP implement MCP
@@ -109,7 +109,9 @@ consulted after the reserved-range check, so nothing else reopens.
 `NetworkPolicy::default()` (private HTTPS allowed) remains the default for the
 resource-server side, whose JWKS and issuer URLs are the operator's own. A custom reqwest client is an
 explicit trust override: its owner must preserve redirect and DNS restrictions.
-Use `with_network_policy` when those restrictions should be supplied by the SDK.
+Use `with_network_policy` when those restrictions should be supplied by the SDK,
+or `with_customized_http_client` to add custom TLS roots, client certificates,
+or default headers while keeping redirect, proxy, and DNS-resolution defenses enforced.
 
 JWT validation checks signatures, issuer, audience, expiration, and `nbf` with
 configured clock skew. `IssuerValidators` binds independent issuers to separate
@@ -317,7 +319,7 @@ microbenchmark does not predict HTTP latency, memory under load, or deployment
 throughput. Stable release and performance leadership additionally require
 sustained load/fuzz evidence and feedback from real deployments.
 
-The alpha client conformance gate uses [hash-pinned fixture corrections](../crates/turbomcp-conformance/fixtures/README.md).
+The v4 client conformance gate uses [hash-pinned fixture corrections](../crates/turbomcp-conformance/fixtures/README.md).
 It scores the legacy replay scenario on supported 2025-11-25 and requires modern
 discovery headers rather than removed initialization messages. Corrected client
 and unmodified server gates have zero failures, skips, or warnings; unmodified

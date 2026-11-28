@@ -467,9 +467,13 @@ impl Connection {
                         tokio::select! {
                             r = &mut reply_rx => break reply(r),
                             answered = tokio::time::timeout(cap, inbound.wait_for(|a| !a.pauses(&id))) => {
-                                if answered.is_ok() {
-                                    deadline = tokio::time::Instant::now() + timeout;
-                                    continue;
+                                match answered {
+                                    Ok(Ok(_)) => {
+                                        deadline = tokio::time::Instant::now() + timeout;
+                                        continue;
+                                    }
+                                    Ok(Err(_closed)) => break Err(ClientError::Closed),
+                                    Err(_elapsed) => {}
                                 }
                             }
                         }
@@ -477,13 +481,16 @@ impl Connection {
                     abandon.reason = Some("the client's request timeout elapsed");
                     return Err(ClientError::Timeout);
                 }
-                Ok(()) = async {
+                res = async {
                     match ticks.as_mut() {
                         Some(ticks) => ticks.changed().await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    deadline = tokio::time::Instant::now() + timeout;
+                    match res {
+                        Ok(()) => deadline = tokio::time::Instant::now() + timeout,
+                        Err(_) => ticks = None,
+                    }
                 }
             }
         };
@@ -752,6 +759,29 @@ async fn actor<T>(
                     dispatch.inflight.remove(&id);
                 }
             },
+            // Overflowed cancellations go out as soon as `outbound` is empty,
+            // even if no further regular outbound frames ever arrive.
+            Some((msg, facts)) = overflow.recv(), if outbound.is_empty() => {
+                // If an outbound request was cancelled, also abort any inbound
+                // server requests tied to it so orphaned handlers stop promptly.
+                abort_related_if_cancelled(&msg, &mut dispatch);
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::debug!(error = %e, "client transport send_with failed; closing");
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::debug!("client transport send_with timed out; closing");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             // Outbound: a frame to put on the wire.
             out = outbound.recv() => {
                 match out {
@@ -763,25 +793,22 @@ async fn actor<T>(
                     // connection", so it has to return promptly rather than
                     // wait out a stalled peer for the write timeout below.
                     Some((msg, facts)) => {
+                        abort_related_if_cancelled(&msg, &mut dispatch);
                         tokio::select! {
                             () = shutdown.cancelled() => break,
                             result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
-                                if !matches!(result, Ok(Ok(()))) { break; }
-                            }
-                        }
-                        // Overflowed cancellations go out once everything
-                        // queued before them has.
-                        if outbound.is_empty() {
-                            let mut failed = false;
-                            while let Ok((msg, facts)) = overflow.try_recv() {
-                                tokio::select! {
-                                    () = shutdown.cancelled() => { failed = true; break; }
-                                    result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
-                                        if !matches!(result, Ok(Ok(()))) { failed = true; break; }
+                                match result {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        tracing::debug!(error = %e, "client transport send_with failed; closing");
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!("client transport send_with timed out; closing");
+                                        break;
                                     }
                                 }
                             }
-                            if failed { break; }
                         }
                     }
                     // All Connection handles dropped — nothing more to send.
@@ -953,11 +980,51 @@ struct Dispatch {
 
 impl Dispatch {
     /// The server requests this client holds: in their handlers, or parked
-    /// until their task is announced. Parked ones count too, or a server
-    /// could park any number for the parking window, each rescanned on every
-    /// message.
+    /// until their task is announced. Uses `self.requests.len()` (live spawned
+    /// tasks) rather than `self.inflight.len()` so no map mutation can undercount.
     fn held(&self) -> usize {
-        self.inflight.len() + self.parked.values().map(Vec::len).sum::<usize>()
+        self.requests.len() + self.parked.values().map(Vec::len).sum::<usize>()
+    }
+
+    /// Whether `id` is already in flight or parked.
+    fn has_inbound_id(&self, id: &RequestId) -> bool {
+        self.inflight.contains_key(id)
+            || self.parked.values().flatten().any(|p| p.request.id == *id)
+    }
+
+    /// Remove any parked request matching `id` (e.g. on `notifications/cancelled`).
+    fn remove_parked(&mut self, id: &RequestId) -> bool {
+        let mut removed = false;
+        self.parked.retain(|_, waiting| {
+            let before = waiting.len();
+            waiting.retain(|p| p.request.id != *id);
+            if waiting.len() != before {
+                removed = true;
+            }
+            !waiting.is_empty()
+        });
+        removed
+    }
+
+    /// Abort any inbound server requests attributed to an outbound client
+    /// request that was cancelled or abandoned.
+    fn abort_related(&mut self, outbound_id: &RequestId) {
+        let to_abort: Vec<RequestId> = self
+            .inflight
+            .iter()
+            .filter(|(_, entry)| entry.related.as_ref() == Some(outbound_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in to_abort {
+            if let Some(entry) = self.inflight.remove(&id) {
+                entry.cancel.cancel();
+                entry.abort.abort();
+            }
+        }
+        self.parked.retain(|_, waiting| {
+            waiting.retain(|p| p.related.as_ref() != Some(outbound_id));
+            !waiting.is_empty()
+        });
     }
 
     fn new(
@@ -987,6 +1054,21 @@ impl Dispatch {
             cancel_root,
             http,
         }
+    }
+}
+
+/// If `msg` is an outbound `notifications/cancelled`, abort any in-flight
+/// inbound server requests tied to that outbound request id.
+fn abort_related_if_cancelled(msg: &JsonRpcMessage, dispatch: &mut Dispatch) {
+    if let JsonRpcMessage::Notification(n) = msg
+        && n.method == notification::CANCELLED
+        && let Some(id) = n
+            .params
+            .as_ref()
+            .and_then(|p| p.get("requestId"))
+            .and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok())
+    {
+        dispatch.abort_related(&id);
     }
 }
 
@@ -1106,7 +1188,7 @@ fn route_inbound(
                 if let Some(inflight) = dispatch.inflight.remove(&id) {
                     inflight.cancel.cancel();
                     inflight.abort.abort();
-                } else {
+                } else if !dispatch.remove_parked(&id) {
                     // Naming one of *our* requests: a `subscriptions/listen`
                     // the server is tearing down, which it does by "sending
                     // `notifications/cancelled` referencing the listen
@@ -1191,6 +1273,17 @@ fn route_inbound(
                 },
             )))
         }
+        JsonRpcMessage::Request(req) if dispatch.has_inbound_id(&req.id) => {
+            tracing::warn!(id = ?req.id, method = %req.method, "duplicate in-flight server request id; refusing");
+            Some(JsonRpcMessage::Response(JsonRpcResponse::error(
+                req.id,
+                JsonRpcError {
+                    code: turbomcp_core::codes::INVALID_REQUEST,
+                    message: "duplicate in-flight server request id".to_owned(),
+                    data: None,
+                },
+            )))
+        }
         JsonRpcMessage::Request(req) if dispatch.held() >= MAX_INBOUND_REQUESTS => {
             tracing::warn!(method = %req.method, "too many server requests in flight; refusing one");
             Some(JsonRpcMessage::Response(JsonRpcResponse::error(
@@ -1258,7 +1351,7 @@ fn route_inbound(
                     )));
                 }
             };
-            match handler.is_empty() {
+            match !handler.answers(&req.method) {
                 // Dispatch on a task so a slow handler (user interaction) doesn't
                 // head-of-line-block inbound reads; reply via the WeakSender.
                 // `dispatch_server_request` answers `-32601` for a method whose own
@@ -1450,8 +1543,14 @@ fn complete_pending(
     };
     let Some(waiter) = waiter else {
         // A listen request completes at its acknowledgement; a response to it
-        // afterwards is the server closing the subscription gracefully.
-        if !subscriptions.close(id) {
+        // afterwards is either the server closing the subscription gracefully
+        // or a transport-synthesized StreamLost/error indicating the stream dropped.
+        let handled = if failure.is_some() || resp.error.is_some() {
+            subscriptions.lose(id)
+        } else {
+            subscriptions.close(id)
+        };
+        if !handled {
             tracing::debug!(id = ?resp.id, "response for unknown/duplicate request id (dropped)");
         }
         return;

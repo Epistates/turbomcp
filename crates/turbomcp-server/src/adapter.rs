@@ -98,6 +98,27 @@ impl Drop for ConnectionSession {
     }
 }
 
+/// Ends a tentative session if an `initialize` future is dropped (cancelled)
+/// before committing the session to [`ConnectionSession`].
+struct TentativeSession {
+    id: Option<String>,
+    end: Option<SessionEnd>,
+}
+
+impl TentativeSession {
+    fn commit(&mut self) -> String {
+        self.id.take().unwrap_or_default()
+    }
+}
+
+impl Drop for TentativeSession {
+    fn drop(&mut self) {
+        if let (Some(end), Some(id)) = (self.end.take(), self.id.take()) {
+            end.end(id);
+        }
+    }
+}
+
 /// What a completed handshake established for this connection.
 #[derive(Clone)]
 struct Session {
@@ -211,23 +232,58 @@ where
         if is_initialize {
             // Mint the connection's session id now; commit it only once the
             // handshake actually succeeds, so a malformed initialize doesn't
-            // flip the connection into legacy mode.
+            // flip the connection into legacy mode. If a prior `initialize` is
+            // already in flight, wait for it so the two handshakes serialize
+            // and neither leaks a session.
             let candidate = Uuid::new_v4().to_string();
             msg.extensions.insert(SessionId::new(candidate.as_str()));
             let session = Arc::clone(&self.session);
-            let (done, waiters) = watch::channel(());
-            *self.handshake.lock() = Some(waiters);
-            let fut = self.inner.call(msg);
+            let prior = {
+                let mut gate = self.handshake.lock();
+                let prev = gate.as_ref().filter(|rx| rx.has_changed().is_ok()).cloned();
+                let (done, waiters) = watch::channel(());
+                *gate = Some(waiters);
+                (prev, done)
+            };
+            let (mut prior_rx, done) = prior;
+            let mut tentative = TentativeSession {
+                id: Some(candidate),
+                end: session.end.clone(),
+            };
+            if prior_rx.is_none() {
+                let fut = self.inner.call(msg);
+                return Box::pin(async move {
+                    // Dropped on every way out, after the outcome is committed.
+                    let _done = done;
+                    let out = fut.await?;
+                    if let Some(JsonRpcMessage::Response(resp)) = &out
+                        && !resp.is_error()
+                    {
+                        let version = resp
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.get("protocolVersion"))
+                            .and_then(serde_json::Value::as_str)
+                            .map_or(ProtocolVersion::V2025_11_25, ProtocolVersion::from_wire);
+                        session.commit(Session {
+                            id: tentative.commit(),
+                            version,
+                        });
+                    }
+                    Ok(out)
+                });
+            }
+            let mut inner = self.inner.clone();
             return Box::pin(async move {
-                // Dropped on every way out, after the outcome is committed.
                 let _done = done;
-                let out = fut.await?;
+                if let Some(rx) = prior_rx.as_mut() {
+                    let _ = rx.changed().await;
+                }
+                poll_fn(|cx| inner.poll_ready(cx)).await?;
+                let out = inner.call(msg).await?;
                 if let Some(JsonRpcMessage::Response(resp)) = &out
                     && !resp.is_error()
                 {
-                    // Read back what the handshake negotiated rather than
-                    // assuming: the server may answer a version other than the
-                    // one requested, and every later message is stamped with it.
                     let version = resp
                         .result
                         .as_ref()
@@ -235,7 +291,7 @@ where
                         .and_then(serde_json::Value::as_str)
                         .map_or(ProtocolVersion::V2025_11_25, ProtocolVersion::from_wire);
                     session.commit(Session {
-                        id: candidate,
+                        id: tentative.commit(),
                         version,
                     });
                 }

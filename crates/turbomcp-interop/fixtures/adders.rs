@@ -147,7 +147,7 @@ pub async fn turbomcp_call(client: &Client) {
     args.insert("a".into(), serde_json::json!(2));
     args.insert("b".into(), serde_json::json!(3));
     let result = client.call_tool("add", args).await.expect("call_tool");
-    debug_assert_eq!(result.text_content().as_deref(), Some("5"));
+    assert_eq!(result.text_content().as_deref(), Some("5"));
     black_box(result);
 }
 
@@ -157,7 +157,7 @@ pub async fn rmcp_call(client: &RunningService<RoleClient, ()>) {
         .call_tool(CallToolRequestParams::new("add").with_arguments(object!({ "a": 2, "b": 3 })))
         .await
         .expect("call_tool");
-    debug_assert_ne!(result.is_error, Some(true));
+    assert_ne!(result.is_error, Some(true));
     black_box(result);
 }
 

@@ -63,6 +63,7 @@ pub struct PendingAuthorization {
     pub state: String,
     pkce_verifier: Zeroizing<String>,
     expected_issuer: String,
+    expected_resource: String,
     iss_advertised: bool,
     scopes: Vec<String>,
     /// When `begin` made it; a callback past [`PENDING_TTL`] is refused.
@@ -77,10 +78,11 @@ pub const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(10 *
 impl std::fmt::Debug for PendingAuthorization {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingAuthorization")
-            .field("authorize_url", &self.authorize_url)
-            .field("state", &self.state)
+            .field("authorize_url", &"<redacted>")
+            .field("state", &"<redacted>")
             .field("pkce_verifier", &"<redacted>")
             .field("expected_issuer", &self.expected_issuer)
+            .field("expected_resource", &self.expected_resource)
             .field("iss_advertised", &self.iss_advertised)
             .field("scopes", &self.scopes)
             .finish()
@@ -146,6 +148,10 @@ pub struct OAuthClient {
     redirect_uri: String,
     strategy: RegistrationStrategy,
     store: Arc<dyn CredentialStore>,
+    /// In-process per-issuer refresh serialization so concurrent tasks sharing
+    /// an `OAuthClient` never redeem a rotating refresh token twice, even when
+    /// using a custom `CredentialStore` whose `refresh_guard` is the no-op default.
+    refresh_locks: parking_lot::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for OAuthClient {
@@ -193,15 +199,43 @@ impl OAuthClient {
                 registered.join(", ")
             );
         }
+        Self::try_new(resource, redirect_uri, strategy).expect("HTTP client initialization")
+    }
+
+    /// Fallible counterpart to [`new`](Self::new).
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Registration`] if `strategy` dynamically registers
+    /// `redirect_uris` that do not contain `redirect_uri`, or
+    /// [`OAuthClientError::Discovery`] if HTTP client initialization fails.
+    pub fn try_new(
+        resource: impl Into<String>,
+        redirect_uri: impl Into<String>,
+        strategy: RegistrationStrategy,
+    ) -> Result<Self, OAuthClientError> {
+        let redirect_uri = redirect_uri.into();
+        if let Some(registered) = strategy.dynamic_redirect_uris()
+            && !registered.contains(&redirect_uri)
+        {
+            return Err(OAuthClientError::Registration(format!(
+                "OAuthClient: redirect_uri `{redirect_uri}` is not among the redirect_uris \
+                 dynamic registration asks for ({})",
+                registered.join(", ")
+            )));
+        }
         let network = crate::NetworkPolicy::public_only();
-        Self {
-            http: network.http_client().expect("HTTP client initialization"),
+        let http = network
+            .http_client()
+            .map_err(|e| OAuthClientError::Discovery(e.to_string()))?;
+        Ok(Self {
+            http,
             network,
             resource: resource.into(),
             redirect_uri,
             strategy,
             store: Arc::new(MemoryCredentialStore::default()),
-        }
+            refresh_locks: parking_lot::Mutex::new(BTreeMap::new()),
+        })
     }
 
     /// Configure outbound address policy and rebuild the redirect-disabled client.
@@ -215,6 +249,23 @@ impl OAuthClient {
             .http_client()
             .map_err(|e| OAuthClientError::Discovery(e.to_string()))?;
         self.network = policy;
+        Ok(self)
+    }
+
+    /// Customize the HTTP client (TLS roots, client certs, headers) while
+    /// preserving the active [`NetworkPolicy`](crate::NetworkPolicy)'s
+    /// redirect, proxy, and DNS defenses.
+    ///
+    /// # Errors
+    /// Returns an error if HTTP client initialization fails.
+    pub fn with_customized_http_client(
+        mut self,
+        customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Self, OAuthClientError> {
+        self.http = self
+            .network
+            .build_http_client(customize)
+            .map_err(|e| OAuthClientError::Discovery(e.to_string()))?;
         Ok(self)
     }
 
@@ -436,6 +487,7 @@ impl OAuthClient {
             state: state.secret().clone(),
             pkce_verifier: pkce_verifier.secret().clone().into(),
             expected_issuer: discovered.server.issuer.clone(),
+            expected_resource: discovered.resource.resource.clone(),
             iss_advertised: discovered
                 .server
                 .authorization_response_iss_parameter_supported
@@ -474,6 +526,12 @@ impl OAuthClient {
                 expected: pending.expected_issuer,
                 got: discovered.server.issuer.clone(),
             });
+        }
+        if discovered.resource.resource != pending.expected_resource {
+            return Err(OAuthClientError::Authorization(format!(
+                "resource mismatch: expected `{}`, got `{}`",
+                pending.expected_resource, discovered.resource.resource
+            )));
         }
         // state: discard mismatches (CSRF / open-redirect protection). The
         // compare is constant-time — the redirect is typically received by a
@@ -593,11 +651,22 @@ impl OAuthClient {
             ));
         };
         let issuer = &discovered.server.issuer;
+        let in_proc_lock = {
+            let mut locks = self.refresh_locks.lock();
+            Arc::clone(
+                locks
+                    .entry(issuer.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _in_proc_guard = in_proc_lock.lock().await;
         let _guard = self.store.refresh_guard(issuer, &self.resource).await;
-        // Another process sharing the store may have rotated this refresh
-        // token while we waited for the guard: its set is the live one.
+        // Another task or process sharing the store may have refreshed this
+        // token while we waited for the guard: its set is the live one. Check
+        // both `refresh_token` (rotation) and `access_token` (non-rotating AS).
         if let Some(stored) = self.store.load_tokens(issuer, &self.resource).await
-            && stored.refresh_token.as_ref().map(|t| t.as_str()) != Some(refresh_token.as_str())
+            && (stored.refresh_token.as_ref().map(|t| t.as_str()) != Some(refresh_token.as_str())
+                || stored.access_token.as_str() != tokens.access_token.as_str())
             && !stored.expires_within(std::time::Duration::from_secs(30))
         {
             return Ok(stored);
@@ -710,14 +779,9 @@ fn build_oauth2_client(
 /// has to be honoured when there is one. Basic stays preferred wherever both
 /// are offered, per OAuth 2.1's own preference.
 fn token_endpoint_auth_type(server: &AuthorizationServerMetadata) -> AuthType {
-    let Some(methods) = &server.token_endpoint_auth_methods_supported else {
-        return AuthType::BasicAuth;
-    };
-    let supports = |name: &str| methods.iter().any(|m| m == name);
-    if supports("client_secret_basic") || !supports("client_secret_post") {
-        AuthType::BasicAuth
-    } else {
-        AuthType::RequestBody
+    match super::token_endpoint::ClientAuth::for_server(server) {
+        super::token_endpoint::ClientAuth::Basic => AuthType::BasicAuth,
+        _ => AuthType::RequestBody,
     }
 }
 
@@ -730,7 +794,7 @@ fn to_token_set(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
-            + ttl.as_secs()
+            .saturating_add(ttl.as_secs())
     });
     // Granted scopes when the AS echoed them; else what we asked for.
     let scopes = token
@@ -845,6 +909,7 @@ mod tests {
             state: "s".into(),
             pkce_verifier: "pv-super-secret".to_owned().into(),
             expected_issuer: "https://as.example".into(),
+            expected_resource: "https://mcp.example".into(),
             iss_advertised: true,
             scopes: vec![],
             created: std::time::Instant::now(),

@@ -90,17 +90,17 @@ impl ServerProcess {
     /// `SIGKILL`, each after the [`with_grace`](Self::with_grace). Close the client
     /// first; this waits for the exit either way.
     pub async fn shutdown(mut self) {
-        if tokio::time::timeout(self.grace, self.child.wait())
-            .await
-            .is_ok()
-        {
+        if matches!(
+            tokio::time::timeout(self.grace, self.child.wait()).await,
+            Ok(Ok(_))
+        ) {
             return;
         }
         self.signal(Signal::Term);
-        if tokio::time::timeout(self.grace, self.child.wait())
-            .await
-            .is_ok()
-        {
+        if matches!(
+            tokio::time::timeout(self.grace, self.child.wait()).await,
+            Ok(Ok(_))
+        ) {
             return;
         }
         self.signal(Signal::Kill);

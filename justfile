@@ -420,36 +420,18 @@ test-unit:
   @echo "Running unit tests..."
   cargo test {{workspace_flags}} --lib
 
-# Run comprehensive integration tests only
-[group: 'test']
-test-integration:
-  @echo "Running integration tests..."
-  cargo test --package turbomcp --test integration_tests
-  @echo "Integration tests passed!"
-
 # Run all integration tests in workspace
 [group: 'test']
 test-integration-all:
   @echo "Running all integration tests..."
   cargo test {{workspace_flags}} --tests
 
-# Run zero-tolerance test quality enforcement
-[group: 'test']
-test-enforce:
-  @echo "Running zero-tolerance test quality enforcement..."
-  cargo test --package turbomcp --test v3_audit
-  @echo "Zero-tolerance enforcement passed!"
-
-# Run all tests including zero-tolerance enforcement
-[group: 'test']
-test-all: test test-enforce
-  @echo "All tests and enforcement checks passed!"
-
 # Test documentation examples
 [group: 'test']
 test-docs:
   @echo "Testing documentation examples..."
-  cargo test {{workspace_flags}} --doc
+  cargo test {{workspace_flags}} --all-features --doc --exclude turbomcp-protocol
+  cargo test -p turbomcp --doc --no-default-features
 
 # Build and test all examples
 [group: 'test']
@@ -613,7 +595,8 @@ fuzz secs='30':
   cd fuzz
   for target in codec_decode mcp_header_codec uri_template sonic_decode \
                 decode_frame line_framer request_state request_binding composite_cursor \
-                header_mirrors http_headers client_ip sse_stream wire_convert client_answers; do
+                header_mirrors http_headers client_ip sse_stream wire_convert client_answers \
+                auth_parsers telemetry_propagation; do
     echo "==> fuzzing $target for {{secs}}s"
     # The generated corpus, then the checked-in seeds (read-only), with the
     # MCP dictionary: unguided, a JSON target never reaches a real message.
@@ -1137,31 +1120,6 @@ git-hooks:
 [group: 'git']
 pre-commit: fmt-check lint test
   @echo "Pre-commit checks passed"
-
-# =============================================================================
-# Docker Support
-# =============================================================================
-
-# Build Docker image
-[group: 'docker']
-docker-build:
-  #!/usr/bin/env bash
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "Docker not installed"
-    exit 1
-  fi
-  if ! docker info >/dev/null 2>&1; then
-    echo "Docker daemon not running"
-    exit 1
-  fi
-  if [ -f Dockerfile ]; then
-    echo "Building Docker image..."
-    docker build -t turbomcp:{{version}} .
-    docker build -t turbomcp:latest .
-    echo "Docker image built"
-  else
-    echo "No Dockerfile found"
-  fi
 
 # =============================================================================
 # Reporting

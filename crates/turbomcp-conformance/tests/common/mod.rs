@@ -4,12 +4,12 @@
 //! The official `@modelcontextprotocol/conformance` *server* scenarios probe
 //! for **fixed, well-known handler names** (the "everything server" contract):
 //! e.g. a tool named `test_simple_text`, a resource at `test://static-text`, a
-//! prompt named `test_simple_prompt`. TurboMCP derives the wire name of a
-//! `#[tool]` / `#[prompt]` directly from the *method identifier* (there is no
-//! `name =` override), so these methods are named exactly as the scenarios
-//! expect. Capabilities are derived from the markers present; `logging` is
+//! prompt named `test_simple_prompt`. By default TurboMCP derives the wire name
+//! of a `#[tool]` / `#[prompt]` from the method identifier (with optional
+//! `name = "..."` overrides), so these methods are named to match what the
+//! scenarios expect. Capabilities are derived from the markers present; `logging` is
 //! opted in explicitly by the harness driver via `ServerBuilder::with_logging`.
-#![allow(clippy::unused_async)]
+#![allow(clippy::unused_async, non_snake_case)]
 
 use base64::Engine as _;
 use schemars::JsonSchema;
@@ -669,15 +669,15 @@ impl Everything {
         Ok(format!("Prompt with arg1={arg1} arg2={arg2}"))
     }
 
-    /// A prompt whose message carries an embedded resource. The `resource_uri`
-    /// argument is optional so the harness's camelCase `resourceUri` (which does
-    /// not bind to the snake_case parameter) doesn't fail a required-arg check.
+    /// A prompt whose message carries an embedded resource. Uses the harness's
+    /// camelCase `resourceUri` parameter name directly so caller-supplied URIs
+    /// are embedded verbatim, with a sensible fallback when omitted.
     #[prompt(description = "A prompt with an embedded resource")]
     async fn test_prompt_with_embedded_resource(
         &self,
-        #[description("The resource URI to embed")] resource_uri: Option<String>,
+        #[description("The resource URI to embed")] resourceUri: Option<String>,
     ) -> McpResult<neutral::GetPromptResult> {
-        let uri = resource_uri.unwrap_or_else(|| "test://example-resource".to_string());
+        let uri = resourceUri.unwrap_or_else(|| "test://example-resource".to_string());
         Ok(neutral::GetPromptResult::new(vec![
             neutral::PromptMessage::user(neutral::Content::resource(
                 neutral::ResourceContents::text(uri, "embedded prompt resource")

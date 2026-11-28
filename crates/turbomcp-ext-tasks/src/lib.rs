@@ -207,8 +207,15 @@ impl TasksExtension {
 
     /// Override the suggested polling interval reported to clients, in
     /// milliseconds. Default: [`DEFAULT_POLL_INTERVAL_MS`].
+    ///
+    /// # Panics
+    /// On a polling interval that is not positive (`None` omits the hint).
     #[must_use]
     pub fn with_poll_interval_ms(mut self, poll_interval_ms: Option<i64>) -> Self {
+        assert!(
+            poll_interval_ms.is_none_or(|ms| ms > 0),
+            "task poll_interval_ms must be positive, or None to omit"
+        );
         self.poll_interval_ms = poll_interval_ms;
         self
     }
@@ -418,7 +425,6 @@ impl Extension for TasksExtension {
             .flatten()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
-        self.subs.forget_gone(self.store.as_ref()).await;
         self.subs
             .subscribe(peer, subscription_id, &ids, &owner(context));
         // Registered first, then each task's current state: a task that
@@ -486,52 +492,51 @@ impl Extension for TasksExtension {
             }),
         );
 
+        // Serialize the response *before* spawning work so a serialization
+        // failure can never return `None` after the task is already running.
+        let value = match serde_json::to_value(CreateTaskResult::new(render::task(&task))) {
+            Ok(v) => v,
+            Err(e) => {
+                cancel.cancel();
+                return Some(error(
+                    request.id,
+                    turbomcp_core::JsonRpcError {
+                        code: turbomcp_core::codes::INTERNAL_ERROR,
+                        message: format!("serialize CreateTaskResult: {e}"),
+                        data: None,
+                    },
+                ));
+            }
+        };
         let store = Arc::clone(&self.store);
         let subs = Arc::clone(&self.subs);
+        let store_for_notify = Arc::clone(&store);
         let task_id = task.task_id.clone();
+        let task_id_for_log = task_id.clone();
         let ttl = task.ttl_ms;
-        let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
-        let work = async move {
-            // A panic would otherwise unwind this task with the record still
-            // `working` — possibly forever, with an unlimited TTL. Every other
-            // path answers a panicking handler `-32603`; so does this.
-            // A tool-level `isError: true` is still a `completed` task here,
-            // unlike on `2025-11-25`.
-            let outcome = tokio::select! {
-                // `tasks/cancel`, expiry or the end of the owner's session
-                // already settled the record, so nothing the handler returns
-                // could be seen: dropping the call aborts it, as on
-                // `2025-11-25` and for any cancelled request.
-                () = cancel.cancelled() => return,
-                // Out of time: stop the work and fail the task now.
-                () = turbomcp_server::__private::ttl_elapsed(ttl) => {
-                    cancel.cancel();
-                    TaskOutcome::expired(ttl.unwrap_or_default())
+        // A tool-level `isError: true` is still a `completed` task here,
+        // unlike on `2025-11-25`.
+        turbomcp_server::spawn_task_work(
+            store,
+            task_id,
+            ttl,
+            cancel,
+            run.run(),
+            move |out| match out {
+                Ok(Ok(result)) => TaskOutcome::Completed(result),
+                Ok(Err(err)) => TaskOutcome::Error(err),
+                Err(panic) => {
+                    tracing::error!(panic, task = %task_id_for_log, "task handler panicked");
+                    TaskOutcome::Error(turbomcp_core::JsonRpcError {
+                        code: turbomcp_core::codes::INTERNAL_ERROR,
+                        message: "handler panicked".to_owned(),
+                        data: None,
+                    })
                 }
-                out = turbomcp_service::__private::catch_panic(run.run()) => match out {
-                    Ok(Ok(result)) => TaskOutcome::Completed(result),
-                    Ok(Err(err)) => TaskOutcome::Error(err),
-                    Err(panic) => {
-                        tracing::error!(panic, task = %task_id, "task handler panicked");
-                        TaskOutcome::Error(turbomcp_core::JsonRpcError {
-                            code: turbomcp_core::codes::INTERNAL_ERROR,
-                            message: "handler panicked".to_owned(),
-                            data: None,
-                        })
-                    }
-                },
-            };
-            store.complete(&task_id, outcome).await;
-            // Push the terminal status to any `subscriptions/listen` subscribers
-            // (spec-optional; pollers see it via `tasks/get` regardless).
-            subs::push_status(&subs, store.as_ref(), &task_id).await;
-        };
-        // The work runs in a span of its own, parented to the call that
-        // created it: the call's span ends as soon as the task is created,
-        // and the work used to run outside any span at all.
-        tokio::spawn(tracing::Instrument::instrument(work, span));
+            },
+            move |id| async move { subs::push_status(&subs, store_for_notify.as_ref(), &id).await },
+        );
 
-        let value = serde_json::to_value(CreateTaskResult::new(render::task(&task))).ok()?;
         Some(ok(request.id, value))
     }
 

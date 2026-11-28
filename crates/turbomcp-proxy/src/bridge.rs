@@ -23,15 +23,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 
 use tokio::sync::Notify;
 use turbomcp_client::{
     ClientError, ClientResult, ElicitationHandler, HandlerContext, RootsHandler, SamplingHandler,
     async_trait,
 };
-use turbomcp_core::{JsonRpcError, McpError, ProtocolVersion};
+use turbomcp_core::{CancellationToken, JsonRpcError, McpError, ProtocolVersion};
 use turbomcp_protocol::neutral;
 use turbomcp_server::ClientHandle;
 
@@ -44,21 +46,43 @@ const MAX_QUESTIONS: usize = 16;
 /// and over is one distinct question.
 const MAX_ASKS: u32 = 4 * MAX_QUESTIONS as u32;
 
-/// FNV-1a over `bytes`: a stable, non-cryptographic digest for question keys.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+/// Bounded grace for an MRTR-aborted inbound handler to observe cancellation
+/// after [`Bridge::settle`] notifies the downstream call to end.
+const SETTLE_ABORT_GRACE: Duration = Duration::from_secs(5);
+
+/// Canonical RFC 8785 JSON + SHA-256 (truncated to 128 bits): stable across
+/// Rust versions, replicas, and JSON map key orderings.
+fn question_digest(kind: &str, question: &impl serde::Serialize) -> [u8; 16] {
+    let canonical = serde_json_canonicalizer::to_vec(question)
+        .or_else(|_| serde_json::to_vec(question))
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(kind.as_bytes());
+    hasher.update(b":");
+    hasher.update(&canonical);
+    let full = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+fn hex_16(bytes: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 /// The key of the next ask of `question`, counted in `asked` (see
 /// [`Bridge::key`]).
 fn next_key(
-    asked: &mut HashMap<u64, u32>,
+    asked: &mut HashMap<[u8; 16], u32>,
     kind: &str,
-    question: &impl core::fmt::Debug,
+    question: &impl serde::Serialize,
 ) -> ClientResult<String> {
-    let digest = fnv1a(format!("{kind}:{question:?}").as_bytes());
+    let digest = question_digest(kind, question);
     let too_many = (!asked.contains_key(&digest) && asked.len() >= MAX_QUESTIONS)
         || asked.values().sum::<u32>() >= MAX_ASKS;
     if too_many {
@@ -73,7 +97,7 @@ fn next_key(
     }
     let n = asked.entry(digest).or_insert(0);
     *n += 1;
-    Ok(format!("upstream.{kind}.{digest:016x}.{n}"))
+    Ok(format!("upstream.{kind}.{}.{n}", hex_16(&digest)))
 }
 
 /// Asks one downstream call's caller what its upstream asks.
@@ -86,10 +110,13 @@ struct BridgeInner {
     handle: ClientHandle,
     /// Fired when asking aborted the downstream call (MRTR).
     aborted: Notify,
+    /// Cancelled when the forwarded call ends/drops, releasing any MRTR-parked
+    /// inbound handler immediately.
+    ended: CancellationToken,
     /// How many times each question has been asked in this execution.
-    asked: Mutex<HashMap<u64, u32>>,
-    /// The downstream revision, to render errors for it.
-    version: ProtocolVersion,
+    asked: Mutex<HashMap<[u8; 16], u32>>,
+    /// The upstream connection's revision, to render errors for it.
+    upstream_version: ProtocolVersion,
     /// Where an upstream's URL elicitations finish.
     completions: Completions,
     /// The upstream's name, put before the elicitations it sends.
@@ -99,7 +126,7 @@ struct BridgeInner {
 impl Bridge {
     pub(crate) fn new(
         handle: ClientHandle,
-        version: ProtocolVersion,
+        upstream_version: ProtocolVersion,
         completions: Completions,
         attribution: Option<Arc<str>>,
     ) -> Self {
@@ -107,12 +134,19 @@ impl Bridge {
             inner: Arc::new(BridgeInner {
                 handle,
                 aborted: Notify::new(),
+                ended: CancellationToken::new(),
                 asked: Mutex::new(HashMap::new()),
-                version,
+                upstream_version,
                 completions,
                 attribution,
             }),
         }
+    }
+
+    /// Signal that the forwarded call has ended so any MRTR-aborted inbound
+    /// handler exits immediately rather than holding a client inbound slot.
+    pub(crate) fn close(&self) {
+        self.inner.ended.cancel();
     }
 
     /// Resolves once asking aborted the downstream call.
@@ -120,12 +154,8 @@ impl Bridge {
         self.inner.aborted.notified().await;
     }
 
-    /// The question's key: its kind, content and how many times this
-    /// execution asked it, identical on the downstream's retry.
-    ///
-    /// The digest is FNV-1a, a fixed algorithm, so a retry that lands on a
-    /// replica built with another Rust (whose `DefaultHasher` is unspecified
-    /// across versions) still finds its answer.
+    /// The question's key: its kind, canonical RFC 8785 content, and how many
+    /// times this execution asked it, identical on the downstream's retry.
     ///
     /// # Errors
     /// Past [`MAX_QUESTIONS`] distinct questions in one execution, or
@@ -133,18 +163,27 @@ impl Bridge {
     /// that asks something new every run asks one more each round: this
     /// bounds the rounds, where a hostile or volatile upstream (a timestamp
     /// in its message) would otherwise keep the caller retrying forever.
-    fn key(&self, kind: &str, question: &impl core::fmt::Debug) -> ClientResult<String> {
+    fn key(&self, kind: &str, question: &impl serde::Serialize) -> ClientResult<String> {
         next_key(&mut self.inner.asked.lock(), kind, question)
     }
 
     /// What asking the downstream came to, for the upstream: the answer, or
-    /// (an MRTR abort) nothing ever, once the proxied call has been told to
-    /// end.
-    async fn settle<T>(&self, asked: Result<T, McpError>) -> Result<T, McpError> {
+    /// (an MRTR abort) releasing the inbound slot once the proxied call ends
+    /// or cancels (bounded so a stalled upstream can never leak slots).
+    async fn settle<T>(
+        &self,
+        ctx: &HandlerContext,
+        asked: Result<T, McpError>,
+    ) -> Result<T, McpError> {
         match asked {
             Err(McpError::InputRequired) => {
                 self.inner.aborted.notify_one();
-                std::future::pending().await
+                tokio::select! {
+                    () = ctx.cancellation.cancelled() => {}
+                    () = self.inner.ended.cancelled() => {}
+                    () = tokio::time::sleep(SETTLE_ABORT_GRACE) => {}
+                }
+                Err(McpError::InputRequired)
             }
             other => other,
         }
@@ -160,7 +199,7 @@ impl Bridge {
     }
 
     fn client_error(&self, error: &McpError) -> ClientError {
-        ClientError::Rpc(error.to_jsonrpc_error(&self.inner.version))
+        ClientError::Rpc(error.to_jsonrpc_error(&self.inner.upstream_version))
     }
 }
 
@@ -171,10 +210,10 @@ impl Bridge {
 impl ElicitationHandler for Bridge {
     async fn elicit(
         &self,
-        _ctx: &HandlerContext,
+        ctx: &HandlerContext,
         request: neutral::ElicitParams,
     ) -> ClientResult<neutral::ElicitOutcome> {
-        self.ask_form(request).await
+        self.ask_form(ctx, request).await
     }
 
     fn supports_url_mode(&self) -> bool {
@@ -183,40 +222,57 @@ impl ElicitationHandler for Bridge {
 
     async fn elicit_url(
         &self,
-        _ctx: &HandlerContext,
+        ctx: &HandlerContext,
         request: neutral::ElicitUrlParams,
     ) -> ClientResult<neutral::ElicitOutcome> {
-        self.ask_url(request).await
+        self.ask_url(ctx, request).await
     }
 }
 
 impl Bridge {
     async fn ask_form(
         &self,
+        ctx: &HandlerContext,
         mut request: neutral::ElicitParams,
     ) -> ClientResult<neutral::ElicitOutcome> {
-        let key = self.key("elicit", &request)?;
+        let canonical_elicit = serde_json::json!({
+            "message": &request.message,
+            "requestedSchema": &request.requested_schema,
+        });
+        let key = self.key("elicit", &canonical_elicit)?;
         request.message = self.attributed(request.message);
         let asked = self.inner.handle.elicit(&key, request).await;
-        self.settle(asked).await.map_err(|e| self.client_error(&e))
+        self.settle(ctx, asked)
+            .await
+            .map_err(|e| self.client_error(&e))
     }
 
     async fn ask_url(
         &self,
+        ctx: &HandlerContext,
         mut request: neutral::ElicitUrlParams,
     ) -> ClientResult<neutral::ElicitOutcome> {
         // Keyed by order alone: an upstream may mint a fresh elicitation id
         // (or URL token) every time it runs, and the answer carries no
         // content a mismatch could misplace.
-        let key = self.key("elicit_url", &())?;
-        if let Some(id) = &request.elicitation_id {
+        let key = self.key("elicit_url", &serde_json::Value::Null)?;
+        let elicitation_id = request.elicitation_id.clone();
+        if let Some(id) = &elicitation_id {
             self.inner
                 .completions
                 .insert(id.clone(), self.inner.handle.clone());
         }
         request.message = self.attributed(request.message);
         let asked = self.inner.handle.elicit_url(&key, request).await;
-        self.settle(asked).await.map_err(|e| self.client_error(&e))
+        if let Err(ref e) = asked
+            && !matches!(e, McpError::InputRequired)
+            && let Some(id) = &elicitation_id
+        {
+            self.inner.completions.invalidate(id);
+        }
+        self.settle(ctx, asked)
+            .await
+            .map_err(|e| self.client_error(&e))
     }
 }
 
@@ -224,12 +280,17 @@ impl Bridge {
 impl SamplingHandler for Bridge {
     async fn create_message(
         &self,
-        _ctx: &HandlerContext,
+        ctx: &HandlerContext,
         params: neutral::CreateMessageParams,
     ) -> ClientResult<neutral::CreateMessageResult> {
-        let key = self.key("sample", &params)?;
+        let wire = params
+            .to_wire(&ProtocolVersion::LATEST)
+            .unwrap_or(serde_json::Value::Null);
+        let key = self.key("sample", &wire)?;
         let asked = self.inner.handle.create_message(&key, params).await;
-        self.settle(asked).await.map_err(|e| self.client_error(&e))
+        self.settle(ctx, asked)
+            .await
+            .map_err(|e| self.client_error(&e))
     }
 
     fn capability(&self) -> neutral::SamplingCapability {
@@ -239,10 +300,12 @@ impl SamplingHandler for Bridge {
 
 #[async_trait]
 impl RootsHandler for Bridge {
-    async fn list_roots(&self, _ctx: &HandlerContext) -> ClientResult<neutral::ListRootsResult> {
+    async fn list_roots(&self, ctx: &HandlerContext) -> ClientResult<neutral::ListRootsResult> {
         let key = self.key("roots", &"roots/list")?;
         let asked = self.inner.handle.list_roots(&key).await;
-        self.settle(asked).await.map_err(|e| self.client_error(&e))
+        self.settle(ctx, asked)
+            .await
+            .map_err(|e| self.client_error(&e))
     }
 }
 
@@ -339,7 +402,8 @@ impl RootsHandler for UpstreamHandlers {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ASKS, MAX_QUESTIONS, fnv1a, next_key};
+    use super::{MAX_ASKS, MAX_QUESTIONS, next_key, question_digest};
+    use serde_json::json;
     use std::collections::HashMap;
 
     /// Distinct questions are capped, and so are repeats of one: a URL
@@ -358,17 +422,22 @@ mod tests {
 
         let mut asked = HashMap::new();
         for _ in 0..MAX_ASKS {
-            next_key(&mut asked, "elicit_url", &()).unwrap();
+            next_key(&mut asked, "elicit_url", &serde_json::Value::Null).unwrap();
         }
-        assert!(next_key(&mut asked, "elicit_url", &()).is_err());
+        assert!(next_key(&mut asked, "elicit_url", &serde_json::Value::Null).is_err());
     }
 
-    /// The published FNV-1a 64 vectors: the key a retry looks up must not
-    /// depend on which build computes it.
+    /// RFC 8785 canonical JSON + SHA-256 produces identical digests regardless
+    /// of JSON object property insertion order.
     #[test]
-    fn question_keys_use_the_published_fnv1a() {
-        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+    fn question_keys_are_canonical_across_key_orders() {
+        let a = json!({"b": 2, "a": 1, "nested": {"y": true, "x": false}});
+        let b = json!({"nested": {"x": false, "y": true}, "a": 1, "b": 2});
+        assert_eq!(question_digest("elicit", &a), question_digest("elicit", &b));
+        assert_ne!(
+            question_digest("elicit", &a),
+            question_digest("sample", &a),
+            "domain separation by kind"
+        );
     }
 }

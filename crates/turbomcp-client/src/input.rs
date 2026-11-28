@@ -110,9 +110,10 @@ impl InputRoutes {
             });
     }
 
-    /// Whether any call has its own handlers.
+    /// Whether any call has its own handlers (purging expired provisional
+    /// routes first).
     pub(crate) fn is_empty(&self) -> bool {
-        self.routes.lock().is_empty()
+        self.routes().is_empty()
     }
 
     /// Whether a request naming task `task_id` should wait for the task to be

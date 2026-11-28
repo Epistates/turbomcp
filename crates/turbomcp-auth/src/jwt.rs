@@ -148,6 +148,11 @@ fn principal_from_claims(claims: Map<String, Value>) -> Result<AuthPrincipal, Au
     Ok(AuthPrincipal::new(subject, claims))
 }
 
+#[derive(serde::Deserialize)]
+struct IssOnly {
+    iss: String,
+}
+
 /// Explicit issuer-to-validator routing for independent authorization servers.
 /// Unverified claims only select an already configured validator; they never
 /// supply a discovery URL or authorize a request.
@@ -173,13 +178,11 @@ impl BearerValidator for IssuerValidators {
             if token.len() > 64 * 1024 {
                 return Err(AuthError::InvalidToken("token exceeds byte limit".into()));
             }
-            let untrusted = jsonwebtoken::dangerous::insecure_decode::<Map<String, Value>>(token)
-                .map_err(|_| AuthError::InvalidToken("invalid JWT envelope".into()))?;
-            let issuer = untrusted
-                .claims
-                .get("iss")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AuthError::InvalidToken("missing issuer".into()))?;
+            let untrusted =
+                jsonwebtoken::dangerous::insecure_decode::<IssOnly>(token).map_err(|_| {
+                    AuthError::InvalidToken("invalid JWT envelope or missing issuer".into())
+                })?;
+            let issuer = untrusted.claims.iss.as_str();
             let validator = self
                 .0
                 .get(issuer)

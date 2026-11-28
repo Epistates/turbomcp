@@ -13,20 +13,19 @@ use serde_json::{Map, Value};
 
 /// Well-known `_meta` keys recognized by the framework.
 pub mod keys {
-    /// Per-request protocol version (draft stateless model). Verified present
-    /// in `schema/draft/schema.ts:83`.
+    /// Per-request protocol version (`2026-07-28` stateless model).
     pub const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
     /// Progress correlation token.
     pub const PROGRESS_TOKEN: &str = "progressToken";
-    /// W3C Trace Context — traceparent (SEP-414; re-verify number).
+    /// W3C Trace Context — `traceparent`.
     pub const TRACEPARENT: &str = "traceparent";
-    /// W3C Trace Context — tracestate.
+    /// W3C Trace Context — `tracestate`.
     pub const TRACESTATE: &str = "tracestate";
     /// W3C Baggage.
     pub const BAGGAGE: &str = "baggage";
-    /// Subscription stream correlation id (draft `subscriptions/listen`).
+    /// Subscription stream correlation id (`2026-07-28` `subscriptions/listen`).
     pub const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
-    /// Per-request client implementation info (draft stateless model).
+    /// Per-request client implementation info (`2026-07-28` stateless model).
     pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
     /// Server implementation info, carried in a *result's* `_meta` (the
     /// `2026-07-28` stateless model, where there is no `initialize` result to
@@ -124,8 +123,10 @@ pub(crate) fn is_framework_key(key: &str) -> bool {
             | keys::BAGGAGE
             | keys::SUBSCRIPTION_ID
             | keys::CLIENT_INFO
+            | keys::SERVER_INFO
             | keys::CLIENT_CAPABILITIES
             | keys::LOG_LEVEL
+            | keys::RELATED_TASK
     )
 }
 
@@ -211,6 +212,9 @@ pub fn set_request_meta(msg: &mut JsonRpcMessage, key: &str, value: Value) {
     let meta = obj
         .entry("_meta")
         .or_insert_with(|| Value::Object(Map::new()));
+    if !meta.is_object() {
+        *meta = Value::Object(Map::new());
+    }
     if let Some(meta) = meta.as_object_mut() {
         meta.insert(key.to_string(), value);
     }

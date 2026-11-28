@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 ///
 /// Neutral-safe: evolves additively across versions. Unknown fields are
 /// preserved in `extra` for forward compatibility.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct Implementation {
     /// Programmatic name (e.g. `"my-server"`).
@@ -120,8 +120,31 @@ pub enum LogLevel {
     Emergency,
 }
 
+impl LogLevel {
+    /// The lowercase wire name of this logging level.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Critical => "critical",
+            Self::Alert => "alert",
+            Self::Emergency => "emergency",
+        }
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// W3C Trace Context, extracted from `_meta` (or HTTP headers on legacy).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct TraceContext {
     /// `traceparent` header value.
@@ -134,6 +157,32 @@ pub struct TraceContext {
     pub baggage: Option<String>,
 }
 
+impl TraceContext {
+    /// Construct a [`TraceContext`] carrying a W3C `traceparent` header.
+    #[must_use]
+    pub fn new(traceparent: impl Into<String>) -> Self {
+        Self {
+            traceparent: traceparent.into(),
+            tracestate: None,
+            baggage: None,
+        }
+    }
+
+    /// Attach a W3C `tracestate` header.
+    #[must_use]
+    pub fn with_tracestate(mut self, tracestate: impl Into<String>) -> Self {
+        self.tracestate = Some(tracestate.into());
+        self
+    }
+
+    /// Attach a W3C `baggage` header.
+    #[must_use]
+    pub fn with_baggage(mut self, baggage: impl Into<String>) -> Self {
+        self.baggage = Some(baggage.into());
+        self
+    }
+}
+
 /// A type-map for typed facts that travel beside a message: what the transport
 /// knows about a request (who sent it, which connection and session it rode,
 /// where replies go) and anything middleware adds.
@@ -142,24 +191,25 @@ pub struct TraceContext {
 /// had to be stripped from every inbound message first, or a client could
 /// forge them; a Rust type-map has no wire form to forge.
 ///
-/// Cloning is cheap and keeps every value: the map is shared, and copied only
-/// when a clone is written to. Values are stored behind `Arc`, so `T` itself
-/// need not be `Clone`.
+/// Empty maps do not allocate. Cloning is cheap and keeps every value: the map
+/// is shared, and copied only when a clone is written to. Values are stored
+/// behind `Arc`, so `T` itself need not be `Clone`.
 #[derive(Clone, Default)]
 pub struct Extensions {
-    map: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+    map: Option<Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
 }
 
 impl Extensions {
-    /// Create an empty type-map.
+    /// Create an empty type-map (zero heap allocation).
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self { map: None }
     }
 
     /// Insert a value, replacing any previous value of the same type.
     pub fn insert<T: Any + Send + Sync>(&mut self, val: T) {
-        Arc::make_mut(&mut self.map).insert(TypeId::of::<T>(), Arc::new(val));
+        let map = self.map.get_or_insert_with(|| Arc::new(HashMap::new()));
+        Arc::make_mut(map).insert(TypeId::of::<T>(), Arc::new(val));
     }
 
     /// Builder form of [`insert`](Self::insert).
@@ -173,33 +223,44 @@ impl Extensions {
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
         self.map
+            .as_ref()?
             .get(&TypeId::of::<T>())
             .and_then(|b| b.downcast_ref::<T>())
     }
 
     /// Remove the value of type `T`, returning whether there was one.
     pub fn remove<T: Any + Send + Sync>(&mut self) -> bool {
-        if !self.map.contains_key(&TypeId::of::<T>()) {
+        let Some(map) = &mut self.map else {
+            return false;
+        };
+        if !map.contains_key(&TypeId::of::<T>()) {
             return false;
         }
-        Arc::make_mut(&mut self.map)
-            .remove(&TypeId::of::<T>())
-            .is_some()
+        Arc::make_mut(map).remove(&TypeId::of::<T>()).is_some()
     }
 
     /// Whether a value of type `T` is present.
     #[must_use]
     pub fn contains<T: Any + Send + Sync>(&self) -> bool {
-        self.map.contains_key(&TypeId::of::<T>())
+        self.map
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&TypeId::of::<T>()))
     }
 
     /// Copy every value from `other` in, replacing values of the same type.
     pub fn extend(&mut self, other: &Self) {
-        if other.map.is_empty() {
+        let Some(other_map) = &other.map else {
+            return;
+        };
+        if other_map.is_empty() {
             return;
         }
-        let map = Arc::make_mut(&mut self.map);
-        for (key, value) in other.map.iter() {
+        if self.map.is_none() {
+            self.map = Some(Arc::clone(other_map));
+            return;
+        }
+        let map = Arc::make_mut(self.map.get_or_insert_with(|| Arc::new(HashMap::new())));
+        for (key, value) in other_map.iter() {
             map.insert(*key, Arc::clone(value));
         }
     }
@@ -207,20 +268,20 @@ impl Extensions {
     /// Number of stored values.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.as_ref().map_or(0, |m| m.len())
     }
 
     /// Whether the map is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 }
 
 impl fmt::Debug for Extensions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Extensions")
-            .field("len", &self.map.len())
+            .field("len", &self.len())
             .finish()
     }
 }
@@ -269,9 +330,9 @@ impl RequestContext {
             return true;
         }
         let rules = self.extensions.get::<crate::ScopeRules>();
-        crate::scopes::satisfies(
+        crate::scopes::satisfies_claims(
             rules.map(|r| r.0.as_ref()),
-            &self.identity.granted_scopes(),
+            |claim| self.identity.claim(claim),
             required,
         )
     }
@@ -325,6 +386,27 @@ impl RequestContext {
     #[must_use]
     pub fn with_client_capabilities(mut self, capabilities: impl Into<Arc<Value>>) -> Self {
         self.client_capabilities = Some(capabilities.into());
+        self
+    }
+
+    /// Builder: set the requested logging level.
+    #[must_use]
+    pub fn with_log_level(mut self, level: LogLevel) -> Self {
+        self.log_level = Some(level);
+        self
+    }
+
+    /// Builder: set the per-request cancellation token.
+    #[must_use]
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+
+    /// Builder: set the request extensions map.
+    #[must_use]
+    pub fn with_extensions(mut self, extensions: Extensions) -> Self {
+        self.extensions = extensions;
         self
     }
 

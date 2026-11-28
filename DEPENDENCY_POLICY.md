@@ -27,7 +27,7 @@ Weighed roughly in this order:
    bad trade. So is re-implementing a parser to save 200 KB.
 4. **License.** MIT or Apache-2.0. Copyleft is not compatible with this
    project's MIT license and will be rejected by CI.
-5. **Portability.** `turbomcp-core`, `-codec` and `-protocol` are `no_std` +
+5. **Portability.** `turbomcp-core` and `turbomcp-protocol` are `no_std` +
    `alloc` and must build for `wasm32-unknown-unknown`. A dependency that breaks
    that cannot go in those crates — the CI wasm step will catch it.
 
@@ -49,12 +49,13 @@ banned crates, and sources. It is a hard gate.
   not adding an ignore. An ignore is a last resort, needs a comment saying why
   and what would remove it, and is reviewed rather than assumed permanent.
 - **Sources.** crates.io only. No git or path dependencies in a published crate.
-- **Duplicates.** Multiple major versions of one crate in the tree are worth
-  removing when practical, but are not a hard failure — the ecosystem does not
-  always allow it.
+- **Duplicates.** `deny.toml` sets `multiple-versions = "deny"` so new duplicate
+  major versions fail CI. Unavoidable upstream ecosystem splits are listed as
+  explicit `skip` entries with a comment naming the dependent that pins them.
 
 Untrusted-input decoders — the JSON-RPC codec, the `Mcp-Param` header sentinel,
-URI templates — have `cargo-fuzz` targets, run out of band with `just fuzz`.
+URI templates, HTTP headers/SSE, MRTR request state/binding, auth parsers, and
+telemetry propagation — have `cargo-fuzz` targets, run out of band with `just fuzz`.
 
 ## Updates
 

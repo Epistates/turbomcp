@@ -65,16 +65,48 @@ impl MachineAuthorization {
         issuer: impl Into<String>,
         credentials: ClientCredentials,
     ) -> Self {
+        Self::try_new(resource, issuer, credentials).expect("HTTP client initialization")
+    }
+
+    /// Fallible counterpart to [`new`](Self::new).
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Discovery`] if HTTP client initialization fails.
+    pub fn try_new(
+        resource: impl Into<String>,
+        issuer: impl Into<String>,
+        credentials: ClientCredentials,
+    ) -> Result<Self, OAuthClientError> {
         let network = crate::NetworkPolicy::public_only();
-        Self {
+        let http = network
+            .http_client()
+            .map_err(|e| OAuthClientError::Discovery(format!("http client: {e}")))?;
+        Ok(Self {
             resource: resource.into(),
             issuer: issuer.into(),
             credentials,
-            http: network.http_client().expect("HTTP client initialization"),
+            http,
             network,
             #[cfg(feature = "jwt")]
             assertion: None,
-        }
+        })
+    }
+
+    /// Customize the HTTP client (TLS roots, client certs, headers) while
+    /// preserving the active [`NetworkPolicy`](crate::NetworkPolicy)'s
+    /// redirect, proxy, and DNS defenses.
+    ///
+    /// # Errors
+    /// The HTTP client failing to build under the policy.
+    pub fn with_customized_http_client(
+        mut self,
+        customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Self, OAuthClientError> {
+        self.http = self
+            .network
+            .build_http_client(customize)
+            .map_err(|e| OAuthClientError::Discovery(format!("http client: {e}")))?;
+        Ok(self)
     }
 
     /// Authenticate with `private_key_jwt` (RFC 7523): each token request

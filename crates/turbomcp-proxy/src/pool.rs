@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use std::time::Duration;
@@ -54,7 +55,7 @@ impl UpstreamKey {
             Self::Session => base
                 .extensions
                 .get::<SessionId>()
-                .map_or_else(|| principal.clone(), |s| format!("session:{s}")),
+                .map_or_else(|| principal.clone(), |s| format!("session:{s}:{principal}")),
         };
         (key, principal)
     }
@@ -70,15 +71,33 @@ pub(crate) const DEFAULT_MAX: u64 = 1_000;
 /// per session, under [`UpstreamKey::Session`]).
 pub(crate) const DEFAULT_MAX_PER_CALLER: u64 = 32;
 
-/// How often idle connections are looked for.
+/// Maximum interval between idle-connection sweeps.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
+
+/// RAII admission permit: releases the slot synchronously on drop or explicit
+/// [`Entry::release_permit`], without waiting for `moka`'s deferred eviction.
+struct Permit {
+    budget: Arc<Budget>,
+    caller: String,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.budget.release(&self.caller);
+    }
+}
 
 /// One key's connection, and the caller it acts for.
 struct Entry {
-    /// The caller it counts against.
-    caller: String,
+    permit: Mutex<Option<Permit>>,
     subject: Subject,
     link: OnceCell<Arc<Link>>,
+}
+
+impl Entry {
+    fn release_permit(&self) {
+        let _ = self.permit.lock().take();
+    }
 }
 
 type Cell = Arc<Entry>;
@@ -101,7 +120,7 @@ struct Budget {
 }
 
 impl Budget {
-    fn admit(&self, caller: &str, label: &str) -> McpResult<()> {
+    fn admit(self: &Arc<Self>, caller: &str, label: &str) -> McpResult<Permit> {
         let mut held = self.held.lock();
         if held.all >= self.max {
             return Err(McpError::transport(format!(
@@ -118,7 +137,10 @@ impl Budget {
         }
         *mine += 1;
         held.all += 1;
-        Ok(())
+        Ok(Permit {
+            budget: Arc::clone(self),
+            caller: caller.to_owned(),
+        })
     }
 
     fn release(&self, caller: &str) {
@@ -133,6 +155,23 @@ impl Budget {
     }
 }
 
+/// Drop guard that removes an uninitialized pool entry if a dial future is
+/// cancelled before completing.
+struct DialGuard<'a> {
+    pool: &'a Pool,
+    key: &'a str,
+    cell: &'a Cell,
+    armed: bool,
+}
+
+impl Drop for DialGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.cell.link.get().is_none() {
+            self.pool.remove(self.key, self.cell);
+        }
+    }
+}
+
 /// The connections to one upstream, by key.
 pub(crate) struct Pool {
     key: UpstreamKey,
@@ -143,6 +182,7 @@ pub(crate) struct Pool {
     links: moka::sync::Cache<String, Cell>,
     budget: Arc<Budget>,
     sweeper: tokio::task::JoinHandle<()>,
+    shutting_down: AtomicBool,
     /// Every connection acts for its caller, whose token it needs.
     for_callers: bool,
 }
@@ -167,22 +207,22 @@ impl Pool {
             per_caller,
             held: Mutex::default(),
         });
-        let released = Arc::clone(&budget);
         // No capacity on the cache itself: admission is the budget's, and
         // the cache only ever drops a connection that went idle or died.
         let links: moka::sync::Cache<String, Cell> = moka::sync::Cache::builder()
             .time_to_idle(idle)
             .eviction_listener(move |_key, cell: Cell, _cause| {
-                released.release(&cell.caller);
+                cell.release_permit();
                 if let Some(link) = cell.link.get().cloned() {
                     runtime.spawn(retire(link));
                 }
             })
             .build();
+        let sweep_interval = (idle / 3).clamp(Duration::from_millis(50), SWEEP_EVERY);
         let sweeper = {
             let links = links.clone();
             tokio::spawn(async move {
-                let mut every = tokio::time::interval(SWEEP_EVERY);
+                let mut every = tokio::time::interval(sweep_interval);
                 loop {
                     every.tick().await;
                     // Idleness is counted in lookups, not calls: a call
@@ -205,6 +245,7 @@ impl Pool {
             links,
             budget,
             sweeper,
+            shutting_down: AtomicBool::new(false),
             for_callers,
         }
     }
@@ -212,6 +253,12 @@ impl Pool {
     /// The connection that serves `base`, opened (or reopened, if the last
     /// one died) as needed.
     pub(crate) async fn get(&self, base: &RequestContext) -> McpResult<Lease> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(McpError::transport(format!(
+                "upstream {} is shutting down",
+                self.linker.label
+            )));
+        }
         let (key, caller) = self.key.of(base);
         let token = base.extensions.get::<turbomcp_service::SubjectToken>();
         if self.for_callers && token.is_none() {
@@ -228,9 +275,9 @@ impl Pool {
             let cell = self
                 .links
                 .try_get_with(key.clone(), || {
-                    self.budget.admit(&caller, &self.linker.label)?;
+                    let permit = self.budget.admit(&caller, &self.linker.label)?;
                     Ok::<_, McpError>(Arc::new(Entry {
-                        caller: caller.clone(),
+                        permit: Mutex::new(Some(permit)),
                         subject: Subject::default(),
                         link: OnceCell::new(),
                     }))
@@ -239,6 +286,12 @@ impl Pool {
             if self.for_callers {
                 *cell.subject.lock() = token.cloned();
             }
+            let mut guard = DialGuard {
+                pool: self,
+                key: &key,
+                cell: &cell,
+                armed: true,
+            };
             let link = cell
                 .link
                 .get_or_try_init(|| async {
@@ -262,6 +315,15 @@ impl Pool {
                     self.remove(&key, &cell);
                     McpError::transport(format!("upstream {} unavailable", self.linker.label))
                 })?;
+            guard.armed = false;
+            if self.shutting_down.load(Ordering::Acquire) {
+                self.remove(&key, &cell);
+                link.shutdown().await;
+                return Err(McpError::transport(format!(
+                    "upstream {} is shutting down",
+                    self.linker.label
+                )));
+            }
             if link.is_alive() {
                 return Ok(Lease::new(Arc::clone(link)));
             }
@@ -276,14 +338,22 @@ impl Pool {
     }
 
     /// Drop `key`'s entry if it is still `cell`: another call may already
-    /// have replaced it.
+    /// have replaced it. Releases its budget permit synchronously so a
+    /// replacement can be admitted immediately even at capacity.
     fn remove(&self, key: &str, cell: &Cell) {
+        let mut removed = false;
         self.links
             .entry(key.to_owned())
             .and_compute_with(|entry| match entry {
-                Some(entry) if Arc::ptr_eq(entry.value(), cell) => moka::ops::compute::Op::Remove,
+                Some(entry) if Arc::ptr_eq(entry.value(), cell) => {
+                    removed = true;
+                    moka::ops::compute::Op::Remove
+                }
                 _ => moka::ops::compute::Op::Nop,
             });
+        if removed {
+            cell.release_permit();
+        }
     }
 
     /// Every open connection, the spare included.
@@ -296,15 +366,21 @@ impl Pool {
             .collect()
     }
 
-    /// End the connection of session `id`, if it has one.
+    /// End the connection(s) of session `id`, if it has any.
     pub(crate) fn end_session(&self, id: &str) {
         if self.key == UpstreamKey::Session {
-            self.links.invalidate(&format!("session:{id}"));
+            let prefix = format!("session:{id}:");
+            for (k, cell) in &self.links {
+                if k.starts_with(&prefix) {
+                    self.remove(&k, &cell);
+                }
+            }
         }
     }
 
     /// End every connection.
     pub(crate) async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         let links: Vec<Arc<Link>> = self
             .links
             .iter()
@@ -331,23 +407,23 @@ mod tests {
 
     #[test]
     fn a_full_pool_refuses_rather_than_evicts() {
-        let budget = Budget {
+        let budget = Arc::new(Budget {
             max: 3,
             per_caller: 2,
             held: Mutex::default(),
-        };
-        budget.admit("ada", "up").unwrap();
-        budget.admit("ada", "up").unwrap();
-        let mine = budget.admit("ada", "up").unwrap_err();
+        });
+        let p_ada1 = budget.admit("ada", "up").unwrap();
+        let _p_ada2 = budget.admit("ada", "up").unwrap();
+        let mine = budget.admit("ada", "up").err().unwrap();
         assert!(mine.to_string().contains("most upstream"), "{mine}");
         assert!(mine.is_retryable());
-        budget.admit("bob", "up").unwrap();
-        let full = budget.admit("cy", "up").unwrap_err();
+        let p_bob = budget.admit("bob", "up").unwrap();
+        let full = budget.admit("cy", "up").err().unwrap();
         assert!(full.to_string().contains("at capacity"), "{full}");
 
-        budget.release("ada");
-        budget.admit("cy", "up").unwrap();
-        budget.release("bob");
+        drop(p_ada1);
+        let _p_cy = budget.admit("cy", "up").unwrap();
+        drop(p_bob);
         assert!(!budget.held.lock().by_caller.contains_key("bob"));
     }
 }

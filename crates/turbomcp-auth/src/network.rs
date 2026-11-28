@@ -8,6 +8,39 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 
+/// RFC 6749 §2.3.1: form-urlencode OAuth client credentials before Basic encoding.
+#[cfg(any(feature = "oauth-client", feature = "introspection"))]
+pub(crate) fn form_urlencode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+/// An HTTP client bound to the [`NetworkPolicy`] it was built under.
+///
+/// Construct via [`NetworkPolicy::policy_client`] or
+/// [`NetworkPolicy::build_policy_client`]. Passing this to standalone
+/// discovery and registration helpers guarantees the client enforces the
+/// policy's redirect, proxy, and DNS-rebinding guards rather than accepting an
+/// unguarded `reqwest::Client`.
+#[derive(Clone, Debug)]
+pub struct PolicyHttpClient {
+    http: reqwest::Client,
+    policy: NetworkPolicy,
+}
+
+impl PolicyHttpClient {
+    /// The underlying [`reqwest::Client`], built with this client's policy.
+    #[must_use]
+    pub fn client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The [`NetworkPolicy`] enforced by this client.
+    #[must_use]
+    pub fn policy(&self) -> &NetworkPolicy {
+        &self.policy
+    }
+}
+
 /// Network and body budgets for authorization traffic.
 ///
 /// Construct with [`Default`] or [`public_only`](Self::public_only) and adjust
@@ -120,19 +153,74 @@ impl NetworkPolicy {
         self.client_builder().timeout(self.timeout).build()
     }
 
-    /// An HTTP client builder under this policy (redirects disabled, no
-    /// environment proxy, every DNS answer checked, a bounded connect), with
-    /// no deadline on a whole request: for long-lived streams, such as an MCP
-    /// connection's, that [`http_client`](Self::http_client)'s deadline would
-    /// cut off. Add your own headers, roots or client certificate.
-    pub fn client_builder(&self) -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
+    /// Build a [`PolicyHttpClient`] pairing an enforced [`reqwest::Client`]
+    /// with this [`NetworkPolicy`], for standalone discovery and registration
+    /// helpers.
+    ///
+    /// # Errors
+    /// Returns an error if the TLS/HTTP client cannot be initialized.
+    pub fn policy_client(&self) -> Result<PolicyHttpClient, reqwest::Error> {
+        Ok(PolicyHttpClient {
+            http: self.http_client()?,
+            policy: self.clone(),
+        })
+    }
+
+    /// Customize a [`reqwest::ClientBuilder`] (for custom TLS roots, client
+    /// certificates, or default headers) while guaranteeing this policy's
+    /// redirect, proxy, and DNS-resolution defenses remain enforced, returning
+    /// a [`PolicyHttpClient`].
+    ///
+    /// # Errors
+    /// Returns an error if the TLS/HTTP client cannot be initialized.
+    pub fn build_policy_client(
+        &self,
+        customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<PolicyHttpClient, reqwest::Error> {
+        Ok(PolicyHttpClient {
+            http: self.build_http_client(customize)?,
+            policy: self.clone(),
+        })
+    }
+
+    /// Customize a [`reqwest::ClientBuilder`] (for custom TLS roots, client
+    /// certificates, or default headers) while guaranteeing this policy's
+    /// redirect, proxy, and DNS-resolution defenses remain enforced.
+    ///
+    /// # Errors
+    /// Returns an error if the TLS/HTTP client cannot be initialized.
+    pub fn build_http_client(
+        &self,
+        customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<reqwest::Client, reqwest::Error> {
+        let mut builder = customize(self.client_builder().timeout(self.timeout))
             .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+            .dns_resolver(Arc::new(PolicyResolver {
+                policy: self.clone(),
+            }));
+        if self.public_only {
+            builder = builder.no_proxy();
+        }
+        builder.build()
+    }
+
+    /// An HTTP client builder under this policy (redirects disabled, no
+    /// environment proxy when [`public_only`](Self::public_only) is set, every
+    /// DNS answer checked, a bounded connect), with no deadline on a whole
+    /// request: for long-lived streams, such as an MCP connection's, that
+    /// [`http_client`](Self::http_client)'s deadline would cut off. Add your
+    /// own headers, roots or client certificate.
+    pub fn client_builder(&self) -> reqwest::ClientBuilder {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(PolicyResolver {
                 policy: self.clone(),
             }))
-            .connect_timeout(self.timeout.min(Duration::from_secs(10)))
+            .connect_timeout(self.timeout.min(Duration::from_secs(10)));
+        if self.public_only {
+            builder = builder.no_proxy();
+        }
+        builder
     }
 
     /// Resolve `host` the way this policy's clients do: every answer must be
@@ -150,8 +238,15 @@ impl NetworkPolicy {
             vec![SocketAddr::new(ip, port)]
         } else if name == "localhost" || name.ends_with(".localhost") {
             // The plaintext exception must stay on loopback regardless of a
-            // resolver's search domains or DNS answers.
-            vec![SocketAddr::from(([127, 0, 0, 1], port))]
+            // resolver's search domains or DNS answers. Prefer IPv4 loopback
+            // and fall back to IPv6 loopback when a policy allows `::1` alone.
+            let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+            let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+            if self.permits(v4.ip()) || !self.permits(v6.ip()) {
+                vec![v4]
+            } else {
+                vec![v6]
+            }
         } else {
             tokio::net::lookup_host((host, port)).await?.collect()
         };

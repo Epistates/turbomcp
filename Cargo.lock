@@ -1145,8 +1145,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -4029,11 +4027,9 @@ name = "turbomcp-ext-tasks"
 version = "4.0.0-beta.2"
 dependencies = [
  "async-trait",
- "futures",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
- "time",
  "tokio",
  "tower",
  "tracing",
@@ -4041,7 +4037,6 @@ dependencies = [
  "turbomcp-protocol",
  "turbomcp-server",
  "turbomcp-service",
- "uuid",
 ]
 
 [[package]]
@@ -4076,6 +4071,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4108,6 +4105,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
+ "serde_path_to_error",
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "time",
@@ -4119,6 +4117,7 @@ dependencies = [
  "turbomcp-service",
  "turbomcp-wire-check",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

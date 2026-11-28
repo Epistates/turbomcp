@@ -15,6 +15,8 @@
 //!
 //! The schemas are the ones `turbomcp-protocol`'s types are generated from,
 //! vendored and drift-checked by `just codegen`.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,11 +27,11 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde_json::Value;
-use turbomcp_core::{Extensions, JsonRpcMessage, McpRequest, ProtocolVersion};
+use turbomcp_core::{Extensions, JsonRpcMessage, McpRequest, ProtocolVersion, RequestId, codes};
 use turbomcp_service::{ProtocolError, Transport, TransportCapabilities, WireVersion};
 
 /// The `_meta` key a `2026-07-28` request names its revision under.
-const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const VERSION_KEY: &str = turbomcp_core::meta::keys::PROTOCOL_VERSION;
 
 macro_rules! schema {
     ($rev:literal) => {
@@ -110,20 +112,37 @@ impl Revision {
     }
 
     fn violations(&self, def: &str, instance: &Value) -> Vec<String> {
-        let validator = self
-            .validators
-            .lock()
-            .entry(def.to_owned())
-            .or_insert_with(|| {
-                let mut schema = self.root.clone();
-                schema["$ref"] = Value::String(format!("#/{}/{def}", self.defs_key));
-                Arc::new(jsonschema::validator_for(&schema).expect("a vendored schema compiles"))
-            })
-            .clone();
+        let validator = if let Some(existing) = self.validators.lock().get(def).cloned() {
+            existing
+        } else {
+            // Compile outside the lock so parallel tests don't serialize on
+            // cloning the 500 KiB schema and compiling regexes.
+            let mut schema = self.root.clone();
+            schema["$ref"] = Value::String(format!("#/{}/{def}", self.defs_key));
+            let compiled =
+                Arc::new(jsonschema::validator_for(&schema).expect("a vendored schema compiles"));
+            let mut guard = self.validators.lock();
+            guard.entry(def.to_owned()).or_insert(compiled).clone()
+        };
         validator
             .iter_errors(instance)
             .map(|e| format!("{def}: {e} at {}", e.instance_path()))
             .collect()
+    }
+
+    /// The code-specific error definition `code` must satisfy, if this revision
+    /// defines one (e.g. `UnsupportedProtocolVersionError`,
+    /// `MissingRequiredClientCapabilityError`, `HeaderMismatchError`,
+    /// `URLElicitationRequiredError`).
+    fn error_def(&self, code: i32) -> Option<&'static str> {
+        let candidate = match code {
+            codes::HEADER_MISMATCH => "HeaderMismatchError",
+            codes::MISSING_REQUIRED_CLIENT_CAPABILITY => "MissingRequiredClientCapabilityError",
+            codes::UNSUPPORTED_PROTOCOL_VERSION => "UnsupportedProtocolVersionError",
+            codes::URL_ELICITATION_REQUIRED => "URLElicitationRequiredError",
+            _ => return None,
+        };
+        self.has(candidate).then_some(candidate)
     }
 
     /// The definition a result answering `method` must satisfy.
@@ -131,7 +150,7 @@ impl Revision {
         if result["resultType"] == "input_required" && self.has("InputRequiredResult") {
             return Some("InputRequiredResult".into());
         }
-        if result.get("task").is_some() && self.has("CreateTaskResult") {
+        if result.get("task").is_some_and(Value::is_object) && self.has("CreateTaskResult") {
             return Some("CreateTaskResult".into());
         }
         let request = self.requests.get(method)?;
@@ -156,27 +175,40 @@ fn revision(version: &ProtocolVersion) -> Option<&'static Revision> {
 /// method of the request a response answers.
 ///
 /// # Panics
-/// On the first nonconforming message, with every violation in it.
+/// On an unsupported/unknown `version` or on the first nonconforming message,
+/// with every violation in it.
 pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Option<&str>) {
     let Some(rev) = revision(version) else {
-        return;
+        panic!("turbomcp-wire-check has no vendored schema for protocol version {version}");
     };
     let json = serde_json::to_value(message).expect("a message serializes");
     let problems = match message {
         JsonRpcMessage::Request(r) => rev
             .requests
             .get(&r.method)
+            .map(String::as_str)
+            .or_else(|| rev.first_of(&["JSONRPCRequest"]))
             .map(|def| rev.violations(def, &json))
             .unwrap_or_default(),
         JsonRpcMessage::Notification(n) => rev
             .notifications
             .get(&n.method)
+            .map(String::as_str)
+            .or_else(|| rev.first_of(&["JSONRPCNotification"]))
             .map(|def| rev.violations(def, &json))
             .unwrap_or_default(),
-        JsonRpcMessage::Response(r) if r.error.is_some() => rev
-            .first_of(&["JSONRPCErrorResponse", "JSONRPCError"])
-            .map(|def| rev.violations(def, &json))
-            .unwrap_or_default(),
+        JsonRpcMessage::Response(r) if r.error.is_some() => {
+            let mut problems = rev
+                .first_of(&["JSONRPCErrorResponse", "JSONRPCError"])
+                .map(|def| rev.violations(def, &json))
+                .unwrap_or_default();
+            if let Some(err) = &r.error
+                && let Some(def) = rev.error_def(err.code)
+            {
+                problems.extend(rev.violations(def, &json));
+            }
+            problems
+        }
         JsonRpcMessage::Response(_) => {
             let mut problems = rev
                 .first_of(&["JSONRPCResultResponse", "JSONRPCResponse"])
@@ -202,18 +234,25 @@ pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Opt
 
 /// What a connection has settled: its revision once negotiated, and the
 /// methods of the requests in flight, by id.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Session {
     version: Mutex<Option<ProtocolVersion>>,
     /// Requests this side sent, to read the peer's `initialize` answer.
-    ours: Mutex<HashMap<String, String>>,
+    ours: Mutex<HashMap<RequestId, String>>,
     /// Requests the peer sent, to know what this side's responses answer.
-    theirs: Mutex<HashMap<String, String>>,
+    theirs: Mutex<HashMap<RequestId, String>>,
 }
 
 impl Session {
     fn version(&self) -> Option<ProtocolVersion> {
         self.version.lock().clone()
+    }
+
+    fn note_version(&self, version: ProtocolVersion) {
+        let mut guard = self.version.lock();
+        if guard.is_none() {
+            *guard = Some(version);
+        }
     }
 
     /// An `initialize` result settles the revision.
@@ -230,30 +269,40 @@ impl Session {
     }
 }
 
-fn id_key(message: &JsonRpcMessage) -> Option<String> {
+fn id_key(message: &JsonRpcMessage) -> Option<RequestId> {
     match message {
-        JsonRpcMessage::Request(r) => serde_json::to_string(&r.id).ok(),
-        JsonRpcMessage::Response(r) => r.id.as_ref().and_then(|id| serde_json::to_string(id).ok()),
+        JsonRpcMessage::Request(r) => Some(r.id.clone()),
+        JsonRpcMessage::Response(r) => r.id.clone(),
         JsonRpcMessage::Notification(_) => None,
     }
 }
 
-/// The revision a `2026-07-28` request names in its own `_meta`.
+/// The revision a `2026-07-28` request or notification names in its own `_meta`.
 fn named_version(message: &JsonRpcMessage) -> Option<ProtocolVersion> {
+    let params = match message {
+        JsonRpcMessage::Request(r) => r.params.as_ref()?,
+        JsonRpcMessage::Notification(n) => n.params.as_ref()?,
+        JsonRpcMessage::Response(_) => return None,
+    };
+    let version = params.get("_meta")?.get(VERSION_KEY)?.as_str()?;
+    Some(ProtocolVersion::from_wire(version))
+}
+
+/// The revision an `initialize` request proposes in `params.protocolVersion`.
+fn initialize_version(message: &JsonRpcMessage) -> Option<ProtocolVersion> {
     let JsonRpcMessage::Request(r) = message else {
         return None;
     };
-    let version = r
-        .params
-        .as_ref()?
-        .get("_meta")?
-        .get(VERSION_KEY)?
-        .as_str()?;
+    if r.method != "initialize" {
+        return None;
+    }
+    let version = r.params.as_ref()?.get("protocolVersion")?.as_str()?;
     Some(ProtocolVersion::from_wire(version))
 }
 
 /// A server's service whose every response is checked. Clones (the serve
 /// driver makes one per request) share the connection's session.
+#[derive(Debug)]
 pub struct Checked<S> {
     inner: S,
     session: Arc<Session>,
@@ -269,6 +318,7 @@ impl<S: Clone> Clone for Checked<S> {
 }
 
 impl<S> Checked<S> {
+    /// Wrap a service so every response it returns is schema-checked.
     pub fn new(inner: S) -> Self {
         Self {
             inner,
@@ -276,8 +326,24 @@ impl<S> Checked<S> {
         }
     }
 
+    /// Wrap a service with an explicit initial protocol version.
+    pub fn with_version(inner: S, version: ProtocolVersion) -> Self {
+        let session = Session::default();
+        session.note_version(version);
+        Self {
+            inner,
+            session: Arc::new(session),
+        }
+    }
+
+    /// Borrow the wrapped service.
     pub fn get_ref(&self) -> &S {
         &self.inner
+    }
+
+    /// Unwrap the inner service.
+    pub fn into_inner(self) -> S {
+        self.inner
     }
 }
 
@@ -300,14 +366,30 @@ where
             _ => None,
         };
         let named = named_version(&req.message);
+        let init_requested = initialize_version(&req.message);
+        if let Some(ref v) = named
+            && revision(v).is_some()
+        {
+            self.session.note_version(v.clone());
+        }
         let session = self.session.clone();
         let answer = self.inner.call(req);
         Box::pin(async move {
             let out = answer.await?;
             if let Some(message) = &out {
                 session.settle(method.as_deref(), message);
-                if let Some(version) = named.or_else(|| session.version()) {
-                    check(&version, message, method.as_deref());
+                if let Some(version) = named.or_else(|| session.version()).or(init_requested) {
+                    if revision(&version).is_some() {
+                        check(&version, message, method.as_deref());
+                    } else if matches!(message, JsonRpcMessage::Response(r) if r.error.is_some()) {
+                        // A server rejecting an unknown protocol version (e.g. -32022)
+                        // still emits a standard JSON-RPC error envelope.
+                        check(&ProtocolVersion::LATEST, message, method.as_deref());
+                    } else {
+                        panic!(
+                            "server returned a non-error response for unknown protocol version {version}"
+                        );
+                    }
                 }
             }
             Ok(out)
@@ -316,17 +398,44 @@ where
 }
 
 /// A client's transport whose every outgoing frame is checked.
+#[derive(Debug)]
 pub struct CheckedTransport<T> {
     inner: T,
     session: Arc<Session>,
 }
 
 impl<T> CheckedTransport<T> {
+    /// Wrap a client transport so every outgoing frame is schema-checked.
     pub fn new(inner: T) -> Self {
         Self {
             inner,
             session: Arc::default(),
         }
+    }
+
+    /// Wrap a client transport with an explicit initial protocol version.
+    pub fn with_version(inner: T, version: ProtocolVersion) -> Self {
+        let session = Session::default();
+        session.note_version(version);
+        Self {
+            inner,
+            session: Arc::new(session),
+        }
+    }
+
+    /// Borrow the wrapped transport.
+    pub fn get_ref(&self) -> &T {
+        &self.inner
+    }
+
+    /// Mutably borrow the wrapped transport.
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+
+    /// Unwrap the inner transport.
+    pub fn into_inner(self) -> T {
+        self.inner
     }
 
     fn outgoing(&self, message: &JsonRpcMessage, version: Option<ProtocolVersion>) {
@@ -342,15 +451,27 @@ impl<T> CheckedTransport<T> {
             }
             JsonRpcMessage::Notification(_) => None,
         };
-        let version = version
-            .or_else(|| named_version(message))
-            .or_else(|| self.session.version());
-        if let Some(version) = version {
+        let explicit = version.or_else(|| named_version(message));
+        if let Some(ref v) = explicit
+            && revision(v).is_some()
+        {
+            self.session.note_version(v.clone());
+        }
+        let init = initialize_version(message).filter(|v| revision(v).is_some());
+        let version = explicit.or_else(|| self.session.version()).or(init);
+        if let Some(version) = version
+            && revision(&version).is_some()
+        {
             check(&version, message, answering.as_deref());
         }
     }
 
     fn incoming(&self, message: &JsonRpcMessage) {
+        if let Some(v) = named_version(message)
+            && revision(&v).is_some()
+        {
+            self.session.note_version(v);
+        }
         match message {
             JsonRpcMessage::Request(r) => {
                 if let Some(id) = id_key(message) {
@@ -475,5 +596,73 @@ mod tests {
     fn an_extension_method_is_checked_for_its_envelope_only() {
         let call = JsonRpcRequest::new(1, "io.example/whatever", Some(json!({ "any": 1 })));
         check(&V0728, &call.into(), None);
+    }
+
+    fn rpc_error(id: i64, code: i32, data: Option<serde_json::Value>) -> JsonRpcMessage {
+        JsonRpcResponse::error(
+            id,
+            turbomcp_core::JsonRpcError {
+                code,
+                message: "error".into(),
+                data,
+            },
+        )
+        .into()
+    }
+
+    #[test]
+    fn code_specific_errors_pass_when_data_conforms() {
+        let unsupported = rpc_error(
+            1,
+            codes::UNSUPPORTED_PROTOCOL_VERSION,
+            Some(json!({ "requested": "2099-01-01", "supported": ["2026-07-28"] })),
+        );
+        check(&V0728, &unsupported, Some("server/discover"));
+
+        let missing_cap = rpc_error(
+            2,
+            codes::MISSING_REQUIRED_CLIENT_CAPABILITY,
+            Some(json!({ "requiredCapabilities": { "sampling": {} } })),
+        );
+        check(&V0728, &missing_cap, Some("tools/call"));
+
+        let url_elicit = rpc_error(
+            3,
+            codes::URL_ELICITATION_REQUIRED,
+            Some(json!({
+                "elicitations": [{
+                    "mode": "url",
+                    "elicitationId": "el-1",
+                    "message": "Sign in",
+                    "url": "https://example.com/auth"
+                }]
+            })),
+        );
+        check(&V1125, &url_elicit, Some("tools/call"));
+    }
+
+    #[test]
+    #[should_panic(expected = "UnsupportedProtocolVersionError")]
+    fn unsupported_protocol_version_error_without_data_fails() {
+        let bad = rpc_error(1, codes::UNSUPPORTED_PROTOCOL_VERSION, None);
+        check(&V0728, &bad, Some("server/discover"));
+    }
+
+    #[test]
+    #[should_panic(expected = "MissingRequiredClientCapabilityError")]
+    fn missing_capability_error_without_required_capabilities_fails() {
+        let bad = rpc_error(
+            1,
+            codes::MISSING_REQUIRED_CLIENT_CAPABILITY,
+            Some(json!({})),
+        );
+        check(&V0728, &bad, Some("tools/call"));
+    }
+
+    #[test]
+    #[should_panic(expected = "URLElicitationRequiredError")]
+    fn url_elicitation_required_without_elicitations_fails() {
+        let bad = rpc_error(1, codes::URL_ELICITATION_REQUIRED, Some(json!({})));
+        check(&V1125, &bad, Some("tools/call"));
     }
 }

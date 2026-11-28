@@ -150,7 +150,7 @@ pub mod fuzzing {
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub use client::{
     BearerSource, FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, Zeroizing,
-    connect_http, fetch_server_card,
+    connect_http, fetch_server_card, fetch_server_card_with,
 };
 #[cfg(all(feature = "client", feature = "websocket"))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "client", feature = "websocket"))))]

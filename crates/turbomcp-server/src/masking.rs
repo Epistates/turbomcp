@@ -26,6 +26,18 @@ pub(crate) fn masked(detail: &str) -> String {
     format!("internal error (ref: {reference})")
 }
 
+/// Mask an internal-error JSON-RPC error object if `mask` is enabled.
+pub(crate) fn mask_jsonrpc_error(
+    mut error: turbomcp_core::JsonRpcError,
+    mask: bool,
+) -> turbomcp_core::JsonRpcError {
+    if mask && error.code == codes::INTERNAL_ERROR {
+        error.message = masked(&error.message);
+        error.data = None;
+    }
+    error
+}
+
 /// Mask an outgoing internal-error response. Its `data` goes too: whatever a
 /// handler attached to an internal error is as much the operator's as the
 /// message.

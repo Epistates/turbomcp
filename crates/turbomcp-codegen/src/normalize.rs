@@ -21,13 +21,11 @@
 //!
 //! ## `allOf` flattening
 //!
-//! typify (0.6 and 0.7) panics on `2025-11-25/schema.json` with
-//! `assertion failed: merged_schema.metadata.is_none()` (`convert.rs:1435`):
-//! its `allOf`-merge path rejects metadata that survives the merge, and the MCP
-//! task result types (`CancelTaskResult`, `GetTaskResult`,
-//! `TaskStatusNotificationParams`) are `allOf[Base, Task]` where the `Task`
-//! `$ref` target carries a `description`. See `.strategy/v4/AUDIT_FINDINGS.md`
-//! F14.
+//! typify panics on `2025-11-25/schema.json` with
+//! `assertion failed: merged_schema.metadata.is_none()`: its `allOf`-merge path
+//! rejects metadata that survives the merge, and the MCP task result types
+//! (`CancelTaskResult`, `GetTaskResult`, `TaskStatusNotificationParams`) are
+//! `allOf[Base, Task]` where the `Task` `$ref` target carries a `description`.
 //!
 //! Specialized pre-pass: flatten supported `allOf` intersection into a single inline object —
 //! resolve each member (`$ref` → its definition, or inline subschema), drop
@@ -291,32 +289,29 @@ pub fn open_embedded_schemas(schema: &mut Value) -> usize {
             _ => {}
         }
     }
+}
 
-    /// A node describing an embedded JSON Schema: `type: "object"` whose
-    /// `properties` pin a nested `type` field to `{const: "object"}`, as
-    /// `inputSchema`/`outputSchema`/`requestedSchema` do.
-    ///
-    /// The `const: "object"` pin is the whole discriminator. An earlier version
-    /// also required a `$schema` property, which holds for `2025-11-25` and the
-    /// draft but **not** for `2025-06-18` — so that revision's tool schemas were
-    /// left closed and would have silently dropped every keyword the struct
-    /// doesn't name. Across all three schemas this predicate matches exactly the
-    /// three schema-of-schema nodes and nothing else: a content block pins its
-    /// `type` to `"text"`/`"image"`/…, never to `"object"`.
-    fn is_embedded_schema(map: &Map<String, Value>) -> bool {
-        if map.get("type").and_then(Value::as_str) != Some("object") {
-            return false;
-        }
-        let Some(props) = map.get("properties").and_then(Value::as_object) else {
-            return false;
-        };
-        props
-            .get("type")
-            .and_then(Value::as_object)
-            .and_then(|t| t.get("const"))
-            .and_then(Value::as_str)
-            == Some("object")
+/// A node describing an embedded JSON Schema: `type: "object"` whose
+/// `properties` pin a nested `type` field to `{const: "object"}`, as
+/// `inputSchema`/`outputSchema`/`requestedSchema` do.
+///
+/// The `const: "object"` pin is the whole discriminator (requiring `$schema`
+/// missed `2025-06-18`). Across all three schemas this predicate matches
+/// exactly the three schema-of-schema nodes and nothing else: a content block
+/// pins its `type` to `"text"`/`"image"`/…, never to `"object"`.
+fn is_embedded_schema(map: &Map<String, Value>) -> bool {
+    if map.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
     }
+    let Some(props) = map.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    props
+        .get("type")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("const"))
+        .and_then(Value::as_str)
+        == Some("object")
 }
 
 /// Open every `_meta` object definition so typify keeps arbitrary keys.
@@ -611,15 +606,7 @@ pub fn allow_boolean_subschemas(schema: &mut Value) -> usize {
     let mut allowed = 0;
     match schema {
         Value::Object(map) => {
-            let embedded = map.get("type").and_then(Value::as_str) == Some("object")
-                && map
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("type"))
-                    .and_then(|t| t.get("const"))
-                    .and_then(Value::as_str)
-                    == Some("object");
-            if embedded
+            if is_embedded_schema(map)
                 && let Some(Value::Object(nested)) = map
                     .get_mut("properties")
                     .and_then(|p| p.get_mut("properties"))

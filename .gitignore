@@ -114,6 +114,7 @@ bun.lockb
 .nfs*
 
 .strategy
+.claude/
 
 # Scripts (local development only)
 scripts/*

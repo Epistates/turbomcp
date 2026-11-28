@@ -1,4 +1,13 @@
-//! Helpers shared by the integration tests that run example binaries.
+//! Shared helpers for the `turbomcp` facade integration tests.
+#![allow(dead_code)]
+
+/// Default `2026-07-28` request `_meta` envelope with empty client capabilities.
+pub fn draft_meta() -> serde_json::Value {
+    serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    })
+}
 
 /// An example binary, `name`.
 ///
