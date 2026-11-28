@@ -363,9 +363,15 @@ mod http {
             .map_err(|e| AuthError::Unavailable(format!("JWKS decode failed: {e}")))?;
             let compiled = CompiledJwks::from_set(&set);
             if compiled.keys.is_empty() {
-                return Err(AuthError::Unavailable(
-                    "JWKS document contains no usable verification keys".into(),
-                ));
+                // The issuer answered: it has withdrawn every key, or publishes
+                // only keys this build can't verify with. Either way that set
+                // replaces the cached one, so tokens are refused from now on.
+                // Treated as an outage, the old keys would go on verifying
+                // through the whole stale window.
+                tracing::warn!(
+                    published = set.keys.len(),
+                    "the JWKS has no usable verification key; refusing every token"
+                );
             }
             let set = Arc::new(compiled);
             *self.cache.write() = Some(Cached {

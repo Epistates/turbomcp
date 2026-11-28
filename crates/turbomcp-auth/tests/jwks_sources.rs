@@ -138,6 +138,22 @@ mod http {
         assert_eq!(ep.hits.load(Ordering::SeqCst), 2);
     }
 
+    /// An issuer that withdraws every key has revoked them: once the TTL
+    /// lapses, the empty set is the answer, not an outage to ride out on the
+    /// stale keys.
+    #[tokio::test]
+    async fn an_issuer_that_withdraws_every_key_revokes_them_at_the_ttl() {
+        let (uri, ep) = spawn(vec![jwk("k1")]).await;
+        let source = HttpJwks::new(uri, Duration::from_millis(50));
+        assert!(source.verifying_key(Some("k1")).await.is_ok());
+
+        ep.keys.lock().unwrap().clear();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(source.verifying_key(Some("k1")).await.is_err());
+        assert!(source.verifying_key(None).await.is_err());
+        assert_eq!(ep.hits.load(Ordering::SeqCst), 2);
+    }
+
     /// Rotation: the cache holds the old key, the token names the new one. One
     /// forced refresh must pick it up — otherwise every token signed with a
     /// freshly rotated key is rejected until the TTL happens to lapse.
