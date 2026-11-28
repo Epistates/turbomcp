@@ -305,8 +305,10 @@ mod tests {
             keys::BAGGAGE,
             keys::SUBSCRIPTION_ID,
             keys::CLIENT_INFO,
+            keys::SERVER_INFO,
             keys::CLIENT_CAPABILITIES,
             keys::LOG_LEVEL,
+            keys::RELATED_TASK,
         ];
         let mut meta = Map::new();
         for k in framework {
