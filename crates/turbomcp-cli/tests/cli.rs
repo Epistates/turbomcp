@@ -138,6 +138,23 @@ fn a_bearer_for_a_command_is_refused() {
     assert!(stderr.contains("environment"), "{stderr}");
 }
 
+/// Options after a URL are refused, and the refusal repeats neither them
+/// (a `--bearer` token, most often) nor the URL (which can carry a key).
+#[test]
+fn options_after_a_url_are_refused_without_echoing_them() {
+    let output = turbomcp(&[
+        "tools",
+        "https://mcp.example.invalid/mcp?key=url-secret",
+        "--bearer",
+        "token-secret",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("before the URL"), "{stderr}");
+    assert!(!stderr.contains("token-secret"), "{stderr}");
+    assert!(!stderr.contains("url-secret"), "{stderr}");
+}
+
 #[test]
 fn a_probe_reports_every_revision_the_server_speaks() {
     let json: Value =

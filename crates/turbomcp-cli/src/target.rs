@@ -147,13 +147,16 @@ impl Target {
             (None, [url]) if is_ws_url(url) => {
                 (Upstream::websocket(url.clone()), OutboundAuth::None)
             }
+            // Neither the words nor the URL go into the message: what follows a
+            // URL is most often `--bearer TOKEN`, and a URL can carry a key in
+            // its query, and stderr ends up in CI logs.
             (None, [url, extra @ ..])
                 if !extra.is_empty() && (is_http_url(url) || is_ws_url(url)) =>
             {
                 bail!(
-                    "unexpected arguments after URL `{url}` ({}); put CLI options such as \
-                     `--bearer` or `--header` before the server URL",
-                    extra.join(" ")
+                    "{} unexpected argument(s) after the server URL; put CLI options such as \
+                     `--bearer` or `--header` before the URL",
+                    extra.len()
                 );
             }
             (None, [command, args @ ..]) => (
