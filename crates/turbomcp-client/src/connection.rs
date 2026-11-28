@@ -1273,16 +1273,12 @@ fn route_inbound(
                 },
             )))
         }
+        // The spec forbids reusing an id within a session. Answering this one
+        // too, even with an error, would give the id two answers, and the
+        // server would take whichever came first as the answer to the first.
         JsonRpcMessage::Request(req) if dispatch.has_inbound_id(&req.id) => {
-            tracing::warn!(id = ?req.id, method = %req.method, "duplicate in-flight server request id; refusing");
-            Some(JsonRpcMessage::Response(JsonRpcResponse::error(
-                req.id,
-                JsonRpcError {
-                    code: turbomcp_core::codes::INVALID_REQUEST,
-                    message: "duplicate in-flight server request id".to_owned(),
-                    data: None,
-                },
-            )))
+            tracing::warn!(id = ?req.id, method = %req.method, "server reused the id of a request still in flight; ignored");
+            None
         }
         JsonRpcMessage::Request(req) if dispatch.held() >= MAX_INBOUND_REQUESTS => {
             tracing::warn!(method = %req.method, "too many server requests in flight; refusing one");

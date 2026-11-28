@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The client runs a server request that reuses the id of one still in
+  flight (a `2025-*` server breaking the spec's no-reuse rule) no more than
+  once, and answers that id once. beta.2 ran both and answered the id twice,
+  so the server could take one request's answer for the other's.
 - `IntrospectionValidator`: concurrent requests with the same token share
   one call to the introspection endpoint and its answer, a failure included.
   They shared a lock instead, so while the endpoint was down each request

@@ -1,7 +1,8 @@
 //! `2026-07-28` rules the happy path never exercises, each against a scripted
 //! server: an unrecognized `resultType` on any result, an `input_required`
 //! where no input can be asked for, a multi-round `resources/read` kept out
-//! of the response cache, and a server request that belongs to no call.
+//! of the response cache, and a server request that belongs to no call. And
+//! on `2025-11-25`, a server request that reuses an id still in flight.
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -19,8 +20,8 @@ use turbomcp_service::io::LineTransport;
 /// answers to the server's own requests.
 type Answers = Arc<Mutex<Vec<Value>>>;
 
-/// A scripted `2026-07-28` server writing raw frames, so a reply can be a
-/// server request as well as a response. Discovery is answered here.
+/// A scripted server writing raw frames, so a reply can be a server request
+/// as well as a response. `2026-07-28` discovery is answered here.
 async fn connect<F>(builder: ClientBuilder, mut frames_for: F) -> (Client, Answers)
 where
     F: FnMut(&str, &Value) -> Vec<Value> + Send + 'static,
@@ -297,4 +298,90 @@ async fn lenient_lists_still_fail_a_result_whose_fault_is_no_items() {
         client.list_tools(None).await,
         Err(ClientError::Decode(_))
     ));
+}
+
+/// Holds every elicitation until released, counting the ones it starts.
+#[derive(Clone)]
+struct Held {
+    started: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait]
+impl ElicitationHandler for Held {
+    async fn elicit(
+        &self,
+        _ctx: &turbomcp_client::HandlerContext,
+        _request: neutral::ElicitParams,
+    ) -> turbomcp_client::ClientResult<neutral::ElicitOutcome> {
+        self.started.fetch_add(1, SeqCst);
+        let _ = self.release.acquire().await;
+        Ok(neutral::ElicitOutcome::new(
+            neutral::ElicitAction::Accept,
+            Map::new(),
+        ))
+    }
+}
+
+/// A server that sends a second request with the id of one still in flight
+/// gets one answer for that id, not two: a second answer, an error, would be
+/// taken as the answer to the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_in_flight_server_request_id_is_answered_once() {
+    let held = Held {
+        started: Arc::default(),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let (started, release) = (Arc::clone(&held.started), Arc::clone(&held.release));
+    let elicit = json!({
+        "jsonrpc": "2.0", "id": "dup", "method": "elicitation/create",
+        "params": { "message": "Who?", "requestedSchema": { "type": "object", "properties": {} } }
+    });
+    let (_client, answers) = connect(
+        ClientBuilder::new("edges", "1.0.0")
+            .with_connect_mode(turbomcp_client::ConnectMode::Stateful)
+            .with_elicitation(held),
+        move |method, frame| match method {
+            "initialize" => vec![result_for(
+                frame,
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "serverInfo": { "name": "dup", "version": "1.0.0" }
+                }),
+            )],
+            "notifications/initialized" => vec![elicit.clone(), elicit.clone()],
+            _ => Vec::new(),
+        },
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while started.load(SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the first never ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Time for the second to arrive while the first is held.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    release.add_permits(2);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while answers.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the client never answered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let answers = answers.lock().unwrap().clone();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["id"], "dup");
+    assert_eq!(answers[0]["result"]["action"], "accept", "{answers:?}");
+    assert_eq!(
+        started.load(SeqCst),
+        1,
+        "the reused id ran a second handler"
+    );
 }
