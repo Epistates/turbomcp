@@ -143,11 +143,17 @@ pub(super) fn sse_response(
         |(live, codec, close)| async move {
             let (mut rx, registration) = live?;
             let msg = tokio::select! {
-                // Prefer draining queued messages (such as graceful close
-                // responses) before ending the stream on `close`.
+                // On `close`, take nothing more but send what is already
+                // queued (a listen's closing response among it), then end:
+                // a closed receiver yields its buffered messages, then
+                // `None`. Preferring the queue outright never ended a stream
+                // whose notifications kept coming.
                 biased;
+                () = close.cancelled() => {
+                    rx.close();
+                    rx.recv().await
+                }
                 m = rx.recv() => m,
-                () = close.cancelled() => None,
             }?;
             let event = sse_event(&codec, &msg);
             // A JSON-RPC *response* ends the stream — the per-POST stream
@@ -172,4 +178,46 @@ pub(super) fn sse_response(
         sse,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turbomcp_core::JsonRpcNotification;
+
+    /// A stream whose queue never empties still ends when `close` fires: it
+    /// sends what is already queued and takes nothing more. Preferring the
+    /// queue outright kept a busy stream open past shutdown for as long as
+    /// its notifications kept coming.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_stream_still_ends_on_close() {
+        let (tx, rx) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
+        let outlet = Outlet {
+            _tx: tx.clone(),
+            _guard: None,
+            _slot: None,
+        };
+        let flood = tokio::spawn(async move {
+            loop {
+                let note = JsonRpcNotification::new("notifications/message", None).into();
+                if tx.send(note).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let close = CancellationToken::new();
+        let response = sse_response(
+            DefaultCodec::default(),
+            rx,
+            outlet,
+            Duration::from_secs(30),
+            close.clone(),
+        );
+        let body = tokio::spawn(axum::body::to_bytes(response.into_body(), usize::MAX));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        close.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(2), body).await;
+        flood.abort();
+        assert!(ended.is_ok(), "the stream kept going after close");
+    }
 }
