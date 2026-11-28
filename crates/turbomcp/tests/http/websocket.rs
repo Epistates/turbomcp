@@ -454,3 +454,34 @@ async fn connections_past_the_cap_are_refused() {
         .unwrap();
     assert_eq!(refused(server.url.as_str()).await, 503);
 }
+
+/// A caller the endpoint can't tell apart from others (anonymous, and served
+/// without connect info, so no peer address) is held to the endpoint's
+/// connection limit only, as for HTTP streams: a per-client share would be
+/// one share for every client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_peer_address_clients_share_only_the_endpoint_limit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let config = HttpConfig::new().with_websocket(
+        WebSocketConfig::new("/ws")
+            .with_max_connections(2)
+            .with_max_connections_per_client(1),
+    );
+    let app = axum::Router::new()
+        .fallback_service(turbomcp::http::service(Srv.into_server().build(), config));
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_a, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .unwrap();
+    let (_b, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .expect("a second anonymous client, within the endpoint's limit");
+    assert_eq!(
+        refused(url.as_str()).await,
+        503,
+        "the endpoint-wide limit still holds"
+    );
+    serving.abort();
+}

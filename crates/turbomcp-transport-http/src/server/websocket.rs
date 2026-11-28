@@ -21,17 +21,15 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, State};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turbomcp_core::Identity;
 use turbomcp_service::{ServeConfig, ServerHandle};
 
 use super::{
-    HttpConfig, HttpState, PeerIp, check_host, check_origin, client_key, enforce_auth,
-    enforce_rate_limit, expires_at,
+    HttpConfig, HttpState, PeerIp, StreamBudget, StreamSlot, check_host, check_origin, client_key,
+    enforce_auth, enforce_rate_limit, expires_at,
 };
 use crate::ws_link::{Frame, Keepalive, Link, Read, WsError, close};
 
@@ -48,8 +46,8 @@ pub struct WebSocketConfig {
     ping_interval: Option<Duration>,
     max_idle_pings: Option<u32>,
     max_connections: u32,
-    max_connections_per_client: usize,
-    slots: Arc<Semaphore>,
+    max_connections_per_client: u32,
+    budget: StreamBudget,
     serve: ServeConfig,
 }
 
@@ -77,7 +75,7 @@ impl WebSocketConfig {
             max_idle_pings: Some(2),
             max_connections: 1024,
             max_connections_per_client: 64,
-            slots: Arc::new(Semaphore::new(1024)),
+            budget: StreamBudget::new(1024, 64),
             serve: ServeConfig::new(),
         }
     }
@@ -119,16 +117,29 @@ impl WebSocketConfig {
     #[must_use]
     pub fn with_max_connections(mut self, max: u32) -> Self {
         self.max_connections = max.max(1);
-        self.slots = Arc::new(Semaphore::new(self.max_connections as usize));
+        self.budget = self.budget();
         self
     }
 
-    /// Hold at most `max` concurrent WebSocket connections per client identity
-    /// or IP (default 64); an upgrade past it answers `429`.
+    /// Hold at most `max` connections from any one client (default 64), by
+    /// authenticated subject, else source IP (an IPv6 client counts by its
+    /// `/64`); an upgrade past it answers `429`. A client the endpoint can't
+    /// tell apart from others (anonymous, with no peer address, as when the
+    /// service is mounted without connect info) is held to
+    /// [`with_max_connections`](Self::with_max_connections) only, since a
+    /// per-client share would be one share for every client.
     #[must_use]
-    pub fn with_max_connections_per_client(mut self, max: usize) -> Self {
+    pub fn with_max_connections_per_client(mut self, max: u32) -> Self {
         self.max_connections_per_client = max.max(1);
+        self.budget = self.budget();
         self
+    }
+
+    fn budget(&self) -> StreamBudget {
+        StreamBudget::new(
+            self.max_connections as usize,
+            self.max_connections_per_client as usize,
+        )
     }
 
     fn keepalive(&self) -> Option<Keepalive> {
@@ -140,7 +151,7 @@ impl WebSocketConfig {
 
     /// Wait (up to `budget`) for every connection to finish draining.
     pub(super) async fn drained(&self, budget: Duration) {
-        let _ = tokio::time::timeout(budget, self.slots.acquire_many(self.max_connections)).await;
+        self.budget.drained(budget).await;
     }
 }
 
@@ -177,27 +188,8 @@ struct WsState<H: ServerHandle> {
     server: H,
     http: HttpState<H::Service>,
     config: WebSocketConfig,
-    per_client:
-        Arc<parking_lot::Mutex<std::collections::HashMap<turbomcp_service::RateKey, usize>>>,
     max_message_bytes: usize,
     drain: Duration,
-}
-
-struct ClientWsSlot {
-    map: Arc<parking_lot::Mutex<std::collections::HashMap<turbomcp_service::RateKey, usize>>>,
-    key: turbomcp_service::RateKey,
-}
-
-impl Drop for ClientWsSlot {
-    fn drop(&mut self) {
-        let mut map = self.map.lock();
-        if let Some(count) = map.get_mut(&self.key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.key);
-            }
-        }
-    }
 }
 
 /// The upgrade route, to merge into the endpoint's router.
@@ -213,7 +205,6 @@ pub(super) fn routes<H: ServerHandle>(
             server,
             http,
             config: websocket.clone(),
-            per_client: Arc::default(),
             max_message_bytes: config.max_body_bytes,
             drain: config.shutdown_timeout,
         })
@@ -253,25 +244,9 @@ async fn upgrade<H: ServerHandle>(
         .rate_limiter
         .clone()
         .map(|limiter| (limiter, key.clone()));
-    let client_slot = {
-        let mut map = state.per_client.lock();
-        let count = map.entry(key.clone()).or_default();
-        if *count >= state.config.max_connections_per_client {
-            return super::reject::too_many_streams();
-        }
-        *count += 1;
-        ClientWsSlot {
-            map: Arc::clone(&state.per_client),
-            key,
-        }
-    };
-    let Ok(slot) = Arc::clone(&state.config.slots).try_acquire_owned() else {
-        drop(client_slot);
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "websocket connection limit reached",
-        )
-            .into_response();
+    let slot = match state.config.budget.admit(key) {
+        Ok(slot) => slot,
+        Err(refusal) => return *refusal,
     };
     let (identity, subject_token) = match authenticated {
         Some(a) => (Some(a.identity), a.token),
@@ -287,19 +262,14 @@ async fn upgrade<H: ServerHandle>(
         .max_message_size(max)
         .max_frame_size(max)
         .on_upgrade(move |socket| {
-            let _client_slot = client_slot;
-            async move {
-                connection(
-                    state,
-                    socket,
-                    (identity, subject_token),
-                    network,
-                    rate,
-                    slot,
-                )
-                .await;
-                drop(_client_slot);
-            }
+            connection(
+                state,
+                socket,
+                (identity, subject_token),
+                network,
+                rate,
+                slot,
+            )
         })
 }
 
@@ -314,7 +284,7 @@ async fn connection<H: ServerHandle>(
         Arc<dyn turbomcp_service::AsyncRateLimiter>,
         turbomcp_service::RateKey,
     )>,
-    _slot: OwnedSemaphorePermit,
+    _slot: StreamSlot,
 ) {
     let shutdown = state.http.shutdown.child_token();
     let mut link = Link::new(socket, state.config.keepalive())
