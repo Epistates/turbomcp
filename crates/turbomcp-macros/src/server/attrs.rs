@@ -1041,32 +1041,15 @@ impl MarkerArgs {
     }
 }
 
-/// Whether `attr` is the helper attribute `name`, spelled either bare
-/// (`#[tool]`) or qualified under `turbomcp`, `turbomcp_macros`, or the
-/// resolved facade crate (e.g. `#[turbomcp::tool]`, `#[sdk::tool]`).
-/// Arbitrary unrelated third-party paths (e.g. `#[other::description]`) are
-/// never matched.
-pub(super) fn attr_named(attr: &Attribute, name: &str, facade: &Facade) -> bool {
-    let segs: Vec<&Ident> = attr.path().segments.iter().map(|s| &s.ident).collect();
-    match segs.as_slice() {
-        [only] => *only == name,
-        [prefix, last] if *last == name => {
-            *prefix == "turbomcp"
-                || *prefix == "turbomcp_macros"
-                || facade
-                    .root_ident
-                    .as_deref()
-                    .is_some_and(|root| *prefix == root)
-        }
-        [prefix, mid, last] if *mid == "prelude" && *last == name => {
-            *prefix == "turbomcp"
-                || facade
-                    .root_ident
-                    .as_deref()
-                    .is_some_and(|root| *prefix == root)
-        }
-        _ => false,
-    }
+/// Whether `attr` is the helper attribute `name`, however it is spelled:
+/// `#[tool]`, `#[turbomcp::tool]`, through a renamed dependency
+/// (`#[sdk::tool]`) or a `use` alias (`use turbomcp as mcp;`, then
+/// `#[mcp::tool]`), which no path list could foresee. Only the last segment
+/// counts: inside a `#[server]` impl these names are the markers, and
+/// matching the bare identifier alone let the qualified spellings through
+/// as plain methods that registered nothing.
+pub(super) fn attr_named(attr: &Attribute, name: &str) -> bool {
+    attr.path().segments.last().is_some_and(|s| s.ident == name)
 }
 
 pub(super) const MARKERS: [&str; 6] = [
@@ -1081,11 +1064,8 @@ pub(super) const MARKERS: [&str; 6] = [
 /// Find and remove a `#[tool]` / `#[prompt]` / `#[resource(...)]` / `#[completion]`
 /// marker from a method's attributes, returning its parsed form (and `None` for
 /// plain methods).
-pub(super) fn take_marker(
-    attrs: &mut Vec<Attribute>,
-    facade: &Facade,
-) -> syn::Result<Option<Marker>> {
-    let is_marker = |a: &Attribute| MARKERS.iter().any(|m| attr_named(a, m, facade));
+pub(super) fn take_marker(attrs: &mut Vec<Attribute>) -> syn::Result<Option<Marker>> {
+    let is_marker = |a: &Attribute| MARKERS.iter().any(|m| attr_named(a, m));
     let Some(pos) = attrs.iter().position(is_marker) else {
         return Ok(None);
     };
@@ -1105,7 +1085,7 @@ pub(super) fn take_marker(
         ("on_initialize", Marker::Hook(Hook::Initialize)),
         ("on_cancelled", Marker::Hook(Hook::Cancelled)),
     ] {
-        if attr_named(&attr, name, facade) {
+        if attr_named(&attr, name) {
             if !matches!(attr.meta, Meta::Path(_)) {
                 return Err(syn::Error::new(
                     attr.span(),
@@ -1115,9 +1095,9 @@ pub(super) fn take_marker(
             return Ok(Some(marker));
         }
     }
-    let marker = if attr_named(&attr, "tool", facade) {
+    let marker = if attr_named(&attr, "tool") {
         MarkerKind::Tool
-    } else if attr_named(&attr, "prompt", facade) {
+    } else if attr_named(&attr, "prompt") {
         MarkerKind::Prompt
     } else {
         MarkerKind::Resource

@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use turbomcp::prelude::*;
 use turbomcp::{JsonRpcMessage, JsonRpcRequest};
+// A `use` alias the macro can't know about: markers are matched by their
+// last segment, so they register through it too.
+use turbomcp as mcp;
 
 #[derive(Clone)]
 struct Markers;
@@ -17,6 +20,12 @@ impl Markers {
     #[turbomcp::tool]
     async fn qualified(&self) -> String {
         "registered".into()
+    }
+
+    /// Spelled through a `use` alias, as beta.1 accepted.
+    #[mcp::tool]
+    async fn aliased(&self, #[mcp::description("Who to greet")] name: String) -> String {
+        name
     }
 
     #[tool(schema_extend = r#"{"properties":{"age":{"minimum":18}},"required":["age"]}"#)]
@@ -64,6 +73,16 @@ fn tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {
 async fn a_path_qualified_marker_registers() {
     let tools = tools().await;
     tool(&tools, "qualified");
+}
+
+#[tokio::test]
+async fn a_marker_through_a_use_alias_registers() {
+    let tools = tools().await;
+    let aliased = tool(&tools, "aliased");
+    assert_eq!(
+        aliased["inputSchema"]["properties"]["name"]["description"],
+        "Who to greet"
+    );
 }
 
 /// Adding a bound to one property keeps the others, and `required` is the

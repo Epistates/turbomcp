@@ -187,7 +187,6 @@ impl Handler {
         f: &ImplItemFn,
         description: Option<Desc>,
         kind: HandlerKind,
-        facade: &Facade,
     ) -> syn::Result<Self> {
         if f.sig.asyncness.is_none() {
             return Err(syn::Error::new(
@@ -232,11 +231,7 @@ impl Handler {
                                 "a handler takes its context once",
                             ));
                         }
-                        if let Some(hdr) = pt
-                            .attrs
-                            .iter()
-                            .find(|a| attr_named(a, "mcp_header", facade))
-                        {
+                        if let Some(hdr) = pt.attrs.iter().find(|a| attr_named(a, "mcp_header")) {
                             return Err(syn::Error::new(
                                 hdr.span(),
                                 "#[mcp_header] applies to a tool's input parameter, not its context",
@@ -253,11 +248,7 @@ impl Handler {
                                  is for tools and prompts",
                             ));
                         }
-                        if let Some(hdr) = pt
-                            .attrs
-                            .iter()
-                            .find(|a| attr_named(a, "mcp_header", facade))
-                        {
+                        if let Some(hdr) = pt.attrs.iter().find(|a| attr_named(a, "mcp_header")) {
                             return Err(syn::Error::new(
                                 hdr.span(),
                                 "#[mcp_header] applies to an individual primitive tool parameter, not `Params<T>`",
@@ -287,11 +278,8 @@ impl Handler {
                              if you want a pattern)",
                         ));
                     };
-                    let description = param_description(&pt.attrs, facade)?;
-                    let header_attr = pt
-                        .attrs
-                        .iter()
-                        .find(|a| attr_named(a, "mcp_header", facade));
+                    let description = param_description(&pt.attrs)?;
+                    let header_attr = pt.attrs.iter().find(|a| attr_named(a, "mcp_header"));
                     let is_header = header_attr.is_some();
                     if let Some(hdr) = header_attr {
                         if !matches!(kind, HandlerKind::Tool) {

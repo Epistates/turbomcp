@@ -31,27 +31,19 @@ use syn::{
 struct Facade {
     path: TokenStream,
     path_str: String,
-    root_ident: Option<String>,
 }
 
 impl Facade {
     fn from_args(crate_path: Option<&syn::Path>) -> Self {
         if let Some(p) = crate_path {
             let path_str = p.to_token_stream().to_string().replace(' ', "");
-            let root_ident = p.segments.first().map(|s| s.ident.to_string());
             Self {
                 path: p.to_token_stream(),
                 path_str,
-                root_ident,
             }
         } else {
             let (path, path_str) = crate::default_facade();
-            let root_ident = path_str.strip_prefix("::").map(str::to_owned);
-            Self {
-                path,
-                path_str,
-                root_ident,
-            }
+            Self { path, path_str }
         }
     }
 }
@@ -85,12 +77,12 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
 
     for item in &mut block.items {
         let ImplItem::Fn(f) = item else { continue };
-        let Some(kind) = take_marker(&mut f.attrs, &facade)? else {
+        let Some(kind) = take_marker(&mut f.attrs)? else {
             continue;
         };
         match kind {
             Marker::Handler { kind, desc, args } => {
-                let mut h = Handler::parse(f, desc, kind, &facade)?;
+                let mut h = Handler::parse(f, desc, kind)?;
                 h.apply(*args);
                 h.validate_metadata()?;
                 match &h.kind {
@@ -111,7 +103,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             Marker::Hook(hook) => hooks.add(hook, f)?,
         }
         // Strip per-parameter helper attributes from the re-emitted method.
-        strip_param_attrs(f, &facade);
+        strip_param_attrs(f);
     }
 
     // The wire name is what clients call; the spec constrains it, and dispatch
@@ -388,9 +380,9 @@ fn doc_comment(attrs: &[Attribute]) -> Option<Desc> {
 }
 
 /// `#[description("…")]` on a parameter.
-fn param_description(attrs: &[Attribute], facade: &Facade) -> syn::Result<Option<String>> {
+fn param_description(attrs: &[Attribute]) -> syn::Result<Option<String>> {
     for a in attrs {
-        if attr_named(a, "description", facade) {
+        if attr_named(a, "description") {
             let s = a.parse_args::<syn::LitStr>()?;
             return Ok(Some(s.value()));
         }
@@ -400,12 +392,11 @@ fn param_description(attrs: &[Attribute], facade: &Facade) -> syn::Result<Option
 
 /// Remove parameter helper attributes (`#[description]`, `#[mcp_header]`) so the
 /// re-emitted method compiles.
-fn strip_param_attrs(f: &mut ImplItemFn, facade: &Facade) {
+fn strip_param_attrs(f: &mut ImplItemFn) {
     for input in &mut f.sig.inputs {
         if let FnArg::Typed(pt) = input {
-            pt.attrs.retain(|a| {
-                !attr_named(a, "description", facade) && !attr_named(a, "mcp_header", facade)
-            });
+            pt.attrs
+                .retain(|a| !attr_named(a, "description") && !attr_named(a, "mcp_header"));
         }
     }
 }
