@@ -220,25 +220,77 @@ pub fn set_request_meta(msg: &mut JsonRpcMessage, key: &str, value: Value) {
     }
 }
 
+/// The most of a `tracestate` kept: the 512 bytes W3C Trace Context §3.3.1.5
+/// requires a participant to propagate.
+const MAX_TRACESTATE_BYTES: usize = 512;
+/// The most of a `baggage` kept: the 8,192 bytes W3C Baggage §3.3.1 requires
+/// a participant to propagate.
+const MAX_BAGGAGE_BYTES: usize = 8192;
+/// The most of a `traceparent` from a later version kept (version `00` is
+/// exactly 55 bytes).
+const MAX_TRACEPARENT_BYTES: usize = 128;
+
+/// Whether `value` is a W3C `traceparent` (Trace Context §3.2):
+/// `version-traceid-parentid-flags` in lowercase hex, a version other than
+/// `ff`, and a trace id and parent id that aren't all zeros. A version after
+/// `00` may append fields after a dash.
+fn is_traceparent(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.len() < 55 || !is_header_value(value, MAX_TRACEPARENT_BYTES) {
+        return false;
+    }
+    let hex = |s: &[u8]| s.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    let nonzero = |s: &[u8]| s.iter().any(|&c| c != b'0');
+    let (version, trace_id, parent_id, flags) = (&b[..2], &b[3..35], &b[36..52], &b[53..55]);
+    let tail = match version {
+        b"00" => b.len() == 55,
+        _ => b.len() == 55 || b[55] == b'-',
+    };
+    b[2] == b'-'
+        && b[35] == b'-'
+        && b[52] == b'-'
+        && hex(version)
+        && hex(trace_id)
+        && hex(parent_id)
+        && hex(flags)
+        && version != b"ff"
+        && nonzero(trace_id)
+        && nonzero(parent_id)
+        && tail
+}
+
+/// Whether `value` may travel as a header: at most `max` bytes, and no
+/// control character (a CR or LF in one would end the header line).
+fn is_header_value(value: &str, max: usize) -> bool {
+    value.len() <= max && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 #[doc(hidden)]
 /// Extract the W3C Trace Context (`traceparent`/`tracestate`/`baggage`) from a
-/// `_meta` map, if a `traceparent` is present (SEP-414 propagation over `_meta`).
+/// `_meta` map, if it carries a well-formed `traceparent` (SEP-414
+/// propagation over `_meta`).
 ///
 /// `traceparent` is required for a trace context to exist; `tracestate` and
-/// `baggage` are optional vendor/state additions.
+/// `baggage` are optional vendor/state additions. It all comes from the
+/// caller, and a handler or the gateway passes it on, so a `traceparent` that
+/// isn't W3C's form, or a `tracestate` or `baggage` past W3C's sizes or with a
+/// control character in it, is left out.
 #[must_use]
 pub fn extract_trace_context(meta: &Map<String, Value>) -> Option<TraceContext> {
-    let traceparent = meta.get(keys::TRACEPARENT).and_then(Value::as_str)?;
+    let traceparent = meta
+        .get(keys::TRACEPARENT)
+        .and_then(Value::as_str)
+        .filter(|value| is_traceparent(value))?;
+    let field = |key: &str, max: usize| {
+        meta.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| is_header_value(value, max))
+            .map(ToString::to_string)
+    };
     Some(TraceContext {
         traceparent: traceparent.to_string(),
-        tracestate: meta
-            .get(keys::TRACESTATE)
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        baggage: meta
-            .get(keys::BAGGAGE)
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
+        tracestate: field(keys::TRACESTATE, MAX_TRACESTATE_BYTES),
+        baggage: field(keys::BAGGAGE, MAX_BAGGAGE_BYTES),
     })
 }
 
@@ -337,15 +389,59 @@ mod tests {
         assert_eq!(meta[keys::PROTOCOL_VERSION], "2025-11-25");
     }
 
+    const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
     #[test]
     fn extract_trace_context_requires_traceparent() {
         let mut meta = Map::new();
         meta.insert(keys::TRACESTATE.into(), json!("vendor=x"));
         assert!(extract_trace_context(&meta).is_none());
-        meta.insert(keys::TRACEPARENT.into(), json!("00-abc-def-01"));
+        meta.insert(keys::TRACEPARENT.into(), json!(PARENT));
         let tc = extract_trace_context(&meta).unwrap();
-        assert_eq!(tc.traceparent, "00-abc-def-01");
+        assert_eq!(tc.traceparent, PARENT);
         assert_eq!(tc.tracestate.as_deref(), Some("vendor=x"));
         assert!(tc.baggage.is_none());
+    }
+
+    /// A trace context comes from the caller, and handlers and the gateway
+    /// pass it on: only a well-formed W3C `traceparent` counts, and a
+    /// `tracestate` or `baggage` past the W3C sizes, or carrying a control
+    /// character, is dropped.
+    #[test]
+    fn only_a_well_formed_trace_context_is_kept() {
+        let with = |parent: &str| {
+            let mut meta = Map::new();
+            meta.insert(keys::TRACEPARENT.into(), json!(parent));
+            extract_trace_context(&meta)
+        };
+        for bad in [
+            "00-abc-def-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n",
+        ] {
+            assert!(with(bad).is_none(), "{bad}");
+        }
+        assert!(
+            with("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-future").is_some(),
+            "a later version may append fields"
+        );
+
+        let mut meta = Map::new();
+        meta.insert(keys::TRACEPARENT.into(), json!(PARENT));
+        meta.insert(keys::TRACESTATE.into(), json!("x".repeat(513)));
+        meta.insert(keys::BAGGAGE.into(), json!("k=v\r\nInjected: 1"));
+        let tc = extract_trace_context(&meta).unwrap();
+        assert!(tc.tracestate.is_none(), "over 512 bytes");
+        assert!(tc.baggage.is_none(), "a control character");
+        meta.insert(keys::BAGGAGE.into(), json!("x".repeat(8193)));
+        assert!(
+            extract_trace_context(&meta).unwrap().baggage.is_none(),
+            "over 8 KiB"
+        );
     }
 }
