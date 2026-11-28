@@ -303,6 +303,42 @@ async fn graceful_shutdown_drains_in_flight() {
     driver.await.unwrap().expect("graceful shutdown is clean");
 }
 
+/// A drain that runs out of time while a reply is still being written ends
+/// the connection cleanly, as one that runs out of time anywhere else does:
+/// the deadline is the bound the caller asked for, not a transport failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_out_of_time_mid_write_is_still_a_clean_end() {
+    let gate = Arc::new(Semaphore::new(0));
+    let started = Arc::new(AtomicUsize::new(0));
+    let service = GatedService {
+        gate: Arc::clone(&gate),
+        started: Arc::clone(&started),
+        fast_method: None,
+    };
+    let (in_tx, in_rx) = mpsc::channel(8);
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    // No write ever completes: the client stopped reading.
+    let transport = MockTransport::new(in_rx, out_tx).gated_writes(Arc::new(Semaphore::new(0)));
+    let shutdown = CancellationToken::new();
+    let config = ServeConfig::new()
+        .with_drain_timeout(Duration::from_millis(200))
+        .with_shutdown(shutdown.clone());
+    let driver = tokio::spawn(serve_with(transport, service, config));
+
+    in_tx.send(request(1, "slow")).await.unwrap();
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown.cancel();
+    // The handler replies during the drain; writing the reply never ends.
+    gate.add_permits(1);
+    let ended = tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("the drain deadline ends the connection")
+        .unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+}
+
 /// Shutdown firing while a reply is *already being written* must not throw that
 /// reply away.
 ///

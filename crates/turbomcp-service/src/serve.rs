@@ -500,7 +500,11 @@ where
     let deadline = Instant::now() + drain_timeout;
     let drain_deadline = tokio::time::sleep_until(deadline);
     tokio::pin!(drain_deadline);
-    let mut write_broken = false;
+    // Set when a write didn't finish: the stream may end in part of a frame,
+    // so nothing more is written to it. A write that failed is the
+    // transport's failure; one the deadline cut short is the drain running
+    // out of time, a clean end as it is in phase 2.
+    let mut write_broken: Option<Result<(), ProtocolError>> = None;
     loop {
         if handlers.is_empty() {
             break;
@@ -508,10 +512,16 @@ where
         tokio::select! {
             biased;
             Some(out) = rx.recv() => {
-                if !matches!(tokio::time::timeout_at(deadline, transport.send(out)).await, Ok(Ok(()))) {
-                    write_broken = true;
-                    handlers.abort_all();
-                    break;
+                match tokio::time::timeout_at(deadline, transport.send(out)).await {
+                    Ok(Ok(())) => {}
+                    unfinished => {
+                        write_broken = Some(match unfinished {
+                            Ok(Err(e)) => Err(ProtocolError::Transport(e.to_string())),
+                            _ => Ok(()),
+                        });
+                        handlers.abort_all();
+                        break;
+                    }
                 }
             }
             Some(_joined) = handlers.join_next() => {}
@@ -526,9 +536,8 @@ where
         }
     }
 
-    // Never append another frame to a stream whose Phase 1 write failed or timed out.
-    if write_broken {
-        return Err(ProtocolError::Transport("write failed during drain".into()));
+    if let Some(ended) = write_broken {
+        return result.and(ended);
     }
 
     // Drain, phase 2: drop our own sender, the only strong one (every `Peer`
