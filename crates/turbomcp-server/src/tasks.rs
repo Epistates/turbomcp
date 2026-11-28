@@ -78,8 +78,8 @@ pub struct NewTask {
     /// The TTL in milliseconds; `None` is unlimited. The front-end has already
     /// applied its own default and bounds.
     pub ttl_ms: Option<i64>,
-    /// The polling interval to suggest, in milliseconds; `None` leaves it to
-    /// the backend.
+    /// The polling interval to suggest, in milliseconds; `None`, or one that
+    /// isn't positive, leaves it to the backend.
     pub poll_interval_ms: Option<i64>,
     /// Who the per-owner running limit counts this task against, when that
     /// isn't simply its owner: the client's address for an anonymous caller,
@@ -631,7 +631,7 @@ impl TaskStore {
     }
 
     /// The polling interval to suggest when the front-end names none
-    /// (`None`: suggest nothing).
+    /// (`None`, or one that isn't positive: suggest nothing).
     #[must_use]
     pub fn with_poll_interval_ms(mut self, poll_interval_ms: Option<i64>) -> Self {
         self.poll_interval_ms = poll_interval_ms;
@@ -761,7 +761,11 @@ impl TaskBackend for TaskStore {
             created: Instant::now(),
             finished: None,
             ttl_ms: task.ttl_ms,
-            poll_interval_ms: task.poll_interval_ms.or(self.poll_interval_ms),
+            // An interval that isn't positive suggests nothing a client can use.
+            poll_interval_ms: task
+                .poll_interval_ms
+                .filter(|ms| *ms > 0)
+                .or(self.poll_interval_ms.filter(|ms| *ms > 0)),
             outcome: None,
             cancel,
             notify: watch::channel(()).0,
@@ -1388,6 +1392,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(named.poll_interval_ms, Some(250));
+    }
+
+    #[tokio::test]
+    async fn an_interval_that_is_not_positive_suggests_nothing() {
+        let s = TaskStore::default();
+        let named = |ms| NewTask::new(None).with_poll_interval_ms(Some(ms));
+        let zero = s
+            .create(&sess(), named(0), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            zero.poll_interval_ms,
+            Some(TaskStore::DEFAULT_POLL_INTERVAL_MS)
+        );
+        let s = TaskStore::default().with_poll_interval_ms(Some(-1));
+        let negative = s
+            .create(&sess(), named(-5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(negative.poll_interval_ms, None);
     }
 
     #[tokio::test]

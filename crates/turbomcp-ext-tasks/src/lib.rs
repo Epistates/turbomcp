@@ -206,17 +206,13 @@ impl TasksExtension {
     }
 
     /// Override the suggested polling interval reported to clients, in
-    /// milliseconds. Default: [`DEFAULT_POLL_INTERVAL_MS`].
-    ///
-    /// # Panics
-    /// On a polling interval that is not positive (`None` omits the hint).
+    /// milliseconds. Default: [`DEFAULT_POLL_INTERVAL_MS`]. `None`, or an
+    /// interval that isn't positive, leaves the suggestion to the task
+    /// backend (the bundled store's is
+    /// [`TaskStore::DEFAULT_POLL_INTERVAL_MS`](turbomcp_server::TaskStore::DEFAULT_POLL_INTERVAL_MS)).
     #[must_use]
     pub fn with_poll_interval_ms(mut self, poll_interval_ms: Option<i64>) -> Self {
-        assert!(
-            poll_interval_ms.is_none_or(|ms| ms > 0),
-            "task poll_interval_ms must be positive, or None to omit"
-        );
-        self.poll_interval_ms = poll_interval_ms;
+        self.poll_interval_ms = poll_interval_ms.filter(|ms| *ms > 0);
         self
     }
 

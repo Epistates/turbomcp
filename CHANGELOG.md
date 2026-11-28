@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A task polling interval that isn't positive counts as none, wherever it's
+  set (`TasksExtension::with_poll_interval_ms`, `NewTask`,
+  `TaskStore::with_poll_interval_ms`): the backend's suggestion stands, and
+  the store's own default suggests nothing. beta.2 sent such a value to
+  clients as their `pollIntervalMs`.
 - The client runs a server request that reuses the id of one still in
   flight (a `2025-*` server breaking the spec's no-reuse rule) no more than
   once, and answers that id once. beta.2 ran both and answered the id twice,

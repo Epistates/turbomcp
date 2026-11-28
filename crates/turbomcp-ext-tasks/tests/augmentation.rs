@@ -79,13 +79,17 @@ impl WithTools for Tools {
 }
 
 fn dispatcher() -> VersionDispatcher<Tools> {
+    dispatcher_polled_every(Some(10))
+}
+
+fn dispatcher_polled_every(poll_interval_ms: Option<i64>) -> VersionDispatcher<Tools> {
     VersionDispatcher::with_config(
         Tools,
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new().with_extension(Arc::new(
             TasksExtension::new()
                 .task_tools(["echo", "slow", "boom", "held"])
-                .with_poll_interval_ms(Some(10)),
+                .with_poll_interval_ms(poll_interval_ms),
         )),
     )
 }
@@ -167,6 +171,23 @@ async fn tools_call_becomes_a_task_and_completes() {
     assert_eq!(terminal["result"]["status"], "completed");
     assert_eq!(terminal["result"]["result"]["content"][0]["text"], "echoed");
     assert_eq!(terminal["result"]["result"]["isError"], false);
+}
+
+/// A polling interval that isn't positive is no interval: the backend's
+/// suggestion stands, rather than one a client can't use.
+#[tokio::test]
+async fn an_interval_that_is_not_positive_leaves_it_to_the_backend() {
+    for interval in [None, Some(0), Some(-5)] {
+        let mut svc = dispatcher_polled_every(interval);
+        let created = call_tool(&mut svc, 1, "echo").await;
+        let result = &created["result"];
+        assert_eq!(result["resultType"], "task", "got {result}");
+        assert_eq!(
+            result["pollIntervalMs"],
+            turbomcp_server::TaskStore::DEFAULT_POLL_INTERVAL_MS,
+            "{interval:?}: {result}"
+        );
+    }
 }
 
 #[tokio::test]
