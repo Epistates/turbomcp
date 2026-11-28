@@ -135,7 +135,9 @@ fn within_structure(schema: &Value) -> bool {
 
 /// How many values validating one instance value could visit, each `$ref`
 /// counted as the size of what it names. A target's size is worked out once
-/// and reused, so this is linear in the document. A `$ref` back into a
+/// and reused, unless it leans on a definition still being sized, and the
+/// count stops as soon as it passes the budget, so the work is bounded by the
+/// budget whatever the document's shape. A `$ref` back into a
 /// definition still being sized (a recursive schema, a tree say) counts one:
 /// validation follows it only as deep as the instance goes. A `$ref` this
 /// can't resolve locally (a JSON pointer from the root, an `$anchor`, or an
@@ -163,6 +165,7 @@ fn expansion(schema: &Value) -> u64 {
         named,
         sized: BTreeMap::new(),
         sizing: Vec::new(),
+        over: false,
     };
     sizer.size(schema, 0).0
 }
@@ -173,6 +176,13 @@ struct Sizer<'a> {
     named: BTreeMap<&'a str, &'a Value>,
     sized: BTreeMap<usize, u64>,
     sizing: Vec<usize>,
+    /// Set once any count passes [`MAX_SCHEMA_EXPANSION`]. Every count adds
+    /// into the root's, so the schema is then over budget, and every call
+    /// after it returns at once. That is what bounds the work: a size that
+    /// leans on an ancestor still being sized isn't remembered, so without
+    /// the stop a diamond ending in `{"$ref": "#"}` is sized afresh along
+    /// every path, exponentially many.
+    over: bool,
 }
 
 impl<'a> Sizer<'a> {
@@ -185,7 +195,8 @@ impl<'a> Sizer<'a> {
     /// an active ancestor contributed to `total`, so the truncated size must
     /// not be memoized for later non-cyclic visits.
     fn size(&mut self, value: &'a Value, nesting: usize) -> (u64, Option<usize>) {
-        if nesting > Self::MAX_NESTING {
+        if self.over || nesting > Self::MAX_NESTING {
+            self.over = true;
             return (u64::MAX, None);
         }
         let address = core::ptr::from_ref(value) as usize;
@@ -199,8 +210,9 @@ impl<'a> Sizer<'a> {
         self.sizing.push(address);
         let mut total: u64 = 1;
         let mut min_cycle: Option<usize> = None;
-        let mut merge = |res: (u64, Option<usize>), total: &mut u64| {
+        let mut merge = |res: (u64, Option<usize>), total: &mut u64, over: &mut bool| {
             *total = total.saturating_add(res.0);
+            *over |= *total > MAX_SCHEMA_EXPANSION;
             if let Some(idx) = res.1 {
                 min_cycle = Some(min_cycle.map_or(idx, |m| m.min(idx)));
             }
@@ -209,20 +221,20 @@ impl<'a> Sizer<'a> {
             Value::Object(map) => {
                 for (key, child) in map {
                     let res = self.size(child, nesting + 1);
-                    merge(res, &mut total);
+                    merge(res, &mut total, &mut self.over);
                     if (key == "$ref" || key == "$dynamicRef")
                         && let Value::String(reference) = child
                         && let Some(target) = self.resolve(reference)
                     {
                         let res = self.size(target, nesting + 1);
-                        merge(res, &mut total);
+                        merge(res, &mut total, &mut self.over);
                     }
                 }
             }
             Value::Array(items) => {
                 for child in items {
                     let res = self.size(child, nesting + 1);
-                    merge(res, &mut total);
+                    merge(res, &mut total, &mut self.over);
                 }
             }
             _ => {}
@@ -333,6 +345,13 @@ mod tests {
         };
         assert!(schema_within_budget(&diamond(8)));
         assert!(!schema_within_budget(&diamond(30)));
+
+        // The same diamond ending in a reference back to the root: no size
+        // below the root can be remembered, so without the stop at the budget
+        // this is sized along each of its 2^60 paths and never returns.
+        let mut looped = diamond(60);
+        looped["$defs"]["d60"] = json!({ "$ref": "#" });
+        assert!(!schema_within_budget(&looped));
 
         let tree = json!({
             "$defs": { "node": {
