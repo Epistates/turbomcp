@@ -193,34 +193,34 @@ impl NetworkPolicy {
         &self,
         customize: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<reqwest::Client, reqwest::Error> {
-        let mut builder = customize(self.client_builder().timeout(self.timeout))
+        // Re-applied after `customize`, so the closure can neither follow
+        // redirects, add a proxy, nor swap the resolver.
+        customize(self.client_builder().timeout(self.timeout))
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(PolicyResolver {
-                policy: self.clone(),
-            }));
-        if self.public_only {
-            builder = builder.no_proxy();
-        }
-        builder.build()
-    }
-
-    /// An HTTP client builder under this policy (redirects disabled, no
-    /// environment proxy when [`public_only`](Self::public_only) is set, every
-    /// DNS answer checked, a bounded connect), with no deadline on a whole
-    /// request: for long-lived streams, such as an MCP connection's, that
-    /// [`http_client`](Self::http_client)'s deadline would cut off. Add your
-    /// own headers, roots or client certificate.
-    pub fn client_builder(&self) -> reqwest::ClientBuilder {
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .dns_resolver(Arc::new(PolicyResolver {
                 policy: self.clone(),
             }))
-            .connect_timeout(self.timeout.min(Duration::from_secs(10)));
-        if self.public_only {
-            builder = builder.no_proxy();
-        }
-        builder
+            .build()
+    }
+
+    /// An HTTP client builder under this policy (redirects disabled, no
+    /// environment proxy, every DNS answer checked, a bounded connect), with
+    /// no deadline on a whole request: for long-lived streams, such as an MCP
+    /// connection's, that [`http_client`](Self::http_client)'s deadline would
+    /// cut off. Add your own headers, roots or client certificate.
+    ///
+    /// No proxy under any policy: a proxy resolves the host itself, past the
+    /// policy's resolver, and reqwest sends even a loopback `http://` URL
+    /// through `HTTP_PROXY`, in plaintext.
+    pub fn client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(PolicyResolver {
+                policy: self.clone(),
+            }))
+            .connect_timeout(self.timeout.min(Duration::from_secs(10)))
     }
 
     /// Resolve `host` the way this policy's clients do: every answer must be
@@ -536,5 +536,46 @@ mod tests {
             .unwrap();
         assert!(policy.body(body).await.unwrap_err().contains("byte limit"));
         task.abort();
+    }
+
+    /// A proxy resolves the host past the policy's resolver, so no policy
+    /// client uses one, including a customized client whose closure adds one.
+    #[cfg(any(
+        feature = "http-jwks",
+        feature = "oauth-client",
+        feature = "introspection"
+    ))]
+    #[tokio::test]
+    async fn a_customized_client_does_not_use_a_proxy() {
+        use axum::{Router, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", target.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            axum::serve(target, Router::new().route("/", get(|| async { "direct" })))
+                .await
+                .unwrap();
+        });
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxied = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&proxied);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = proxy.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let policy = NetworkPolicy::default();
+        let http = policy
+            .build_http_client(|builder| builder.proxy(reqwest::Proxy::all(&proxy_url).unwrap()))
+            .unwrap();
+        let response = policy.send(&http, http.get(&base)).await.unwrap();
+        assert_eq!(policy.body(response).await.unwrap(), b"direct");
+        assert_eq!(proxied.load(Ordering::SeqCst), 0, "the request went through the proxy");
+        served.abort();
+        proxy_task.abort();
     }
 }
