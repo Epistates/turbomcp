@@ -93,7 +93,7 @@ pub use subscriptions::ServerNotifier;
 pub use task_handle::{TaskHandle, TaskLink};
 pub use tasks::{
     InputWaiter, NewTask, TaskBackend, TaskError, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,
-    TaskStore, TaskUpdate, spawn_task_work,
+    TaskStore, TaskUpdate,
 };
 pub use traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 pub use uri_template::{UriTemplate, UriTemplateError};
@@ -104,10 +104,9 @@ pub use visibility::{ComponentKind, Visibility, VisibilityPolicy, VisibleCompone
 /// each other at exactly the same version.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::tasks::quota_key;
+    pub use crate::tasks::{quota_key, spawn_task_work};
 }
 
-/// Support items called by `#[server]`-generated code. Not part of the stable
 /// Support items called by `#[server]`-generated code. Not part of the stable
 /// API — do not depend on it directly.
 #[doc(hidden)]

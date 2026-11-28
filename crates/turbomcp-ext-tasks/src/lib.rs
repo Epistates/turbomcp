@@ -516,7 +516,7 @@ impl Extension for TasksExtension {
         let ttl = task.ttl_ms;
         // A tool-level `isError: true` is still a `completed` task here,
         // unlike on `2025-11-25`.
-        turbomcp_server::spawn_task_work(
+        turbomcp_server::__private::spawn_task_work(
             store,
             task_id,
             ttl,
