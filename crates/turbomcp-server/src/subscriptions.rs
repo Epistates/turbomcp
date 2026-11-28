@@ -91,12 +91,12 @@ impl ListChangedKind {
 /// so an unbounded set was memory and CPU a single peer could grow at will.
 pub(crate) const MAX_URIS_PER_SESSION: usize = 1024;
 
-/// Upper bound on total live draft (`subscriptions/listen`) subscriptions across
-/// the server.
-pub(crate) const MAX_SUBSCRIPTIONS: usize = 4096;
-
 /// Upper bound on concurrent draft (`subscriptions/listen`) subscriptions on a
-/// single connection.
+/// single connection. There is deliberately no server-wide count: one client
+/// filling it would refuse every other's subscriptions. The transports bound
+/// the connections a client may open instead (on Streamable HTTP each listen
+/// holds a stream from the per-client stream budget), so the total is bounded
+/// by their limits times this one.
 pub(crate) const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 64;
 
 /// A legacy session's delivery route: where its messages go and which
@@ -290,13 +290,6 @@ impl SubscriptionRegistry {
         });
         let key = (peer.id().as_str().to_owned(), id.clone());
         if !live.contains_key(&key) {
-            if live.len() >= MAX_SUBSCRIPTIONS {
-                drop(live);
-                self.watch([], gone);
-                return Err(McpError::internal(format!(
-                    "server subscription capacity reached ({MAX_SUBSCRIPTIONS})"
-                )));
-            }
             let per_conn = live.keys().filter(|(conn, _)| conn == &key.0).count();
             if per_conn >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
                 drop(live);
@@ -1050,6 +1043,36 @@ mod tests {
             reg.remove("still-here", &RequestId::from(99i64)),
             "the live subscription survives the sweep"
         );
+    }
+
+    /// No server-wide count to fill: the transports already bound the
+    /// connections a client opens (on HTTP each listen holds a stream from
+    /// the per-client stream budget), so one client holding its share can't
+    /// refuse everyone else's subscriptions. One connection is still held to
+    /// its own limit.
+    #[tokio::test]
+    async fn one_client_cannot_fill_the_server() {
+        let reg = Arc::new(SubscriptionRegistry::default());
+        // A peer is open while its channel is: hold both ends.
+        let mut open = Vec::new();
+        for c in 0..65 {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let peer = Peer::new(format!("conn-{c}"), &tx);
+            for i in 0..MAX_SUBSCRIPTIONS_PER_CONNECTION {
+                let id = RequestId::from(i64::try_from(i).unwrap());
+                reg.insert_with(&peer, &id, filter(true, &[]), || {})
+                    .unwrap_or_else(|e| panic!("conn-{c} subscription {i}: {e}"));
+            }
+            if c == 0 {
+                let over = RequestId::from(i64::MAX);
+                let refused = reg
+                    .insert_with(&peer, &over, filter(true, &[]), || {})
+                    .expect_err("one connection is held to its limit");
+                assert!(matches!(refused, McpError::InvalidParams(_)), "{refused:?}");
+            }
+            open.push((tx, rx));
+        }
+        assert_eq!(reg.lock().len(), 65 * MAX_SUBSCRIPTIONS_PER_CONNECTION);
     }
 
     #[tokio::test]
