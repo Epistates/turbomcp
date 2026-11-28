@@ -220,20 +220,20 @@ async fn a_raw_identifier_prompt_argument_drops_its_prefix() {
 }
 
 /// Two tools may share a wire name under `#[cfg]` predicates that are never
-/// true together: a build has one of them, served under that name. (`all()`
-/// always holds and `any()` never does.)
+/// true together: a build has one of them, served under that name. (`test`
+/// holds in a test build, so `not(test)` doesn't.)
 #[derive(Clone)]
 struct PerPlatform;
 
 #[server(name = "per-platform", version = "1.0.0")]
 impl PerPlatform {
-    #[cfg(all())]
+    #[cfg(test)]
     #[tool(name = "open")]
     async fn open_here(&self) -> String {
         "here".into()
     }
 
-    #[cfg(any())]
+    #[cfg(not(test))]
     #[tool(name = "open")]
     async fn open_elsewhere(&self) -> String {
         "elsewhere".into()

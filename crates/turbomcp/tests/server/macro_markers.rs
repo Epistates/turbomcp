@@ -5,7 +5,6 @@
 
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use turbomcp::prelude::*;
 use turbomcp::{JsonRpcMessage, JsonRpcRequest};
 // A `use` alias the macro can't know about: markers are matched by their
 // last segment, so they register through it too.
@@ -14,7 +13,7 @@ use turbomcp as mcp;
 #[derive(Clone)]
 struct Markers;
 
-#[server(name = "markers", version = "1.0.0")]
+#[mcp::server(name = "markers", version = "1.0.0")]
 impl Markers {
     /// Spelled with its full path, as a lint policy might require.
     #[turbomcp::tool]
