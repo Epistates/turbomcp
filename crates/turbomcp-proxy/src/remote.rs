@@ -76,6 +76,8 @@ struct Shared {
     inputs: crate::link::Inputs,
     /// Name the upstream in the elicitations it forwards.
     attribute_questions: bool,
+    /// Pass the caller's W3C `baggage` on to the upstream.
+    forward_baggage: bool,
     /// Keep the upstream tools' declared scopes, for the gateway to enforce.
     enforce_scopes: bool,
     /// Upstream connections act for their callers (token exchange), so the
@@ -131,6 +133,7 @@ pub struct RemoteServerBuilder {
     forward_sampling: bool,
     forward_roots: bool,
     attribute_questions: bool,
+    forward_baggage: bool,
     enforce_scopes: Option<bool>,
     tags: Vec<String>,
     trust_tags: bool,
@@ -174,6 +177,7 @@ impl RemoteServerBuilder {
             forward_sampling: false,
             forward_roots: false,
             attribute_questions: true,
+            forward_baggage: false,
             enforce_scopes: None,
             tags: Vec::new(),
             trust_tags: false,
@@ -284,6 +288,17 @@ impl RemoteServerBuilder {
     /// requests are never changed, since their text is the model's prompt.
     pub fn with_question_attribution(mut self, attribute: bool) -> Self {
         self.attribute_questions = attribute;
+        self
+    }
+
+    /// Whether a call's W3C `baggage` reaches the upstream (default
+    /// `false`). Its `traceparent` and `tracestate` always do, so the
+    /// upstream's spans join the caller's trace. Baggage is key-value data
+    /// the caller chose, and an upstream that reads a tenant or a user from
+    /// it would be trusting the caller through the gateway: turn this on
+    /// only when the upstream treats it as no more than the caller's say.
+    pub fn with_baggage_forwarding(mut self, forward: bool) -> Self {
+        self.forward_baggage = forward;
         self
     }
 
@@ -468,6 +483,7 @@ impl RemoteServerBuilder {
                 roots: self.forward_input && self.forward_roots,
             },
             attribute_questions: self.attribute_questions,
+            forward_baggage: self.forward_baggage,
             enforce_scopes: self.enforce_scopes.unwrap_or(for_callers),
             for_callers,
             tags: self.tags,
@@ -852,7 +868,7 @@ impl RemoteServer {
                 options =
                     options.with_meta(keys::TRACESTATE, serde_json::Value::String(ts.clone()));
             }
-            if let Some(bg) = &tc.baggage {
+            if let Some(bg) = tc.baggage.as_ref().filter(|_| self.inner.forward_baggage) {
                 options = options.with_meta(keys::BAGGAGE, serde_json::Value::String(bg.clone()));
             }
         }

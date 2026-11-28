@@ -1007,3 +1007,58 @@ async fn a_vendor_key_on_a_result_crosses_the_gateway() {
         }
     }
 }
+
+/// Reports the trace context its caller sent.
+#[derive(Clone)]
+struct Traced;
+
+#[server(name = "traced", version = "1.0.0")]
+impl Traced {
+    #[tool]
+    async fn context(&self, ctx: &CallToolContext) -> String {
+        let tc = ctx.base.trace_context.clone();
+        json!({
+            "traceparent": tc.as_ref().map(|t| t.traceparent.clone()),
+            "tracestate": tc.as_ref().and_then(|t| t.tracestate.clone()),
+            "baggage": tc.and_then(|t| t.baggage),
+        })
+        .to_string()
+    }
+}
+
+/// A call's `traceparent` and `tracestate` reach the upstream, so its spans
+/// join the caller's trace. Its `baggage`, key-value data the caller chose,
+/// reaches it only when the gateway is told to pass it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_context_crosses_the_hop_and_baggage_only_when_asked() {
+    use turbomcp_core::meta::keys;
+    const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    for forward in [false, true] {
+        let remote =
+            remote_with(Traced.into_server(), |b| b.with_baggage_forwarding(forward)).await;
+        let client =
+            turbomcp::testing::connect(remote.into_server(), ClientBuilder::new("agent", "1"))
+                .await
+                .unwrap();
+        let options = CallOptions::new()
+            .with_meta(keys::TRACEPARENT, json!(PARENT))
+            .with_meta(keys::TRACESTATE, json!("vendor=1"))
+            .with_meta(keys::BAGGAGE, json!("tenant=acme"));
+        let result = client
+            .call_tool_with("context", Map::new(), &options)
+            .await
+            .unwrap();
+        let seen: Value = serde_json::from_str(&result.text_content().unwrap()).unwrap();
+        assert_eq!(seen["traceparent"], PARENT, "forward={forward}");
+        assert_eq!(seen["tracestate"], "vendor=1", "forward={forward}");
+        if forward {
+            assert_eq!(seen["baggage"], "tenant=acme");
+        } else {
+            assert_eq!(
+                seen["baggage"],
+                Value::Null,
+                "baggage is passed on only when asked"
+            );
+        }
+    }
+}
