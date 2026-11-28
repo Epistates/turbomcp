@@ -21,6 +21,10 @@ use crate::tasks::TaskBackend;
 /// by default.
 pub(crate) const DEFAULT_INLINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long a cooperatively cancelled handler has to stop on its own, by
+/// default: see [`ServerConfig::with_cancellation_grace`].
+pub(crate) const DEFAULT_CANCELLATION_GRACE: Duration = Duration::from_secs(30);
+
 /// A 32-byte MRTR sealing key that zeroes itself on drop.
 type StateKeyBytes = zeroize::Zeroizing<[u8; 32]>;
 
@@ -43,6 +47,7 @@ pub struct ServerConfig {
     pub(crate) bus: Option<Arc<dyn crate::NotificationBus>>,
     pub(crate) call_timeout: Option<Duration>,
     pub(crate) cancellation: Cancellation,
+    pub(crate) cancellation_grace: Option<Duration>,
     pub(crate) schema_cache_capacity: Option<u64>,
     pub(crate) mask_internal_errors: bool,
     pub(crate) state_keys: Option<(StateKeyBytes, Vec<StateKeyBytes>)>,
@@ -71,6 +76,7 @@ impl Default for ServerConfig {
             bus: None,
             call_timeout: None,
             cancellation: Cancellation::default(),
+            cancellation_grace: Some(DEFAULT_CANCELLATION_GRACE),
             schema_cache_capacity: None,
             mask_internal_errors: false,
             state_keys: None,
@@ -257,7 +263,8 @@ impl ServerConfig {
     /// Cancel a call still running after `limit` and answer it with a
     /// timeout error, so a hung handler can't hold an admission slot for
     /// ever; its cancellation fires (see
-    /// [`with_cancellation`](Self::with_cancellation)). Per request: a
+    /// [`with_cancellation`](Self::with_cancellation) and
+    /// [`with_cancellation_grace`](Self::with_cancellation_grace)). Per request: a
     /// multi-round (`2026-07-28`) call gets `limit` per round, and a
     /// task-augmented call to return its task, not for the task's work
     /// (bounded by its TTL). Default: no limit.
@@ -269,12 +276,32 @@ impl ServerConfig {
 
     /// What a client's cancellation does to the handler serving the request.
     /// [`Cancellation::Cooperative`] (the default) fires the request's token
-    /// and lets the handler finish its own way, its result discarded;
-    /// [`Cancellation::Abort`] drops it at its next `.await`.
+    /// and gives the handler [a grace](Self::with_cancellation_grace) to
+    /// finish its own way, its result discarded; [`Cancellation::Abort`]
+    /// drops it at its next `.await`.
     #[must_use]
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
         self.mark("with_cancellation")
+    }
+
+    /// How long a [cooperatively](Cancellation::Cooperative) cancelled
+    /// handler has to stop on its own (default 30 s), counted from when its
+    /// token fires: a `notifications/cancelled`, its client disconnecting,
+    /// or [`with_call_timeout`](Self::with_call_timeout). One still running
+    /// then is dropped at its next `.await`, as under
+    /// [`Cancellation::Abort`].
+    ///
+    /// A cancelled request is no longer counted against the server's
+    /// concurrency limits, so without the grace a handler that never looks at
+    /// its token ran on with nothing bounding it, and a client could start
+    /// such calls and hang up as fast as it liked. `None` lets a handler run
+    /// to completion however long it takes; work that has to outlive its
+    /// request belongs on a task of its own instead.
+    #[must_use]
+    pub fn with_cancellation_grace(mut self, grace: Option<Duration>) -> Self {
+        self.cancellation_grace = grace;
+        self.mark("with_cancellation_grace")
     }
 
     /// How many compiled tool schemas to keep (default 256). Every

@@ -75,9 +75,10 @@ use params::{
 pub enum Cancellation {
     /// The request's token fires (`ctx.base.cancellation`) and the handler
     /// runs on, to stop however it chooses: its cleanup runs, a transaction
-    /// it opened can roll back, and what it returns is discarded. A handler
-    /// that never looks at the token runs to completion (bounded by
-    /// `call_timeout`). The default, as in the reference SDKs.
+    /// it opened can roll back, and what it returns is discarded. It has the
+    /// server's cancellation grace to do so (30 s by default,
+    /// [`ServerConfig::with_cancellation_grace`](crate::ServerConfig::with_cancellation_grace));
+    /// one still running then is dropped at its next `.await`. The default.
     #[default]
     Cooperative,
     /// The handler is dropped at its next `.await` as the token fires:
@@ -147,6 +148,8 @@ struct Shared {
     call_timeout: Option<std::time::Duration>,
     /// What a client's cancellation does to the handler serving it.
     cancellation: Cancellation,
+    /// How long a cooperatively cancelled handler has to stop on its own.
+    cancellation_grace: Option<std::time::Duration>,
     /// `2025-11-25` `execution.taskSupport` for a tool that declares none.
     undeclared_tasks: TaskSupport,
 }
@@ -565,6 +568,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
                 mask_internal_errors: config.mask_internal_errors,
                 call_timeout: config.call_timeout,
                 cancellation: config.cancellation,
+                cancellation_grace: config.cancellation_grace,
                 undeclared_tasks: config.undeclared_tasks,
             },
         };
@@ -785,6 +789,7 @@ async fn handle<S: McpServerCore>(
             let call_timeout = shared.call_timeout;
             let abort_on_cancel = shared.cancellation == Cancellation::Abort;
             let admission = ext.get::<turbomcp_service::__private::Admission>().cloned();
+            let grace = shared.cancellation_grace;
             let id = req.id.clone();
             let call = {
                 let cancel = cancel.clone();
@@ -802,39 +807,17 @@ async fn handle<S: McpServerCore>(
                 // handler off at whatever `.await` it had reached. Its task
                 // takes the request's admission slot, so a handler running
                 // on after its request was abandoned still counts against
-                // the transport's in-flight limit until it ends. If the
-                // handler ignores the token past the grace window, the
-                // watchdog aborts it so detached tasks cannot leak unboundedly.
+                // the transport's in-flight limit until it ends; and however
+                // its token fired, the handler then has the grace to stop on
+                // its own before it is dropped.
                 // The request's span goes with it, so its logs and
                 // telemetry stay the request's.
-                const DEFAULT_COOPERATIVE_CANCEL_GRACE: std::time::Duration =
-                    std::time::Duration::from_secs(30);
-                struct CooperativeGuard {
-                    cancel: CancellationToken,
-                    detached:
-                        Option<(tokio::task::AbortHandle, tokio::sync::oneshot::Receiver<()>)>,
-                    grace: std::time::Duration,
-                }
-                impl Drop for CooperativeGuard {
-                    fn drop(&mut self) {
-                        if let Some((abort, done_rx)) = self.detached.take() {
-                            self.cancel.cancel();
-                            let grace = self.grace;
-                            tokio::spawn(async move {
-                                tokio::select! {
-                                    _ = done_rx => {}
-                                    () = tokio::time::sleep(grace) => abort.abort(),
-                                }
-                            });
-                        }
-                    }
-                }
-                let mut call = Box::pin(tracing::Instrument::instrument(
+                let call = Box::pin(tracing::Instrument::instrument(
                     call,
                     tracing::Span::current(),
                 ));
-                let grace = call_timeout.unwrap_or(DEFAULT_COOPERATIVE_CANCEL_GRACE);
-                let cancel_for_guard = cancel.clone();
+                let mut call = Box::pin(within_grace(call, cancel.clone(), grace));
+                let abandoned = cancel.clone().drop_guard();
                 let id = id.clone();
                 Box::pin(async move {
                     // Polled once here first: the request starts as it
@@ -842,32 +825,26 @@ async fn handle<S: McpServerCore>(
                     // later `logging/setLevel`), and one that finishes
                     // without waiting never pays for a task.
                     if let std::task::Poll::Ready(out) = futures::poll!(call.as_mut()) {
-                        return out;
+                        abandoned.disarm();
+                        return out.unwrap_or_else(|| stopped(id));
                     }
                     let held = admission.as_ref().and_then(|slot| slot.take());
-                    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-                    let task = tokio::spawn(async move {
+                    let out = tokio::spawn(async move {
                         let _held = held;
-                        let _done = done_tx;
                         call.await
-                    });
-                    let mut guard = CooperativeGuard {
-                        cancel: cancel_for_guard,
-                        detached: Some((task.abort_handle(), done_rx)),
-                        grace,
-                    };
-                    let out = task.await;
-                    guard.detached = None;
+                    })
+                    .await;
+                    abandoned.disarm();
                     match out {
-                        Ok(out) => out,
+                        Ok(Some(out)) => out,
+                        // Stopped at the end of its grace: its token has
+                        // fired, so this answer is never sent.
+                        Ok(None) => stopped(id),
                         // A panicking handler reaches the transport's panic
                         // guard, as it does unspawned.
                         Err(e) => match e.try_into_panic() {
                             Ok(panic) => std::panic::resume_unwind(panic),
-                            Err(_) => Ok(error_response(
-                                id,
-                                &McpError::internal("the handler's task was stopped"),
-                            )),
+                            Err(_) => stopped(id),
                         },
                     }
                 })
@@ -1638,6 +1615,37 @@ fn ok_value<T: Serialize>(id: RequestId, value: &T) -> JsonRpcMessage {
         Ok(v) => JsonRpcResponse::success(id, v).into(),
         Err(e) => error_response(id, &McpError::internal(format!("serialize result: {e}"))),
     }
+}
+
+/// Run `call` to its end, or until `grace` after `cancel` fires, whichever
+/// comes first (with no grace, to its end): what a
+/// [cooperatively](Cancellation::Cooperative) cancelled handler is given to
+/// stop on its own. `None`: it was stopped.
+async fn within_grace<F: Future>(
+    call: F,
+    cancel: CancellationToken,
+    grace: Option<std::time::Duration>,
+) -> Option<F::Output> {
+    let Some(grace) = grace else {
+        return Some(call.await);
+    };
+    tokio::select! {
+        biased;
+        out = call => Some(out),
+        () = async {
+            cancel.cancelled().await;
+            tokio::time::sleep(grace).await;
+        } => None,
+    }
+}
+
+/// The answer a handler that was stopped leaves: its token has fired, so the
+/// dispatcher never sends it.
+fn stopped<E>(id: RequestId) -> Result<JsonRpcMessage, E> {
+    Ok(error_response(
+        id,
+        &McpError::internal("the handler was stopped"),
+    ))
 }
 
 /// Render an error whose code is the same on every revision (`-32601`,

@@ -85,6 +85,53 @@ impl Slow {
     }
 }
 
+/// A tool that never looks at its token: it sleeps in steps, ignoring
+/// cancellation, for `steps` × 50 ms.
+#[derive(Clone)]
+struct Oblivious {
+    marks: Arc<Marks>,
+    steps: u32,
+}
+
+#[server(name = "oblivious", version = "1.0.0")]
+impl Oblivious {
+    #[tool(description = "Work without ever checking for cancellation")]
+    async fn grind(&self) -> McpResult<String> {
+        self.marks.entered.store(true, Ordering::SeqCst);
+        let _mark = DropMark(Arc::clone(&self.marks));
+        for _ in 0..self.steps {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.marks.finished.store(true, Ordering::SeqCst);
+        Ok("done".into())
+    }
+}
+
+/// [`connect`] for an [`Oblivious`] server with the given cancellation grace.
+async fn connect_oblivious(steps: u32, grace: Option<Duration>) -> (Client, Arc<Marks>) {
+    let marks = Arc::new(Marks::default());
+    let server = Oblivious {
+        marks: Arc::clone(&marks),
+        steps,
+    };
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (s_rd, s_wr) = split(server_io);
+    let transport = LineTransport::new(BufReader::new(s_rd), s_wr, SerdeJsonCodec);
+    tokio::spawn(serve(
+        transport,
+        LegacySessionAdapter::new(server.into_server().with_cancellation_grace(grace).build()),
+    ));
+    let (c_rd, c_wr) = split(client_io);
+    let client_transport = LineTransport::new(BufReader::new(c_rd), c_wr, SerdeJsonCodec);
+    let client = ClientBuilder::new("canceller", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_timeout(Duration::from_millis(300))
+        .connect(client_transport)
+        .await
+        .expect("handshake succeeds");
+    (client, marks)
+}
+
 /// Spawn the server (the stack `run_stdio` wires) on one end of a duplex pipe
 /// and connect a typed client with `request_timeout` on the other.
 async fn connect(
@@ -362,4 +409,54 @@ async fn a_typed_http_client_timing_out_stops_the_server_handler() {
 
     assert_cancelled_server_side(&marks, Cancellation::default()).await;
     shutdown.cancel();
+}
+
+/// Cooperatively, a handler that never looks at its token has the grace to
+/// stop, and is then dropped: on either way a request is abandoned (the
+/// client's `notifications/cancelled` when it times out, a call dropped
+/// mid-flight). An abandoned request no longer counts against the server's
+/// limits, so nothing else would ever stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_that_ignores_its_token_is_stopped_after_the_grace() {
+    for dropped_call in [false, true] {
+        let (client, marks) = connect_oblivious(600, Some(Duration::from_millis(200))).await;
+        if dropped_call {
+            let call = tokio::spawn({
+                let client = client.clone();
+                async move { client.call_tool("grind", Map::new()).await }
+            });
+            for _ in 0..100 {
+                if marks.entered() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            call.abort();
+        } else {
+            let timed_out = client.call_tool("grind", Map::new()).await;
+            assert!(timed_out.is_err(), "the client gives up after 300 ms");
+        }
+        settle(&marks).await;
+        assert!(marks.entered(), "the tool should have started");
+        assert!(
+            marks.dropped(),
+            "dropped_call={dropped_call}: the handler must be stopped after its grace, not run for 30 s"
+        );
+        assert!(!marks.finished(), "dropped_call={dropped_call}");
+    }
+}
+
+/// With no grace, a cooperatively cancelled handler runs to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_grace_a_handler_runs_to_completion() {
+    let (client, marks) = connect_oblivious(12, None).await;
+    let timed_out = client.call_tool("grind", Map::new()).await;
+    assert!(timed_out.is_err(), "the client gives up after 300 ms");
+    for _ in 0..100 {
+        if marks.finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(marks.finished(), "a handler with no grace runs to its end");
 }

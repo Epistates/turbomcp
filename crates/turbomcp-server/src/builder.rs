@@ -164,6 +164,10 @@ impl<S: McpServerCore> ServerBuilder<S> {
         with_cancellation(cancellation: crate::Cancellation)
     );
     config_setting!(
+        /// How long a cooperatively cancelled handler has to stop on its own.
+        with_cancellation_grace(grace: Option<std::time::Duration>)
+    );
+    config_setting!(
         /// How many compiled tool schemas to keep.
         with_schema_cache_capacity(capacity: u64)
     );
