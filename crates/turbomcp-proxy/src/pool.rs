@@ -92,6 +92,9 @@ struct Entry {
     permit: Mutex<Option<Permit>>,
     subject: Subject,
     link: OnceCell<Arc<Link>>,
+    /// Let go on purpose (its session ended): a dial still in flight for it
+    /// does not bring it back.
+    ended: AtomicBool,
 }
 
 impl Entry {
@@ -227,10 +230,11 @@ impl Pool {
                     every.tick().await;
                     // Idleness is counted in lookups, not calls: a call
                     // outlasting the idle time would otherwise have its
-                    // connection retired under it. A connection in use is
+                    // connection retired under it, and a slow dial its
+                    // entry. A connection in use, or still opening, is
                     // touched instead.
                     for (key, cell) in &links {
-                        if cell.link.get().is_some_and(|link| link.in_use()) {
+                        if cell.link.get().is_none_or(|link| link.in_use()) {
                             let _ = links.get(&*key);
                         }
                     }
@@ -280,12 +284,14 @@ impl Pool {
                         permit: Mutex::new(Some(permit)),
                         subject: Subject::default(),
                         link: OnceCell::new(),
+                        ended: AtomicBool::new(false),
                     }))
                 })
                 .map_err(|e| (*e).clone())?;
             if self.for_callers {
                 *cell.subject.lock() = token.cloned();
             }
+            let dialed = cell.link.get().is_none();
             let mut guard = DialGuard {
                 pool: self,
                 key: &key,
@@ -314,8 +320,10 @@ impl Pool {
                     // A key that never connected holds no place in the pool.
                     self.remove(&key, &cell);
                     McpError::transport(format!("upstream {} unavailable", self.linker.label))
-                })?;
+                })
+                .map(Arc::clone)?;
             guard.armed = false;
+            drop(guard);
             if self.shutting_down.load(Ordering::Acquire) {
                 self.remove(&key, &cell);
                 link.shutdown().await;
@@ -324,8 +332,24 @@ impl Pool {
                     self.linker.label
                 )));
             }
+            let cell = if dialed {
+                match self.keep(&key, &cell, &link, &caller) {
+                    Ok(Some(kept)) => kept,
+                    Ok(None) => {
+                        // Another connection serves the key now: use that.
+                        link.shutdown().await;
+                        continue;
+                    }
+                    Err(refused) => {
+                        link.shutdown().await;
+                        return Err(refused);
+                    }
+                }
+            } else {
+                cell
+            };
             if link.is_alive() {
-                return Ok(Lease::new(Arc::clone(link)));
+                return Ok(Lease::new(link));
             }
             // It died (the child exited, the stream closed for good): open
             // another, once.
@@ -335,6 +359,63 @@ impl Pool {
             "upstream {} closed the connection",
             self.linker.label
         )))
+    }
+
+    /// The entry that holds `link`, which this call has just seen `cell`'s
+    /// dial open. While it was opening, the entry may have left the pool:
+    /// the call that started the dial gave up or failed, this one took it
+    /// over, and a connection the pool doesn't hold is never counted against
+    /// the budget, retired once idle, or ended at shutdown. So where the key
+    /// is free the connection goes back in, admitted afresh, in a new entry
+    /// (one the pool let go keeps no permit). `None`: another connection
+    /// took the key meanwhile.
+    fn keep(
+        &self,
+        key: &str,
+        cell: &Cell,
+        link: &Arc<Link>,
+        caller: &str,
+    ) -> McpResult<Option<Cell>> {
+        let mut kept = Ok(None);
+        self.links
+            .entry(key.to_owned())
+            .and_compute_with(|entry| match entry {
+                Some(entry) => {
+                    if entry
+                        .value()
+                        .link
+                        .get()
+                        .is_some_and(|l| Arc::ptr_eq(l, link))
+                    {
+                        kept = Ok(Some(entry.into_value()));
+                    }
+                    moka::ops::compute::Op::Nop
+                }
+                None if cell.ended.load(Ordering::Acquire) => {
+                    kept = Err(McpError::transport(format!(
+                        "upstream {}: the session ended",
+                        self.linker.label
+                    )));
+                    moka::ops::compute::Op::Nop
+                }
+                None => match self.budget.admit(caller, &self.linker.label) {
+                    Ok(permit) => {
+                        let entry = Arc::new(Entry {
+                            permit: Mutex::new(Some(permit)),
+                            subject: Arc::clone(&cell.subject),
+                            link: OnceCell::new_with(Some(Arc::clone(link))),
+                            ended: AtomicBool::new(false),
+                        });
+                        kept = Ok(Some(Arc::clone(&entry)));
+                        moka::ops::compute::Op::Put(entry)
+                    }
+                    Err(refused) => {
+                        kept = Err(refused);
+                        moka::ops::compute::Op::Nop
+                    }
+                },
+            });
+        kept
     }
 
     /// Drop `key`'s entry if it is still `cell`: another call may already
@@ -372,6 +453,7 @@ impl Pool {
             let prefix = format!("session:{id}:");
             for (k, cell) in &self.links {
                 if k.starts_with(&prefix) {
+                    cell.ended.store(true, Ordering::Release);
                     self.remove(&k, &cell);
                 }
             }

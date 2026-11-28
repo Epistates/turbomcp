@@ -1,15 +1,17 @@
 //! Which upstream connection serves a call: one shared, one per caller, one
 //! per session; serialized calls on a shared one; dead ones replaced.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use turbomcp::client::{Client, ClientBuilder, ConnectMode, ElicitationHandler, async_trait};
+use turbomcp::client::{
+    CallOptions, Client, ClientBuilder, ConnectMode, ElicitationHandler, async_trait,
+};
 use turbomcp::prelude::*;
 use turbomcp::proxy::{RemoteServer, RemoteServerBuilder, UpstreamKey};
-use turbomcp::{Identity, McpRequest};
+use turbomcp::{Cancellation, Identity, McpRequest};
 
 /// The server behind one upstream connection, numbered in opening order.
 #[derive(Clone)]
@@ -65,6 +67,10 @@ struct Farm {
     ended: Arc<AtomicUsize>,
     servers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     together: Arc<tokio::sync::Barrier>,
+    /// How long opening a connection takes.
+    dial_takes: Mutex<Duration>,
+    /// The next dial fails (once it has taken its time).
+    fail_next: AtomicBool,
 }
 
 impl Farm {
@@ -74,6 +80,8 @@ impl Farm {
             ended: Arc::new(AtomicUsize::new(0)),
             servers: Mutex::new(Vec::new()),
             together: Arc::new(tokio::sync::Barrier::new(2)),
+            dial_takes: Mutex::new(Duration::ZERO),
+            fail_next: AtomicBool::new(false),
         })
     }
 
@@ -100,7 +108,15 @@ impl Farm {
                 let _ = server_end.serve(handle).await;
                 ended.fetch_add(1, Ordering::SeqCst);
             }));
-            async move { Ok(client_end) }
+            let takes = *farm.dial_takes.lock().unwrap();
+            let fails = farm.fail_next.swap(false, Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(takes).await;
+                if fails {
+                    return Err(std::io::Error::other("refused"));
+                }
+                Ok(client_end)
+            }
         })
         .client(move |c| c.with_connect_mode(mode))
     }
@@ -266,6 +282,81 @@ async fn serialized_calls_attribute_on_a_shared_upstream() {
     let (a, b) = tokio::join!(call(&ada, "who_slowly"), call(&bob, "who_slowly"));
     assert_eq!((a.as_str(), b.as_str()), ("ada", "bob"));
     assert_eq!(farm.opened(), 1);
+}
+
+/// A caller that gives up while its upstream connection is still opening
+/// leaves the dial to a call waiting on the same connection, and the pool
+/// keeps what that call opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_taken_over_from_a_caller_who_gave_up_stays_in_the_pool() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    // The connection made at startup goes to the first caller.
+    assert_eq!(call(&ada, "whoami").await, "1");
+
+    *farm.dial_takes.lock().unwrap() = Duration::from_millis(400);
+    // Under `Abort`, giving up drops the call, its wait for the dial with it.
+    let server = remote
+        .clone()
+        .into_server()
+        .with_cancellation(Cancellation::Abort)
+        .layer(tower::util::MapRequestLayer::new(|req: McpRequest| {
+            req.with(Identity::bearer("bob", Map::new()))
+        }));
+    let bob = turbomcp::testing::connect(
+        server,
+        ClientBuilder::new("bob", "1.0.0").with_connect_mode(ConnectMode::Stateful),
+    )
+    .await
+    .unwrap();
+    let give_up = CallOptions::new().with_timeout(Duration::from_millis(100));
+    let gives_up = bob.call_tool_with("whoami", Map::new(), &give_up);
+    let waits = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        call(&bob, "whoami").await
+    };
+    let (gave_up, waited) = tokio::join!(gives_up, waits);
+    assert!(gave_up.is_err(), "the first call should have given up");
+    // Connection 2 was the abandoned dial; the waiting call opened 3, and
+    // every lookup since (its own included) finds that one in the pool.
+    assert_eq!(waited, "3", "the waiting call's connection was not kept");
+    assert_eq!(call(&bob, "whoami").await, "3");
+    assert_eq!(farm.opened(), 3);
+}
+
+/// A dial that fails while another call waits on the same connection: the
+/// waiting call dials again, and the pool keeps what it opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_retried_after_a_failure_stays_in_the_pool() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+
+    *farm.dial_takes.lock().unwrap() = Duration::from_millis(200);
+    farm.fail_next.store(true, Ordering::SeqCst);
+    let bob = caller(&remote, "bob", true).await;
+    let fails = bob.call_tool("whoami", Map::new());
+    let waits = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        call(&bob, "whoami").await
+    };
+    let (failed, waited) = tokio::join!(fails, waits);
+    assert!(failed.is_err(), "the first dial should have failed");
+    assert_eq!(waited, "3", "the retried connection was not kept");
+    assert_eq!(call(&bob, "whoami").await, "3");
+    assert_eq!(farm.opened(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

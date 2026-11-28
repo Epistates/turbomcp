@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The gateway keeps an upstream connection that a waiting call opened after
+  the call that started opening it gave up or failed. The pool dropped the
+  entry with the first call, so the second call's connection was neither
+  counted against the connection limits nor closed at shutdown, and the
+  next call for the same caller opened another.
+
 ## [4.0.0-beta.2] - 2026-11-29
 
 ### Upgrading from 4.0.0-beta.1
