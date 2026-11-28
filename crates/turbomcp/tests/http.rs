@@ -4,6 +4,9 @@
 mod support;
 
 #[cfg(feature = "client")]
+#[path = "http/abandoned_calls.rs"]
+mod abandoned_calls;
+#[cfg(feature = "client")]
 #[path = "http/audit_http.rs"]
 mod audit_http;
 #[cfg(feature = "client")]

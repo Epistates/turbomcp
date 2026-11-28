@@ -8,8 +8,6 @@
 //! call, hang up, and start another, and run more work at once than
 //! `with_max_in_flight` allows.
 
-#![cfg(all(feature = "client", feature = "http"))]
-
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
