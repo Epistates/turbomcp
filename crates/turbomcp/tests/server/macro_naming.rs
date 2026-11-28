@@ -218,3 +218,50 @@ async fn a_raw_identifier_prompt_argument_drops_its_prefix() {
         "got {body}"
     );
 }
+
+/// Two tools may share a wire name under `#[cfg]` predicates that are never
+/// true together: a build has one of them, served under that name. (`all()`
+/// always holds and `any()` never does.)
+#[derive(Clone)]
+struct PerPlatform;
+
+#[server(name = "per-platform", version = "1.0.0")]
+impl PerPlatform {
+    #[cfg(all())]
+    #[tool(name = "open")]
+    async fn open_here(&self) -> String {
+        "here".into()
+    }
+
+    #[cfg(any())]
+    #[tool(name = "open")]
+    async fn open_elsewhere(&self) -> String {
+        "elsewhere".into()
+    }
+}
+
+#[tokio::test]
+async fn exclusive_cfg_variants_may_share_a_tool_name() {
+    let body = call(
+        PerPlatform.into_server().build(),
+        draft("tools/list", Map::new()),
+    )
+    .await;
+    let names: Vec<&Value> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["name"])
+        .collect();
+    assert_eq!(names, [&json!("open")]);
+
+    let mut params = Map::new();
+    params.insert("name".into(), json!("open"));
+    params.insert("arguments".into(), json!({}));
+    let body = call(
+        PerPlatform.into_server().build(),
+        draft("tools/call", params),
+    )
+    .await;
+    assert_eq!(body["result"]["content"][0]["text"], "here", "{body}");
+}

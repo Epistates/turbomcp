@@ -111,14 +111,19 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     for t in &tools {
         validate_tool_name(&t.wire_name(), t.wire_name_span())?;
     }
-    reject_duplicates(&tools, |h| h.wire_name(), "tool name", NAME_REMEDY)?;
-    reject_duplicates(&prompts, |h| h.wire_name(), "prompt name", NAME_REMEDY)?;
-    reject_duplicates(
+    let mut overlaps = reject_duplicates(&tools, |h| h.wire_name(), "tool name", NAME_REMEDY)?;
+    overlaps.extend(reject_duplicates(
+        &prompts,
+        |h| h.wire_name(),
+        "prompt name",
+        NAME_REMEDY,
+    )?);
+    overlaps.extend(reject_duplicates(
         &resources,
         Handler::resource_uri,
         "resource URI",
         "give each resource a distinct URI",
-    )?;
+    )?);
 
     let tools_impl = (!tools.is_empty()).then(|| gen_tools_impl(&target, &tools));
     let resources_impl = (!resources.is_empty()).then(|| gen_resources_impl(&target, &resources));
@@ -169,6 +174,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     };
 
     let generated = quote! {
+        #overlaps
         #core_impl
         #tools_impl
         #resources_impl
@@ -213,36 +219,60 @@ const NAME_REMEDY: &str = "rename one, or give it a distinct `name = \"…\"`";
 /// Reject two handlers claiming one wire identity — dispatch matches on it, so
 /// the second could never run. Tools and prompts are keyed by wire name (they
 /// are separate namespaces, hence one call per kind); resources by URI.
-/// Two handlers with distinct `#[cfg(...)]` predicates may share a wire name.
+///
+/// Two handlers may share a key only under `#[cfg(...)]` predicates that are
+/// never true together (`unix` and `windows`, say). The macro can't evaluate
+/// a predicate, so two that differ are left to the compiler: the returned
+/// items are a `compile_error!` for each such pair, gated on both predicates
+/// at once, so a build in which both handlers exist fails, and one in which
+/// they exclude each other doesn't.
 fn reject_duplicates(
     handlers: &[Handler],
     key: impl Fn(&Handler) -> String,
     what: &str,
     remedy: &str,
-) -> syn::Result<()> {
-    let mut seen: std::collections::HashMap<(String, String), &Ident> =
-        std::collections::HashMap::new();
-    for h in handlers {
-        let k = key(h);
-        let cfg_sig: String = h
-            .cfgs
+) -> syn::Result<TokenStream> {
+    let message = |k: &str, first: &Ident| {
+        format!(
+            "two handlers claim the {what} `{k}`; it is already claimed by \
+             the method `{first}`. Dispatch matches on it, so the second \
+             would never run — {remedy}."
+        )
+    };
+    // The predicate of each `#[cfg(...)]`: one handler is present when all of
+    // its own hold.
+    let predicates = |h: &Handler| -> Vec<TokenStream> {
+        h.cfgs
             .iter()
-            .map(|c| c.to_token_stream().to_string())
-            .collect::<Vec<_>>()
-            .join(";");
-        if let Some(first) = seen.get(&(k.clone(), cfg_sig.clone())) {
-            return Err(syn::Error::new(
-                h.method.span(),
-                format!(
-                    "two handlers claim the {what} `{k}`; it is already claimed by \
-                     the method `{first}`. Dispatch matches on it, so the second \
-                     would never run — {remedy}."
-                ),
-            ));
+            .map(|attr| match &attr.meta {
+                syn::Meta::List(list) => list.tokens.clone(),
+                other => other.to_token_stream(),
+            })
+            .collect()
+    };
+    let mut checks = TokenStream::new();
+    for (i, later) in handlers.iter().enumerate() {
+        let k = key(later);
+        for earlier in handlers[..i].iter().filter(|h| key(h) == k) {
+            let (a, b) = (predicates(earlier), predicates(later));
+            let same = a
+                .iter()
+                .map(ToString::to_string)
+                .eq(b.iter().map(ToString::to_string));
+            if same {
+                return Err(syn::Error::new(
+                    later.method.span(),
+                    message(&k, &earlier.method),
+                ));
+            }
+            let msg = message(&k, &earlier.method);
+            checks.extend(quote::quote_spanned! {later.method.span()=>
+                #[cfg(all(#(#a,)* #(#b),*))]
+                ::core::compile_error!(#msg);
+            });
         }
-        seen.insert((k, cfg_sig), &h.method);
     }
-    Ok(())
+    Ok(checks)
 }
 
 /// Check a tool's wire name against the spec's naming rules (`server/tools`,

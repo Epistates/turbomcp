@@ -1,0 +1,5 @@
+error: two handlers claim the tool name `search`; it is already claimed by the method `search`. Dispatch matches on it, so the second would never run — rename one, or give it a distinct `name = "…"`.
+  --> tests/ui/duplicate_tool_name_overlapping_cfg.rs:18:14
+   |
+18 |     async fn search_v2(&self) -> String {
+   |              ^^^^^^^^^
