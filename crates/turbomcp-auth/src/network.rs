@@ -28,6 +28,16 @@ pub struct PolicyHttpClient {
 }
 
 impl PolicyHttpClient {
+    /// A client under [`NetworkPolicy::public_only`]: what to fetch URLs a
+    /// server chose with (OAuth discovery and registration), so a hostile
+    /// one can't aim it at the inside network.
+    ///
+    /// # Errors
+    /// Returns an error if the TLS/HTTP client cannot be initialized.
+    pub fn public_only() -> Result<Self, reqwest::Error> {
+        NetworkPolicy::public_only().policy_client()
+    }
+
     /// The underlying [`reqwest::Client`], built with this client's policy.
     #[must_use]
     pub fn client(&self) -> &reqwest::Client {

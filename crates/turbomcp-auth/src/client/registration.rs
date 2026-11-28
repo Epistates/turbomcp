@@ -259,8 +259,37 @@ struct RegistrationResponse {
 /// [`OAuthClientError::Registration`] when no mechanism is available for this
 /// AS or the registration request is rejected.
 ///
-/// Uses the [`NetworkPolicy`](crate::NetworkPolicy) bound into `http`.
+/// Under [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only),
+/// as the engines default to. `http` is used as given, so unless the policy
+/// built it, a host name that resolves to a private address gets through;
+/// [`obtain_credentials_with`] closes that.
+#[deprecated(
+    since = "4.0.0-beta.3",
+    note = "use `obtain_credentials_with`, whose client checks every DNS answer"
+)]
 pub async fn obtain_credentials(
+    http: &reqwest::Client,
+    as_meta: &AuthorizationServerMetadata,
+    strategy: &RegistrationStrategy,
+) -> Result<ClientCredentials, OAuthClientError> {
+    obtain_credentials_with_policy(
+        http,
+        as_meta,
+        strategy,
+        &crate::NetworkPolicy::public_only(),
+    )
+    .await
+}
+
+/// [`obtain_credentials`], under the policy `http` was built with, which
+/// checks every URL and every DNS answer. The registration endpoint comes
+/// from the server's metadata: build `http` with
+/// [`PolicyHttpClient::public_only`](crate::PolicyHttpClient::public_only)
+/// unless every server it may be pointed at is one you run.
+///
+/// # Errors
+/// As [`obtain_credentials`].
+pub async fn obtain_credentials_with(
     http: &crate::PolicyHttpClient,
     as_meta: &AuthorizationServerMetadata,
     strategy: &RegistrationStrategy,
@@ -440,7 +469,7 @@ mod chain_tests {
             "authorization_endpoint": "https://as.example/authorize",
             "token_endpoint": "https://as.example/token",
         }));
-        let http = crate::NetworkPolicy::public_only().policy_client().unwrap();
+        let http = crate::PolicyHttpClient::public_only().unwrap();
         let chain = RegistrationStrategy::in_spec_order(
             Some((
                 ClientCredentials::public("pre"),
@@ -449,7 +478,9 @@ mod chain_tests {
             Some("https://client.example/meta.json".into()),
             None,
         );
-        let got = obtain_credentials(&http, &as_meta, &chain).await.unwrap();
+        let got = obtain_credentials_with(&http, &as_meta, &chain)
+            .await
+            .unwrap();
         assert_eq!(got.client_id, "pre");
 
         let elsewhere = RegistrationStrategy::Chain(vec![
@@ -459,7 +490,7 @@ mod chain_tests {
             ),
             RegistrationStrategy::metadata_document("https://client.example/meta.json"),
         ]);
-        let err = obtain_credentials(&http, &as_meta, &elsewhere)
+        let err = obtain_credentials_with(&http, &as_meta, &elsewhere)
             .await
             .unwrap_err();
         assert!(

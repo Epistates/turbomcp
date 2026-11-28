@@ -67,20 +67,48 @@ pub struct AuthorizationServerMetadata {
 
 /// Fetch Protected Resource Metadata: from the challenge's
 /// `resource_metadata` URL when present, else the RFC 9728 well-known
-/// Discover a resource server's Protected Resource Metadata (RFC 9728).
+/// fallbacks in spec order (path-inserted, then root).
 ///
-/// Follows the `resource_metadata` URL from a `WWW-Authenticate` challenge
-/// when present, otherwise probes the well-known URLs derived from
-/// `resource_url` in spec order (path-inserted, then root).
-///
-/// Uses the [`NetworkPolicy`](crate::NetworkPolicy) bound into `http`
-/// (construct `http` via [`NetworkPolicy::policy_client`](crate::NetworkPolicy::policy_client),
-/// defaulting to [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only)
-/// for untrusted server URLs).
+/// Under [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only),
+/// as the engines default to: these URLs come from a server, and a
+/// private-address fetch is how a hostile one reaches the inside network.
+/// `http` is used as given, so unless the policy built it, a host name that
+/// resolves to a private address gets through;
+/// [`discover_protected_resource_with`] closes that.
 ///
 /// # Errors
 /// [`OAuthClientError::Discovery`] when no document can be fetched or parsed.
+#[deprecated(
+    since = "4.0.0-beta.3",
+    note = "use `discover_protected_resource_with`, whose client checks every DNS answer"
+)]
 pub async fn discover_protected_resource(
+    http: &reqwest::Client,
+    resource_url: &str,
+    challenge_metadata_url: Option<&str>,
+) -> Result<ProtectedResourceMetadata, OAuthClientError> {
+    discover_protected_resource_with_policy(
+        http,
+        resource_url,
+        challenge_metadata_url,
+        &crate::NetworkPolicy::public_only(),
+    )
+    .await
+}
+
+/// Fetch Protected Resource Metadata (RFC 9728): from the challenge's
+/// `resource_metadata` URL when present, else the well-known fallbacks in
+/// spec order (path-inserted, then root), under the policy `http` was built
+/// with, which checks every URL and every DNS answer.
+///
+/// These URLs come from a server, and a private-address fetch is how a
+/// hostile one reaches the inside network: build `http` with
+/// [`PolicyHttpClient::public_only`](crate::PolicyHttpClient::public_only)
+/// unless every server it may be pointed at is one you run.
+///
+/// # Errors
+/// [`OAuthClientError::Discovery`] when no document can be fetched or parsed.
+pub async fn discover_protected_resource_with(
     http: &crate::PolicyHttpClient,
     resource_url: &str,
     challenge_metadata_url: Option<&str>,
@@ -287,8 +315,31 @@ fn protected_resource_wellknown_candidates(
 /// [`OAuthClientError::PkceUnsupported`] when the metadata omits
 /// `code_challenge_methods_supported` (the MCP MUST-refuse rule).
 ///
-/// Uses the [`NetworkPolicy`](crate::NetworkPolicy) bound into `http`.
+/// Under [`NetworkPolicy::public_only`](crate::NetworkPolicy::public_only),
+/// as the engines default to. `http` is used as given, so unless the policy
+/// built it, a host name that resolves to a private address gets through;
+/// [`discover_authorization_server_with`] closes that.
+#[deprecated(
+    since = "4.0.0-beta.3",
+    note = "use `discover_authorization_server_with`, whose client checks every DNS answer"
+)]
 pub async fn discover_authorization_server(
+    http: &reqwest::Client,
+    issuer: &str,
+) -> Result<AuthorizationServerMetadata, OAuthClientError> {
+    discover_authorization_server_with_policy(http, issuer, &crate::NetworkPolicy::public_only())
+        .await
+}
+
+/// [`discover_authorization_server`], under the policy `http` was built
+/// with, which checks every URL and every DNS answer. The issuer comes from
+/// a resource's metadata, which a server chose: build `http` with
+/// [`PolicyHttpClient::public_only`](crate::PolicyHttpClient::public_only)
+/// unless every server it may be pointed at is one you run.
+///
+/// # Errors
+/// As [`discover_authorization_server`].
+pub async fn discover_authorization_server_with(
     http: &crate::PolicyHttpClient,
     issuer: &str,
 ) -> Result<AuthorizationServerMetadata, OAuthClientError> {
@@ -480,6 +531,26 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server-chosen metadata URL at a private address is refused both
+    /// ways: by beta.2's helper with any client, and by its successor through
+    /// a public-only policy client (whose DNS checks also cover a host name
+    /// that resolves to one).
+    #[tokio::test]
+    async fn a_private_metadata_url_is_refused_either_way() {
+        let private = Some("https://10.0.0.7/.well-known/oauth-protected-resource");
+        #[allow(deprecated)]
+        let old = discover_protected_resource(
+            &reqwest::Client::new(),
+            "https://mcp.example/mcp",
+            private,
+        )
+        .await;
+        assert!(old.is_err(), "{old:?}");
+        let http = crate::PolicyHttpClient::public_only().unwrap();
+        let new = discover_protected_resource_with(&http, "https://mcp.example/mcp", private).await;
+        assert!(new.is_err(), "{new:?}");
+    }
 
     /// The whole point: a remote plaintext endpoint is refused. Without this,
     /// a hijacked metadata document can name `http://evil.example` and the
