@@ -516,14 +516,23 @@ pub use turbomcp_telemetry as telemetry;
 pub mod client {
     pub use turbomcp_client::*;
 
-    #[cfg(any(feature = "http-client", feature = "http"))]
-    #[cfg_attr(docsrs, doc(cfg(any(feature = "http-client", feature = "http"))))]
+    // `client` compiles the HTTP transport's client half whenever the
+    // transport is in the build at all, so it is exported whenever it is.
+    #[cfg(any(
+        feature = "http-client",
+        feature = "http-server",
+        feature = "websocket-client"
+    ))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(feature = "http-client", feature = "http", feature = "http-server")))
+    )]
     pub use turbomcp_transport_http::{
         BearerSource, FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport,
         Zeroizing, connect_http, fetch_server_card, fetch_server_card_with, reqwest,
     };
 
-    #[cfg(any(feature = "websocket", feature = "websocket-client"))]
+    #[cfg(any(feature = "websocket-client", feature = "websocket-server"))]
     #[cfg_attr(
         docsrs,
         doc(cfg(any(feature = "websocket", feature = "websocket-client")))

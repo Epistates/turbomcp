@@ -224,7 +224,7 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | Feature | Enables |
 |---|---|
 | *(default)* | stdio transport (always linked) |
-| `http-server` | Streamable HTTP server endpoint (axum), without pulling in the HTTP client |
+| `http-server` | Streamable HTTP server endpoint (axum); no HTTP client unless `client` is on |
 | `http-client` | Streamable HTTP client transport (reqwest), without pulling in axum (implies `client`) |
 | `http` | Streamable HTTP: enables `http-server`, plus the client's HTTP transport when `client` is on |
 | `websocket` | WebSocket (bidirectional, non-spec) as a route on the HTTP endpoint (`http::WebSocketConfig`; implies `http`), and with `client` the client transport (`client::connect_websocket`) |

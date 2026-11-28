@@ -15,7 +15,8 @@ categories = ["network-programming", "asynchronous", "api-bindings"]
 [features]
 # stdio is the default transport and is always linked; http is opt-in.
 default = []
-# Streamable HTTP server endpoint (axum 0.8) without pulling in the HTTP client.
+# Streamable HTTP server endpoint (axum 0.8). Without `client` it pulls in no
+# HTTP client; with `client`, the client's HTTP transport comes too, as with `http`.
 http-server = ["dep:turbomcp-transport-http", "turbomcp-transport-http/server"]
 # Streamable HTTP client transport (reqwest) without pulling in axum. Implies `client`.
 http-client = [
@@ -39,7 +40,8 @@ client-oauth = [
 telemetry = ["dep:turbomcp-telemetry"]
 # OpenTelemetry OTLP export pipeline (traces + metrics over gRPC/HTTP).
 otlp = ["telemetry", "turbomcp-telemetry/otlp"]
-# WebSocket server endpoint (`HttpConfig::with_websocket`) without the client.
+# WebSocket server endpoint (`HttpConfig::with_websocket`); with `client`, the
+# WebSocket client transport comes too.
 websocket-server = ["http-server", "turbomcp-transport-http/websocket"]
 # WebSocket client transport (`client::connect_websocket`) without pulling in axum.
 websocket-client = [
