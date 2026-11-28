@@ -45,8 +45,8 @@ use turbomcp_core::{
 };
 use turbomcp_service::__private::{SessionStreams, catch_handler_panic, close_then_shut_down};
 use turbomcp_service::{
-    CancellationToken, HttpAuthenticator, McpService, NetworkFacts, Peer, ProtocolError, RateKey,
-    RateLimiter, ScopeChallenge, Serve, ServerHandle, SessionTerminator,
+    AsyncRateLimiter, CancellationToken, HttpAuthenticator, McpService, NetworkFacts, Peer,
+    ProtocolError, RateKey, ScopeChallenge, Serve, ServerHandle, SessionTerminator,
 };
 
 use config::{HostPolicy, OriginPolicy, RESOURCE_METADATA_PATH};
@@ -107,7 +107,7 @@ struct HttpShared<S> {
     sse_keepalive: Duration,
     sse_upgrade_after: Duration,
     authenticator: Option<Arc<dyn HttpAuthenticator>>,
-    rate_limiter: Option<Arc<dyn RateLimiter>>,
+    rate_limiter: Option<Arc<dyn AsyncRateLimiter>>,
     session_terminator: Option<Arc<dyn SessionTerminator>>,
     trusted_proxies: Arc<[IpNet]>,
     /// This endpoint's stateful sessions' `GET` streams, attached to every
@@ -292,7 +292,7 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
                     let key = PeerIp::from_parts(&parts)
                         .client_ip(&gate_proxies)
                         .map_or(RateKey::Global, RateKey::client);
-                    if let Err(retry_after) = limiter.check(&key).await {
+                    if let Err(retry_after) = limiter.charge(&key).await {
                         return too_many_requests(retry_after);
                     }
                     let request = axum::extract::Request::from_parts(parts, body);

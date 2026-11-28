@@ -209,7 +209,8 @@ async fn an_oversized_event_fails_the_call_without_resuming() {
     // would, so the two don't share the chunk the limit refuses.
     let oversized = move |id: &Value| {
         use futures::StreamExt as _;
-        let reply = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[],"_meta":{"padding":padding}}});
+        let reply =
+            json!({"jsonrpc":"2.0","id":id,"result":{"tools":[],"_meta":{"padding":padding}}});
         let priming = futures::stream::once(async {
             Ok::<_, std::convert::Infallible>(String::from("id: p0\ndata: \n\n"))
         });
@@ -288,6 +289,10 @@ async fn an_oversized_event_fails_the_call_without_resuming() {
         "took {:?}",
         started.elapsed()
     );
-    assert_eq!(resumes.load(Ordering::SeqCst), 0, "resumed an oversized event");
+    assert_eq!(
+        resumes.load(Ordering::SeqCst),
+        0,
+        "resumed an oversized event"
+    );
     server.abort();
 }

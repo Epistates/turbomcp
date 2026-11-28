@@ -574,7 +574,11 @@ mod tests {
             .unwrap();
         let response = policy.send(&http, http.get(&base)).await.unwrap();
         assert_eq!(policy.body(response).await.unwrap(), b"direct");
-        assert_eq!(proxied.load(Ordering::SeqCst), 0, "the request went through the proxy");
+        assert_eq!(
+            proxied.load(Ordering::SeqCst),
+            0,
+            "the request went through the proxy"
+        );
         served.abort();
         proxy_task.abort();
     }

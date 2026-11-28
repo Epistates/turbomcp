@@ -492,7 +492,9 @@ pub use turbomcp_service::{
 /// Apply with [`HttpConfig::with_rate_limiter`](http::HttpConfig::with_rate_limiter).
 #[cfg(feature = "http-server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
-pub use turbomcp_service::{GovernorRateLimiter, RateKey, RateLimitFuture, RateLimiter};
+pub use turbomcp_service::{
+    AsyncRateLimiter, GovernorRateLimiter, RateKey, RateLimitFuture, RateLimiter,
+};
 
 /// OpenTelemetry observability on the MCP semantic conventions: the
 /// [`TraceContextLayer`](telemetry::TraceContextLayer) (server spans named

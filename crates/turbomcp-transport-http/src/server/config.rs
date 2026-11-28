@@ -8,7 +8,7 @@ use ipnet::IpNet;
 use tokio_util::task::TaskTracker;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use turbomcp_core::ProtocolVersion;
-use turbomcp_service::{CancellationToken, HttpAuthenticator, RateLimiter, SessionTerminator};
+use turbomcp_service::{AsyncRateLimiter, CancellationToken, HttpAuthenticator, SessionTerminator};
 
 #[cfg(feature = "websocket")]
 use super::WebSocketConfig;
@@ -105,8 +105,8 @@ pub struct HttpConfig {
     pub(super) sse_keepalive: Duration,
     pub(super) sse_upgrade_after: Duration,
     pub(super) authenticator: Option<Arc<dyn HttpAuthenticator>>,
-    pub(super) rate_limiter: Option<Arc<dyn RateLimiter>>,
-    pub(super) ip_rate_limiter: Option<Arc<dyn RateLimiter>>,
+    pub(super) rate_limiter: Option<Arc<dyn AsyncRateLimiter>>,
+    pub(super) ip_rate_limiter: Option<Arc<dyn AsyncRateLimiter>>,
     pub(super) session_terminator: Option<Arc<dyn SessionTerminator>>,
     pub(super) trusted_proxies: Vec<IpNet>,
     pub(super) supported_versions: Option<Vec<ProtocolVersion>>,
@@ -439,11 +439,15 @@ impl HttpConfig {
     /// over-budget request gets `429 Too Many Requests` + `Retry-After` before
     /// it ever reaches a handler. Pair with
     /// [`GovernorRateLimiter`](turbomcp_service::GovernorRateLimiter) for the
-    /// in-process default. stdio is never rate-limited (single trusted local
-    /// connection).
+    /// in-process default, or pass an
+    /// [`AsyncRateLimiter`] backed by a store several instances share. stdio
+    /// is never rate-limited (single trusted local connection).
     #[must_use]
-    pub fn with_rate_limiter(mut self, rate_limiter: Arc<dyn RateLimiter>) -> Self {
-        self.rate_limiter = Some(rate_limiter);
+    pub fn with_rate_limiter<L>(mut self, rate_limiter: Arc<L>) -> Self
+    where
+        L: AsyncRateLimiter + ?Sized + 'static,
+    {
+        self.rate_limiter = Some(Arc::new(rate_limiter));
         self
     }
 
@@ -459,8 +463,11 @@ impl HttpConfig {
     /// first gate for that. Keep its quota generous, since callers behind one
     /// NAT share it.
     #[must_use]
-    pub fn with_ip_rate_limiter(mut self, rate_limiter: Arc<dyn RateLimiter>) -> Self {
-        self.ip_rate_limiter = Some(rate_limiter);
+    pub fn with_ip_rate_limiter<L>(mut self, rate_limiter: Arc<L>) -> Self
+    where
+        L: AsyncRateLimiter + ?Sized + 'static,
+    {
+        self.ip_rate_limiter = Some(Arc::new(rate_limiter));
         self
     }
 

@@ -311,7 +311,7 @@ async fn connection<H: ServerHandle>(
     (identity, subject_token): (Option<Identity>, Option<turbomcp_service::SubjectToken>),
     network: turbomcp_service::NetworkFacts,
     rate: Option<(
-        Arc<dyn turbomcp_service::RateLimiter>,
+        Arc<dyn turbomcp_service::AsyncRateLimiter>,
         turbomcp_service::RateKey,
     )>,
     _slot: OwnedSemaphorePermit,

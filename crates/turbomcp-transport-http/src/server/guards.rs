@@ -193,7 +193,7 @@ pub(super) async fn enforce_rate_limit<S>(
 ) -> Option<Response> {
     let limiter = state.rate_limiter.as_ref()?;
     let key = client_key(subject, peer_ip);
-    match limiter.check(&key).await {
+    match limiter.charge(&key).await {
         Ok(()) => None,
         Err(retry_after) => Some(too_many_requests(retry_after)),
     }

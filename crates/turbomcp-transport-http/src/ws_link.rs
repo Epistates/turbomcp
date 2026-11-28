@@ -126,7 +126,7 @@ pub(crate) struct Link<M, R> {
     /// Charged once per inbound request; see [`Link::rate_limited`].
     #[cfg(feature = "server")]
     rate: Option<(
-        Arc<dyn turbomcp_service::RateLimiter>,
+        Arc<dyn turbomcp_service::AsyncRateLimiter>,
         turbomcp_service::RateKey,
     )>,
     /// Decoded inbound message waiting on an async rate-limit check, kept on
@@ -192,7 +192,7 @@ impl<M, R> Link<M, R> {
     #[cfg(feature = "server")]
     pub(crate) fn rate_limited(
         mut self,
-        limiter: Arc<dyn turbomcp_service::RateLimiter>,
+        limiter: Arc<dyn turbomcp_service::AsyncRateLimiter>,
         key: turbomcp_service::RateKey,
     ) -> Self {
         self.rate = Some((limiter, key));
@@ -220,7 +220,7 @@ impl<M, R> Link<M, R> {
 #[cfg(feature = "server")]
 async fn over_budget(
     rate: Option<&(
-        Arc<dyn turbomcp_service::RateLimiter>,
+        Arc<dyn turbomcp_service::AsyncRateLimiter>,
         turbomcp_service::RateKey,
     )>,
     msg: &JsonRpcMessage,
@@ -228,7 +228,7 @@ async fn over_budget(
     let (JsonRpcMessage::Request(req), Some((limiter, key))) = (msg, rate) else {
         return None;
     };
-    let retry_after = limiter.check(key).await.err()?;
+    let retry_after = limiter.charge(key).await.err()?;
     let error = turbomcp_core::JsonRpcError {
         code: turbomcp_core::codes::SERVER_ERROR,
         message: "rate limit exceeded".into(),
