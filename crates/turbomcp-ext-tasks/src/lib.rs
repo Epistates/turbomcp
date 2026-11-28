@@ -407,7 +407,7 @@ impl Extension for TasksExtension {
                 ids.push(id.to_owned());
             }
         }
-        let _ = (peer, subscription_id);
+        let ids = self.subs.admissible(peer, subscription_id, ids);
         SubscribeOutcome::Subscribed(json!({ "taskIds": ids }))
     }
 

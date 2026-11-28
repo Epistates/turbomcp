@@ -68,9 +68,47 @@ const MAX_SUBSCRIBERS_PER_TASK: usize = 64;
 const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 1024;
 
 impl TaskSubscriptions {
+    /// Of `task_ids`, the ones listen request `subscription_id` on `peer` may
+    /// subscribe to: at most [`MAX_SUBSCRIPTIONS_PER_CONNECTION`] on the
+    /// connection in all, and none to a task that already has
+    /// [`MAX_SUBSCRIBERS_PER_TASK`] subscribers. The acknowledgement echoes
+    /// these and [`subscribe`](Self::subscribe) records exactly them, so a
+    /// client is never told it is subscribed to a task it won't hear about.
+    pub(crate) fn admissible(
+        &self,
+        peer: &Peer,
+        subscription_id: &RequestId,
+        task_ids: Vec<String>,
+    ) -> Vec<String> {
+        let subscriber = Subscriber {
+            peer: peer.clone(),
+            subscription_id: subscription_id.clone(),
+        };
+        let map = self.lock();
+        let held = map
+            .values()
+            .flat_map(|t| t.subscribers.iter())
+            .filter(|s| s.peer.id() == peer.id())
+            .count();
+        let mut room = MAX_SUBSCRIPTIONS_PER_CONNECTION.saturating_sub(held);
+        task_ids
+            .into_iter()
+            .filter(|id| match map.get(id) {
+                Some(topic) if topic.subscribers.iter().any(|s| s.same(&subscriber)) => true,
+                Some(topic) if topic.subscribers.len() >= MAX_SUBSCRIBERS_PER_TASK => false,
+                _ if room == 0 => false,
+                _ => {
+                    room -= 1;
+                    true
+                }
+            })
+            .collect()
+    }
+
     /// Record that the listen request `subscription_id` on `peer`, whose
     /// caller is `owner` and owns each of `task_ids`, wants status
-    /// notifications for them.
+    /// notifications for them. `task_ids` are the ones
+    /// [`admissible`](Self::admissible) kept, and all of them are recorded.
     pub(crate) fn subscribe(
         &self,
         peer: &Peer,
@@ -88,24 +126,28 @@ impl TaskSubscriptions {
             topic.subscribers.retain(|s| s.peer.is_open());
             !topic.subscribers.is_empty()
         });
-        let mut conn_count: usize = map
-            .values()
-            .flat_map(|t| t.subscribers.iter())
-            .filter(|s| s.peer.id() == peer.id())
-            .count();
         for task_id in task_ids {
-            if conn_count >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
-                break;
-            }
             let topic = map.entry(task_id.clone()).or_insert_with(|| Topic {
                 owner: owner.clone(),
                 subscribers: Vec::new(),
             });
-            if !topic.subscribers.iter().any(|s| s.same(&subscriber))
-                && topic.subscribers.len() < MAX_SUBSCRIBERS_PER_TASK
-            {
+            if !topic.subscribers.iter().any(|s| s.same(&subscriber)) {
                 topic.subscribers.push(subscriber.clone());
-                conn_count += 1;
+            }
+        }
+    }
+
+    /// Forget the subscribers a final status reached; an emptied topic goes
+    /// too. One that subscribed after the push took its list stays: its own
+    /// catch-up push has yet to tell it the task is done.
+    fn retire(&self, task_id: &str, reached: &[Subscriber]) {
+        let mut map = self.lock();
+        if let Some(topic) = map.get_mut(task_id) {
+            topic
+                .subscribers
+                .retain(|s| !reached.iter().any(|r| r.same(s)));
+            if topic.subscribers.is_empty() {
+                map.remove(task_id);
             }
         }
     }
@@ -169,7 +211,7 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
     };
     let terminal = snapshot.status.is_terminal();
     let base = notification_params(&render::detailed(snapshot));
-    for subscriber in subscribers {
+    for subscriber in &subscribers {
         let params = stamp_subscription_id(base.clone(), &subscriber.subscription_id);
         let note = JsonRpcNotification::new(NOTIFICATIONS_TASKS, Some(params));
         // Never waits on one subscriber: see `Peer::offer`.
@@ -178,8 +220,8 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
         }
     }
     if terminal {
-        // A terminal task never transitions again; reclaim its topic now.
-        subs.remove_topic(task_id);
+        // A terminal task never transitions again: those told are done.
+        subs.retire(task_id, &subscribers);
     }
 }
 
@@ -257,6 +299,85 @@ mod tests {
         assert_eq!(
             map["task-0"].subscribers[0].peer.id().as_str(),
             "tasks-still-here"
+        );
+    }
+
+    /// A final status retires only the subscribers it reached. A listener
+    /// that subscribed after the push took its list (between its own
+    /// subscribe and its catch-up push) must still be there for that
+    /// catch-up push to tell it the task is done.
+    #[test]
+    fn a_final_status_retires_only_the_subscribers_it_reached() {
+        let subs = TaskSubscriptions::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let first = Peer::new("tasks-first", &tx);
+        subs.subscribe(
+            &first,
+            &RequestId::from(1i64),
+            &task_ids(1),
+            &TaskOwner::Anonymous,
+        );
+        let (_, reached) = subs.topic("task-0").unwrap();
+
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
+        let late = Peer::new("tasks-late", &tx2);
+        subs.subscribe(
+            &late,
+            &RequestId::from(2i64),
+            &task_ids(1),
+            &TaskOwner::Anonymous,
+        );
+        subs.retire("task-0", &reached);
+
+        let (_, left) = subs
+            .topic("task-0")
+            .expect("the late listener is still subscribed");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].peer.id().as_str(), "tasks-late");
+        subs.retire("task-0", &left);
+        assert!(
+            subs.topic("task-0").is_none(),
+            "an empty topic is reclaimed"
+        );
+    }
+
+    /// What the acknowledgement echoes is exactly what gets recorded: a
+    /// connection at its limit, or a task at its subscriber limit, is left
+    /// out of it rather than acknowledged and then dropped.
+    #[test]
+    fn the_acknowledgement_lists_only_what_is_recorded() {
+        let subs = TaskSubscriptions::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let full = Peer::new("tasks-full", &tx);
+        let id = RequestId::from(1i64);
+        let ids = task_ids(MAX_SUBSCRIPTIONS_PER_CONNECTION);
+        assert_eq!(subs.admissible(&full, &id, ids.clone()), ids);
+        subs.subscribe(&full, &id, &ids, &TaskOwner::Anonymous);
+        assert!(
+            subs.admissible(&full, &RequestId::from(2i64), vec!["more".into()])
+                .is_empty(),
+            "the connection is at its limit"
+        );
+        assert_eq!(
+            subs.admissible(&full, &id, vec!["task-0".into()]),
+            ["task-0"],
+            "one it already holds is still admissible"
+        );
+
+        let busy = TaskSubscriptions::default();
+        let mut open = Vec::new();
+        for i in 0..MAX_SUBSCRIBERS_PER_TASK {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let peer = Peer::new(format!("tasks-busy-{i}"), &tx);
+            busy.subscribe(&peer, &id, &task_ids(1), &TaskOwner::Anonymous);
+            open.push((tx, rx));
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let another = Peer::new("tasks-another", &tx);
+        assert_eq!(
+            busy.admissible(&another, &id, task_ids(2)),
+            ["task-1"],
+            "task-0 has its limit of subscribers"
         );
     }
 
