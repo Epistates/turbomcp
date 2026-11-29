@@ -27,6 +27,8 @@ type OpenCounts = Arc<Mutex<HashMap<RateKey, usize>>>;
 #[derive(Clone)]
 pub(super) struct StreamBudget {
     slots: Arc<Semaphore>,
+    /// The slots in all, for a WebSocket drain to wait for every one.
+    #[cfg(feature = "websocket")]
     max: usize,
     per_client: usize,
     open: OpenCounts,
@@ -36,6 +38,7 @@ impl StreamBudget {
     pub(super) fn new(max: usize, per_client: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(max)),
+            #[cfg(feature = "websocket")]
             max,
             per_client,
             open: Arc::default(),
@@ -44,6 +47,7 @@ impl StreamBudget {
 
     /// Wait, for at most `within`, until every slot is back: every stream
     /// admitted has ended.
+    #[cfg(feature = "websocket")]
     pub(super) async fn drained(&self, within: std::time::Duration) {
         let all = u32::try_from(self.max).unwrap_or(u32::MAX);
         let _ = tokio::time::timeout(within, self.slots.acquire_many(all)).await;
