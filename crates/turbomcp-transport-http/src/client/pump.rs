@@ -337,6 +337,16 @@ pub(super) async fn pump(
         // refused as uninitialized — so the handshake this transport already
         // watched go past is replayed, and the original request retried once
         // against the session that establishes.
+        // An answer to the server's request belongs to the session that
+        // asked: the next one never asked it, and the same id there may be
+        // another request. The recovery that sends it there is skipped.
+        if status.as_u16() == 404
+            && sent_session.is_some()
+            && matches!(msg, JsonRpcMessage::Response(_))
+        {
+            tracing::debug!("an answer to a request from an expired session; dropped");
+            return Ok(());
+        }
         if status.as_u16() == 404 && sent_session.is_some() && attempts < 3 {
             match recover_session(shared, sent_session.as_deref()).await {
                 Ok(true) => {
@@ -465,7 +475,7 @@ pub(super) async fn pump(
             }
         }
         slot.take();
-        let _ = shared.inbound_tx.send((frame, None)).await;
+        shared.deliver(frame, None).await;
         if unanswered {
             return Err(PumpFailure::Failed(
                 "the server's JSON answer was not this request's response".into(),
@@ -575,7 +585,7 @@ pub(super) async fn pump_sse(
                 JsonRpcMessage::Request(q) => Some(q.id.clone()),
                 _ => None,
             };
-            if shared.inbound_tx.send((frame, related)).await.is_err() || finished {
+            if !shared.deliver(frame, related).await || finished {
                 return Ok(());
             }
         }
@@ -798,7 +808,7 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                     match serde_json::from_str::<JsonRpcMessage>(&event.data) {
                         // Closed receiver: the connection is gone for good.
                         Ok(frame) => {
-                            if shared.inbound_tx.send((frame, None)).await.is_err() {
+                            if !shared.deliver(frame, None).await {
                                 return;
                             }
                         }

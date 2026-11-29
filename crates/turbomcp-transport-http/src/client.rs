@@ -246,6 +246,12 @@ struct Shared {
     /// Frames for the client, each with the request whose stream carried
     /// it (`None` for the standalone stream and synthesized answers).
     inbound_tx: mpsc::Sender<Inbound>,
+    /// The server's requests to the client not answered yet, each with the
+    /// session it came from (see [`Shared::deliver`]). A replaced session
+    /// takes its requests with it: an id is unique only within a session,
+    /// so an answer the dead one asked for would answer, in the new one,
+    /// whatever request has that id there.
+    asked: Mutex<HashMap<RequestId, Option<String>>>,
     /// Whether the standalone server→client stream ([`listen`]) has been
     /// started. One per connection, however many POSTs race to trigger it.
     listening: AtomicBool,
@@ -269,7 +275,60 @@ struct Shared {
     stream_ready: watch::Sender<bool>,
 }
 
+/// How many of the server's unanswered requests [`Shared::asked`] tracks. The
+/// client holds far fewer at once; past it, a request goes untracked.
+const MAX_ASKED: usize = 1024;
+
 impl Shared {
+    /// Hand `frame` to the client, noting a server request under the session
+    /// it arrived on. `false`: the client is gone.
+    async fn deliver(&self, frame: JsonRpcMessage, related: Option<RequestId>) -> bool {
+        if let JsonRpcMessage::Request(r) = &frame {
+            let session = self.session.lock().clone();
+            let mut asked = self.asked.lock();
+            if asked.len() < MAX_ASKED || asked.contains_key(&r.id) {
+                asked.insert(r.id.clone(), session);
+            }
+        }
+        self.inbound_tx.send((frame, related)).await.is_ok()
+    }
+
+    /// Whether the client's answer to the server's request `id` may go out:
+    /// not if the request came from a session since replaced.
+    fn answerable(&self, id: &RequestId) -> bool {
+        let Some(from) = self.asked.lock().remove(id) else {
+            return true;
+        };
+        from == *self.session.lock()
+    }
+
+    /// The session `dead` is gone: cancel, for the client, every request it
+    /// asked and the client hasn't answered, so their handlers stop and the
+    /// ids are free for the next session's. The entries stay, so an answer
+    /// already on its way is still known to be the dead session's; ones from
+    /// older sessions go.
+    async fn forget_session(&self, dead: Option<&str>) {
+        let orphaned: Vec<RequestId> = {
+            let mut asked = self.asked.lock();
+            asked.retain(|_, from| from.as_deref() == dead);
+            asked.keys().cloned().collect()
+        };
+        for id in orphaned {
+            let cancelled = turbomcp_core::JsonRpcNotification::new(
+                notification::CANCELLED,
+                Some(serde_json::json!({ "requestId": id, "reason": "the session ended" })),
+            );
+            if self
+                .inbound_tx
+                .send((cancelled.into(), None))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
     /// Drop the POST carrying `id`, closing its response stream. That is what a
     /// server reads as cancellation on this transport. A request that already
     /// finished has no entry, which is the "cancelled too late" race the spec
@@ -353,6 +412,7 @@ impl HttpClientTransport {
                 replay: Mutex::default(),
                 version: Mutex::new(None),
                 inbound_tx,
+                asked: Mutex::new(HashMap::new()),
                 listening: AtomicBool::new(false),
                 bearer: None,
                 cleartext_bearer: false,
@@ -580,6 +640,13 @@ impl Transport for HttpClientTransport {
         {
             return Err(HttpClientError::CleartextBearer(host));
         }
+        if let JsonRpcMessage::Response(r) = &msg
+            && let Some(id) = &r.id
+            && !self.shared.answerable(id)
+        {
+            tracing::debug!(id = ?id, "an answer to a request from a replaced session; dropped");
+            return Ok(());
+        }
         // Remember the handshake so an expired session can be re-established
         // without the typed client above having to know sessions exist.
         if let JsonRpcMessage::Request(r) = &msg
@@ -785,6 +852,7 @@ mod tests {
             replay: Mutex::default(),
             version: Mutex::new(None),
             inbound_tx: mpsc::channel(1).0,
+            asked: Mutex::new(HashMap::new()),
             listening: AtomicBool::new(false),
             bearer: None,
             cleartext_bearer: false,

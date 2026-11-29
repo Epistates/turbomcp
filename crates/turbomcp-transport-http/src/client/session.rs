@@ -97,6 +97,9 @@ pub(super) async fn recover_session(
     let Some(handshake) = shared.handshake.lock().clone() else {
         return Ok(false);
     };
+    // The dead session's questions die with it, before the next session can
+    // ask one under the same id.
+    shared.forget_session(sent).await;
     // The dead id stays until the new one replaces it in one step. Clearing
     // it first sent every request started during the re-handshake without a
     // session, and the server's `400` for that is final; with the old id they
