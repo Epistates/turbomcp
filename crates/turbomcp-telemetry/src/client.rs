@@ -286,8 +286,23 @@ fn client_outcome(error: &ClientError) -> Outcome {
         _ => "_OTHER",
     };
     let mut outcome = Outcome::other(error_type);
-    outcome.message = Some(error.to_string());
+    // Cut as the server's are: a client error can carry an authorization
+    // server's `error_description`, or a whole body.
+    outcome.message = Some(
+        turbomcp_core::budget::shortened(&error.to_string(), semconv::MAX_STATUS_DESCRIPTION)
+            .into_owned(),
+    );
     outcome
+}
+
+/// How a finished client request is classified: `isError` only on a tool
+/// call, since only `CallToolResult` defines it.
+fn outcome_of(target: Option<&Target>, outcome: Result<&Value, &ClientError>) -> Outcome {
+    match outcome {
+        Ok(value) if matches!(target, Some(Target::Tool(_))) => Outcome::result(value),
+        Ok(_) => Outcome::default(),
+        Err(error) => client_outcome(error),
+    }
 }
 
 impl RequestScope for ClientScope {
@@ -296,10 +311,7 @@ impl RequestScope for ClientScope {
     }
 
     fn finish(mut self: Box<Self>, outcome: Result<&Value, &ClientError>) {
-        let outcome = match outcome {
-            Ok(value) => Outcome::result(value),
-            Err(error) => client_outcome(error),
-        };
+        let outcome = outcome_of(self.target.as_ref(), outcome);
         self.record(&outcome);
     }
 }
@@ -309,5 +321,40 @@ impl Drop for ClientScope {
         if !self.finished {
             self.record(&Outcome::unanswered("cancelled"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "If the span status is set to `ERROR`, the status description SHOULD
+    /// match the `JSONRPCError.message`", cut to the same 512 bytes as the
+    /// server's: a client error can carry an authorization server's
+    /// `error_description`, or a whole body.
+    #[test]
+    fn a_long_client_error_is_cut_for_the_status_description() {
+        let error = ClientError::Protocol("x".repeat(10_000));
+        let outcome = outcome_of(None, Err(&error));
+        let message = outcome.message.expect("a description");
+        assert!(
+            message.len() <= semconv::MAX_STATUS_DESCRIPTION + 3,
+            "{} bytes",
+            message.len()
+        );
+    }
+
+    /// Only `CallToolResult` defines `isError`: a result of another method
+    /// that happens to carry the key is no tool error.
+    #[test]
+    fn is_error_counts_only_on_a_tool_call() {
+        let result = serde_json::json!({ "isError": true, "contents": [] });
+        let read = Target::Resource("file:///a".into());
+        assert_eq!(outcome_of(Some(&read), Ok(&result)), Outcome::default());
+        let tool = Target::Tool("t".into());
+        assert_eq!(
+            outcome_of(Some(&tool), Ok(&result)).error_type.as_deref(),
+            Some("tool_error")
+        );
     }
 }
