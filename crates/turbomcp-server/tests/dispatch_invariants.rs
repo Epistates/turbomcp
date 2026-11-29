@@ -288,7 +288,7 @@ async fn unadvertised_capabilities_get_method_not_found() {
 
 /// Cursors are opaque to the dispatcher: a request cursor must reach the
 /// handler verbatim, a handler-returned `nextCursor` must reach the wire, and
-/// a non-string cursor is leniently a first-page request (never an error).
+/// a non-string cursor is refused with `-32602`.
 #[tokio::test]
 async fn list_cursor_reaches_the_handler_and_next_cursor_reaches_the_wire() {
     let mut svc = kitchen();

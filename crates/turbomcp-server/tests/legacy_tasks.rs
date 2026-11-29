@@ -184,6 +184,16 @@ async fn task_augmented_call_polls_to_completion() {
     // tasks/list sees it too.
     let listed = ok(&mut svc, JsonRpcRequest::new(3, "tasks/list", None)).await;
     assert_eq!(listed["tasks"][0]["taskId"], task_id.as_str());
+    // "Invalid or nonexistent cursor in `tasks/list`: `-32602`": one it
+    // never issued, or one that isn't a string, rather than a first page.
+    for cursor in [json!("bogus"), json!(format!("1:{task_id}")), json!(42)] {
+        let r = raw(
+            &mut svc,
+            JsonRpcRequest::new(3, "tasks/list", Some(json!({ "cursor": cursor }))),
+        )
+        .await;
+        assert_eq!(r.error.expect("refused").code, -32602, "{cursor}");
+    }
 
     // tasks/result blocks until the tool finishes.
     let waiter = {

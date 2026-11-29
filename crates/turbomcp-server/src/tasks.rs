@@ -559,6 +559,10 @@ type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 pub struct TaskStore {
     inner: Mutex<HashMap<String, Entry>>,
     next_seq: AtomicU64,
+    /// This store's mark on the cursors it issues, random per store, so a
+    /// cursor from another (a server since restarted, another replica) is
+    /// refused rather than read as a place in this one's list.
+    instance: String,
     capacity: usize,
     owner_limit: usize,
     poll_interval_ms: Option<i64>,
@@ -583,6 +587,7 @@ impl Default for TaskStore {
         Self {
             inner: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(1),
+            instance: format!("{:016x}", uuid::Uuid::new_v4().as_u64_pair().0),
             capacity: Self::DEFAULT_CAPACITY,
             owner_limit: Self::DEFAULT_OWNER_LIMIT,
             poll_interval_ms: Some(Self::DEFAULT_POLL_INTERVAL_MS),
@@ -853,15 +858,25 @@ impl TaskBackend for TaskStore {
         cursor: Option<&str>,
         page_size: usize,
     ) -> Result<(Vec<TaskSnapshot>, Option<String>), TaskError> {
-        // A monotonic keyset cursor, `{seq}:{id}` of the last task returned:
-        // immune to wall-clock adjustments and timestamp ties, and stable when
-        // an earlier task is collected between pages ("tasks/list MUST include
-        // every retrievable task").
+        // A monotonic keyset cursor, `{instance}:{seq}:{id}` of the last task
+        // returned: immune to wall-clock adjustments and timestamp ties, and
+        // stable when an earlier task is collected between pages ("tasks/list
+        // MUST include every retrievable task"). One this store didn't issue
+        // is refused ("Invalid or nonexistent cursor: -32602"): another
+        // store's, or a position past every task it has handed out.
         let after = match cursor {
             None => None,
             Some(c) => {
-                let (seq, id) = c.split_once(':').ok_or(TaskError::InvalidCursor)?;
+                let mut parts = c.splitn(3, ':');
+                let (Some(instance), Some(seq), Some(id)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(TaskError::InvalidCursor);
+                };
                 let seq = seq.parse::<u64>().map_err(|_| TaskError::InvalidCursor)?;
+                if instance != self.instance || seq >= self.next_seq.load(Ordering::Relaxed) {
+                    return Err(TaskError::InvalidCursor);
+                }
                 Some((seq, id.to_owned()))
             }
         };
@@ -877,7 +892,10 @@ impl TaskBackend for TaskStore {
         let more = all.len() > page_size;
         all.truncate(page_size);
         let next = more
-            .then(|| all.last().map(|((seq, id), _)| format!("{seq}:{id}")))
+            .then(|| {
+                all.last()
+                    .map(|((seq, id), _)| format!("{}:{seq}:{id}", self.instance))
+            })
             .flatten();
         let page = all
             .iter()
@@ -1239,6 +1257,50 @@ mod tests {
         assert_eq!(
             s.list(&sess(), Some("bogus"), 2).await,
             Err(TaskError::InvalidCursor)
+        );
+    }
+
+    /// "Invalid or nonexistent cursor in `tasks/list`: `-32602`": a cursor
+    /// this store never issued is refused, not read as a place in the list.
+    /// One from another store (a server since restarted, another replica),
+    /// one in beta.2's shape, and one naming a position past every task
+    /// handed out each read as an empty or partial last page, so a client
+    /// stopped short where an error would have told it to start over.
+    #[tokio::test]
+    async fn a_cursor_this_store_never_issued_is_refused() {
+        async fn issued_by(s: &TaskStore) -> String {
+            for _ in 0..3 {
+                create(s, &sess(), None).await;
+            }
+            s.list(&sess(), None, 1).await.unwrap().1.expect("a cursor")
+        }
+        let ours = TaskStore::default();
+        let cursor = issued_by(&ours).await;
+        assert!(ours.list(&sess(), Some(&cursor), 1).await.is_ok());
+
+        let restarted = TaskStore::default();
+        issued_by(&restarted).await;
+        assert_eq!(
+            restarted.list(&sess(), Some(&cursor), 1).await,
+            Err(TaskError::InvalidCursor),
+            "another store's cursor"
+        );
+        let first_id = ours.list(&sess(), None, 1).await.unwrap().0[0]
+            .task_id
+            .clone();
+        for stale in [format!("1:{first_id}"), format!("999:{first_id}")] {
+            assert_eq!(
+                ours.list(&sess(), Some(&stale), 1).await,
+                Err(TaskError::InvalidCursor),
+                "{stale}"
+            );
+        }
+        let (instance, _) = cursor.split_once(':').unwrap();
+        assert_eq!(
+            ours.list(&sess(), Some(&format!("{instance}:999:{first_id}")), 1)
+                .await,
+            Err(TaskError::InvalidCursor),
+            "a position never handed out"
         );
     }
 

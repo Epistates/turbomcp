@@ -305,11 +305,13 @@ pub(super) async fn handle_tasks_method(
 ) -> JsonRpcMessage {
     match method {
         methods::request::TASKS_LIST => {
-            let cursor = req
-                .params
-                .as_ref()
-                .and_then(|p| p.get("cursor"))
-                .and_then(Value::as_str);
+            // A cursor that isn't a string is as invalid as one this server
+            // never issued: reading it as none started the listing over.
+            let cursor = match req.params.as_ref().and_then(|p| p.get("cursor")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(cursor)) => Some(cursor.as_str()),
+                Some(_) => return task_error_response(id, &TaskError::InvalidCursor),
+            };
             match store.list(&owner(sid, ext), cursor, TASKS_PAGE_SIZE).await {
                 Ok((page, next_cursor)) => ok_value(
                     id,
