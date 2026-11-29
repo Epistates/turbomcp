@@ -25,7 +25,7 @@ Run `just test` for the local aggregate gate, then excluded conformance and
 interop suites. CI has additional MSRV/platform/feature checks. `just docs-links`
 checks local Markdown file destinations; it does not validate remote URLs,
 anchors, or compile Markdown examples. Executable crate doctests and examples
-provide the compile checks. Historical reports in audits/ are not active API docs.
+provide the compile checks.
 
 Conformance failure baselines are empty. The corrected client fixture gate and
 unmodified server gate have zero skips or warnings. The unmodified upstream
@@ -33,13 +33,15 @@ client mode retains two modern-header skips and two legacy SSE warnings; see
 [fixture corrections](../crates/turbomcp-conformance/fixtures/README.md). The
 `client_sse_resume` regressions additionally cover concurrent replay cursors,
 retry timing, auth/session headers, no repeated POST, and cancellation during
-backoff. Optional server-side replay remains unimplemented. Finite conformance
+backoff. Finite conformance
 and regression tests are not blanket certification; see the [benchmark guide](../benches/README.md)
 for performance methodology and remaining evidence.
 
-No standalone v4 proxy or CLI is present. The unpublished code generator has a
-CLI, tested by regenerating all three schemas with `just codegen-check`.
-Shell publication entry points are dry-run by default and share the justfile's
-package order and failure handling. A future MCP proxy/CLI needs independent
-end-to-end tests for upstream errors, auth isolation, pagination, notifications,
-cancellation, startup failure, and shutdown before entering supported scope.
+The gateway and the `turbomcp` command have suites of their own: the
+facade's `proxy` suite (connection keying and pooling, transports, URI
+templates, token exchange) and `crates/turbomcp-cli/tests/cli.rs`, which runs
+the built binary (exit codes, configuration refusals, strict startup,
+shutdown on `SIGTERM`). The unpublished code generator has a CLI, tested by
+regenerating all three schemas with `just codegen-check`. Shell publication
+entry points are dry-run by default and share the justfile's package order
+and failure handling.

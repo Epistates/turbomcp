@@ -72,8 +72,8 @@ says whose each request for input is, so one connection serves everyone; a
 `2025-*` stdio upstream doesn't, so each caller gets its own (and its own
 child process, which also keeps per-user upstream state apart). Idle
 connections close, and a dead one is replaced on the next call. Connections
-are capped in all (`max_connections`) and per caller
-(`max_connections_per_caller`); past a cap a call is refused, never another
+are capped in all (`with_max_connections`) and per caller
+(`with_max_connections_per_caller`); past a cap a call is refused, never another
 caller's connection closed.
 
 ```rust,ignore
@@ -86,4 +86,4 @@ let remote = RemoteServer::builder(Upstream::stdio("my-server", ["--stdio"]))
 let server = remote.clone().into_server().with_session_observer(Arc::new(remote));
 ```
 
-Use it through the facade: `turbomcp = { version = "4", features = ["proxy", "http"] }`.
+Use it through the facade: `turbomcp = { version = "4.0.0-beta.3", features = ["proxy", "http"] }`.

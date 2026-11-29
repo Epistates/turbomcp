@@ -227,7 +227,9 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | `http-server` | Streamable HTTP server endpoint (axum); no HTTP client unless `client` is on |
 | `http-client` | Streamable HTTP client transport (reqwest), without pulling in axum (implies `client`) |
 | `http` | Streamable HTTP: enables `http-server`, plus the client's HTTP transport when `client` is on |
-| `websocket` | WebSocket (bidirectional, non-spec) as a route on the HTTP endpoint (`http::WebSocketConfig`; implies `http`), and with `client` the client transport (`client::connect_websocket`) |
+| `websocket-server` | WebSocket (bidirectional, non-spec) as a route on the HTTP endpoint (`http::WebSocketConfig`; implies `http-server`), without the client transport |
+| `websocket-client` | the WebSocket client transport (`client::connect_websocket`), without axum (implies `client`) |
+| `websocket` | both halves: `websocket-server`, plus the client transport when `client` is on (implies `http`) |
 | `client` | the typed `Client` + `ConnectMode` negotiation |
 | `auth` | OAuth 2.1 resource-server auth (bearer validation, RFC 9728 metadata) |
 | `client-oauth` | the OAuth 2.1 *client* flow (auth-code + PKCE, discovery, registration, refresh) → `turbomcp::client::oauth::OAuthSession` |

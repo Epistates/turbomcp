@@ -140,7 +140,7 @@ authenticator that phrases the challenge (`ResourceServer` does; a custom
 re-authorizes with the union of its scopes and retries. Without an
 authenticator, on stdio and WebSocket, or on a response already streaming as
 SSE, the same denial is a tool error. Under a visibility policy that hides
-tools the caller lacks scopes for (`Visibility::requiring_declared_scopes`),
+tools the caller lacks scopes for (`Visibility::with_declared_scopes_required`),
 such a tool is unknown to the caller instead, so it neither lists nor
 challenges. Hiding and stepping up are alternatives; pick one per server.
 
@@ -158,15 +158,19 @@ callbacks to 128, HTTP POSTs to 1,024, and HTTP JSON bodies/SSE events to 1 MiB.
 Request admission uses the same deadline as response waiting. HTTP pumps and
 standalone streams are owned by the transport and cancelled on drop/close.
 
-`HttpConfig` defaults to 1,024 concurrent HTTP requests (`max_concurrent_requests`),
-a 60-second deadline to response headers (`request_timeout`), and a 30-second
-shutdown deadline. Admission precedes authentication. A request counts from
-admission until its response has been sent, including a tool call whose
-response streams; past the limit it receives `503` + `Retry-After`.
+`HttpConfig` defaults to 1,024 concurrent HTTP requests (`with_max_in_flight`),
+a 60-second deadline to response headers (`with_request_timeout`), and a
+30-second shutdown deadline (`with_drain_timeout`). Admission precedes
+authentication. A request counts from admission until its response has been
+sent, including a tool call whose response streams, and until its handler
+ends: a call its client abandoned, or that `call_timeout` answered, keeps its
+place while a cooperatively cancelled handler runs on (up to its cancellation
+grace, 30 s by default). Past the limit a request receives `503` +
+`Retry-After`.
 
 The header deadline does not cap how long a tool runs. A request still working
-after 5 seconds (`sse_upgrade_after`) gets its headers then and an SSE
-response, held open by keep-alive comments every 15 seconds (`sse_keepalive`)
+after 5 seconds (`with_sse_upgrade_after`) gets its headers then and an SSE
+response, held open by keep-alive comments every 15 seconds (`with_sse_keepalive`)
 until the result arrives; quicker requests get plain JSON. Keep both intervals
 under the idle timeout of any proxy or load balancer in front (nginx's
 `proxy_read_timeout` and an AWS ALB's idle timeout both default to 60 s), and
@@ -175,8 +179,8 @@ disable response buffering there for SSE (the endpoint sends
 
 Long-lived streams (a legacy session's `GET` stream, a `subscriptions/listen`
 stream) have their own budget and give their request slot back once open:
-1,024 in all (`max_streams`, `503` past it) and 64 per caller
-(`max_streams_per_client`, keyed by authenticated subject or else client IP;
+1,024 in all (`with_max_streams`, `503` past it) and 64 per caller
+(`with_max_streams_per_client`, keyed by authenticated subject or else client IP;
 `429` past it). A session has one `GET` stream at a time: a reconnecting `GET`
 ends the previous one, and a session that is deleted or expires ends its
 stream. Every long-lived stream ends at shutdown, so an open client connection
@@ -277,7 +281,7 @@ across replicas still needs the sticky routing above, since the call itself
 runs in one process), or turn resumability off with `without_event_store()`.
 The session's `GET` stream is
 resumable too: it keeps recording while no connection carries it (for
-`HttpConfig::detached_stream_ttl`, five minutes by default), so a
+`HttpConfig::with_detached_stream_ttl`, five minutes by default), so a
 notification or server request sent during a reconnect is replayed rather
 than lost.
 
@@ -295,8 +299,8 @@ client by its `/64`) to 1,024 sessions, answering more with `429`
 (`SessionStore::with_owner_quota`). Idle sessions expire after an hour.
 
 The listener closes a connection that takes over 30 s to send a request's
-headers, idle keep-alives included (`HttpConfig::header_read_timeout`), and
-holds at most 4,096 connections (`max_connections`). Behind a reverse proxy,
+headers, idle keep-alives included (`HttpConfig::with_header_read_timeout`),
+and holds at most 4,096 connections (`with_max_connections`). Behind a reverse proxy,
 name it with `with_trusted_proxies`, or every anonymous caller shares the
 proxy's address and its per-client budgets.
 

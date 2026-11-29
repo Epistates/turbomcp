@@ -123,6 +123,10 @@ release of any of them is a breaking release of TurboMCP:
 - `reqwest`, which is how a client brings its own proxy, root certificates
   and client certificate. `turbomcp-auth`, `turbomcp-transport-http` and
   `turbomcp::client` re-export it, so use theirs.
+- `tracing-subscriber` and `tracing-opentelemetry`, through
+  `TelemetryGuard::tracing_layer`, which hands back a layer for the
+  application's own subscriber. They move with `opentelemetry`, as the
+  telemetry surface above does.
 
 Anything else is wrapped in a TurboMCP type, so its releases don't reach you:
 JWT keys and algorithms (`turbomcp_auth::{Algorithm, VerifyingKey,

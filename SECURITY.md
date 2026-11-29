@@ -23,8 +23,8 @@ rather we didn't. If it is declined you will get the reasoning, not silence.
 | Version | Supported |
 |---|---|
 | `4.0.x` (pre-release) | Yes — fixes land on `main` |
-| `3.1.x` | Security fixes only |
-| `< 3.1` | No |
+| `3.x` | Yes — fixes ship as new `3.x` releases from `v3.x`, security fixes for at least six months after `4.0.0` ([VERSIONING.md](VERSIONING.md)) |
+| `< 3.0` | No |
 
 `4.0.0-alpha`/`-beta`/`-rc` releases are pre-release software. Report
 vulnerabilities in them as normal, but expect fixes as a new pre-release rather

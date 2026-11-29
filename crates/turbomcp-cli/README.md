@@ -54,9 +54,10 @@ the server's prompt) and roots (the caller's files) are passed on only for
 servers whose entry allows them.
 
 - `${VAR}` and `${env:VAR}` in any string come from the environment, so
-  secrets stay out of the file; `${VAR:-default}` falls back, and
-  `${workspaceFolder}`, `${userHome}` and `${pathSeparator}` work as in VS
-  Code. An unset variable with no fallback is an error, not an empty string.
+  secrets stay out of the file; `${VAR:-default}` falls back when `VAR` is
+  unset or empty, and `${workspaceFolder}`, `${userHome}` and
+  `${pathSeparator}` work as in VS Code. An unset variable with no fallback
+  is an error, not an empty string. `$${…}` is a literal `${…}`.
 - A command server inherits only what a program needs of the gateway's
   environment (`HOME`, `PATH`, `USER`, …, the official SDKs' list); give it
   more under `env`, or set `"turbomcp": {"inherit": "all"}`.
@@ -142,7 +143,10 @@ turbomcp probe ./my-server
 
 `probe` reports which revisions a server negotiates (`2026-07-28`, and the
 newest of `2025-*`), whether the session is stateful, who the server says it
-is, what it declares, and how much it offers. `--json` on any command prints
+is, what it declares, and how much it offers. A call's arguments are
+`-a key=value` (a value that parses as JSON is JSON), `--arg-str key=value`
+(always a string, for a value like `007` or `true` that must stay text), or
+`--args-json '{…}'` for all of them at once. `--json` on any command prints
 the protocol's own shapes for scripts. `--mode stateless|stateful` pins the
 protocol model; `--header 'Name: value'` and `--bearer` authenticate to an HTTP or
 WebSocket server (refused for a command, which takes credentials from its
