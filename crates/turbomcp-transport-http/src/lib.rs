@@ -122,9 +122,9 @@ mod ws_link;
 #[cfg_attr(
     docsrs,
     doc(cfg(any(
-        feature = "websocket",
         feature = "websocket-server",
-        feature = "websocket-client"
+        feature = "websocket-client",
+        all(feature = "websocket", any(feature = "server", feature = "client"))
     )))
 )]
 pub use ws_link::WsError;

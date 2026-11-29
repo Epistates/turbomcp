@@ -605,7 +605,8 @@ impl HttpConfig {
     }
 
     /// Also accept WebSocket connections, on `websocket`'s path (feature
-    /// `websocket`). Every guard this config sets applies to the upgrade.
+    /// `websocket-server`, or `websocket`). Every guard this config sets
+    /// applies to the upgrade.
     #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     #[cfg_attr(
         docsrs,
