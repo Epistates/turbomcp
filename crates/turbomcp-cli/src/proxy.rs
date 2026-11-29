@@ -247,14 +247,13 @@ fn is_loopback_url(url: &str) -> bool {
         })
 }
 
+/// A server's name, and how connecting to it went.
+type Connected = (String, Result<RemoteServer, ProxyError>);
+
 /// Connect to `server`, retrying for `retry_for` while it can't be reached
 /// (a server still starting, an `npx` package still downloading). A command
 /// that can't start, or a configuration the library refuses, isn't retried.
-async fn connect(
-    server: Server,
-    args: &ProxyArgs,
-    retry_for: Duration,
-) -> (String, Result<RemoteServer, ProxyError>) {
+async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Connected {
     let deadline = tokio::time::Instant::now() + retry_for;
     let mut backoff = Duration::from_millis(500);
     loop {
@@ -386,7 +385,7 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
             async move { (at, connect(server, args, retry_for).await) }
         })
         .collect();
-    let mut results: Vec<(usize, (String, Result<RemoteServer, ProxyError>))> = Vec::new();
+    let mut results: Vec<(usize, Connected)> = Vec::new();
     loop {
         tokio::select! {
             biased;
