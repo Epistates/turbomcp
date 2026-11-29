@@ -58,6 +58,7 @@ use serde_json::json;
 use turbomcp_core::{
     JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, RequestContext, RequestId,
 };
+use turbomcp_protocol::methods::request as method;
 use turbomcp_protocol::neutral;
 use turbomcp_server::{
     CallAugmentRequest, Extension, ExtensionRequest, NewTask, SubscribeOutcome, TaskBackend,
@@ -76,20 +77,10 @@ use wire::{CreateTaskResult, UpdateTaskParams};
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
 
 /// Request methods this extension owns (SEP-2663 §Supported Methods).
-pub mod methods {
-    /// `tasks/get` — poll a task's current status (and, when terminal, its
-    /// result or error inlined).
-    pub const TASKS_GET: &str = "tasks/get";
-    /// `tasks/update` — deliver `inputResponses` for an `input_required` task.
-    pub const TASKS_UPDATE: &str = "tasks/update";
-    /// `tasks/cancel` — request cancellation of an in-progress task.
-    pub const TASKS_CANCEL: &str = "tasks/cancel";
-}
-
 const OWNED_METHODS: &[&str] = &[
-    methods::TASKS_GET,
-    methods::TASKS_UPDATE,
-    methods::TASKS_CANCEL,
+    method::TASKS_GET,
+    method::TASKS_UPDATE,
+    method::TASKS_CANCEL,
 ];
 
 /// Default task retention, in milliseconds (5 minutes).
@@ -553,7 +544,7 @@ impl Extension for TasksExtension {
 
         let owner = owner(&context);
         match request.method.as_str() {
-            methods::TASKS_GET => match self.store.get(&owner, &task_id).await {
+            method::TASKS_GET => match self.store.get(&owner, &task_id).await {
                 Ok(snapshot) => match serde_json::to_value(render::detailed(snapshot)) {
                     Ok(value) => ok(id, value),
                     Err(e) => error(id, internal(format!("serialize task: {e}"))),
@@ -562,7 +553,7 @@ impl Extension for TasksExtension {
             },
             // `tasks/cancel` acks unconditionally for a known task (cooperative,
             // eventually consistent); unknown ⇒ `-32602` (SHOULD).
-            methods::TASKS_CANCEL => match self.store.cancel(&owner, &task_id).await {
+            method::TASKS_CANCEL => match self.store.cancel(&owner, &task_id).await {
                 Ok(_) => {
                     subs::push_status(&self.subs, self.store.as_ref(), &task_id).await;
                     ack(id)
@@ -576,7 +567,7 @@ impl Extension for TasksExtension {
             // partial set is accepted (spec). The empty ack MAY precede the
             // observable status change (eventual consistency); here delivery
             // is synchronous, which is strictly stronger.
-            methods::TASKS_UPDATE => {
+            method::TASKS_UPDATE => {
                 // `inputResponses` is required: a malformed update is an
                 // error, not an empty answer acknowledged as delivered.
                 let parsed = request

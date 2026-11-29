@@ -30,9 +30,11 @@ pub mod request {
     pub const COMPLETION_COMPLETE: &str = "completion/complete";
     /// `tasks/list` — enumerate tasks (core in `2025-11-25`; extension in `2026-07-28`).
     pub const TASKS_LIST: &str = "tasks/list";
-    /// `tasks/get` — poll a task's status (core in `2025-11-25`).
+    /// `tasks/get` — poll a task's status (core in `2025-11-25`; extension in
+    /// `2026-07-28`, where a finished task's result or error comes inline).
     pub const TASKS_GET: &str = "tasks/get";
-    /// `tasks/cancel` — request cancellation of a task (core in `2025-11-25`).
+    /// `tasks/cancel` — request cancellation of a task (core in `2025-11-25`;
+    /// extension in `2026-07-28`).
     pub const TASKS_CANCEL: &str = "tasks/cancel";
     /// `tasks/update` — answer a task's outstanding `inputRequests`
     /// (SEP-2663; `2026-07-28` extension only — `2025-11-25` core Tasks has no

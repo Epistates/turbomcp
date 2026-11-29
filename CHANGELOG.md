@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `tasks/list` cursor handed out by beta.2 reads as past the last page on
   beta.3: a client paginating across the upgrade sees its listing end, and
   starts again.
+- `turbomcp_ext_tasks::methods` is gone: its three constants are
+  `turbomcp::methods::request::{TASKS_GET, TASKS_UPDATE, TASKS_CANCEL}`
+  (`turbomcp_protocol::methods::request`), the same strings. It shared the
+  name `methods` with `turbomcp::methods`, so code that glob-imported both
+  could name neither.
 - **A client acting for itself is a principal of its own.** A token whose
   subject is its own `client_id` (a client-credentials token) gets a
   principal key apart from every user's (`Identity::principal_key`), so what
@@ -367,6 +372,8 @@ Each of these is a **behavior change**.
   fuzz` adds `auth_parsers` and `telemetry_propagation`.
 - The conformance harness refuses corrupt or failing results and waits for
   its listener, and the interop suite also runs over Streamable HTTP.
+- A facade test glob-imports every module at once and fails to compile on a
+  name that means two things there.
 
 ## [4.0.0-beta.2] - 2026-11-29
 

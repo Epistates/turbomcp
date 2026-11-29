@@ -23,6 +23,9 @@ mod middleware;
 mod multimodal_returns;
 #[path = "server/protocol_selection.rs"]
 mod protocol_selection;
+// Public, or `ambiguous_glob_reexports` doesn't look at its re-exports.
+#[path = "server/public_api_names.rs"]
+pub mod public_api_names;
 #[path = "server/public_api_traits.rs"]
 mod public_api_traits;
 #[path = "server/resource_templates.rs"]
