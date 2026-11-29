@@ -58,7 +58,8 @@ pub async fn fetch_server_card_with(
     if let Some(etag) = if_none_match {
         request = request.header(IF_NONE_MATCH, etag);
     }
-    let fail = |why: String| HttpClientError::ServerCard(format!("{url}: {why}"));
+    let at = where_it_looked(url);
+    let fail = |why: String| HttpClientError::ServerCard(format!("{at}: {why}"));
     let response = request
         .send()
         .await
@@ -81,4 +82,20 @@ pub async fn fetch_server_card_with(
         card: Box::new(card),
         etag,
     })
+}
+
+/// `scheme://host[:port]` of `url`, for an error: a credential can ride in a
+/// URL's user info, path or query, and errors get logged.
+fn where_it_looked(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => {
+            let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!(
+                "{}://{}{port}",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or("?")
+            )
+        }
+        Err(_) => "a URL that doesn't parse".to_owned(),
+    }
 }

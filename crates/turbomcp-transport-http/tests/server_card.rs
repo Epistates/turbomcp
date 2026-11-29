@@ -197,3 +197,31 @@ async fn a_client_fetches_and_revalidates_the_card() {
     let missing = fetch_server_card(&format!("http://{addr}/nope"), None).await;
     assert!(missing.is_err());
 }
+
+/// A card fetch that fails names where it looked by scheme, host and port
+/// only: a credential carried in the URL's user info, path or query never
+/// reaches the error, which callers log.
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn a_failed_card_fetch_names_no_credential_from_its_url() {
+    use turbomcp_transport_http::fetch_server_card;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = app(HttpConfig::new().with_server_card(card()).unwrap());
+    let app = axum::Router::new().fallback_service(app);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    for url in [
+        format!("http://{addr}/nope?api_key=k3y-in-the-query"),
+        format!("http://user:k3y-in-the-userinfo@{addr}/nope"),
+        format!("http://{addr}/k3y-in-the-path/server-card.json"),
+        "http://127.0.0.1:1/.well-known/mcp/server-card.json?api_key=k3y-unreachable".to_owned(),
+    ] {
+        let error = fetch_server_card(&url, None)
+            .await
+            .expect_err("no card there");
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("k3y"), "{shown}");
+        assert!(shown.contains("127.0.0.1"), "it still says where: {shown}");
+    }
+}
