@@ -327,16 +327,6 @@ fn card_routes(
 /// has been streamed out, unless the handler hands it back because the
 /// response is a long-lived stream with a slot of its own (see
 /// [`Admission`]).
-/// Gives a request's slot back when the call's task ends, however it ends,
-/// unless a handler running on past the call has taken it.
-struct ReleaseOnDrop(Admission);
-
-impl Drop for ReleaseOnDrop {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
 async fn admit(
     admission: Arc<tokio::sync::Semaphore>,
     request_timeout: Duration,

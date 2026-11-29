@@ -550,7 +550,7 @@ where
     // nothing took it.
     request.extensions.insert(admission.clone());
     let call = catch_handler_panic(Some(request_id.clone()), svc.call(request));
-    let slot = ReleaseOnDrop(admission.clone());
+    let slot = admission.release_on_drop();
     // The call's outcome travels apart from its mid-flight messages, so a
     // protocol error keeps its HTTP status (404 for an unknown session, 503
     // for a store outage). The channel closes exactly when the task ends (the
@@ -631,7 +631,7 @@ where
     }
     request.extensions.insert(admission.clone());
     let call = catch_handler_panic(Some(request_id.clone()), svc.call(request));
-    let slot = ReleaseOnDrop(admission.clone());
+    let slot = admission.release_on_drop();
     let (attached, mut events) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
     let (recorder, publisher) = state.resumable.open_held(store, &session, attached);
     let stream = publisher.id().to_owned();
