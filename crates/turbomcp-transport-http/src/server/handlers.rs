@@ -472,8 +472,28 @@ where
 
     admission.release();
     // Enforce token expiry on long-lived `subscriptions/listen` streams just
-    // like `GET` SSE and WebSocket connections.
-    until(
+    // like `GET` SSE and WebSocket connections. The server ends this
+    // subscription on its own initiative, so it "SHOULD respond to the
+    // original `subscriptions/listen` request with a completion result
+    // before closing the stream", as at shutdown; the client then listens
+    // again with a new token.
+    let completion = id.map(|id| {
+        let result = serde_json::json!({
+            "resultType": turbomcp_protocol::neutral::result_type::COMPLETE,
+            "_meta": { turbomcp_core::meta::keys::SUBSCRIPTION_ID: id },
+        });
+        JsonRpcMessage::from(turbomcp_core::JsonRpcResponse::success(id, result))
+    });
+    let last = completion
+        .and_then(|msg| state.codec.encode(&msg).ok())
+        .map(|json| {
+            let mut event = Vec::with_capacity(json.len() + 8);
+            event.extend_from_slice(b"data: ");
+            event.extend_from_slice(&json);
+            event.extend_from_slice(b"\n\n");
+            bytes::Bytes::from(event)
+        });
+    until_then(
         expiry,
         sse_response(
             state.codec,
@@ -882,13 +902,36 @@ where
 
 /// `response` with its body ended at `deadline`, if there is one.
 pub(super) fn until(deadline: Option<tokio::time::Instant>, response: Response) -> Response {
+    until_then(deadline, response, None)
+}
+
+/// `response` with its body ended at `deadline`, if there is one, and `last`
+/// written after it when the deadline is what ended it.
+pub(super) fn until_then(
+    deadline: Option<tokio::time::Instant>,
+    response: Response,
+    last: Option<bytes::Bytes>,
+) -> Response {
     let Some(deadline) = deadline else {
         return response;
     };
     let (parts, body) = response.into_parts();
-    let body =
-        futures::StreamExt::take_until(body.into_data_stream(), tokio::time::sleep_until(deadline));
-    Response::from_parts(parts, axum::body::Body::from_stream(body))
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cutting = Arc::clone(&cut);
+    let body = futures::StreamExt::take_until(body.into_data_stream(), async move {
+        tokio::time::sleep_until(deadline).await;
+        cutting.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let tail = futures::StreamExt::filter_map(
+        futures::stream::once(async move {
+            last.filter(|_| cut.load(std::sync::atomic::Ordering::SeqCst))
+        }),
+        |last| futures::future::ready(last.map(Ok::<_, axum::Error>)),
+    );
+    Response::from_parts(
+        parts,
+        axum::body::Body::from_stream(futures::StreamExt::chain(body, tail)),
+    )
 }
 
 /// The session's `GET` stream, made resumable by the event store: every

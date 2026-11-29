@@ -680,3 +680,86 @@ async fn a_stream_is_not_opened_on_a_token_already_past_its_exp() {
         assert!(challenge.contains(METADATA_URL), "{what}: {challenge}");
     }
 }
+
+/// A `subscriptions/listen` stream ends when the token that opened it
+/// expires, and the server ends it the way the spec has a server end a
+/// subscription on its own initiative: it "SHOULD respond to the original
+/// `subscriptions/listen` request with a completion result before closing
+/// the stream". It used to stop with nothing, which a client reads as the
+/// connection dropping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listen_stream_ends_at_token_expiry_with_its_completion_result() {
+    let k = URL_SAFE_NO_PAD.encode(SECRET);
+    let jwks = StaticJwks::from_json(
+        &json!({ "keys": [ { "kty": "oct", "k": k, "alg": "HS256", "kid": KID } ]}).to_string(),
+    )
+    .unwrap();
+    let validator = JwtValidator::new(jwks, RESOURCE, ISSUER)
+        .with_algorithms(vec![turbomcp_auth::Algorithm::HS256]);
+    let rs = ResourceServer::new(
+        validator,
+        ResourceMetadata::new(RESOURCE, [ISSUER]),
+        METADATA_URL,
+    );
+    let app = service(
+        VersionDispatcher::new(Whoami, MethodRouter::new().with_tools()),
+        HttpConfig::new().with_authenticator(Arc::new(rs)),
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some(KID.to_owned());
+    let short = encode(
+        &header,
+        &json!({ "sub": "alice", "aud": RESOURCE, "iss": ISSUER, "exp": now + 2 }),
+        &EncodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
+    )
+    .unwrap();
+    let listen = Request::builder()
+        .method("POST")
+        .header("accept", "application/json, text/event-stream")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "subscriptions/listen")
+        .header(header::AUTHORIZATION, format!("Bearer {short}"))
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                    "notifications": { "toolsListChanged": true },
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let stream = app.oneshot(listen).await.unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        stream.into_body().collect(),
+    )
+    .await
+    .expect("the stream outlived its token")
+    .unwrap()
+    .to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    let last = text
+        .split("\n\n")
+        .filter_map(|event| event.lines().find_map(|l| l.strip_prefix("data:")))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .last()
+        .unwrap_or_else(|| panic!("no events: {text:?}"));
+    assert_eq!(last["id"], 7, "the last event answers the listen: {text:?}");
+    assert_eq!(last["result"]["resultType"], "complete", "{text:?}");
+    assert_eq!(
+        last["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"], 7,
+        "{text:?}"
+    );
+}
