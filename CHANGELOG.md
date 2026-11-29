@@ -92,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Facade features `http-server`, `http-client`, `websocket-server`,
   `websocket-client` and `otlp`, for builds that need one half of a
   transport.
+- `turbomcp-transport-http` features `websocket-server` and
+  `websocket-client`, one WebSocket half each: a server-only build no longer
+  compiles the WebSocket client's library. `turbomcp-proxy`'s `websocket`
+  turns on the client half only.
 - `ServeConfig::await_handlers` (`with_await_handlers`): the serve driver
   returns only once every handler it started has ended.
 - `WebSocketConfig::with_max_connections_per_client` (default 64, by

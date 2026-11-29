@@ -54,12 +54,12 @@ use turbomcp_client::{Client, ClientBuilder, ClientError, ClientResult};
 
 use crate::headers;
 
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "websocket-client"))]
 mod websocket;
 
 mod server_card;
 pub use server_card::{FetchedCard, fetch_server_card, fetch_server_card_with};
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "websocket-client"))]
 pub use websocket::{WebSocketClientTransport, connect_websocket};
 
 /// Failures specific to the HTTP client transport.

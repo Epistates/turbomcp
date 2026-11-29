@@ -33,10 +33,20 @@ client = [
 ]
 # The challenge-driven OAuth 2.1 bearer source (`oauth::OAuthSession`).
 oauth = ["client", "dep:turbomcp-auth", "turbomcp-auth/oauth-client", "dep:sha2"]
-# WebSocket (not an MCP-spec transport): with `server`, a route on the HTTP
-# endpoint (`HttpConfig::with_websocket`); with `client`,
-# `WebSocketClientTransport` (`wss://` included).
-# The server side needs nothing axum's `ws` doesn't already compile.
+# WebSocket (not an MCP-spec transport), one half at a time:
+# `websocket-server` is a route on the HTTP endpoint
+# (`HttpConfig::with_websocket`), and needs nothing axum's `ws` doesn't already
+# compile; `websocket-client` is `WebSocketClientTransport` (`wss://` included).
+websocket-server = ["server", "axum/ws"]
+websocket-client = [
+    "client",
+    "dep:tokio-tungstenite",
+    "tokio-tungstenite/connect",
+    "tokio-tungstenite/rustls-tls-native-roots",
+]
+# Both halves, for whichever of `server` and `client` is on. Cargo can't make
+# a dependency depend on two features, so with `server` alone this still
+# compiles the client's WebSocket library: `websocket-server` doesn't.
 websocket = ["axum?/ws", "dep:tokio-tungstenite"]
 
 [dependencies]

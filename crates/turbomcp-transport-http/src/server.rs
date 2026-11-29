@@ -11,7 +11,7 @@ mod service;
 mod sse;
 mod streams;
 mod validate;
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "websocket-server"))]
 mod websocket;
 
 pub use config::{HttpConfig, SsePolling};
@@ -19,7 +19,7 @@ pub use resume::{EventFuture, EventStore, EventStoreError, InMemoryEventStore, S
 pub use service::{BoxError, HttpBody, HttpService};
 mod handlers;
 use handlers::{health, mcp_delete, mcp_get, mcp_post, resource_metadata};
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "websocket-server"))]
 pub use websocket::WebSocketConfig;
 
 use std::net::SocketAddr;
@@ -258,13 +258,16 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
     if let Some(path) = &config.health_path {
         app = app.route(path, axum::routing::get(health::<H::Service>));
     }
-    #[cfg_attr(not(feature = "websocket"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(feature = "websocket", feature = "websocket-server")),
+        allow(unused_mut)
+    )]
     let mut app = app.with_state(state.clone());
-    #[cfg(feature = "websocket")]
+    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     if let Some(ws) = &config.websocket {
         app = app.merge(websocket::routes(server, state, &config, ws));
     }
-    #[cfg(not(feature = "websocket"))]
+    #[cfg(not(any(feature = "websocket", feature = "websocket-server")))]
     drop((server, state));
     let app = match config.origins.cors_layer() {
         Some(cors) => app.layer(cors),
@@ -422,7 +425,7 @@ async fn serve_listener<H: ServerHandle>(
         close_then_shut_down(&server, config.shutdown.clone(), shutdown_timeout);
     config.shutdown = shutdown.clone();
     let calls = config.calls.clone();
-    #[cfg(feature = "websocket")]
+    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     let websocket = config.websocket.clone();
     let limits = Limits {
         connections: config.max_connections,
@@ -453,7 +456,7 @@ async fn serve_listener<H: ServerHandle>(
     }
     // Upgraded sockets outlive the HTTP server's own drain: axum hands them
     // off and stops tracking them.
-    #[cfg(feature = "websocket")]
+    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     if let Some(websocket) = websocket {
         websocket.drained(shutdown_timeout).await;
     }

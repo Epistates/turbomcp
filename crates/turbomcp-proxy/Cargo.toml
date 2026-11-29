@@ -22,7 +22,7 @@ http = [
 # OAuth upstream credentials: `OutboundAuth::ClientCredentials`.
 oauth = ["http", "turbomcp-auth/oauth-client", "turbomcp-transport-http/oauth"]
 # Upstreams over WebSocket.
-websocket = ["http", "turbomcp-transport-http/websocket"]
+websocket = ["http", "turbomcp-transport-http/websocket-client"]
 
 [dependencies]
 parking_lot = { workspace = true }

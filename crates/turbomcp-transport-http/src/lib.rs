@@ -108,16 +108,40 @@
 
 pub mod headers;
 
-#[cfg(all(feature = "websocket", any(feature = "server", feature = "client")))]
+#[cfg(any(
+    feature = "websocket-server",
+    feature = "websocket-client",
+    all(feature = "websocket", any(feature = "server", feature = "client"))
+))]
 mod ws_link;
-#[cfg(all(feature = "websocket", any(feature = "server", feature = "client")))]
-#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+#[cfg(any(
+    feature = "websocket-server",
+    feature = "websocket-client",
+    all(feature = "websocket", any(feature = "server", feature = "client"))
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "websocket",
+        feature = "websocket-server",
+        feature = "websocket-client"
+    )))
+)]
 pub use ws_link::WsError;
 
 #[cfg(feature = "server")]
 mod server;
-#[cfg(all(feature = "server", feature = "websocket"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "server", feature = "websocket"))))]
+#[cfg(any(
+    feature = "websocket-server",
+    all(feature = "server", feature = "websocket")
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "websocket-server",
+        all(feature = "server", feature = "websocket")
+    )))
+)]
 pub use server::WebSocketConfig;
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
@@ -152,8 +176,17 @@ pub use client::{
     BearerSource, FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, Zeroizing,
     connect_http, fetch_server_card, fetch_server_card_with,
 };
-#[cfg(all(feature = "client", feature = "websocket"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "client", feature = "websocket"))))]
+#[cfg(any(
+    feature = "websocket-client",
+    all(feature = "client", feature = "websocket")
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "websocket-client",
+        all(feature = "client", feature = "websocket")
+    )))
+)]
 pub use client::{WebSocketClientTransport, connect_websocket};
 
 #[cfg(feature = "oauth")]

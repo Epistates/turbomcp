@@ -455,10 +455,12 @@ pub mod testing {
 /// [`service`](http::service) builds the endpoint as a `tower` service to
 /// mount inside a larger app (in axum, with `Router::fallback_service`).
 ///
-/// WebSocket (feature `websocket`, not an MCP-spec transport) is a route on
-/// the same endpoint, behind the same guards:
+/// WebSocket (feature `websocket`, or `websocket-server` for this half
+/// alone; not an MCP-spec transport) is a route on the same endpoint, behind
+/// the same guards:
 /// `HttpConfig::new().with_websocket(WebSocketConfig::new("/ws"))`. Connect
-/// to it with `client::connect_websocket` (features `client` + `websocket`).
+/// to it with `client::connect_websocket` (features `client` + `websocket`,
+/// or `websocket-client`).
 #[cfg(feature = "http-server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub mod http {
@@ -541,10 +543,10 @@ pub mod client {
         Zeroizing, connect_http, fetch_server_card, fetch_server_card_with, reqwest,
     };
 
-    #[cfg(any(feature = "websocket-client", feature = "websocket-server"))]
+    #[cfg(any(feature = "websocket-client", feature = "websocket"))]
     #[cfg_attr(
         docsrs,
-        doc(cfg(any(feature = "websocket-client", feature = "websocket-server")))
+        doc(cfg(any(feature = "websocket-client", feature = "websocket")))
     )]
     pub use turbomcp_transport_http::{WebSocketClientTransport, WsError, connect_websocket};
 

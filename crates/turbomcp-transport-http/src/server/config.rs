@@ -10,7 +10,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use turbomcp_core::ProtocolVersion;
 use turbomcp_service::{AsyncRateLimiter, CancellationToken, HttpAuthenticator, SessionTerminator};
 
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "websocket-server"))]
 use super::WebSocketConfig;
 use super::resume::EventStore;
 use crate::headers;
@@ -116,7 +116,7 @@ pub struct HttpConfig {
     pub(super) event_store: Option<Arc<dyn EventStore>>,
     pub(super) sse_polling: Option<SsePolling>,
     pub(super) detached_stream_ttl: Duration,
-    #[cfg(feature = "websocket")]
+    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     pub(super) websocket: Option<WebSocketConfig>,
 }
 
@@ -162,7 +162,7 @@ impl core::fmt::Debug for HttpConfig {
             .field("event_store", &self.event_store.is_some())
             .field("sse_polling", &self.sse_polling)
             .field("detached_stream_ttl", &self.detached_stream_ttl);
-        #[cfg(feature = "websocket")]
+        #[cfg(any(feature = "websocket", feature = "websocket-server"))]
         f.field("websocket", &self.websocket);
         f.finish()
     }
@@ -200,7 +200,7 @@ impl Default for HttpConfig {
             event_store: Some(Arc::new(super::resume::InMemoryEventStore::default())),
             sse_polling: None,
             detached_stream_ttl: DEFAULT_DETACHED_STREAM_TTL,
-            #[cfg(feature = "websocket")]
+            #[cfg(any(feature = "websocket", feature = "websocket-server"))]
             websocket: None,
         }
     }
@@ -605,8 +605,11 @@ impl HttpConfig {
 
     /// Also accept WebSocket connections, on `websocket`'s path (feature
     /// `websocket`). Every guard this config sets applies to the upgrade.
-    #[cfg(feature = "websocket")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(feature = "websocket", feature = "websocket-server")))
+    )]
     #[must_use]
     pub fn with_websocket(mut self, websocket: WebSocketConfig) -> Self {
         self.websocket = Some(websocket);

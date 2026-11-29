@@ -40,17 +40,20 @@ client-oauth = [
 telemetry = ["dep:turbomcp-telemetry"]
 # OpenTelemetry OTLP export pipeline (traces + metrics over gRPC/HTTP).
 otlp = ["telemetry", "turbomcp-telemetry/otlp"]
-# WebSocket server endpoint (`HttpConfig::with_websocket`); with `client`, the
-# WebSocket client transport comes too.
-websocket-server = ["http-server", "turbomcp-transport-http/websocket"]
+# WebSocket server endpoint (`HttpConfig::with_websocket`) alone: no
+# WebSocket client, even with `client`.
+websocket-server = ["http-server", "turbomcp-transport-http/websocket-server"]
 # WebSocket client transport (`client::connect_websocket`) without pulling in axum.
 websocket-client = [
-  "client", "dep:turbomcp-transport-http", "turbomcp-transport-http/client",
-  "turbomcp-transport-http/websocket", "turbomcp-proxy?/websocket",
+  "client", "dep:turbomcp-transport-http", "turbomcp-transport-http/websocket-client",
+  "turbomcp-proxy?/websocket",
 ]
 # WebSocket (bidirectional, non-spec): enables `websocket-server`, and with
-# `client` lights up `client::connect_websocket`.
-websocket = ["http", "websocket-server", "turbomcp-proxy?/websocket"]
+# `client` lights up `client::connect_websocket`. Without `client` it also
+# compiles the WebSocket client's library, unused; `websocket-server` doesn't.
+websocket = [
+  "http", "websocket-server", "turbomcp-transport-http/websocket", "turbomcp-proxy?/websocket",
+]
 # The MCP client (ClientBuilder, ConnectMode probe, typed neutral API). The
 # other half of the protocol; opt-in for server-only users.
 client = ["dep:turbomcp-client", "turbomcp-transport-http?/client", "turbomcp-telemetry?/client"]
