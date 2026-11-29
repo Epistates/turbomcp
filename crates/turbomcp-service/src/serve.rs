@@ -29,7 +29,8 @@
 //! **Graceful shutdown**: firing the configured
 //! [`CancellationToken`] stops the reader, then in-flight handlers are given
 //! `drain_timeout` to finish and flush their replies before the transport is
-//! closed; stragglers past the deadline are aborted.
+//! closed; stragglers past the deadline are aborted. A write already going
+//! when the token fires finishes inside the same deadline.
 //!
 //! ## What the driver attaches
 //!
@@ -94,7 +95,9 @@ pub struct ServeConfig {
     /// pauses until one finishes. Default: 64.
     pub max_control_in_flight: usize,
     /// On shutdown, how long in-flight handlers have to finish and flush before
-    /// they are aborted. Default: 30s.
+    /// they are aborted. It bounds the whole shutdown, counted from when the
+    /// token fires: a write already going then gets until the same deadline,
+    /// however much of `write_timeout` it has left. Default: 30s.
     pub drain_timeout: Duration,
     /// After the peer closes its end (EOF), how long in-flight handlers keep
     /// running before their cancellation fires. A script that writes its
@@ -408,6 +411,12 @@ where
         }};
     }
 
+    // Set when shutdown fires during a write: the drain's deadline, counted
+    // from then rather than from when the write ends.
+    let mut shutdown_deadline: Option<Instant> = None;
+    // Set when that deadline cut the write short: the stream may end in part
+    // of a frame, so nothing more is written to it.
+    let mut cut_mid_write = false;
     let result = loop {
         // Flush any buffered reader-synthesized error replies into `tx` when
         // space opens up.
@@ -424,10 +433,36 @@ where
         tokio::select! {
             // Writes stay ordered: this is the only branch that writes.
             Some(out) = rx.recv() => {
-                match tokio::time::timeout(write_timeout, transport.send(out)).await {
+                let write = tokio::time::timeout(write_timeout, transport.send(out));
+                tokio::pin!(write);
+                let written = tokio::select! {
+                    biased;
+                    written = &mut write => written,
+                    // Shutdown fired with this write still going (or about to
+                    // start: the select above is unbiased). The write goes on,
+                    // so its reply isn't lost, but `drain_timeout` bounds the
+                    // whole shutdown, so it gets until the drain's deadline.
+                    () = shutdown.cancelled() => {
+                        let deadline = Instant::now() + drain_timeout;
+                        shutdown_deadline = Some(deadline);
+                        match tokio::time::timeout_at(deadline, &mut write).await {
+                            Ok(written) => written,
+                            // Out of time mid-write: a clean end, as it is
+                            // when a write sticks during the drain.
+                            Err(_) => {
+                                cut_mid_write = true;
+                                break Ok(());
+                            }
+                        }
+                    }
+                };
+                match written {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => break Err(ProtocolError::Transport(e.to_string())),
                     Err(_) => break Err(ProtocolError::Transport("write deadline exceeded".into())),
+                }
+                if shutdown_deadline.is_some() {
+                    break Ok(());
                 }
             }
             // Reap finished handlers so the JoinSet can't grow unbounded.
@@ -512,9 +547,10 @@ where
 
     // One way out, so `await_handlers` holds on every path.
     let ended = 'drained: {
-        // A failed or timed-out framed write may have emitted a partial frame.
-        // Never append another frame to that stream during graceful drain.
-        if result.is_err() {
+        // A failed or timed-out framed write may have emitted a partial frame,
+        // and so may one the drain's deadline cut short. Never append another
+        // frame to that stream during graceful drain.
+        if result.is_err() || cut_mid_write {
             handlers.abort_all();
             drop(transport);
             break 'drained result;
@@ -530,7 +566,7 @@ where
         // queue stays open until they finish. Keep writing
         // replies and reaping handlers until the set is empty or the deadline
         // forces an abort.
-        let deadline = Instant::now() + drain_timeout;
+        let deadline = shutdown_deadline.unwrap_or_else(|| Instant::now() + drain_timeout);
         let drain_deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(drain_deadline);
         // Set when a write didn't finish: the stream may end in part of a frame,

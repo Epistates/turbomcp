@@ -27,6 +27,8 @@ struct MockTransport {
     /// When set, every `send` waits for a permit first, so a test can hold the
     /// driver inside a write and control when it completes.
     write_gate: Option<Arc<Semaphore>>,
+    /// When set, counts the writes the driver has begun, gated or not.
+    writes_begun: Option<Arc<AtomicUsize>>,
 }
 
 impl MockTransport {
@@ -38,6 +40,7 @@ impl MockTransport {
             inbound,
             outbound,
             write_gate: None,
+            writes_begun: None,
         }
     }
 
@@ -46,12 +49,21 @@ impl MockTransport {
         self.write_gate = Some(gate);
         self
     }
+
+    /// Count every write the driver begins in `begun`.
+    fn counting_writes(mut self, begun: Arc<AtomicUsize>) -> Self {
+        self.writes_begun = Some(begun);
+        self
+    }
 }
 
 impl Transport for MockTransport {
     type Error = std::io::Error;
 
     async fn send(&mut self, msg: JsonRpcMessage) -> Result<(), Self::Error> {
+        if let Some(begun) = &self.writes_begun {
+            begun.fetch_add(1, Ordering::SeqCst);
+        }
         if let Some(gate) = &self.write_gate {
             let permit = gate
                 .acquire()
@@ -332,6 +344,45 @@ async fn a_drain_out_of_time_mid_write_is_still_a_clean_end() {
     shutdown.cancel();
     // The handler replies during the drain; writing the reply never ends.
     gate.add_permits(1);
+    let ended = tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("the drain deadline ends the connection")
+        .unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+}
+
+/// `drain_timeout` bounds the whole graceful shutdown, a write already going
+/// when shutdown fires included: that write gets until the drain deadline, not
+/// `write_timeout`. Here the client stopped reading, so the write never ends,
+/// and the connection ends cleanly at the drain deadline, as it does when a
+/// write sticks during the drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_stuck_when_shutdown_fires_ends_at_the_drain_deadline() {
+    let service = GatedService {
+        gate: Arc::new(Semaphore::new(0)),
+        started: Arc::new(AtomicUsize::new(0)),
+        fast_method: Some("fast"),
+    };
+    let (in_tx, in_rx) = mpsc::channel(8);
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    let begun = Arc::new(AtomicUsize::new(0));
+    // No write ever completes: the client stopped reading.
+    let transport = MockTransport::new(in_rx, out_tx)
+        .gated_writes(Arc::new(Semaphore::new(0)))
+        .counting_writes(Arc::clone(&begun));
+    let shutdown = CancellationToken::new();
+    // `write_timeout` keeps its 30 s default, far past the bound below.
+    let config = ServeConfig::new()
+        .with_drain_timeout(Duration::from_millis(200))
+        .with_shutdown(shutdown.clone());
+    let driver = tokio::spawn(serve_with(transport, service, config));
+
+    in_tx.send(request(1, "fast")).await.unwrap();
+    // The reply reached the writer, and the driver is inside `transport.send`.
+    while begun.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    shutdown.cancel();
     let ended = tokio::time::timeout(Duration::from_secs(5), driver)
         .await
         .expect("the drain deadline ends the connection")
