@@ -482,12 +482,14 @@ async fn connections_past_the_cap_are_refused() {
     assert_eq!(refused(server.url.as_str()).await, 503);
 }
 
-/// A call its client abandons by closing the connection holds the
-/// connection's place under the cap until its handler ends. Under the
-/// default, cooperative cancellation the handler is told and runs on; had
-/// the connection given its place back as it closed, a client could open
-/// one, start slow calls, close it and open another, and run more work at
-/// once than the cap allows.
+/// A call its client abandons holds the connection's place under the cap
+/// until its handler ends, however the connection ended: dropped mid-call
+/// (the server reads the socket end without a close handshake, and gives
+/// up on the call at once), or closed cleanly while the call outlasts the
+/// drain. Under the default, cooperative cancellation the handler is told
+/// and runs on; had the connection given its place back as it ended, a
+/// client could open one, start slow calls, drop it and open another, and
+/// run more work at once than the cap allows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abandoned_call_holds_its_connection_slot_until_it_ends() {
     async fn until(what: &str, done: impl Fn() -> bool) {
@@ -499,47 +501,71 @@ async fn an_abandoned_call_holds_its_connection_slot_until_it_ends() {
         .await
         .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
     }
-    let server = spawn(
-        HttpConfig::new().with_websocket(
-            WebSocketConfig::new("/ws")
-                .with_max_connections(1)
-                .with_serve_config(
-                    turbomcp::ServeConfig::new().with_eof_grace(Duration::from_millis(50)),
-                ),
-        ),
-    )
-    .await;
-    let client = ClientBuilder::new("ws-linger", "1.0.0")
-        .connect(connect_websocket(&server.url).await.unwrap())
-        .await
-        .unwrap();
-    let call = {
-        let client = client.clone();
-        tokio::spawn(async move { client.call_tool("linger", Map::new()).await })
-    };
-    until("the call runs", || LINGERING.load(Ordering::SeqCst) == 1).await;
-    client.close().await;
-    let _ = call.await;
-    // Past the EOF grace: the handler has been told, and runs on.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(LINGERING.load(Ordering::SeqCst), 1, "the handler runs on");
-    assert_eq!(
-        refused(server.url.as_str()).await,
-        503,
-        "the closed connection still holds its place"
-    );
-
-    until("the handler ends", || LINGERING.load(Ordering::SeqCst) == 0).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while tokio_tungstenite::connect_async(server.url.as_str())
-            .await
-            .is_err()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    let linger = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "linger", "arguments": {},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
     })
-    .await
-    .expect("the place frees once the handler ends");
+    .to_string();
+    for (how, drain) in [
+        ("dropped", Duration::from_secs(30)),
+        ("closed", Duration::from_millis(100)),
+    ] {
+        let server = spawn(
+            HttpConfig::new().with_drain_timeout(drain).with_websocket(
+                WebSocketConfig::new("/ws")
+                    .with_max_connections(1)
+                    .with_serve_config(
+                        turbomcp::ServeConfig::new().with_eof_grace(Duration::from_millis(50)),
+                    ),
+            ),
+        )
+        .await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(server.url.as_str())
+            .await
+            .unwrap();
+        socket.send(Message::text(linger.clone())).await.unwrap();
+        until(&format!("{how}: the call runs"), || {
+            LINGERING.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        if how == "closed" {
+            socket.close(None).await.unwrap();
+        }
+        drop(socket);
+        // Past the drain: the call is given up on, and its handler runs on.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            LINGERING.load(Ordering::SeqCst),
+            1,
+            "{how}: the handler runs on"
+        );
+        assert_eq!(
+            refused(server.url.as_str()).await,
+            503,
+            "{how}: the ended connection still holds its place"
+        );
+
+        until(&format!("{how}: the handler ends"), || {
+            LINGERING.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tokio_tungstenite::connect_async(server.url.as_str())
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{how}: the place frees once the handler ends"));
+    }
 }
 
 /// A caller the endpoint can't tell apart from others (anonymous, and served
