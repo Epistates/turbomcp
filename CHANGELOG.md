@@ -182,7 +182,9 @@ Each of these is a **behavior change**.
   `complete()` refuses a resource other than the one asked for, refreshes
   run one at a time per issuer, and `refresh` hands back the stored token set
   when its access token differs from the caller's (another refresh got
-  there first). ID-JAG sends `resource`
+  there first), or redeems that set's refresh token when it's about to
+  expire, rather than replaying the caller's retired one. ID-JAG sends
+  `resource`
   and requires `jwt-bearer` where the server lists grant types, and a
   registration error body is cut to 512 bytes.
 - **Gateway.** The caller's `traceparent` and `tracestate` go upstream (beta.2

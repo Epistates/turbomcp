@@ -649,11 +649,11 @@ impl OAuthClient {
         credentials: &ClientCredentials,
         tokens: &TokenSet,
     ) -> Result<TokenSet, OAuthClientError> {
-        let Some(refresh_token) = &tokens.refresh_token else {
+        if tokens.refresh_token.is_none() {
             return Err(OAuthClientError::TokenExchange(
                 "no refresh token; re-authorization required".into(),
             ));
-        };
+        }
         let issuer = &discovered.server.issuer;
         let in_proc_lock = {
             let mut locks = self.refresh_locks.lock();
@@ -668,13 +668,33 @@ impl OAuthClient {
         // Another task or process sharing the store may have refreshed this
         // token while we waited for the guard: its set is the live one. Check
         // both `refresh_token` (rotation) and `access_token` (non-rotating AS).
-        if let Some(stored) = self.store.load_tokens(issuer, &self.resource).await
-            && (stored.refresh_token.as_ref().map(|t| t.as_str()) != Some(refresh_token.as_str())
-                || stored.access_token.as_str() != tokens.access_token.as_str())
+        let newer = self
+            .store
+            .load_tokens(issuer, &self.resource)
+            .await
+            .filter(|stored| {
+                stored.refresh_token.as_ref().map(|t| t.as_str())
+                    != tokens.refresh_token.as_ref().map(|t| t.as_str())
+                    || stored.access_token.as_str() != tokens.access_token.as_str()
+            });
+        if let Some(stored) = &newer
             && !stored.expires_within(std::time::Duration::from_secs(30))
         {
-            return Ok(stored);
+            return Ok(stored.clone());
         }
+        // Redeem the newest refresh token there is: once another refresh has
+        // replaced the caller's set, the caller's refresh token is one a
+        // rotating server has retired, and it treats a replay as theft (it
+        // may revoke the whole token family).
+        let tokens = newer
+            .as_ref()
+            .filter(|stored| stored.refresh_token.is_some())
+            .unwrap_or(tokens);
+        let Some(refresh_token) = &tokens.refresh_token else {
+            return Err(OAuthClientError::TokenExchange(
+                "no refresh token; re-authorization required".into(),
+            ));
+        };
         for endpoint in [
             &discovered.server.issuer,
             &discovered.server.authorization_endpoint,

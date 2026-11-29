@@ -44,6 +44,12 @@ struct MockState {
     /// Answer a refresh with no new `refresh_token` (an AS that doesn't
     /// rotate).
     no_refresh_rotation: bool,
+    /// Refreshes answered so far; the live refresh token is the last one
+    /// issued (`refresh-1` before any), and any other is refused, as a
+    /// rotating server refuses a replayed one.
+    refreshes: u32,
+    /// `expires_in` for a refreshed access token (default an hour).
+    refresh_expires_in: Option<u64>,
     /// Advertise a token endpoint somewhere else entirely — the document is
     /// what says where credentials go, and an honest-looking issuer can still
     /// name a plaintext one.
@@ -156,20 +162,27 @@ async fn token(
     s.token_forms.push(form.clone());
     let grant = form.get("grant_type").map(String::as_str);
     if grant == Some("refresh_token") {
-        if form.get("refresh_token").map(String::as_str) != Some("refresh-1") {
+        let live = if s.no_refresh_rotation {
+            1
+        } else {
+            s.refreshes + 1
+        };
+        if form.get("refresh_token").map(String::as_str) != Some(&format!("refresh-{live}")) {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(json!({"error": "invalid_grant"})),
             )
                 .into_response();
         }
+        s.refreshes += 1;
+        let next = s.refreshes + 1;
         let mut body = json!({
-            "access_token": "access-2",
+            "access_token": format!("access-{next}"),
             "token_type": "bearer",
-            "expires_in": 3600,
+            "expires_in": s.refresh_expires_in.unwrap_or(3600),
         });
         if !s.no_refresh_rotation {
-            body["refresh_token"] = json!("refresh-2");
+            body["refresh_token"] = json!(format!("refresh-{next}"));
         }
         return axum::Json(body).into_response();
     }
@@ -622,6 +635,47 @@ async fn a_non_rotating_refresh_keeps_the_existing_token() {
             .as_deref()
             .map(String::as_str),
         Some("refresh-1")
+    );
+}
+
+/// Two sessions share one credential store. One refreshes, and the server
+/// rotates the refresh token; the set it stores is then near expiry when the
+/// other session, still holding the original, refreshes too. Redeeming the
+/// original replays a refresh token the server has rotated away, which it
+/// refuses (and may answer by revoking the whole token family), and the
+/// refusal then deleted the good stored set. The stored refresh token is the
+/// one to redeem.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_after_another_session_rotated_the_token_redeems_the_stored_one() {
+    let state = Shared::default();
+    state.lock().unwrap().refresh_expires_in = Some(5);
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let engine = engine(&base);
+
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let original = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap();
+
+    let first = engine
+        .refresh(&discovered, &credentials, &original)
+        .await
+        .unwrap();
+    assert_eq!(first.access_token.as_str(), "access-2");
+
+    let second = engine
+        .refresh(&discovered, &credentials, &original)
+        .await
+        .expect("redeemed the rotated refresh token");
+    assert_eq!(second.access_token.as_str(), "access-3");
+    let redeemed = state.lock().unwrap().token_forms.last().unwrap()["refresh_token"].clone();
+    assert_eq!(
+        redeemed, "refresh-2",
+        "the stored refresh token, not the replayed one"
     );
 }
 
