@@ -70,7 +70,7 @@ pub use turbomcp_core::CancellationToken;
 /// each other at exactly the same version.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::admission::Admission;
+    pub use crate::admission::{Admission, ReleaseOnDrop};
     pub use crate::host::close_then_shut_down;
     pub mod mcp_headers {
         pub use crate::mcp_headers::*;

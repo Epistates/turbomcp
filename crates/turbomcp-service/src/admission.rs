@@ -36,6 +36,24 @@ impl Admission {
     pub fn take(&self) -> Option<OwnedSemaphorePermit> {
         self.0.lock().take()
     }
+
+    /// A guard that gives the slot back when it drops, unless it was taken
+    /// by then: for the transport's own part of the request, however that
+    /// part ends.
+    #[must_use]
+    pub fn release_on_drop(&self) -> ReleaseOnDrop {
+        ReleaseOnDrop(self.clone())
+    }
+}
+
+/// Gives an [`Admission`]'s slot back when dropped, unless it was taken.
+#[derive(Debug)]
+pub struct ReleaseOnDrop(Admission);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 #[cfg(test)]

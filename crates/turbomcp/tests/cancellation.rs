@@ -365,3 +365,110 @@ async fn a_typed_http_client_timing_out_stops_the_server_handler() {
     assert_cancelled_server_side(&marks, Cancellation::default()).await;
     shutdown.cancel();
 }
+
+/// How many `grind` calls are running now, and the most that ever were.
+#[derive(Default)]
+struct Gauge {
+    running: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts one running call for as long as it lives.
+struct Running(Arc<Gauge>);
+
+impl Running {
+    fn enter(gauge: &Arc<Gauge>) -> Self {
+        let now = gauge.running.fetch_add(1, Ordering::SeqCst) + 1;
+        gauge.most.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(gauge))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+struct Grinder(Arc<Gauge>);
+
+#[server(name = "grinder", version = "1.0.0")]
+impl Grinder {
+    /// Work for a while without ever checking for cancellation.
+    #[tool]
+    async fn grind(&self) -> String {
+        let _running = Running::enter(&self.0);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        "done".into()
+    }
+}
+
+/// Serve a fresh [`Grinder`] over a pipe limited to `LIMIT` calls in flight
+/// (and `call_timeout`, if any), make six calls ending each by `end`, and
+/// say how many ran at once at most.
+async fn most_at_once(call_timeout: Option<Duration>, give_up: Option<Duration>) -> usize {
+    let gauge = Arc::new(Gauge::default());
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (s_rd, s_wr) = split(server_io);
+    let pipe = turbomcp::Pipe::new(LineTransport::new(
+        BufReader::new(s_rd),
+        s_wr,
+        SerdeJsonCodec,
+    ))
+    .with_config(turbomcp::ServeConfig::new().with_max_in_flight(LIMIT));
+    let mut server = Grinder(Arc::clone(&gauge)).into_server();
+    if let Some(limit) = call_timeout {
+        server = server.with_call_timeout(limit);
+    }
+    tokio::spawn(server.serve(pipe));
+    let (c_rd, c_wr) = split(client_io);
+    let client = ClientBuilder::new("abandoner", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateless)
+        .connect(LineTransport::new(
+            BufReader::new(c_rd),
+            c_wr,
+            SerdeJsonCodec,
+        ))
+        .await
+        .expect("handshake");
+    let mut options = turbomcp::client::CallOptions::new();
+    if let Some(after) = give_up {
+        options = options.with_timeout(after);
+    }
+    for _ in 0..6 {
+        let _ = client.call_tool_with("grind", Map::new(), &options).await;
+    }
+    for _ in 0..100 {
+        if gauge.running.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gauge.most.load(Ordering::SeqCst)
+}
+
+const LIMIT: usize = 2;
+
+/// A call its client gave up on, or that the server's `call_timeout`
+/// answered, still counts against the connection's `max_in_flight` until
+/// its handler ends, over a stream as over HTTP: otherwise a client could
+/// start slow calls that end early, and run more at once than the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_ended_early_keeps_its_place_under_the_streams_limit() {
+    for (how, call_timeout, give_up) in [
+        ("given up on", None, Some(Duration::from_millis(100))),
+        (
+            "answered by call_timeout",
+            Some(Duration::from_millis(150)),
+            None,
+        ),
+    ] {
+        let most = most_at_once(call_timeout, give_up).await;
+        assert!(most >= 1, "{how}: no call ever ran");
+        assert!(
+            most <= LIMIT,
+            "{how}: {most} calls ran at once, past the limit of {LIMIT}"
+        );
+    }
+}

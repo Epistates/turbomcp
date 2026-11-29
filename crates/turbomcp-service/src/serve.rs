@@ -85,7 +85,9 @@ impl ReplyQueued {
 #[non_exhaustive]
 pub struct ServeConfig {
     /// Maximum concurrently in-flight application handlers; excess requests fail.
-    /// Doubles as the outbound channel capacity. Default: 1024.
+    /// A handler still running after its request was cancelled or timed out
+    /// counts until it ends. Doubles as the outbound channel capacity.
+    /// Default: 1024.
     pub max_in_flight: usize,
     /// Maximum concurrently in-flight control messages (notifications, and
     /// responses to the server's own requests). When it is reached, reading
@@ -385,6 +387,12 @@ where
                                 () = shutdown.cancelled() => break Ok(()),
                             }
                         };
+                        // The request carries its place under the in-flight
+                        // limit: a handler that runs on past its request
+                        // (cooperatively cancelled, or answered by the
+                        // server's call timeout) takes it and holds it until
+                        // it ends.
+                        let admission = crate::admission::Admission::new(permit);
                         let mut ready = svc.clone();
                         let out_tx = tx.clone();
                         // Kept for the error and panic paths: a request whose
@@ -403,6 +411,7 @@ where
                         let queued = ReplyQueued::default();
                         let mut request = McpRequest::new(msg)
                             .with(queued.clone())
+                            .with(admission.clone())
                             .with(connection_id.clone())
                             .with(peer.clone())
                             .with(turbomcp_core::ConnectionClosed(closed.clone()));
@@ -431,7 +440,8 @@ where
                                 }),
                             };
                         handlers.spawn(async move {
-                            let _permit = permit; // released when the handler ends
+                            // Given back when this ends, unless the handler took it.
+                            let _slot = admission.release_on_drop();
                             // Marked on every path, so nothing waits forever.
                             let _queued = MarkOnDrop(queued);
                             match catch_handler_panic(reply_id.clone(), call).await {

@@ -107,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   told and runs on until it stops, and its place used to be given back at
   once, so a client could start a slow call, hang up, and start another,
   running more at once than the limit allows.
+- **Behavior change:** the same holds for a call answered by
+  `ServerBuilder::with_call_timeout` on stdio, WebSocket and every stream the
+  serve driver runs: it keeps its place under `ServeConfig::with_max_in_flight`
+  until its handler ends. Its place used to go back with the timeout's
+  answer while the handler ran on, so six calls could run at once on a
+  connection limited to two.
 - The OAuth session forgets prompt counts older than their window, so a
   server naming a new scope set on every challenge doesn't grow them.
 - A tool the server doesn't list makes the client list the tools once per
