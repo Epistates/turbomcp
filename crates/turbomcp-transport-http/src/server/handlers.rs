@@ -482,6 +482,7 @@ where
             state.sse_keepalive,
             state.shutdown.clone(),
         ),
+        last,
     )
 }
 
@@ -589,7 +590,7 @@ where
                     reply_response(state, &reply, challenge.as_ref(), stateless_request)
                 }
                 // Cancelled before it answered: nothing to say.
-                Ok(Ok(None)) | Err(_) => StatusCode::ACCEPTED.into_response(),
+                Ok(Ok(None)) | Err(_) => empty_stream(),
                 Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
             },
         },
@@ -668,16 +669,17 @@ where
         recorder.finish().await;
     });
 
+    let mut outcome = outcome;
     tokio::select! {
         biased;
         first = events.recv() => match first {
-            None => StatusCode::ACCEPTED.into_response(),
+            None => empty_stream(),
             // Answered with nothing on the way: plain JSON, with the status
             // the outcome calls for.
-            Some((_, JsonRpcMessage::Response(_))) => match outcome.await {
+            Some((_, JsonRpcMessage::Response(_))) => match (&mut outcome).await {
                 Ok(Ok(Some(reply))) => reply_response(state, &reply, challenge.as_ref(), false),
                 Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
-                Ok(Ok(None)) | Err(_) => StatusCode::ACCEPTED.into_response(),
+                Ok(Ok(None)) | Err(_) => empty_stream(),
             },
             Some(first) => {
                 publisher.publish().await;
@@ -691,6 +693,14 @@ where
                     None,
                 )
             }
+        },
+        // The call ended and nothing reached the stream: it was cancelled
+        // (a reply is emitted before the outcome, so `events` has it).
+        // Waiting out the upgrade would hold the POST for nothing.
+        ended = &mut outcome => match ended {
+            Ok(Ok(Some(reply))) => reply_response(state, &reply, challenge.as_ref(), false),
+            Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
+            Ok(Ok(None)) | Err(_) => empty_stream(),
         },
         () = tokio::time::sleep(state.sse_upgrade_after) => {
             publisher.publish().await;

@@ -180,6 +180,22 @@ pub(super) fn sse_response(
         .into_response()
 }
 
+/// The answer to a request POST whose request ended with nothing to say (it
+/// was cancelled): a stream that ends with nothing on it. A request POST
+/// gets `text/event-stream` or `application/json` ("the server MUST either
+/// return" one), and a cancelled request no response, so a `202` was wrong,
+/// and so would any JSON body be.
+pub(super) fn empty_stream() -> Response {
+    (
+        [(
+            HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        )],
+        Sse::new(futures::stream::empty::<Result<Event, Infallible>>()),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

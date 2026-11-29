@@ -63,7 +63,7 @@ use reject::{
     sessions_need_an_owner, too_many_requests, unknown_event_rejection,
     unsupported_media_type_rejection, version_header_rejection,
 };
-use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, request_stream, sse_response};
+use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, empty_stream, request_stream, sse_response};
 use streams::{StreamBudget, StreamSlot};
 use turbomcp_service::__private::Admission;
 use validate::{

@@ -347,3 +347,105 @@ async fn delete_answers_405() {
     let resp = app().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+/// `wait` runs until its request is cancelled.
+#[derive(Clone)]
+struct Waits;
+
+impl McpServerCore for Waits {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("waits", "0.1.0")
+    }
+}
+
+impl WithTools for Waits {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![neutral::Tool::new(
+            "wait",
+            json!({"type": "object"}),
+        )]))
+    }
+
+    async fn call_tool(
+        &self,
+        ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        ctx.base.cancellation.cancelled().await;
+        Err(turbomcp_core::McpError::internal("cancelled"))
+    }
+}
+
+/// A request POST is answered with a stream or a JSON body ("the server
+/// MUST either return `Content-Type: text/event-stream` … or
+/// `Content-Type: application/json`"), and a cancelled request with no
+/// response: one cancelled before it said anything gets, at once, a stream
+/// that ends with nothing on it. Without an event store it got a bare
+/// `202`; with one, the stream came only when the endpoint gave up waiting,
+/// 5 s on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_cancelled_before_it_answered_gets_an_empty_stream() {
+    for resumable in [true, false] {
+        let config = if resumable {
+            HttpConfig::new()
+        } else {
+            HttpConfig::new().without_event_store()
+        };
+        let app = service(
+            VersionDispatcher::new(Waits, MethodRouter::new().with_tools()),
+            config,
+        );
+        let resp = app
+            .clone()
+            .oneshot(post(initialize_body(), &[]))
+            .await
+            .unwrap();
+        let sid = resp.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let session: [(&str, &str); 2] = [
+            ("mcp-session-id", sid.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+        ];
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        app.clone()
+            .oneshot(post(initialized, &session))
+            .await
+            .unwrap();
+
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "wait", "arguments": {} }
+        });
+        let calling = tokio::spawn(app.clone().oneshot(post(call, &session)));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let cancel = json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": 2 }
+        });
+        let resp = app.clone().oneshot(post(cancel, &session)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(2), calling)
+            .await
+            .unwrap_or_else(|_| panic!("resumable={resumable}: the cancelled call waits"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "resumable={resumable}");
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+            "text/event-stream",
+            "resumable={resumable}"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            body.is_empty(),
+            "resumable={resumable}: nothing on the stream: {body:?}"
+        );
+    }
+}
