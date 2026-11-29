@@ -143,9 +143,11 @@ struct Cached {
 /// The principal is the answer's `sub`, or, for a client-credentials token
 /// that names no user, its `client_id`: the identifier RFC 9068 §2.2 has a
 /// JWT access token carry in `sub` for one, so a client is the same
-/// principal however its token is checked. A client whose id matched a
-/// user's `sub` would be that user, so this relies on the authorization
-/// server not letting clients choose their own ids (RFC 9068 §5).
+/// principal however its token is checked. Either way it is
+/// [keyed apart from users](turbomcp_core::Identity::is_client), so a
+/// client whose id reads as a user's `sub` doesn't share what that user
+/// owns, even where the authorization server lets clients choose their own
+/// ids (RFC 9068 §5).
 pub struct IntrospectionValidator {
     endpoint: String,
     auth: ClientAuth,

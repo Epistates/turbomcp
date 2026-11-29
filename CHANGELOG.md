@@ -62,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `tasks/list` cursor handed out by beta.2 reads as past the last page on
   beta.3: a client paginating across the upgrade sees its listing end, and
   starts again.
+- **A client acting for itself is a principal of its own.** A token whose
+  subject is its own `client_id` (a client-credentials token) gets a
+  principal key apart from every user's (`Identity::principal_key`), so what
+  such a client created under beta.2 (a legacy session, a task) is another
+  principal's after the upgrade: the client opens a new session and doesn't
+  see its old tasks. A user's key is unchanged.
 
 ### Added
 
@@ -101,7 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with_cancellation, with_extensions}`, `LogLevel::as_str` and `Display`,
   `TraceContext::{new, with_tracestate, with_baggage}`, `RequestId: Display`,
   `Ord`, `AsRef<str>`, `Borrow<str>` and `From<Arc<str>>` on `ConnectionId`
-  and `SessionId`, `scopes::satisfies_claims`.
+  and `SessionId`, `scopes::satisfies_claims`, `Identity::is_client`.
 - The facade re-exports `DropGuard`, `TraceContext`, `CapabilityFlags`,
   `RootsChangedHandler`, `StdioError`, `StdioTransport`, `ScopeChallenge`,
   `bearer_of`, `AsyncRateLimiter` and `RateLimitFuture`, and the prelude
@@ -318,6 +324,11 @@ Each of these is a **behavior change**.
   gives it a grace) stopped counting when the socket did, so a client could
   start slow calls, close, connect again, and run more at once than the
   limits allow.
+- A client-credentials token whose client id is the same text as a user's
+  subject at the same issuer no longer shares that user's principal: their
+  legacy sessions, tasks and per-caller quotas are apart. An authorization
+  server that lets clients choose their ids (a Client ID Metadata
+  Document's URL, say) let such a client act on what the user owned.
 - A WebSocket handshake in a version other than 13 gets `426 Upgrade
   Required` with `Sec-WebSocket-Version: 13`, as RFC 6455 requires, so the
   client can retry in it; it got a bare `400`.
@@ -338,8 +349,7 @@ Each of these is a **behavior change**.
   ends.
 - `IntrospectionValidator` says how it picks a token's principal (`sub`,
   else a client-credentials token's `client_id`, as RFC 9068 has a JWT
-  carry it) and that this relies on the authorization server not letting
-  clients choose their own ids.
+  carry it).
 - The workspace's docs build with `-D warnings` on default features.
 
 ### Internal

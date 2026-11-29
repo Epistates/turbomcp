@@ -48,7 +48,10 @@ application tests before serving traffic. Validators are cached by schema value
 in a bounded cache, so changed definitions do not reuse an old validator.
 
 Legacy sessions bind to the creating issuer and subject, rather than an access
-token; refreshing credentials preserves the session. Another principal cannot
+token; refreshing credentials preserves the session. A client acting for
+itself (a client-credentials token, whose subject is its own `client_id`) is a
+principal apart from every user, so a client id that reads as a user's subject
+owns nothing of that user's. Another principal cannot
 POST, subscribe with GET, or DELETE that session. Anonymous sessions remain
 anonymous. Custom `SessionBackend` implementations must persist the new
 `SessionState::owner`; custom `SessionTerminator` implementations must implement

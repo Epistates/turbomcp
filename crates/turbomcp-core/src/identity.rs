@@ -62,16 +62,37 @@ impl Identity {
         }
     }
 
-    /// Stable issuer-and-subject key for identity-bound sessions and quotas.
-    /// Token rotation and scope changes preserve this key. Anonymous callers
-    /// have no key; callers must not log the returned identity data.
+    /// Stable issuer-and-subject key for identity-bound sessions, tasks and
+    /// quotas. Token rotation and scope changes preserve this key. A
+    /// [client acting for itself](Self::is_client) is keyed apart from the
+    /// users of the same issuer, so a client whose id reads as a user's
+    /// subject never shares that user's key. Anonymous callers have no key;
+    /// callers must not log the returned identity data.
     #[must_use]
     pub fn principal_key(&self) -> Option<String> {
         self.subject().map(|subject| {
             let iss = self.claim("iss").and_then(Value::as_str);
-            serde_json::to_string(&(iss, subject))
-                .unwrap_or_else(|_| alloc::format!("{iss:?}:{subject}"))
+            if self.is_client() {
+                serde_json::to_string(&(iss, subject, "client"))
+                    .unwrap_or_else(|_| alloc::format!("{iss:?}:{subject}:client"))
+            } else {
+                serde_json::to_string(&(iss, subject))
+                    .unwrap_or_else(|_| alloc::format!("{iss:?}:{subject}"))
+            }
         })
+    }
+
+    /// Whether this identity is a client acting for itself rather than for a
+    /// user: its subject is its own `client_id`. A client-credentials JWT
+    /// names the client as `sub` (RFC 9068 §2.2), and an introspected token
+    /// with no `sub` is the client its `client_id` names. Authorization
+    /// servers that let clients pick their ids (a Client ID Metadata
+    /// Document's URL, say) leave nothing else to tell such a client from a
+    /// user with the same subject (RFC 9068 §5).
+    #[must_use]
+    pub fn is_client(&self) -> bool {
+        self.subject()
+            .is_some_and(|subject| self.claim("client_id").and_then(Value::as_str) == Some(subject))
     }
 
     /// The authenticated subject, if this identity has one.
@@ -202,6 +223,51 @@ mod tests {
         let dbg = format!("{id:?}");
         assert!(dbg.contains("custom-sub"));
         assert!(!dbg.contains("read")); // Custom Debug never shows values
+    }
+
+    /// A token issued to a client acting for itself (client credentials)
+    /// carries the client's id as `sub` (RFC 9068 §2.2) or, introspected,
+    /// may name only its `client_id`. Either way it is keyed apart from
+    /// users: an authorization server that lets clients pick their ids (a
+    /// URL client id, say) could otherwise mint a client whose tokens are a
+    /// user's principal.
+    #[test]
+    fn a_client_acting_for_itself_is_keyed_apart_from_users() {
+        let claims = |pairs: &[(&str, &str)]| -> serde_json::Map<String, Value> {
+            pairs.iter().map(|(k, v)| ((*k).into(), json!(v))).collect()
+        };
+        let user = Identity::bearer(
+            "alice",
+            claims(&[
+                ("iss", "https://as"),
+                ("sub", "alice"),
+                ("client_id", "app"),
+            ]),
+        );
+        let as_jwt = Identity::bearer(
+            "alice",
+            claims(&[
+                ("iss", "https://as"),
+                ("sub", "alice"),
+                ("client_id", "alice"),
+            ]),
+        );
+        let introspected = Identity::bearer(
+            "alice",
+            claims(&[("iss", "https://as"), ("client_id", "alice")]),
+        );
+        assert!(!user.is_client());
+        assert!(as_jwt.is_client());
+        assert!(introspected.is_client());
+        assert_ne!(user.principal_key(), as_jwt.principal_key());
+        assert_eq!(
+            as_jwt.principal_key(),
+            introspected.principal_key(),
+            "a client is one principal however its token is checked"
+        );
+        // A user's key is what it was, so what a user owns stays theirs.
+        assert_eq!(user.principal_key().unwrap(), r#"["https://as","alice"]"#);
+        assert!(!Identity::Anonymous.is_client());
     }
 
     #[test]
