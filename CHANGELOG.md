@@ -105,9 +105,9 @@ Each of these is a **behavior change**.
   its own keeps `result: null`, as a `JsonRpcMessage` already did.
 - **Trace context.** Of a request's `_meta` trace context, a `traceparent`
   is kept only in W3C form, and a `tracestate` over 512 bytes or `baggage`
-  over 8 KiB, or either with a control character, is dropped (the rest is
-  kept). The `related-task` and `serverInfo` keys are the framework's and
-  aren't propagated.
+  over 8 KiB, or either with a control character other than a tab, is
+  dropped (the rest is kept). The `related-task` and `serverInfo` keys are
+  the framework's and aren't propagated.
 - **Sampling.** `CreateMessageResult` refuses an unknown `role` (beta.2 read
   it as the assistant's). `CreateMessageParams` refuses an unknown
   `includeContext` or `toolChoice.mode`, a malformed tool and a negative

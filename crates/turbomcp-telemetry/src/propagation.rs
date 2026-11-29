@@ -44,7 +44,7 @@ fn max_bytes_for(key: &str) -> usize {
 
 /// Adapts an MCP `_meta` object to the OTel [`Extractor`] interface (string
 /// values only — the W3C keys are all strings), enforcing W3C length bounds
-/// and rejecting ASCII control characters.
+/// and rejecting ASCII control characters other than the tab.
 struct MetaExtractor<'a> {
     meta: &'a Map<String, Value>,
     allow_baggage: bool,
@@ -56,7 +56,11 @@ impl Extractor for MetaExtractor<'_> {
             return None;
         }
         let value = self.meta.get(key).and_then(Value::as_str)?;
-        if value.len() > max_bytes_for(key) || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        // A tab is whitespace W3C lists allow around their commas; any other
+        // control character, a line break above all, is refused.
+        if value.len() > max_bytes_for(key)
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
             return None;
         }
         Some(value)
@@ -158,6 +162,27 @@ mod tests {
             format!("{:032x}", sc.trace_id()),
             "0af7651916cd43dd8448eb211c80319c"
         );
+    }
+
+    #[test]
+    fn a_tab_in_tracestate_is_allowed_and_a_line_break_is_not() {
+        let with = |tracestate: &str| {
+            let mut meta = Map::new();
+            meta.insert(
+                "traceparent".into(),
+                json!("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+            );
+            meta.insert("tracestate".into(), json!(tracestate));
+            let cx = extract(&meta);
+            cx.span()
+                .span_context()
+                .trace_state()
+                .get("b")
+                .map(str::to_owned)
+        };
+        // W3C's list syntax allows a space or a tab around each comma.
+        assert_eq!(with("a=1,\tb=2").as_deref(), Some("2"));
+        assert_eq!(with("a=1,\r\nb=2"), None);
     }
 
     #[test]

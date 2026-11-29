@@ -260,9 +260,10 @@ fn is_traceparent(value: &str) -> bool {
 }
 
 /// Whether `value` may travel as a header: at most `max` bytes, and no
-/// control character (a CR or LF in one would end the header line).
+/// control character (a CR or LF in one would end the header line) but the
+/// tab, which W3C lists allow around their commas.
 fn is_header_value(value: &str, max: usize) -> bool {
-    value.len() <= max && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    value.len() <= max && !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 #[doc(hidden)]
@@ -443,5 +444,13 @@ mod tests {
             extract_trace_context(&meta).unwrap().baggage.is_none(),
             "over 8 KiB"
         );
+
+        // W3C lists allow optional whitespace, a space or a tab, around
+        // their commas; only a line break could end a header.
+        meta.insert(keys::TRACESTATE.into(), json!("a=1,\tb=2"));
+        meta.insert(keys::BAGGAGE.into(), json!("k=v,\tk2=v2"));
+        let tc = extract_trace_context(&meta).unwrap();
+        assert_eq!(tc.tracestate.as_deref(), Some("a=1,\tb=2"), "a tab");
+        assert_eq!(tc.baggage.as_deref(), Some("k=v,\tk2=v2"), "a tab");
     }
 }
