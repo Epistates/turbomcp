@@ -108,3 +108,75 @@ async fn delete_is_honored(serve: impl FnOnce(Http) -> Serving) {
         .unwrap()
         .expect("serving exits Ok");
 }
+
+/// A layer of the application's own that panics, in `poll_ready` or in the
+/// synchronous part of `call`, answers its request with `-32603`, as a
+/// panicking handler does, rather than dropping the connection with no
+/// answer. The serve driver already did this for stdio and WebSocket.
+#[derive(Clone)]
+struct Panicky<S> {
+    inner: S,
+    in_ready: bool,
+}
+
+impl<S> tower::Service<turbomcp::McpRequest> for Panicky<S>
+where
+    S: tower::Service<turbomcp::McpRequest>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        assert!(!self.in_ready, "a layer's bug, in poll_ready");
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: turbomcp::McpRequest) -> Self::Future {
+        if matches!(&request.message, turbomcp::JsonRpcMessage::Request(r) if r.method == "initialize")
+        {
+            panic!("a layer's bug, in call");
+        }
+        self.inner.call(request)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layer_that_panics_answers_its_request_with_an_internal_error() {
+    for in_ready in [false, true] {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let config = HttpConfig::new().with_shutdown(shutdown.clone());
+        let layer = tower::layer::layer_fn(move |inner| Panicky { inner, in_ready });
+        tokio::spawn(
+            Greeter
+                .into_server()
+                .layer(layer)
+                .serve(Http::listener(listener).with_config(config)),
+        );
+        let answer = reqwest::Client::new()
+            .post(format!("http://{addr}/mcp"))
+            .header("accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "c", "version": "1" },
+                }
+            }))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("in_ready={in_ready}: no answer: {e}"));
+        let body: serde_json::Value = answer.json().await.unwrap();
+        assert_eq!(body["id"], 7, "in_ready={in_ready}: {body}");
+        assert_eq!(body["error"]["code"], -32603, "in_ready={in_ready}: {body}");
+        shutdown.cancel();
+    }
+}

@@ -76,7 +76,9 @@ pub mod __private {
         pub use crate::mcp_headers::*;
     }
     pub use crate::network::client_key;
-    pub use crate::panic::{catch_handler_panic, catch_panic};
+    pub use crate::panic::{
+        call_catching_panics, catch_handler_panic, catch_panic, ready_catching_panics,
+    };
     pub use crate::peer::{SessionStreams, StreamGuard};
     pub use crate::serve::ReplyQueued;
 }

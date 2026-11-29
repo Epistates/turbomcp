@@ -19,7 +19,7 @@ use std::any::Any;
 use std::panic::AssertUnwindSafe;
 
 use futures::FutureExt as _;
-use turbomcp_core::{JsonRpcMessage, RequestId};
+use turbomcp_core::{JsonRpcMessage, McpRequest, RequestId};
 
 use crate::ProtocolError;
 
@@ -42,6 +42,49 @@ where
     match catch_panic(fut).await {
         Ok(outcome) => outcome,
         Err(detail) => Ok(panic_reply(id, &detail)),
+    }
+}
+
+/// Wait for `service` to be ready, a panic in its `poll_ready` (a layer's)
+/// becoming an internal error rather than unwinding the caller's task.
+///
+/// # Errors
+/// The service's own readiness error, or [`ProtocolError::Internal`] when
+/// `poll_ready` panicked.
+pub async fn ready_catching_panics<S>(service: &mut S) -> Result<(), ProtocolError>
+where
+    S: tower::Service<McpRequest, Error = ProtocolError>,
+{
+    match catch_panic(futures::future::poll_fn(|cx| service.poll_ready(cx))).await {
+        Ok(ready) => ready,
+        Err(detail) => {
+            tracing::error!(panic = detail, "service panicked in poll_ready");
+            Err(ProtocolError::Internal("handler panicked".to_owned()))
+        }
+    }
+}
+
+/// Call a ready `service` with `request`, a panic in `call` itself (a
+/// layer's synchronous part) or later in its future becoming the `-32603`
+/// answer [`catch_handler_panic`] gives. Build it where the call is made:
+/// what it returns can be polled from wherever the answer is awaited.
+///
+/// # Errors
+/// The service's own error, passed on; a panic is an `Ok` error response.
+pub fn call_catching_panics<S>(
+    service: &mut S,
+    id: Option<RequestId>,
+    request: McpRequest,
+) -> impl Future<Output = Result<Option<JsonRpcMessage>, ProtocolError>> + use<S>
+where
+    S: tower::Service<McpRequest, Response = Option<JsonRpcMessage>, Error = ProtocolError>,
+{
+    let call = std::panic::catch_unwind(AssertUnwindSafe(|| service.call(request)));
+    async move {
+        match call {
+            Ok(fut) => catch_handler_panic(id, fut).await,
+            Err(payload) => Ok(panic_reply(id, unwind_detail(&*payload))),
+        }
     }
 }
 

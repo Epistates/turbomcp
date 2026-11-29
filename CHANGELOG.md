@@ -279,8 +279,8 @@ Each of these is a **behavior change**.
   server sent after it arrived.
 - A detached resumable `GET` stream on a busy session expires as an idle
   one does.
-- A panic in a service's `poll_ready` or `call` answers the request with
-  `-32603` rather than ending the connection, a full control budget no
+- A panic in a service's `poll_ready` or `call` (a layer's, say) answers the
+  request with `-32603` rather than ending the connection, over HTTP too, a full control budget no
   longer deadlocks a connection whose handlers wait on the client, and with
   the outbound queue full the serve driver holds up to 64 refusals rather
   than ending the connection.

@@ -22,7 +22,6 @@ use handlers::{health, mcp_delete, mcp_get, mcp_post, resource_metadata};
 #[cfg(feature = "websocket")]
 pub use websocket::WebSocketConfig;
 
-use std::future::poll_fn;
 use std::net::SocketAddr;
 
 use ipnet::IpNet;
@@ -43,7 +42,9 @@ use turbomcp_core::codec::{Codec, DefaultCodec};
 use turbomcp_core::{
     Extensions, JsonRpcMessage, McpRequest, ObservedHeaders, ProtocolVersion, SessionId, meta,
 };
-use turbomcp_service::__private::{SessionStreams, catch_handler_panic, close_then_shut_down};
+use turbomcp_service::__private::{
+    SessionStreams, call_catching_panics, close_then_shut_down, ready_catching_panics,
+};
 use turbomcp_service::{
     AsyncRateLimiter, CancellationToken, HttpAuthenticator, McpService, NetworkFacts, Peer,
     ProtocolError, RateKey, ScopeChallenge, Serve, ServerHandle, SessionTerminator,

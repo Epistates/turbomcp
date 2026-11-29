@@ -321,10 +321,10 @@ where
     }
 
     let mut svc = state.service.clone();
-    if let Err(e) = poll_fn(|cx| svc.poll_ready(cx)).await {
+    if let Err(e) = ready_catching_panics(&mut svc).await {
         return protocol_error_response(&e, id);
     }
-    match catch_handler_panic(id.clone(), svc.call(request)).await {
+    match call_catching_panics(&mut svc, id.clone(), request).await {
         Ok(Some(reply)) => {
             let mut resp = encode_json_response(&state.codec, &reply);
             // `initialize` reaches this inline path rather than `request_post`,
@@ -445,10 +445,10 @@ where
 
     let id = request_id(&request.message);
     let mut svc = state.service.clone();
-    if let Err(e) = poll_fn(|cx| svc.poll_ready(cx)).await {
+    if let Err(e) = ready_catching_panics(&mut svc).await {
         return protocol_error_response(&e, id);
     }
-    match catch_handler_panic(id.clone(), svc.call(request)).await {
+    match call_catching_panics(&mut svc, id.clone(), request).await {
         // Accepted: no JSON-RPC response; the ack notification is already in
         // the channel as the stream's first event.
         Ok(None) => {}
@@ -540,7 +540,7 @@ where
     let (outlet, mut rx) = Outlet::open("http-post", &mut request);
 
     let mut svc = state.service.clone();
-    if let Err(e) = poll_fn(|cx| svc.poll_ready(cx)).await {
+    if let Err(e) = ready_catching_panics(&mut svc).await {
         return protocol_error_response(&e, Some(request_id));
     }
     // The request slot goes with the call, so a call that outlives its
@@ -549,7 +549,7 @@ where
     // (see `Admission`). The call's task gives it back when it ends, if
     // nothing took it.
     request.extensions.insert(admission.clone());
-    let call = catch_handler_panic(Some(request_id.clone()), svc.call(request));
+    let call = call_catching_panics(&mut svc, Some(request_id.clone()), request);
     let slot = admission.release_on_drop();
     // The call's outcome travels apart from its mid-flight messages, so a
     // protocol error keeps its HTTP status (404 for an unknown session, 503
@@ -626,11 +626,11 @@ where
     let challenge = request.extensions.get::<ScopeChallenge>().cloned();
     let (outlet, mut call_rx) = Outlet::open("http-post", &mut request);
     let mut svc = state.service.clone();
-    if let Err(e) = poll_fn(|cx| svc.poll_ready(cx)).await {
+    if let Err(e) = ready_catching_panics(&mut svc).await {
         return protocol_error_response(&e, Some(request_id));
     }
     request.extensions.insert(admission.clone());
-    let call = catch_handler_panic(Some(request_id.clone()), svc.call(request));
+    let call = call_catching_panics(&mut svc, Some(request_id.clone()), request);
     let slot = admission.release_on_drop();
     let (attached, mut events) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
     let (recorder, publisher) = state.resumable.open_held(store, &session, attached);
