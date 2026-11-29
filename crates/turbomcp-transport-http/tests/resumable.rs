@@ -446,9 +446,15 @@ async fn a_polled_stream_closes_its_connection_and_resumes() {
             .to_vec(),
     )
     .unwrap();
+    let closing = first
+        .split("\n\n")
+        .find(|event| event.lines().any(|line| line == "retry: 10"))
+        .unwrap_or_else(|| panic!("the close says when to come back: {first:?}"));
+    // SSE parsers (browsers' EventSource, eventsource-stream) surface an
+    // event only when it has a data line, and its `retry` with it.
     assert!(
-        first.contains("retry: 10"),
-        "the close says when to come back: {first}"
+        closing.lines().any(|line| line.starts_with("data:")),
+        "a close event without a data line is never seen, nor its retry: {closing:?}"
     );
     let mut seen = events_of(&first);
     let mut last = seen.last().unwrap().0.clone();

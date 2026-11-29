@@ -837,21 +837,22 @@ pub(super) fn resumable_stream(
     // "If the server does close the connection prior to terminating the SSE
     // stream, it SHOULD send an SSE event with a standard `retry` field
     // before closing the connection."
-    let deadline = polling.map(|p| (tokio::time::Instant::now() + p.close_after, p.retry));
+    let deadline = polling.map(|p| tokio::time::Instant::now() + p.close_after);
+    // Set when the stream is cut short for polling, so the close event, with
+    // its `retry`, goes out after the last event.
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cut_short = Arc::clone(&polled);
     let tail = futures::stream::unfold(live.filter(|_| !ended).map(|rx| (rx, hold)), move |live| {
         let stream = tail_stream.clone();
+        let cut_short = Arc::clone(&cut_short);
         async move {
             let (mut rx, hold) = live?;
             let next = match deadline {
-                Some((at, retry)) => tokio::select! {
+                Some(at) => tokio::select! {
                     next = rx.recv() => next,
                     () = tokio::time::sleep_until(at) => {
-                        // Include an empty `data` field so standard SSE parsers
-                        // dispatch the event and surface the `retry` directive.
-                        return Some((
-                            Ok(Event::default().retry(retry).data("").comment("poll")),
-                            None,
-                        ));
+                        cut_short.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return None;
                     }
                 },
                 None => rx.recv().await,
@@ -872,18 +873,29 @@ pub(super) fn resumable_stream(
         sse,
     )
         .into_response();
-    if !prime {
+    let retry = polling.map(|p| p.retry);
+    if !prime && retry.is_none() {
         return response;
     }
-    // The priming event is "an event ID and an empty data field", written
+    // The priming event is "an event ID and an empty data field", and the
+    // polling close event a `retry` and an empty data field, both written
     // out by hand: axum drops an empty `data`, and an event with no data
-    // field at all is one most SSE parsers never surface, id included, so
-    // the client would have nothing to resume from.
+    // field at all is one SSE parsers never surface, its id and `retry`
+    // included, so the client would have nothing to resume from, or come
+    // back on its own schedule.
     let (parts, body) = response.into_parts();
-    let primer = Bytes::from(format!("id: {}\ndata: \n\n", event_id(&stream, 0)));
+    let primer = prime.then(|| Bytes::from(format!("id: {}\ndata: \n\n", event_id(&stream, 0))));
+    let close = futures::stream::once(async move {
+        retry
+            .filter(|_| polled.load(std::sync::atomic::Ordering::SeqCst))
+            .map(|retry| Bytes::from(format!(": poll\nretry: {}\ndata: \n\n", retry.as_millis())))
+    });
     let body = futures::StreamExt::chain(
-        futures::stream::once(async move { Ok::<_, axum::Error>(primer) }),
-        body.into_data_stream(),
+        futures::stream::iter(primer.map(Ok::<_, axum::Error>)),
+        futures::StreamExt::chain(
+            body.into_data_stream(),
+            futures::StreamExt::filter_map(close, |chunk| futures::future::ready(chunk.map(Ok))),
+        ),
     );
     Response::from_parts(parts, axum::body::Body::from_stream(body))
 }
