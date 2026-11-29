@@ -44,7 +44,10 @@ pub async fn fetch_server_card(
         request = request.header(IF_NONE_MATCH, etag);
     }
     let fail = |why: String| HttpClientError::ServerCard(format!("{url}: {why}"));
-    let response = request.send().await.map_err(|e| fail(e.to_string()))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|e| fail(e.without_url().to_string()))?;
     match response.status() {
         reqwest::StatusCode::NOT_MODIFIED => return Ok(FetchedCard::NotModified),
         reqwest::StatusCode::OK => {}

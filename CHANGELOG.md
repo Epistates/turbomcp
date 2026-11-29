@@ -125,6 +125,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The HTTP client transport, and the OAuth helpers' requests, no longer put
+  the endpoint's URL in their errors and logs. An error from the HTTP
+  library names the URL, query and userinfo included, so a credential
+  carried in an endpoint URL could reach whoever saw the error.
 - `turbomcp proxy --http` with port 0 advertises the port it got. The
   gateway bound its address only once it started serving, after building
   the OAuth resource URL and metadata URL from the address it was given, so

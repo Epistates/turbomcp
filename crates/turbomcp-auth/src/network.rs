@@ -220,7 +220,7 @@ impl NetworkPolicy {
         tokio::time::timeout(self.timeout, client.execute(request))
             .await
             .map_err(|_| "authorization request deadline exceeded".to_owned())?
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.without_url().to_string())
     }
 
     #[cfg(any(
@@ -231,7 +231,11 @@ impl NetworkPolicy {
     pub(crate) async fn body(&self, mut response: reqwest::Response) -> Result<Vec<u8>, String> {
         tokio::time::timeout(self.timeout, async {
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| e.without_url().to_string())?
+            {
                 if chunk.len() > self.max_response_bytes.saturating_sub(bytes.len()) {
                     return Err("authorization response exceeds byte limit".into());
                 }

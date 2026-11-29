@@ -222,7 +222,7 @@ async fn reinitialize(shared: &Arc<Shared>, handshake: &JsonRpcMessage) -> Resul
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("re-initialize failed: {e}"))?;
+        .map_err(|e| format!("re-initialize failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("re-initialize answered {}", resp.status()));
     }
@@ -279,7 +279,7 @@ async fn reinitialize(shared: &Arc<Shared>, handshake: &JsonRpcMessage) -> Resul
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("initialized notification failed: {e}"))?;
+        .map_err(|e| format!("initialized notification failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!(
             "initialized notification answered {}",
@@ -309,7 +309,7 @@ async fn reinitialize(shared: &Arc<Shared>, handshake: &JsonRpcMessage) -> Resul
             Ok(resp) => {
                 let _ = bounded_body(resp, &shared.limits).await;
             }
-            Err(e) => tracing::debug!(error = %e, "could not restore session state"),
+            Err(e) => tracing::debug!(error = %e.without_url(), "could not restore session state"),
         }
     }
     Ok(())
@@ -531,7 +531,11 @@ async fn bounded_body(
 ) -> Result<Vec<u8>, String> {
     tokio::time::timeout(limits.body_timeout, async {
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
             if chunk.len() > limits.max_response_bytes.saturating_sub(body.len()) {
                 return Err("HTTP body limit exceeded".into());
             }
@@ -549,7 +553,7 @@ fn bounded_sse(
     bounded_events(
         response
             .bytes_stream()
-            .map(|chunk| chunk.map_err(std::io::Error::other)),
+            .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.without_url()))),
         max_bytes,
     )
 }
@@ -1216,7 +1220,9 @@ async fn pump(
         let resp = attempt
             .send()
             .await
-            .map_err(|e| format!("request failed: {e}"))?;
+            // A reqwest error names its URL, query and userinfo included, and an
+            // endpoint URL may carry a credential, so errors are shown without it.
+            .map_err(|e| format!("request failed: {}", e.without_url()))?;
         let status = resp.status();
         if status.is_success() {
             break resp;
@@ -1499,7 +1505,7 @@ async fn pump_sse(
             .await
             .send()
             .await
-            .map_err(|e| format!("SSE resume failed: {e}"))?;
+            .map_err(|e| format!("SSE resume failed: {}", e.without_url()))?;
         if !response.status().is_success() {
             return Err(format!("SSE resume refused: {}", response.status()).into());
         }
@@ -1705,7 +1711,7 @@ async fn listen(shared: Arc<Shared>) {
             }
             Err(e) => {
                 refusals = refusals.saturating_add(1);
-                tracing::debug!(error = %e, "standalone sse stream failed; retrying");
+                tracing::debug!(error = %e.without_url(), "standalone sse stream failed; retrying");
             }
         }
 
