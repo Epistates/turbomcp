@@ -178,7 +178,8 @@ Each of these is a **behavior change**.
   re-initialize that gets `401` or `403`
   asks `on_challenge` (twice at most), which runs one at a time and at most
   256 scope sets per 10 minutes. Session recovery replays at most 1,024
-  subscriptions.
+  subscriptions, and finishes the replay even when the call that found the
+  session expired is given up on partway through.
 - **Resource server.** The JWKS drops keys it can't decode or whose
   `key_ops` lack `verify`. Introspection reads a fractional `exp` or `nbf` as the
   NumericDate it is (rounded toward expiring sooner) and refuses a

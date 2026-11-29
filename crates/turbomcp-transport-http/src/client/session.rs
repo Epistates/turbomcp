@@ -220,10 +220,29 @@ pub(super) async fn reinitialize(
         ));
     }
     *shared.session.lock() = Some(sid.clone());
-    // The session's own state, set up again. Best effort: a refusal (a
-    // resource that no longer exists) is the server's answer to give, and
-    // the session itself is fine.
+    // The session's own state, set up again, before the call that found the
+    // session expired goes on. On a task of its own: that call can be given
+    // up on (its timeout, a notification's cap) partway through a long
+    // replay, and the new session is in place by then, so a replay cut short
+    // would never be finished. Dropping the handle leaves the task running.
     let replay = shared.replay.lock().requests();
+    if !replay.is_empty() {
+        let replaying = Arc::clone(shared);
+        let restoring = shared.tasks.spawn(async move {
+            tokio::select! {
+                () = replaying.shutdown.cancelled() => {}
+                () = restore(&replaying, &sid, replay) => {}
+            }
+        });
+        let _ = restoring.await;
+    }
+    Ok(())
+}
+
+/// Send `replay` (the subscriptions and log level a session had) on the new
+/// session `sid`. Best effort: a refusal (a resource that no longer exists)
+/// is the server's answer to give, and the session itself is fine.
+async fn restore(shared: &Shared, sid: &str, replay: Vec<JsonRpcMessage>) {
     for request in replay {
         let Ok(body) = serde_json::to_string(&request) else {
             continue;
@@ -233,7 +252,7 @@ pub(super) async fn reinitialize(
             .post(&shared.url)
             .header(ACCEPT, "application/json, text/event-stream")
             .header(CONTENT_TYPE, "application/json")
-            .header(headers::SESSION_ID, sid.as_str())
+            .header(headers::SESSION_ID, sid)
             .body(body);
         if let Some(version) = shared.version.lock().clone() {
             req = req.header(headers::PROTOCOL_VERSION, version);
@@ -246,7 +265,6 @@ pub(super) async fn reinitialize(
             Err(e) => tracing::debug!(error = %e.without_url(), "could not restore session state"),
         }
     }
-    Ok(())
 }
 
 /// The `protocolVersion` a handshake answer carries, in a JSON body or an

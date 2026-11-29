@@ -835,3 +835,72 @@ async fn an_oversized_event_does_not_wedge_the_standalone_stream() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Session recovery restores the session's subscriptions on the call that
+/// found it expired. When that call was given up on (its timeout, a
+/// notification's cap) partway through a long replay, the rest of the replay
+/// went with it, and since the new session was in place by then, recovery
+/// never ran again: those subscriptions were gone for the life of the
+/// connection. The replay now finishes whatever happens to the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_outlives_the_call_that_started_it() {
+    const WATCHED: usize = 20;
+    let mock = Mock::new(|mock, rpc, msg, session| {
+        if let Some(sid) = session
+            && mock.expired.lock().unwrap().iter().any(|e| e == sid)
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        match rpc {
+            "initialize" => initialize_offering(mock, &msg["id"], "2025-11-25"),
+            "<stream>" => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            "tools/list" => result(&msg["id"], json!({ "tools": [] })),
+            // On the new session, each renewal takes a while.
+            "resources/subscribe" if session == Some("session-1") => {
+                let frame = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} }).to_string();
+                let body = Body::from_stream(futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok::<_, Infallible>(frame)
+                }));
+                ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+            }
+            "resources/subscribe" => result(&msg["id"], json!({})),
+            _ => StatusCode::ACCEPTED.into_response(),
+        }
+    });
+    let url = serve(Arc::clone(&mock)).await;
+    let client = ClientBuilder::new("keeper", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .connect(HttpClientTransport::new(&url).unwrap())
+        .await
+        .expect("handshake");
+    for n in 0..WATCHED {
+        client
+            .subscribe_resource(format!("mem://watched/{n}"))
+            .await
+            .unwrap();
+    }
+
+    mock.expired.lock().unwrap().push("session-0".into());
+    // The replay takes about a second; this call gives up long before.
+    let impatient = turbomcp::client::CallOptions::new().with_timeout(Duration::from_millis(200));
+    let _ = client
+        .call_tool_with("anything", Map::new(), &impatient)
+        .await;
+
+    let renewed = || {
+        mock.seen("resources/subscribe")
+            .iter()
+            .filter(|s| s.session.as_deref() == Some("session-1"))
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while renewed() < WATCHED {
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {WATCHED} subscriptions were renewed",
+            renewed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
