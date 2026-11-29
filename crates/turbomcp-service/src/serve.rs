@@ -488,94 +488,97 @@ where
         }
     };
 
-    // A failed or timed-out framed write may have emitted a partial frame.
-    // Never append another frame to that stream during graceful drain.
-    if result.is_err() {
-        handlers.abort_all();
-        return result;
-    }
-    // At EOF the handlers get `eof_grace` to answer, then their
-    // cancellation: see `eof_grace`.
-    let grace = tokio::time::sleep(if eof { eof_grace } else { drain_timeout });
-    tokio::pin!(grace);
-    let mut graced = !eof;
-
-    // Drain, phase 1: in-flight handlers may still emit server-initiated
-    // messages (progress, inline bidi requests) through their `Peer`, so the
-    // queue stays open until they finish. Keep writing
-    // replies and reaping handlers until the set is empty or the deadline
-    // forces an abort.
-    let deadline = Instant::now() + drain_timeout;
-    let drain_deadline = tokio::time::sleep_until(deadline);
-    tokio::pin!(drain_deadline);
-    // Set when a write didn't finish: the stream may end in part of a frame,
-    // so nothing more is written to it. A write that failed is the
-    // transport's failure; one the deadline cut short is the drain running
-    // out of time, a clean end as it is in phase 2.
-    let mut write_broken: Option<Result<(), ProtocolError>> = None;
-    loop {
-        if handlers.is_empty() {
-            break;
+    // One way out of the drain.
+    'drained: {
+        // A failed or timed-out framed write may have emitted a partial frame.
+        // Never append another frame to that stream during graceful drain.
+        if result.is_err() {
+            handlers.abort_all();
+            break 'drained result;
         }
-        tokio::select! {
-            biased;
-            Some(out) = rx.recv() => {
-                match tokio::time::timeout_at(deadline, transport.send(out)).await {
-                    Ok(Ok(())) => {}
-                    unfinished => {
-                        write_broken = Some(match unfinished {
-                            Ok(Err(e)) => Err(ProtocolError::Transport(e.to_string())),
-                            _ => Ok(()),
-                        });
-                        handlers.abort_all();
-                        break;
-                    }
-                }
-            }
-            Some(_joined) = handlers.join_next() => {}
-            () = &mut grace, if !graced => {
-                graced = true;
-                closed.cancel();
-            }
-            () = &mut drain_deadline => {
-                handlers.abort_all();
+        // At EOF the handlers get `eof_grace` to answer, then their
+        // cancellation: see `eof_grace`.
+        let grace = tokio::time::sleep(if eof { eof_grace } else { drain_timeout });
+        tokio::pin!(grace);
+        let mut graced = !eof;
+
+        // Drain, phase 1: in-flight handlers may still emit server-initiated
+        // messages (progress, inline bidi requests) through their `Peer`, so the
+        // queue stays open until they finish. Keep writing
+        // replies and reaping handlers until the set is empty or the deadline
+        // forces an abort.
+        let deadline = Instant::now() + drain_timeout;
+        let drain_deadline = tokio::time::sleep_until(deadline);
+        tokio::pin!(drain_deadline);
+        // Set when a write didn't finish: the stream may end in part of a frame,
+        // so nothing more is written to it. A write that failed is the
+        // transport's failure; one the deadline cut short is the drain running
+        // out of time, a clean end as it is in phase 2.
+        let mut write_broken: Option<Result<(), ProtocolError>> = None;
+        loop {
+            if handlers.is_empty() {
                 break;
             }
+            tokio::select! {
+                biased;
+                Some(out) = rx.recv() => {
+                    match tokio::time::timeout_at(deadline, transport.send(out)).await {
+                        Ok(Ok(())) => {}
+                        unfinished => {
+                            write_broken = Some(match unfinished {
+                                Ok(Err(e)) => Err(ProtocolError::Transport(e.to_string())),
+                                _ => Ok(()),
+                            });
+                            handlers.abort_all();
+                            break;
+                        }
+                    }
+                }
+                Some(_joined) = handlers.join_next() => {}
+                () = &mut grace, if !graced => {
+                    graced = true;
+                    closed.cancel();
+                }
+                () = &mut drain_deadline => {
+                    handlers.abort_all();
+                    break;
+                }
+            }
         }
-    }
 
-    if let Some(ended) = write_broken {
-        return result.and(ended);
-    }
+        if let Some(ended) = write_broken {
+            break 'drained result.and(ended);
+        }
 
-    // Drain, phase 2: drop our own sender, the only strong one (every `Peer`
-    // is weak), so `rx` reports closure once the queue empties; flush what's
-    // left (including any buffered reader-synthesized error replies).
-    drop(peer);
-    drop(tx);
-    let close = tokio::time::timeout_at(deadline, async {
-        while let Some(out) = rx.recv().await {
+        // Drain, phase 2: drop our own sender, the only strong one (every `Peer`
+        // is weak), so `rx` reports closure once the queue empties; flush what's
+        // left (including any buffered reader-synthesized error replies).
+        drop(peer);
+        drop(tx);
+        let close = tokio::time::timeout_at(deadline, async {
+            while let Some(out) = rx.recv().await {
+                transport
+                    .send(out)
+                    .await
+                    .map_err(|e| ProtocolError::Transport(e.to_string()))?;
+            }
+            while let Some(out) = pending_replies.pop_front() {
+                transport
+                    .send(out)
+                    .await
+                    .map_err(|e| ProtocolError::Transport(e.to_string()))?;
+            }
             transport
-                .send(out)
+                .graceful_shutdown(deadline.into_std())
                 .await
-                .map_err(|e| ProtocolError::Transport(e.to_string()))?;
+                .map_err(|e| ProtocolError::Transport(e.to_string()))
+        })
+        .await
+        .unwrap_or(Ok(()));
+        match result {
+            Err(e) => Err(e),
+            Ok(()) => close,
         }
-        while let Some(out) = pending_replies.pop_front() {
-            transport
-                .send(out)
-                .await
-                .map_err(|e| ProtocolError::Transport(e.to_string()))?;
-        }
-        transport
-            .graceful_shutdown(deadline.into_std())
-            .await
-            .map_err(|e| ProtocolError::Transport(e.to_string()))
-    })
-    .await
-    .unwrap_or(Ok(()));
-    match result {
-        Err(e) => Err(e),
-        Ok(()) => close,
     }
 }
 
