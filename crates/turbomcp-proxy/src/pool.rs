@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use std::time::Duration;
@@ -95,6 +95,9 @@ struct Entry {
     /// Let go on purpose (its session ended): a dial still in flight for it
     /// does not bring it back.
     ended: AtomicBool,
+    /// Calls waiting on the dial, the one dialling included: the entry is
+    /// let go for a dial that never finished only when the last one leaves.
+    waiting: AtomicUsize,
 }
 
 impl Entry {
@@ -131,14 +134,15 @@ impl Budget {
                 self.max
             )));
         }
-        let mine = held.by_caller.entry(caller.to_owned()).or_insert(0);
-        if *mine >= self.per_caller {
+        // Checked before anything is recorded, so a refused caller leaves
+        // no entry behind.
+        if held.by_caller.get(caller).copied().unwrap_or(0) >= self.per_caller {
             return Err(McpError::transport(format!(
                 "this caller holds the most upstream {label} connections allowed ({})",
                 self.per_caller
             )));
         }
-        *mine += 1;
+        *held.by_caller.entry(caller.to_owned()).or_insert(0) += 1;
         held.all += 1;
         Ok(Permit {
             budget: Arc::clone(self),
@@ -158,18 +162,27 @@ impl Budget {
     }
 }
 
-/// Drop guard that removes an uninitialized pool entry if a dial future is
-/// cancelled before completing.
+/// One call's wait on an entry's dial. The last call to leave a dial that
+/// never finished (each gave up, or it failed) lets the entry go, freeing its
+/// place in the budget; while another call still waits, the entry and the
+/// dial are that call's.
 struct DialGuard<'a> {
     pool: &'a Pool,
     key: &'a str,
     cell: &'a Cell,
-    armed: bool,
+}
+
+impl<'a> DialGuard<'a> {
+    fn join(pool: &'a Pool, key: &'a str, cell: &'a Cell) -> Self {
+        cell.waiting.fetch_add(1, Ordering::AcqRel);
+        Self { pool, key, cell }
+    }
 }
 
 impl Drop for DialGuard<'_> {
     fn drop(&mut self) {
-        if self.armed && self.cell.link.get().is_none() {
+        let last = self.cell.waiting.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last && self.cell.link.get().is_none() {
             self.pool.remove(self.key, self.cell);
         }
     }
@@ -285,6 +298,7 @@ impl Pool {
                         subject: Subject::default(),
                         link: OnceCell::new(),
                         ended: AtomicBool::new(false),
+                        waiting: AtomicUsize::new(0),
                     }))
                 })
                 .map_err(|e| (*e).clone())?;
@@ -292,12 +306,7 @@ impl Pool {
                 *cell.subject.lock() = token.cloned();
             }
             let dialed = cell.link.get().is_none();
-            let mut guard = DialGuard {
-                pool: self,
-                key: &key,
-                cell: &cell,
-                armed: true,
-            };
+            let guard = DialGuard::join(self, &key, &cell);
             let link = cell
                 .link
                 .get_or_try_init(|| async {
@@ -317,12 +326,12 @@ impl Pool {
                         error = %crate::error::chain(&e),
                         "upstream unavailable"
                     );
-                    // A key that never connected holds no place in the pool.
-                    self.remove(&key, &cell);
+                    // A key that never connected holds no place in the pool,
+                    // once no other call is waiting to dial it again (the
+                    // guard's drop decides).
                     McpError::transport(format!("upstream {} unavailable", self.linker.label))
                 })
                 .map(Arc::clone)?;
-            guard.armed = false;
             drop(guard);
             if self.shutting_down.load(Ordering::Acquire) {
                 self.remove(&key, &cell);
@@ -335,13 +344,15 @@ impl Pool {
             let cell = if dialed {
                 match self.keep(&key, &cell, &link, &caller) {
                     Ok(Some(kept)) => kept,
+                    // Another call waiting on the same dial may hold this
+                    // connection already: it ends once no call uses it.
                     Ok(None) => {
                         // Another connection serves the key now: use that.
-                        link.shutdown().await;
+                        tokio::spawn(retire(link));
                         continue;
                     }
                     Err(refused) => {
-                        link.shutdown().await;
+                        tokio::spawn(retire(link));
                         return Err(refused);
                     }
                 }
@@ -405,6 +416,7 @@ impl Pool {
                             subject: Arc::clone(&cell.subject),
                             link: OnceCell::new_with(Some(Arc::clone(link))),
                             ended: AtomicBool::new(false),
+                            waiting: AtomicUsize::new(0),
                         });
                         kept = Ok(Some(Arc::clone(&entry)));
                         moka::ops::compute::Op::Put(entry)

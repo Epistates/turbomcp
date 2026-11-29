@@ -380,7 +380,7 @@ impl RemoteServerBuilder {
     /// [`UpstreamKey::Session`], a cap on the sessions, and for a stdio
     /// upstream the processes, any one caller can open.
     pub fn with_max_connections_per_caller(mut self, max: u64) -> Self {
-        self.max_per_caller = max;
+        self.max_per_caller = max.max(1);
         self
     }
 

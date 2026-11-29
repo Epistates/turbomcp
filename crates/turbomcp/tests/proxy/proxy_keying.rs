@@ -330,6 +330,55 @@ async fn a_dial_taken_over_from_a_caller_who_gave_up_stays_in_the_pool() {
     assert_eq!(farm.opened(), 3);
 }
 
+/// A call that gives up while waiting on another call's dial leaves the
+/// dial, and its place in the pool, to that call: a later call for the same
+/// caller joins it rather than opening a second connection beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiter_giving_up_leaves_the_dial_in_place() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+
+    *farm.dial_takes.lock().unwrap() = Duration::from_millis(400);
+    let server = remote
+        .clone()
+        .into_server()
+        .with_cancellation(Cancellation::Abort)
+        .layer(tower::util::MapRequestLayer::new(|req: McpRequest| {
+            req.with(Identity::bearer("bob", Map::new()))
+        }));
+    let bob = turbomcp::testing::connect(
+        server,
+        ClientBuilder::new("bob", "1.0.0").with_connect_mode(ConnectMode::Stateful),
+    )
+    .await
+    .unwrap();
+    let give_up = CallOptions::new().with_timeout(Duration::from_millis(100));
+    let dials = call(&bob, "whoami");
+    let waits_then_gives_up = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bob.call_tool_with("whoami", Map::new(), &give_up).await
+    };
+    let comes_later = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        call(&bob, "whoami").await
+    };
+    let (dialed, gave_up, later) = tokio::join!(dials, waits_then_gives_up, comes_later);
+    assert!(gave_up.is_err(), "the waiting call should have given up");
+    assert_eq!((dialed.as_str(), later.as_str()), ("2", "2"));
+    assert_eq!(
+        farm.opened(),
+        2,
+        "a second connection was opened beside the dial"
+    );
+}
+
 /// A dial that fails while another call waits on the same connection: the
 /// waiting call dials again, and the pool keeps what it opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
