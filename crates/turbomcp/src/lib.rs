@@ -128,8 +128,9 @@ pub use turbomcp_protocol::methods;
 
 /// MCP Server Cards (SEP-2127): the public document that describes a remote
 /// server before anyone connects. Serve one with
-/// `HttpConfig::with_server_card` (feature `http`); fetch one with
-/// `client::fetch_server_card` (features `client` + `http`).
+/// `HttpConfig::with_server_card` (feature `http-server`); fetch one with
+/// `client::fetch_server_card` (feature `http-client`, or `client` with
+/// `http`).
 pub use turbomcp_protocol::server_card;
 
 /// Reading the component tags that `#[tool(tags(…))]` / `#[resource(tags(…))]`
@@ -420,7 +421,9 @@ pub mod testing {
     }
 }
 
-/// Streamable HTTP transport (axum 0.8). Enable with the `http` feature.
+/// Streamable HTTP transport (axum 0.8). Enable with the `http-server`
+/// feature, or `http`, which also brings the client's HTTP transport when
+/// `client` is on.
 ///
 /// Serve a builder on [`Http`](http::Http), with or without middleware; the
 /// runtime wires supported revisions, `DELETE` session termination and
@@ -511,8 +514,8 @@ pub use turbomcp_telemetry as telemetry;
 
 /// The MCP client: [`client::ClientBuilder`] runs the handshake + version
 /// negotiation, then [`client::Client`] speaks the typed [`neutral`] API.
-/// Enable with the `client` feature; add `http` for `client::HttpClientTransport`
-/// and `client::connect_http`.
+/// Enable with the `client` feature; add `http-client` (or `http`) for
+/// `client::HttpClientTransport` and `client::connect_http`.
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client {
@@ -527,7 +530,11 @@ pub mod client {
     ))]
     #[cfg_attr(
         docsrs,
-        doc(cfg(any(feature = "http-client", feature = "http", feature = "http-server")))
+        doc(cfg(any(
+            feature = "http-client",
+            feature = "http-server",
+            feature = "websocket-client"
+        )))
     )]
     pub use turbomcp_transport_http::{
         BearerSource, FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport,
@@ -537,7 +544,7 @@ pub mod client {
     #[cfg(any(feature = "websocket-client", feature = "websocket-server"))]
     #[cfg_attr(
         docsrs,
-        doc(cfg(any(feature = "websocket", feature = "websocket-client")))
+        doc(cfg(any(feature = "websocket-client", feature = "websocket-server")))
     )]
     pub use turbomcp_transport_http::{WebSocketClientTransport, WsError, connect_websocket};
 

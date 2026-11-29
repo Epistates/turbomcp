@@ -46,10 +46,12 @@
 //! When a client cancels a call (or abandons it: a timeout, an HTTP
 //! disconnect), no answer is sent, and the handler is told through its
 //! context's `ctx.base.cancellation` token. By default
-//! (`Cancellation::Cooperative`) it then runs on to stop its own way, so its
-//! cleanup runs; a handler that never looks at the token runs to completion,
-//! its result discarded. `ServerBuilder::with_cancellation(Cancellation::Abort)`
-//! drops handlers at their next `.await` instead, for servers whose handlers
+//! (`Cancellation::Cooperative`) it then has a grace (30 s, set with
+//! `ServerBuilder::with_cancellation_grace`) to stop its own way, so its
+//! cleanup runs, and one still running then is dropped at its next `.await`.
+//! `with_cancellation_grace(None)` lets it run to completion, its result
+//! discarded. `ServerBuilder::with_cancellation(Cancellation::Abort)` drops
+//! handlers at their next `.await` straight away, for servers whose handlers
 //! are safe to stop anywhere.
 //!
 //! # Lifecycle
@@ -106,6 +108,9 @@ mod server;
 ///   A request naming an excluded version is refused with `-32022`
 ///   (`UnsupportedProtocolVersion`) and the list of versions that *are*
 ///   served.
+/// - `crate = path` — where the `turbomcp` facade is, for a crate that
+///   renamed the dependency or reaches it through a re-export
+///   (`#[server(crate = my_sdk::turbomcp, …)]`). Found by name otherwise.
 ///
 /// The `impl` block may be generic (`impl<S: Store> App<S>`): every generated
 /// impl repeats its generics and where-clause. Handlers take `&self`.

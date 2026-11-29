@@ -27,7 +27,7 @@ pub struct ProtectedResourceMetadata {
 #[non_exhaustive]
 pub struct AuthorizationServerMetadata {
     /// The issuer identifier. MUST equal the issuer the document was
-    /// discovered for (validated in [`discover_authorization_server`]).
+    /// discovered for (validated in [`discover_authorization_server_with`]).
     pub issuer: String,
     /// The authorization endpoint. Empty when the server serves no grant
     /// that uses one (an ID-JAG-only server, say).
@@ -331,14 +331,19 @@ pub async fn discover_authorization_server(
         .await
 }
 
-/// [`discover_authorization_server`], under the policy `http` was built
-/// with, which checks every URL and every DNS answer. The issuer comes from
-/// a resource's metadata, which a server chose: build `http` with
+/// Discover authorization-server metadata for `issuer`, trying the spec's
+/// endpoint priority order, and validate it (document `issuer` MUST equal the
+/// issuer used to build the URL; PKCE support MUST be advertised), under the
+/// policy `http` was built with, which checks every URL and every DNS answer.
+/// The issuer comes from a resource's metadata, which a server chose: build
+/// `http` with
 /// [`PolicyHttpClient::public_only`](crate::PolicyHttpClient::public_only)
 /// unless every server it may be pointed at is one you run.
 ///
 /// # Errors
-/// As [`discover_authorization_server`].
+/// [`OAuthClientError::Discovery`] when no valid document is found;
+/// [`OAuthClientError::PkceUnsupported`] when the metadata omits
+/// `code_challenge_methods_supported` (the MCP MUST-refuse rule).
 pub async fn discover_authorization_server_with(
     http: &crate::PolicyHttpClient,
     issuer: &str,

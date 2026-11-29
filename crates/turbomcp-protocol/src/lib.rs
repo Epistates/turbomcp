@@ -1,7 +1,8 @@
 //! # turbomcp-protocol
 //!
-//! The cross-version [`neutral`] types that handlers speak, and the routing
-//! primitives ([`methods`], [`version`]) that pick a revision per request.
+//! The cross-version [`neutral`] types that handlers speak, the method names
+//! ([`methods`]), and the version dispatch the other crates use to pick a
+//! revision per request.
 //! `neutral` is the stable contract.
 //!
 //! Under it sit three per-revision wire modules, `v2025_06_18`, `v2025_11_25`

@@ -281,14 +281,18 @@ pub async fn obtain_credentials(
     .await
 }
 
-/// [`obtain_credentials`], under the policy `http` was built with, which
+/// Resolve credentials at `as_meta`'s server per the spec's priority:
+/// pre-registered as given; a Client ID Metadata Document URL when the AS
+/// supports it; else RFC 7591 registration at the advertised
+/// `registration_endpoint`. Under the policy `http` was built with, which
 /// checks every URL and every DNS answer. The registration endpoint comes
 /// from the server's metadata: build `http` with
 /// [`PolicyHttpClient::public_only`](crate::PolicyHttpClient::public_only)
 /// unless every server it may be pointed at is one you run.
 ///
 /// # Errors
-/// As [`obtain_credentials`].
+/// [`OAuthClientError::Registration`] when no mechanism is available for this
+/// AS or the registration request is rejected.
 pub async fn obtain_credentials_with(
     http: &crate::PolicyHttpClient,
     as_meta: &AuthorizationServerMetadata,
