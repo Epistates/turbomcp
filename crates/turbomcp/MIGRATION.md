@@ -508,9 +508,10 @@ renames the compiler points at.
 
 The CHANGELOG's "Upgrading from 4.0.0-beta.2" list covers what fails to
 compile, and the compiler points at each: `client-oauth` builds that also
-serve HTTP add the `http` feature, and a `#[server]` marker argument given
-twice, or an argument on `#[completion]` or a hook, comes out. These compile
-unchanged and behave differently:
+serve HTTP add the `http` feature; an argument given twice to `#[server]`, a
+marker or `icon(…)`, or one on `#[completion]` or a hook, comes out; and
+`#[mcp_header]` stays only on a tool's own primitive parameters. These
+compile unchanged and behave differently:
 
 - **A cancelled handler that ignores its token is stopped.** Under the
   default, cooperative cancellation, a handler has 30 s after its token

@@ -14,10 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no axum server. A build that also serves HTTP, or names `turbomcp::http`,
   `HttpAuthenticator` or `GovernorRateLimiter`, adds `http` (or
   `http-server`).
-- **`#[server]` refuses two things it used to drop without a word:** a
-  marker argument given twice (`#[tool(description = "a", description =
-  "b")]`), and arguments on `#[completion]` or a lifecycle hook. Remove the
-  extra one.
+- **`#[server]` refuses what it used to drop without a word.** An argument
+  given twice, in `#[server(…)]`, in a marker (`#[tool(description = "a",
+  description = "b")]`) or in `icon(…)`, comes out; beta.2 kept the last. So
+  do arguments on `#[completion]` or a lifecycle hook. And `#[mcp_header]`
+  goes only on one of a tool's own primitive parameters: on a context, on
+  `Params<T>`, on a non-tool handler, with arguments, or on two parameters
+  whose names collide as HTTP headers, it's an error. beta.2 stripped it.
 - **A cooperatively cancelled handler is stopped after a grace.** However
   its token fires (`notifications/cancelled`, its client hanging up,
   `call_timeout`), a handler under `Cancellation::Cooperative` has 30 s to
@@ -39,11 +42,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RemoteServer::forward_changes_to` returns the forwarding task's
   `JoinHandle` (it returned nothing). A call used as a statement compiles
   unchanged.
-- The `turbomcp` command refuses words after a server URL, `args` or `cwd`
-  on a URL server in a config file, a relative `proxy --auth-audience`, and a
-  `--path` that doesn't start with `/`. beta.2 ignored them.
-- A `tasks/list` cursor handed out by beta.2 isn't valid on beta.3; a client
-  paginating across the upgrade starts the listing again.
+- The `turbomcp` command refuses words after a server URL (beta.2 ran the
+  URL as a stdio command), `args` or `cwd` on a URL server in a config file,
+  a relative `proxy --auth-audience`, and a `--path` that doesn't start with
+  `/` (beta.2's router panicked on one).
+- A `tasks/list` cursor handed out by beta.2 reads as past the last page on
+  beta.3: a client paginating across the upgrade sees its listing end, and
+  starts again.
 
 ### Added
 
@@ -56,8 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either. `GovernorRateLimiter::with_max_keys` bounds how many callers hold
   a bucket of their own (65,536 by default); past it, new callers share one.
 - `RemoteServerBuilder::with_baggage_forwarding`: pass a caller's W3C
-  `baggage` upstream (off by default; `traceparent` and `tracestate` always
-  cross).
+  `baggage` upstream too (off by default).
 - `PolicyHttpClient`, with `public_only`; `NetworkPolicy::{policy_client,
   build_policy_client, build_http_client}`; `try_new` and
   `with_customized_http_client` on `HttpJwks`, `IntrospectionValidator`,
@@ -66,10 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Facade features `http-server`, `http-client`, `websocket-server`,
   `websocket-client` and `otlp`, for builds that need one half of a
   transport.
-- `Client::close`; `WebSocketConfig::with_max_connections_per_client`
-  (default 64, by subject, else source IP); `StdinReader::try_new`;
-  `#[server(crate = path)]`; `SessionBackend` and `SessionStore`
-  `peek_owner_and_version`.
+- `WebSocketConfig::with_max_connections_per_client` (default 64, by
+  subject, else source IP); `StdinReader::try_new`; `#[server(crate =
+  path)]`; `SessionBackend` and `SessionStore` `peek_owner_and_version`.
 - Telemetry: `init_otlp_providers`, `TelemetryGuard::{tracer_provider,
   meter_provider, tracing_layer}`, `MetricsLayer::with_meter`,
   `ClientTelemetry::{with_meter, with_server_address_metrics}`, and on
@@ -85,8 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RootsChangedHandler`, `StdioError`, `StdioTransport`, `ScopeChallenge`,
   `bearer_of`, `AsyncRateLimiter` and `RateLimitFuture`, and the prelude
   `ProtocolError`.
-- About 30 neutral types derive `PartialEq`, `Eq` and `Hash`; `ToolChoice` is
-  `Copy`; `AuthError` is `Clone`.
+- More neutral types derive comparison and hashing (21 gain `PartialEq`, 8
+  `Eq`, 7 `Hash`); `ToolChoice` is `Copy`; `AuthError` is `Clone`.
 - CLI: `--arg-str` passes an argument as a string, whatever it looks like.
 
 ### Changed
@@ -96,87 +99,112 @@ Each of these is a **behavior change**.
 - **JSON-RPC.** A frame that gives an envelope key (`jsonrpc`, `id`,
   `method`, `params`, `result`, `error`) twice is refused as an Invalid
   Request (`-32600`); beta.2 kept the last copy, so a peer or gateway reading
-  the first acted on a different message. A response's `result: null` is
-  kept as `null`.
-- **Trace context.** A request's `_meta` trace context is kept only when it
-  is well formed: a `traceparent` in W3C form, a `tracestate` of at most 512
-  bytes and `baggage` of at most 8 KiB, none with a control character.
-- **Sampling.** `CreateMessageParams` and `CreateMessageResult` from the
-  wire are stricter: an unknown `includeContext`, `toolChoice.mode` or
-  `role`, a malformed tool or a negative `maxTokens` is an error, as are
-  duplicate tool-use ids or results and a tool result without its call.
+  the first acted on a different message. A `JsonRpcResponse` deserialized on
+  its own keeps `result: null`, as a `JsonRpcMessage` already did.
+- **Trace context.** Of a request's `_meta` trace context, a `traceparent`
+  is kept only in W3C form, and a `tracestate` over 512 bytes or `baggage`
+  over 8 KiB, or either with a control character, is dropped (the rest is
+  kept). The `related-task` and `serverInfo` keys are the framework's and
+  aren't propagated.
+- **Sampling.** `CreateMessageResult` refuses an unknown `role` (beta.2 read
+  it as the assistant's). `CreateMessageParams` refuses an unknown
+  `includeContext` or `toolChoice.mode`, a malformed tool and a negative
+  `maxTokens`, and takes a whole number written as a float (`100.0`). A
+  conversation with duplicate tool-use ids or results, or a tool result
+  without its call, is refused both when it arrives and before a server's own
+  `create_message` sends it.
 - **Server.** `initialize` isn't tracked as in flight (it can't be
   cancelled). A server serving only `2026-07-28` answers `ping` with
   `-32601`. `logging/setLevel` on a session that's gone is an unknown
   session. Extension methods get the request's cancellation token. Under a
-  visibility policy, a list or read cached `Public` is cached `Private`.
-  Invalid arguments name the field at fault. A `#[cfg]` on a handler applies
-  to everything the macro generates for it. A connection holds at most 64
-  `subscriptions/listen` subscriptions (`-32602` past it).
-- **Tasks.** Error masking covers a task's error result on both wires. A
-  cancelled `2025-11-25` task sends `notifications/tasks/status`. An empty
-  answer from the client fails the input request. A task's question to its
-  client is answered only by the task's owner. `tasks/list` items carry no
-  outcome. ext-tasks renders a failed task that stored a result as an error.
-- **Composite.** Every mount's `on_initialize` runs (the first error fails
-  the handshake), `on_cancelled` reaches every mount, `logging` is
-  advertised if any mount has it, and a repeated cursor is an error.
+  visibility policy, a list or read cached `Public` is cached `Private`. An
+  argument the handler can't deserialize is named in the error. A `#[cfg]`
+  on a handler applies to everything the macro generates for it. A
+  connection holds at most 64 `subscriptions/listen` subscriptions
+  (`-32602` past it). A negative completion `total` is no total (beta.2 made
+  it `u32::MAX`).
+- **Tasks.** Error masking also covers a task's `statusMessage`, and its
+  error result on `2026-07-28`. A cancelled `2025-11-25` task sends
+  `notifications/tasks/status`. An empty answer from the client fails the
+  input request. A task's question to its client is answered only by the
+  task's owner. `TaskStore::list` snapshots carry no outcome. ext-tasks
+  holds at most 64 listeners per task and 1,024 task subscriptions per
+  connection; ids past a cap are left out of the acknowledgement's
+  `taskIds`. A failed task that stored a result renders as an error.
+- **Composite.** Each mount's `on_initialize` runs in turn and the first to
+  fail fails the handshake; `on_cancelled` reaches every mount; `logging` is
+  advertised if any mount has it; a repeated cursor is an error.
 - **Sessions.** Owner and version checks don't refresh a session's idle
   time, and `update` never brings back a session that ended. A failed
   `initialize` ends the session it began.
 - **HTTP server.** Authentication and rate limits run before the body is
-  read. A repeated or non-ASCII `Mcp-Session-Id` is a `400` Invalid Request,
-  and a repeated `Origin` or `Host`, or a `Host` other than the URI's, a
-  `403`. IPv4-mapped IPv6 addresses count as IPv4. The health path skips the
-  per-address limiter. A `subscriptions/listen` stream ends when its token
-  expires. An event too large for the event store clears that stream's
-  earlier events.
+  read. A `2025-*` request whose `Mcp-Session-Id` is repeated, empty or not
+  visible ASCII is a `400` Invalid Request, on `POST`, `GET` and `DELETE`. A
+  request with two `Authorization` headers is `400 invalid_request`, as is a
+  bearer token with whitespace or control characters in it. Under an
+  allowlist, a repeated `Origin` is `403`, and under `with_allowed_host` a
+  repeated `Host` or one other than the URI's. IPv4-mapped IPv6 addresses
+  count as IPv4. The health path skips the per-address limiter. A
+  `subscriptions/listen` stream ends when its token expires. An event too
+  large for the event store clears that stream's earlier events, and the
+  `SsePolling` close event carries an empty `data:`.
 - **WebSocket.** Origin, Host, authentication and rate limits are checked
   before the upgrade, so a refused probe gets `403`, `401` or `429` rather
-  than `400`. One client holds at most 64 connections; one the endpoint
-  can't tell apart from others is held to the endpoint-wide limit only.
-- **Client.** `notifications/cancelled` also ends the call's own server
-  requests. A `listen` that ends in error ends as `SubscriptionEnd::Lost`.
-  `tasks/get` is sent again when its stream is lost. A server request that
-  reuses the id of one still in flight is ignored.
+  than `400`, and a refusal at capacity is a `503` with a JSON-RPC body and
+  `Retry-After`. One client holds at most 64 connections (`429` past it); one
+  the endpoint can't tell apart from others is held to the endpoint-wide
+  limit only.
+- **Client.** On Streamable HTTP, `notifications/cancelled` also ends the
+  call's own server requests. A `listen` that ends in error ends as
+  `SubscriptionEnd::Lost`. `tasks/get` is sent again when its stream is
+  lost. A server request that reuses the id of one still in flight is
+  ignored.
 - **HTTP client.** A non-`https` URL counts as cleartext for the bearer
-  check. A bare CR ends an SSE line. A request stream that fails at the
-  transport resumes (up to 8 times, with backoff); an oversized or malformed
-  event fails the call. A resume or re-initialize that gets `401` or `403`
+  check. A request stream that fails at the transport resumes (up to 8
+  times, with backoff). A resume or re-initialize that gets `401` or `403`
   asks `on_challenge` (twice at most), which runs one at a time and at most
   256 scope sets per 10 minutes. Session recovery replays at most 1,024
   subscriptions.
 - **Resource server.** The JWKS drops keys it can't decode or whose
-  `key_ops` lack `verify`, and a set with no usable key revokes the cached
-  one. Introspection refuses a malformed or fractional `exp` or `nbf`
-  (beta.1 read it as no expiry), and answers `503` after 2 s waiting for a
-  slot. `WWW-Authenticate` drops control characters and an empty `scope`.
+  `key_ops` lack `verify`. Introspection refuses a malformed or fractional
+  `exp` or `nbf` (beta.2 read it as no expiry), and answers `503` after 2 s
+  waiting for a slot. `WWW-Authenticate` drops control characters and an
+  empty `scope`.
 - **OAuth client.** `require_secure_url` refuses userinfo and fragments,
   `complete()` refuses a resource other than the one asked for, refreshes
-  run one at a time per issuer, ID-JAG sends `resource` and requires
-  `jwt-bearer` where the server lists grant types, and a registration error
-  body is cut to 512 bytes.
-- **Gateway.** Upstream connections are pooled by principal too. A
-  WebSocket upstream's bearer replaces a static `Authorization`, and its TCP
-  connect times out at 30 s. Errors name the upstream's label, not its URL.
-  Listing, lookup and completion end when the caller cancels. A caller's
-  `baggage` stays at the gateway unless `with_baggage_forwarding` is on.
-  Input-request keys are SHA-256 over canonical JSON, so a question in
-  flight during a rolling upgrade is asked again. After `shutdown()` a
-  remote refuses new calls and its background tasks stop.
+  run one at a time per issuer, and `refresh` hands back the stored token set
+  when its access token differs from the caller's (another refresh got
+  there first). ID-JAG sends `resource`
+  and requires `jwt-bearer` where the server lists grant types, and a
+  registration error body is cut to 512 bytes.
+- **Gateway.** The caller's `traceparent` and `tracestate` go upstream (beta.2
+  passed no trace context), and `baggage` only under
+  `with_baggage_forwarding`. Under `UpstreamKey::Session`, connections are
+  keyed by session and principal. A WebSocket upstream's bearer replaces a
+  static `Authorization`, and its TCP connect times out at 30 s. Errors name
+  the upstream's label, not its URL. Listing, lookup and completion end when
+  the caller cancels. Input-request keys are SHA-256 over canonical JSON, so a
+  question in flight during a rolling upgrade is asked again. After
+  `shutdown()` a remote refuses new calls and its background tasks stop.
+  `with_max_connections_per_caller(0)` is taken as 1.
 - **CLI.** In a config, `$${…}` is a literal `${…}` and `${VAR:-x}` falls
   back on an empty value too. URL schemes are case-insensitive. `tools` and
   `prompts` print nothing for a server without the capability. A broken pipe
-  exits quietly, Ctrl-C during startup exits 0, and servers already started
-  shut down when startup fails.
-- **Telemetry.** Server and client spans record `mcp.resource.uri` without
-  userinfo, query or fragment, and server spans ignore `baggage`, unless the
-  `SpanPolicy` says otherwise. A metric's status or `error.type` outside the
-  known ranges is `_OTHER`, tool and prompt names leave the labels on errors
-  other than `-32603`, a span's status description is cut to 512 bytes, and
-  a cancelled request is marked. `init_otlp` installs its globals only once
-  its subscriber is installed. `OTEL_EXPORTER_OTLP_PROTOCOL` is read
-  case-insensitively.
+  exits quietly, Ctrl-C during startup exits 0, servers already started shut
+  down when startup fails, and a gateway that can't bind its port exits 3
+  (it was 70). The gateway lets a session's upstream connections go when the
+  session ends.
+- **Telemetry.** Server spans record `mcp.resource.uri` without userinfo,
+  query or fragment and ignore `baggage`, unless the `SpanPolicy` says
+  otherwise; client spans always sanitize the URI. Server metrics count
+  `isError` on `tools/call` only. A metric's status or `error.type` outside
+  the known ranges is `_OTHER`, tool and prompt names leave the labels on
+  errors other than `-32603`, a span's status description is cut to 512
+  bytes, and a cancelled request is marked. `init_otlp` installs its globals
+  only once its subscriber is installed. `OTEL_EXPORTER_OTLP_PROTOCOL` is
+  read case-insensitively.
+- **no_std.** `CancellationToken::child_token` is hierarchical: cancelling a
+  child no longer cancels its parent.
 
 ### Deprecated
 
@@ -212,18 +240,27 @@ Each of these is a **behavior change**.
   `TaskStore::with_poll_interval_ms`): the backend's suggestion stands, and
   the store's own suggests nothing. beta.2 sent it to clients as their
   `pollIntervalMs`.
+- The HTTP client counts an SSE event's size as it reads it, so an event
+  over `max_response_bytes` fails before it's buffered whole.
+- A detached resumable `GET` stream on a busy session expires as an idle
+  one does.
 - A panic in a service's `poll_ready` or `call` answers the request with
-  `-32603` rather than ending the connection, and a full control budget no
-  longer deadlocks a connection whose handlers wait on the client.
-- The JWKS compares `alg` as an algorithm, not as text, and
-  `PendingAuthorization`'s `Debug` hides its secrets.
+  `-32603` rather than ending the connection, a full control budget no
+  longer deadlocks a connection whose handlers wait on the client, and with
+  the outbound queue full the serve driver holds up to 64 refusals rather
+  than ending the connection.
+- `PendingAuthorization`'s `Debug` hides its secrets.
 
 ### Documentation
 
 - `NetworkPolicy::build_http_client` says what it enforces: a
   `resolve`/`resolve_to_addrs` override in its closure is never checked
-  against the policy. `with_network_policy` says to set the policy before
-  customizing the client, which it replaces.
+  against the policy. `PolicyHttpClient::client` says its resolver checks
+  host names only, and to call `NetworkPolicy::validate_url` on a URL from
+  elsewhere. `with_network_policy` says to set the policy before customizing
+  the client, which it replaces.
+- `with_cancellation_grace` says a handler that outlives its connection no
+  longer counts against that connection's limits.
 - The workspace's docs build with `-D warnings` on default features.
 
 ### Internal
@@ -233,8 +270,8 @@ Each of these is a **behavior change**.
   crate root), and the facade's integration tests are grouped into six
   suites.
 - CI lints the facade on default features, runs its doctests without
-  features, and builds the docs with `-D warnings`. `just fuzz` adds
-  `auth_parsers` and `telemetry_propagation`.
+  features, and builds the docs (all features) with `-D warnings`. `just
+  fuzz` adds `auth_parsers` and `telemetry_propagation`.
 - The conformance harness fails on corrupt results, refuses to bless a
   failing run, and waits for its listener; interop gains two HTTP tests.
 
