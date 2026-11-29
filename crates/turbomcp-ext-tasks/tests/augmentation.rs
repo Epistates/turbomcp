@@ -431,3 +431,56 @@ async fn a_supplied_backend_holds_the_tasks() {
         Err(TaskError::NotFound)
     );
 }
+
+/// A backend shared with `2025-11-25` stores a tool that answered
+/// `isError: true` as a `failed` task holding its result, as that revision
+/// asks. On this extension the same task is `completed` with the result:
+/// SEP-2663 keeps `failed` for JSON-RPC errors, and a tool's own error is
+/// part of its result.
+#[tokio::test]
+async fn a_tool_error_stored_by_2025_11_25_reads_as_completed_with_its_result() {
+    let store = Arc::new(TaskStore::default());
+    let mut svc = VersionDispatcher::with_config(
+        Tools,
+        MethodRouter::new().with_tools(),
+        turbomcp_server::ServerConfig::new().with_extension(Arc::new(
+            TasksExtension::new()
+                .task_tools(["echo"])
+                .with_backend(Arc::clone(&store) as Arc<dyn TaskBackend>),
+        )),
+    );
+    let task = store
+        .create(
+            &TaskOwner::Anonymous,
+            turbomcp_server::NewTask::new(None),
+            turbomcp_core::CancellationToken::new(),
+        )
+        .await
+        .expect("a task");
+    let tool_said = json!({
+        "content": [{ "type": "text", "text": "the disk is full" }],
+        "isError": true,
+    });
+    store
+        .complete(
+            &task.task_id,
+            turbomcp_server::TaskOutcome::failed_result(
+                tool_said.clone(),
+                Some("the tool reported an error".to_owned()),
+            ),
+        )
+        .await;
+
+    let got = get_task(&mut svc, 1, &task.task_id).await;
+    let result = &got["result"];
+    assert_eq!(result["status"], "completed", "got {result}");
+    assert_eq!(result["result"]["isError"], true, "got {result}");
+    assert_eq!(
+        result["result"]["content"][0]["text"], "the disk is full",
+        "got {result}"
+    );
+    assert!(
+        result.get("error").is_none_or(Value::is_null),
+        "got {result}"
+    );
+}

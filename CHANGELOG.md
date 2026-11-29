@@ -132,7 +132,10 @@ Each of these is a **behavior change**.
   task's owner. `TaskStore::list` snapshots carry no outcome. ext-tasks
   holds at most 64 listeners per task and 1,024 task subscriptions per
   connection; ids past a cap are left out of the acknowledgement's
-  `taskIds`. A failed task that stored a result renders as an error.
+  `taskIds`. A task that a backend shared with `2025-11-25` holds as `failed`
+  with a result (a tool that answered `isError: true`) reads as `completed`
+  with that result on `2026-07-28`, since SEP-2663 keeps `failed` for
+  JSON-RPC errors; beta.2 sent `failed` with a `result`.
 - **Composite.** Each mount's `on_initialize` runs in turn and the first to
   fail fails the handshake; `on_cancelled` reaches every mount; `logging` is
   advertised if any mount has it; a repeated cursor is an error.
