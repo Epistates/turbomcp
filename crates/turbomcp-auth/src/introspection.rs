@@ -140,10 +140,11 @@ struct Cached {
 /// `turbomcp-transport-http`) so the authorization server isn't paying for
 /// whoever can reach this one.
 ///
-/// The principal is the answer's `sub`, or, for a client-credentials token
-/// that names no user, its `client_id`: the identifier RFC 9068 §2.2 has a
-/// JWT access token carry in `sub` for one, so a client is the same
-/// principal however its token is checked. Either way it is
+/// The principal is the answer's `sub`; without one, its `username` (the
+/// resource owner, RFC 7662 §2.2), so the users of one client stay apart; and
+/// for a client-credentials token that names no user, its `client_id`: the
+/// identifier RFC 9068 §2.2 has a JWT access token carry in `sub` for one, so
+/// a client is the same principal however its token is checked. Either way it is
 /// [keyed apart from users](turbomcp_core::Identity::is_client), so a
 /// client whose id reads as a user's `sub` doesn't share what that user
 /// owns, even where the authorization server lets clients choose their own
@@ -539,12 +540,17 @@ impl IntrospectionValidator {
                 return invalid("the token's issuer is not trusted");
             }
         }
-        // A client-credentials token may name no user: its client is who
-        // the caller is. A `sub` that is present names the caller, so it is
-        // never replaced by `client_id`; and an empty one names nobody, since
-        // every token carrying it would be one principal.
+        // `sub` is optional in an introspection answer (RFC 7662 §2.2). A
+        // user's token without one still names its user as `username`, and
+        // keying it by its `client_id` would make every user of that client
+        // one principal. A client-credentials token names no user: its
+        // client is who the caller is. The first of the three that is
+        // present names the caller, so a later one never stands in for it;
+        // and an empty one names nobody, since every token carrying it would
+        // be one principal.
         let subject = claims
             .get("sub")
+            .or_else(|| claims.get("username"))
             .or_else(|| claims.get("client_id"))
             .and_then(Value::as_str)
             .filter(|subject| !subject.is_empty())

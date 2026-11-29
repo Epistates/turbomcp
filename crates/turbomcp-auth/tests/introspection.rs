@@ -217,6 +217,24 @@ async fn what_is_refused() {
         active(json!({ "sub": null, "client_id": "ci-runner" })),
     );
     assert_eq!(v.validate("machine").await.unwrap().subject, "ci-runner");
+    // A user's token without a `sub` names its user as `username`: keyed by
+    // its client, every user of that client would be one principal.
+    endpoint.answer(
+        "user-without-sub",
+        active(json!({ "sub": null, "username": "alice", "client_id": "web-app" })),
+    );
+    assert_eq!(
+        v.validate("user-without-sub").await.unwrap().subject,
+        "alice"
+    );
+    endpoint.answer(
+        "empty-username",
+        active(json!({ "sub": null, "username": "", "client_id": "web-app" })),
+    );
+    assert!(matches!(
+        v.validate("empty-username").await,
+        Err(AuthError::InvalidToken(_))
+    ));
 }
 
 /// A refused token is remembered for a while: an unauthenticated caller

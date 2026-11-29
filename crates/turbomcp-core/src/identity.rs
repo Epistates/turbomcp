@@ -83,16 +83,23 @@ impl Identity {
     }
 
     /// Whether this identity is a client acting for itself rather than for a
-    /// user: its subject is its own `client_id`. A client-credentials JWT
+    /// user: its subject is its own client id. A client-credentials JWT
     /// names the client as `sub` (RFC 9068 §2.2), and an introspected token
-    /// with no `sub` is the client its `client_id` names. Authorization
-    /// servers that let clients pick their ids (a Client ID Metadata
-    /// Document's URL, say) leave nothing else to tell such a client from a
-    /// user with the same subject (RFC 9068 §5).
+    /// with no `sub` is the client its `client_id` names. The client id is
+    /// read from `client_id` (RFC 9068, RFC 7662), `azp` (OpenID Connect's
+    /// authorized party, where Keycloak, Auth0 and Entra ID put it) and `cid`
+    /// (Okta's). Authorization servers that let clients pick their ids (a
+    /// Client ID Metadata Document's URL, say) leave nothing else to tell
+    /// such a client from a user with the same subject (RFC 9068 §5); a
+    /// user's token names its user as `sub`, so it matches none of the three
+    /// but in that very collision.
     #[must_use]
     pub fn is_client(&self) -> bool {
-        self.subject()
-            .is_some_and(|subject| self.claim("client_id").and_then(Value::as_str) == Some(subject))
+        self.subject().is_some_and(|subject| {
+            ["client_id", "azp", "cid"]
+                .into_iter()
+                .any(|claim| self.claim(claim).and_then(Value::as_str) == Some(subject))
+        })
     }
 
     /// The authenticated subject, if this identity has one.
@@ -268,6 +275,21 @@ mod tests {
         // A user's key is what it was, so what a user owns stays theirs.
         assert_eq!(user.principal_key().unwrap(), r#"["https://as","alice"]"#);
         assert!(!Identity::Anonymous.is_client());
+        // Where Keycloak, Auth0 and Entra ID (`azp`) and Okta (`cid`) name the
+        // client.
+        for claim in ["azp", "cid"] {
+            let named = Identity::bearer(
+                "alice",
+                claims(&[("iss", "https://as"), ("sub", "alice"), (claim, "alice")]),
+            );
+            assert!(named.is_client(), "{claim}");
+            assert_eq!(named.principal_key(), as_jwt.principal_key(), "{claim}");
+            let user = Identity::bearer(
+                "alice",
+                claims(&[("iss", "https://as"), ("sub", "alice"), (claim, "app")]),
+            );
+            assert!(!user.is_client(), "{claim}");
+        }
     }
 
     #[test]
