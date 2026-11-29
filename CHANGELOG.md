@@ -284,6 +284,9 @@ Each of these is a **behavior change**.
 - A WebSocket handshake in a version other than 13 gets `426 Upgrade
   Required` with `Sec-WebSocket-Version: 13`, as RFC 6455 requires, so the
   client can retry in it; it got a bare `400`.
+- A WebSocket URL written with an uppercase scheme (`WSS://`) connects, in
+  `connect_websocket`, the gateway's upstreams and the CLI: schemes are
+  case-insensitive, but the socket library took only `ws` and `wss`.
 
 ### Documentation
 

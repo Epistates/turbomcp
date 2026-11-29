@@ -171,6 +171,22 @@ fn prepare(
     ),
     WsError,
 > {
+    // A scheme is case-insensitive (RFC 3986 §3.1), but the socket library
+    // speaks only `ws` and `wss`, and the default port below is read from it.
+    if let Some(scheme) = request.uri().scheme_str()
+        && scheme != scheme.to_ascii_lowercase()
+        && matches!(scheme.to_ascii_lowercase().as_str(), "ws" | "wss")
+    {
+        let lower = scheme.to_ascii_lowercase();
+        let mut parts = request.uri().clone().into_parts();
+        parts.scheme = Some(
+            lower
+                .parse()
+                .map_err(|e: http::uri::InvalidUri| WsError::Socket(Box::new(e)))?,
+        );
+        *request.uri_mut() =
+            http::Uri::from_parts(parts).map_err(|e| WsError::Socket(Box::new(e)))?;
+    }
     // The caller's request carries what it needs to say; fill in the
     // handshake headers it lacks rather than fail the upgrade.
     let host = request.uri().authority().map(|authority| {
@@ -262,6 +278,28 @@ mod tests {
     use turbomcp_service::Transport;
 
     use crate::ws_link::{Keepalive, Link};
+
+    /// A URL's scheme is case-insensitive (RFC 3986 §3.1), but the socket
+    /// library speaks only `ws` and `wss`, and the default port is read from
+    /// the scheme too: `WSS://host` couldn't connect at all.
+    #[test]
+    fn an_uppercase_scheme_connects_as_its_lowercase() {
+        let (request, network) = super::prepare(
+            http::Request::get("WSS://mcp.example.com/ws")
+                .body(())
+                .unwrap(),
+        )
+        .expect("prepared");
+        assert_eq!(request.uri().scheme_str(), Some("wss"));
+        assert_eq!(request.uri().host(), Some("mcp.example.com"));
+        assert_eq!(request.uri().path(), "/ws");
+        assert_eq!(network.peer_address.as_deref(), Some("mcp.example.com"));
+        assert_eq!(network.peer_port, Some(443));
+        let (request, _) =
+            super::prepare(http::Request::get("Ws://127.0.0.1:9/ws").body(()).unwrap())
+                .expect("prepared");
+        assert_eq!(request.uri().scheme_str(), Some("ws"));
+    }
 
     /// Steady outbound traffic must not keep a dead peer alive. The drivers
     /// drop `recv` every time a write wins the race, and the keepalive used to
