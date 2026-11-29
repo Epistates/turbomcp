@@ -1,4 +1,4 @@
-//! Phase 8d, over HTTP: elicitation round-trips on both versions across the
+//! Over HTTP, elicitation round-trips on both versions across the
 //! Streamable HTTP transport. The draft drives the MRTR loop with the
 //! `input_required` result returned as JSON (re-POST); legacy drives inline bidi
 //! — the `tools/call` POST upgrades to SSE, the server's `elicitation/create`

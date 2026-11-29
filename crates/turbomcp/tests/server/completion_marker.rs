@@ -1,4 +1,4 @@
-//! Bucket-A A2: the `#[completion]` marker wires a server's `completion/complete`
+//! The `#[completion]` marker wires a server's `completion/complete`
 //! handler end-to-end — the capability is advertised and the handler answers.
 
 use serde_json::json;

@@ -1,4 +1,4 @@
-//! Cancellation wiring (Phase 6a): `notifications/cancelled` through the
+//! Cancellation wiring: `notifications/cancelled` through the
 //! `serve` driver fires the in-flight request's token, the handler's
 //! `ctx.cancellation` observes it, and the response is suppressed — while
 //! finished, unknown, and cross-connection requests are unaffected

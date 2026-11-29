@@ -1,4 +1,4 @@
-//! Phase 2 exit criterion: a hand-written `McpServerCore + WithTools` server
+//! A hand-written `McpServerCore + WithTools` server
 //! answers `server/discover` + `tools/list` + `tools/call` driven entirely
 //! through the real stack — `LineTransport` framing, the `serve` loop, and the
 //! `VersionDispatcher` — over an in-memory duplex pipe (a stand-in for the

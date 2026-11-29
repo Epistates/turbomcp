@@ -1,4 +1,4 @@
-//! Phase 5 exit criterion, as a test: a single macro-generated `#[server]`
+//! A single macro-generated `#[server]`
 //! type answers **every protocol revision it serves** — the stateless
 //! `2026-07-28` path and the stateful `2025-11-25` / `2025-06-18` `initialize`
 //! handshakes — over both the stdio framing stack (with the

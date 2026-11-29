@@ -1,4 +1,4 @@
-//! Bucket-A A4: templated resource URIs (RFC 6570). A `#[resource("…/{var}")]`
+//! Templated resource URIs (RFC 6570). A `#[resource("…/{var}")]`
 //! method is advertised via resources/templates/list and served by matching an
 //! incoming resources/read URI and binding the extracted variables.
 

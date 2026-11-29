@@ -1,4 +1,4 @@
-//! Phase 9b: `tools/call` task augmentation — `CreateTaskResult`
+//! `tools/call` task augmentation — `CreateTaskResult`
 //! (`resultType: "task"`), polling to completion via `tasks/get`, and
 //! cancellation — driven against a real [`VersionDispatcher`].
 

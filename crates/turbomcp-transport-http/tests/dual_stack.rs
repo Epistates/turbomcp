@@ -1,4 +1,4 @@
-//! Dual-stack HTTP routing (PLAN §11): the same endpoint serves stateless
+//! Dual-stack HTTP routing: the same endpoint serves stateless
 //! `2026-07-28` bodies and the stateful `2025-11-25` header-based session
 //! flow — minting `Mcp-Session-Id` at `initialize`, 404 on unknown sessions,
 //! 400 on bad version headers, and sanitization of forged internal `_meta`.

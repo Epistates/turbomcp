@@ -1,4 +1,4 @@
-//! Phase 4 exit criterion (HTTP half): the same hand-written
+//! The HTTP half of serving one server over either transport: the same hand-written
 //! `McpServerCore + WithTools` server that stdio drives is reachable over the
 //! Streamable HTTP endpoint — `server/discover`, `tools/list`, `tools/call` —
 //! plus the transport's guards (Origin, body limit, 405 on GET, parse error).

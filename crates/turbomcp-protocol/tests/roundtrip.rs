@@ -1,8 +1,8 @@
 //! Round-trip and version-difference tests over the @generated wire types.
 //!
 //! These prove (a) the generated types deserialize/serialize real spec shapes,
-//! and (b) the codegen faithfully captured the per-version differences the
-//! ground-truth audit found (AUDIT_FINDINGS.md): Tasks is core in `2025-11-25`
+//! and (b) the codegen faithfully captured the per-version differences:
+//! Tasks is core in `2025-11-25`
 //! but replaced by `extensions` in `2026-07-28`; `initialize`/discover differ.
 
 use serde_json::json;

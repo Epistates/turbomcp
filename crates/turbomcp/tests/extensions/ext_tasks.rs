@@ -1,4 +1,4 @@
-//! Phase 9d exit criterion: the draft Tasks extension end-to-end through the
+//! The draft Tasks extension end-to-end through the
 //! real [`Client`] over stdio — `server/discover` reports the extension, the
 //! client opts in (declares the capability), a tasked `tools/call` returns a
 //! `CreateTaskResult` it polls to completion, and Tasks composes with MRTR

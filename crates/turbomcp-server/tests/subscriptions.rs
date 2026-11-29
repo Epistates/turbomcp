@@ -1,4 +1,4 @@
-//! Phase 6 exit piece (stdio half): three concurrent `subscriptions/listen`
+//! Over stdio, three concurrent `subscriptions/listen`
 //! streams on one connection, multiplexed by `_meta.subscriptionId`
 //! (subscriptions spec §Multiple Concurrent Subscriptions) — acknowledged
 //! first, filters honored, teardown via `notifications/cancelled`.

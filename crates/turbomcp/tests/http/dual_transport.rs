@@ -1,4 +1,4 @@
-//! Phase 4 exit criterion, as a test: a single macro-generated `#[server]` type
+//! A single macro-generated `#[server]` type
 //! answers `tools/call` identically over **stdio framing** and over the
 //! **Streamable HTTP** endpoint — same server value, same build, two transports.
 

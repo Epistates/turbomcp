@@ -201,8 +201,10 @@ codes-check:
 plan-refs-check:
   #!/usr/bin/env bash
   set -euo pipefail
-  hits=$(find crates -path '*/target' -prune -o -path '*/src/*' -name '*.rs' -print \
-    | xargs grep -nE 'PLAN(\.md)?[[:space:]]+(§|D[0-9]|MR-)|round-[0-9]+ [A-Z]|\(Phase [0-9]+' || true)
+  # Tests, examples and benches ship in the crates' packages too.
+  hits=$(find crates -path '*/target' -prune -o \( -path '*/src/*' -o -path '*/tests/*' \
+      -o -path '*/examples/*' -o -path '*/benches/*' \) -name '*.rs' -print \
+    | xargs grep -nE 'PLAN(\.md)?[[:space:]]+(§|D[0-9]|MR-)|round-[0-9]+ [A-Z]|Phase [0-9]+|Bucket-[A-Z]|AUDIT_FINDINGS|\.strategy/' || true)
   if [ -n "$hits" ]; then
     echo "error: source cites the internal plans, which readers can't see:" >&2
     echo "$hits" >&2
@@ -430,7 +432,7 @@ test-integration-all:
 [group: 'test']
 test-docs:
   @echo "Testing documentation examples..."
-  cargo test {{workspace_flags}} --all-features --doc --exclude turbomcp-protocol
+  cargo test {{workspace_flags}} --all-features --doc
   cargo test -p turbomcp --doc --no-default-features
 
 # Build and test all examples
@@ -672,7 +674,7 @@ docs-rs:
   fi
   echo "Building docs in the docs.rs configuration..."
   RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc \
-    --workspace --all-features --no-deps --exclude turbomcp-protocol
+    --workspace --all-features --no-deps
   echo "Rustdoc clean"
 
 # =============================================================================

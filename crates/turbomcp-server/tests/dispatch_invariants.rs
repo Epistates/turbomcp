@@ -181,7 +181,7 @@ where
     })
 }
 
-/// PLAN §4.9: an unknown protocol version on a capability method answers
+/// An unknown protocol version on a capability method answers
 /// `-32022` and names the versions this build supports — in the message and,
 /// as the RC requires, in `data: { supported, requested }` — so the client can
 /// re-issue with one of them. A capability request with no version at all is

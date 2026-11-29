@@ -1,4 +1,4 @@
-//! Bucket-A A1: a `#[tool]` returning `Image` / `Audio` produces the matching
+//! A `#[tool]` returning `Image` / `Audio` produces the matching
 //! wire content block end-to-end (base64 `data` + `mimeType`), on the draft wire.
 
 use serde_json::json;

@@ -1,6 +1,6 @@
 //! # Dual-transport server (v4)
 //!
-//! The Phase 4 exit criterion in example form: one `#[server]` type served over
+//! One `#[server]` type served over
 //! **either** stdio or Streamable HTTP, chosen at runtime, with no change to the
 //! server itself.
 //!

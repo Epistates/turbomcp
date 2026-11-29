@@ -1,4 +1,4 @@
-//! Phase 8b exit criterion: the typed [`Client`] drives a macro-generated
+//! The typed [`Client`] drives a macro-generated
 //! `#[server]` over stdio framing, in **all three connect modes** — `Modern`
 //! (stateless `server/discover`), `Legacy` (`initialize` handshake), and `Auto`
 //! (which resolves to the modern path on a dual-stack server). The same

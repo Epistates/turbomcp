@@ -1,4 +1,4 @@
-//! Bucket-A A6 (part 2): `#[tool(scopes(…))]` denies a call unless the caller's
+//! `#[tool(scopes(…))]` denies a call unless the caller's
 //! identity holds every required OAuth scope. The handler raises
 //! `McpError::InsufficientScope` naming them; through the dispatcher a client
 //! sees a tool error (and over HTTP, a step-up challenge: `tool_step_up.rs`).

@@ -1,4 +1,4 @@
-//! Phase 9a: the [`Extension`] seam — `server/discover` advertisement, modern
+//! The [`Extension`] seam — `server/discover` advertisement, modern
 //! method routing, and the SEP-2663 capability gate — exercised against a real
 //! [`VersionDispatcher`] driving the [`TasksExtension`].
 

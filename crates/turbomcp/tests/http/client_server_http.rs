@@ -1,4 +1,4 @@
-//! Phase 8c exit criterion: the typed [`Client`] drives a macro `#[server]` over
+//! The typed [`Client`] drives a macro `#[server]` over
 //! **Streamable HTTP** (real socket), both protocol versions. The same neutral
 //! API as the stdio test — only the transport differs — proving the HTTP client
 //! transport (POST + SSE + session-header capture) round-trips against the

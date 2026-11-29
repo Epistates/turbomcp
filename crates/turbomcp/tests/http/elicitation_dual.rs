@@ -1,4 +1,4 @@
-//! Phase 6 exit criterion: elicitation runs end-to-end on **both transports
+//! Elicitation runs end-to-end on **both transports
 //! and both protocol versions** from one macro-generated `#[server]` — MRTR
 //! (`InputRequiredResult` + retry) on the draft, inline bidirectional
 //! `elicitation/create` on `2025-11-25`.

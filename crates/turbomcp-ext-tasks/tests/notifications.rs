@@ -1,4 +1,4 @@
-//! Phase 9c: `notifications/tasks` over `subscriptions/listen` (`taskIds`).
+//! `notifications/tasks` over `subscriptions/listen` (`taskIds`).
 //!
 //! Drives the dispatcher directly, attaching a `Peer` over a test channel the
 //! way a transport would; no serve driver needed to prove the push mechanism

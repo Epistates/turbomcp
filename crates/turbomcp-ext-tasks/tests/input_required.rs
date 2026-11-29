@@ -1,4 +1,4 @@
-//! Phase 12b: in-execution `input_required` (SEP-2663 §Task Update Requests).
+//! In-execution `input_required` (SEP-2663 §Task Update Requests).
 //!
 //! A tool running *as a task* elicits mid-execution: the task flips to
 //! `input_required` and surfaces the request via `tasks/get` `inputRequests`;

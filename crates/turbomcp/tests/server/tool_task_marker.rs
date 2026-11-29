@@ -1,4 +1,4 @@
-//! Bucket-A A3: `#[tool(task)]` advertises per-tool `2025-11-25` task support.
+//! `#[tool(task)]` advertises per-tool `2025-11-25` task support.
 //! A server that marks some tools reports `taskSupport: optional` for those and
 //! `forbidden` for the rest (vs. the blanket `optional` when none are marked).
 //! `#[tool(task = "required")]` reports `required`, and a call to it that

@@ -1,4 +1,4 @@
-//! Phase 4 exit criterion (stdio half): the [`serve`] driver handles requests
+//! The [`serve`] driver handles requests
 //! concurrently behind a single ordered writer, applies in-flight backpressure,
 //! and drains on graceful shutdown.
 //!

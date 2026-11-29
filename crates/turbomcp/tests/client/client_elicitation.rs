@@ -1,4 +1,4 @@
-//! Phase 8d exit criterion: a tool that elicits user input round-trips with the
+//! A tool that elicits user input round-trips with the
 //! typed [`Client`] + a [`ElicitationHandler`], on **both protocol versions** — the
 //! MRTR loop on the draft (input-required → re-issue with `inputResponses`) and
 //! inline bidi on legacy (a server→client `elicitation/create` answered by the

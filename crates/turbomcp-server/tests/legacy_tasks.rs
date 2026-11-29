@@ -353,7 +353,7 @@ async fn tasks_disabled_ignores_augmentation_and_hides_methods() {
 async fn tasks_methods_absent_on_the_modern_path() {
     let server = Gated::new();
     let mut svc = tasked(&server);
-    // Draft request, no initialize: tasks are an extension there (Phase 8).
+    // Draft request, no initialize: tasks are an extension there.
     let r = raw(
         &mut svc,
         JsonRpcRequest::new(

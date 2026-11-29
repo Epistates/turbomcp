@@ -1,9 +1,9 @@
-//! Phase 8a exit criterion: the [`Connection`] actor drives a real
+//! The [`Connection`] actor drives a real
 //! `serve()` server over an in-memory duplex pipe — proving request/response
 //! correlation, result-payload round-trip, and error routing through the whole
 //! stack (`LineTransport` framing + `serve` driver + `VersionDispatcher`).
 //!
-//! Version negotiation is Phase 8b's job; here we stamp the modern version into
+//! Version negotiation is tested on its own; here we stamp the modern version into
 //! `_meta` by hand so the raw `request()` plumbing can be exercised on its own.
 
 use serde_json::{Value, json};
@@ -58,8 +58,8 @@ impl WithTools for Calculator {
     }
 }
 
-/// Build params carrying the modern protocol version in `_meta` (what Phase 8b
-/// will do automatically), optionally merging extra fields.
+/// Build params carrying the modern protocol version in `_meta` (what the
+/// typed client does itself), optionally merging extra fields.
 fn draft_params(extra: Value) -> Value {
     let mut obj = extra.as_object().cloned().unwrap_or_default();
     obj.insert(
@@ -108,7 +108,7 @@ async fn tools_list_result_round_trips() {
         .request("tools/list", Some(draft_params(json!({}))))
         .await
         .expect("tools/list ok");
-    // Assert on the raw wire shape — typed wire→neutral decoding is Phase 8b.
+    // Assert on the raw wire shape; typed wire→neutral decoding is tested on its own.
     let tools = result["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "add");

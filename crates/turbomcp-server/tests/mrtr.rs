@@ -445,7 +445,7 @@ async fn a_bare_input_required_sentinel_is_a_server_error() {
     );
 }
 
-/// Resume state is capped (PLAN MR-5) and the cap is enforced when the turn is
+/// Resume state is capped and the cap is enforced when the turn is
 /// assembled — after the handler has already returned. That has to surface as
 /// a clean error naming the limit, not a panic or a turn with the state
 /// silently dropped (which would loop: the retry would re-store and re-fail).

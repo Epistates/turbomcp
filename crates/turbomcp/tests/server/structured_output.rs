@@ -1,4 +1,4 @@
-//! Phase 10d-3: a `-> Json<T>` tool produces structured output end-to-end —
+//! A `-> Json<T>` tool produces structured output end-to-end —
 //! `tools/list` advertises the generated `outputSchema`, and `tools/call`
 //! returns `structuredContent` plus a JSON text mirror.
 

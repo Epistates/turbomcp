@@ -108,12 +108,10 @@ jobs:
 
     # An explicit `--doc` force-runs doctests even for crates that opt out
     # with `doctest = false` (unlike a plain `cargo test`, which honors it).
-    # turbomcp-protocol is the one opt-out: its @generated wire types carry the
-    # spec's prose verbatim, and rustdoc misreads that indented/backticked text
-    # as Rust code. Every other crate's doc examples must compile — the facade's
-    # especially, since they are the API contract users read first.
+    # Every crate's doc examples must compile, the facade's especially, since
+    # they are the API contract users read first.
     - name: Doc tests
-      run: cargo test --workspace --all-features --doc --exclude turbomcp-protocol
+      run: cargo test --workspace --all-features --doc
 
     - name: Doc tests (default features on facade)
       run: cargo test -p turbomcp --doc --no-default-features
@@ -121,7 +119,7 @@ jobs:
     - name: Rustdoc warnings check
       env:
         RUSTDOCFLAGS: "-D warnings"
-      run: cargo doc --workspace --all-features --no-deps --exclude turbomcp-protocol
+      run: cargo doc --workspace --all-features --no-deps
 
     - name: Cleanup
       if: always()
