@@ -178,7 +178,11 @@ impl<V: BearerValidator> HttpAuthenticator for ResourceServer<V> {
                 Err(_) if !authorization.is_some_and(names_bearer) => {
                     return self.unauthorized(false);
                 }
-                // A Bearer header that isn't one: `400 invalid_request`.
+                // A token that can't be one is an invalid token: "Invalid or
+                // expired tokens MUST receive a HTTP 401 response", which is
+                // what sends a client back for a new one.
+                Err(AuthError::InvalidToken(_)) => return self.unauthorized(true),
+                // A Bearer header with no token: `400 invalid_request`.
                 Err(_) => return self.bad_request(),
             };
             let principal = match self.validator.validate(token).await {
@@ -227,8 +231,9 @@ impl<V: BearerValidator> HttpAuthenticator for ResourceServer<V> {
 }
 
 /// Extract the token from an `Authorization: Bearer <token>` header value. The
-/// scheme is matched case-insensitively (RFC 7235 / RFC 6750); internal
-/// whitespace and control characters are rejected.
+/// scheme is matched case-insensitively (RFC 7235 / RFC 6750). A header with
+/// no token is malformed; a token with whitespace or a control character
+/// inside it is an invalid token, refused before it reaches the validator.
 fn bearer_token(authorization: Option<&str>) -> Result<&str, AuthError> {
     let header = authorization.ok_or(AuthError::MissingToken)?;
     let (scheme, rest) = header
@@ -238,8 +243,13 @@ fn bearer_token(authorization: Option<&str>) -> Result<&str, AuthError> {
         return Err(AuthError::MalformedHeader);
     }
     let token = rest.trim_matches([' ', '\t']);
-    if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if token.is_empty() {
         return Err(AuthError::MalformedHeader);
+    }
+    if token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(AuthError::InvalidToken(
+            "whitespace or a control character inside the token".into(),
+        ));
     }
     Ok(token)
 }

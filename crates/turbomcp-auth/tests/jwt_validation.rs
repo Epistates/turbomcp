@@ -394,6 +394,32 @@ fn metadata_without_an_authorization_server_is_a_construction_error() {
     );
 }
 
+/// A token that can't be one (whitespace or a control character inside it) is
+/// refused before it reaches the validator, as an invalid token: MCP says
+/// "Invalid or expired tokens MUST receive a HTTP 401 response", and RFC 6750
+/// names a malformed token `invalid_token`. A `401` is what sends a client
+/// back for a new token; a `400` doesn't.
+#[tokio::test]
+async fn a_token_with_whitespace_inside_is_an_invalid_token() {
+    let rs = resource_server();
+    for header in ["Bearer abc def", "Bearer abc\u{1}def", "Bearer abc\tdef"] {
+        match rs.authenticate(Some(header)).await {
+            AuthDecision::Challenge {
+                status,
+                www_authenticate,
+                ..
+            } => {
+                assert_eq!(status, 401, "{header:?}");
+                assert!(
+                    www_authenticate.contains("error=\"invalid_token\""),
+                    "{header:?}: {www_authenticate}"
+                );
+            }
+            other => panic!("{header:?}: {other:?}"),
+        }
+    }
+}
+
 /// A Bearer header that isn't one is `400 invalid_request`; another scheme
 /// gets the bare `401` challenge (RFC 6750 §3.1).
 #[tokio::test]

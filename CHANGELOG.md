@@ -146,8 +146,9 @@ Each of these is a **behavior change**.
 - **HTTP server.** Authentication and rate limits run before the body is
   read. A `2025-*` request whose `Mcp-Session-Id` is repeated, empty or not
   visible ASCII is a `400` Invalid Request, on `POST`, `GET` and `DELETE`. A
-  request with two `Authorization` headers is `400 invalid_request`, as is a
-  bearer token with whitespace or control characters in it. Under an
+  request with two `Authorization` headers is `400 invalid_request`, and a
+  bearer token with whitespace or a control character inside it is refused
+  as `401 invalid_token` before it reaches the validator. Under an
   allowlist, a repeated `Origin` is `403`, and under `with_allowed_host` a
   repeated `Host` or one other than the URI's. IPv4-mapped IPv6 addresses
   count as IPv4. The health path skips the per-address limiter. A
