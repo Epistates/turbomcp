@@ -7,49 +7,232 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 4.0.0-beta.2
+
+- **`client-oauth` no longer turns on the HTTP server.** It enables the
+  HTTP client (`http-client`) the OAuth flow needs, so an OAuth client builds
+  no axum server. A build that also serves HTTP, or names `turbomcp::http`,
+  `HttpAuthenticator` or `GovernorRateLimiter`, adds `http` (or
+  `http-server`).
+- **`#[server]` refuses two things it used to drop without a word:** a
+  marker argument given twice (`#[tool(description = "a", description =
+  "b")]`), and arguments on `#[completion]` or a lifecycle hook. Remove the
+  extra one.
+- **A cooperatively cancelled handler is stopped after a grace.** However
+  its token fires (`notifications/cancelled`, its client hanging up,
+  `call_timeout`), a handler under `Cancellation::Cooperative` has 30 s to
+  stop on its own, and one still running then is dropped at its next
+  `.await`. beta.2 let it run to completion;
+  `ServerBuilder::with_cancellation_grace(None)` keeps that.
+- **The OAuth discovery helpers are deprecated.** `discover_protected_resource`,
+  `discover_authorization_server` and `obtain_credentials` work as in beta.2.
+  Their successors, `discover_protected_resource_with`,
+  `discover_authorization_server_with` and `obtain_credentials_with`, take a
+  `PolicyHttpClient` and check every address a host resolves to against its
+  policy; for URLs a server chose, build it with
+  `PolicyHttpClient::public_only()`.
+- **Hashed span values change once.** `RedactionKey::redact` now hashes the
+  prefix with the value, so a subject and an address with the same text no
+  longer hash alike. Every redacted subject, address and session id takes a
+  new value, which breaks a join across the upgrade on values hashed under a
+  shared key.
+- `RemoteServer::forward_changes_to` returns the forwarding task's
+  `JoinHandle` (it returned nothing). A call used as a statement compiles
+  unchanged.
+- The `turbomcp` command refuses words after a server URL, `args` or `cwd`
+  on a URL server in a config file, a relative `proxy --auth-audience`, and a
+  `--path` that doesn't start with `/`. beta.2 ignored them.
+- A `tasks/list` cursor handed out by beta.2 isn't valid on beta.3; a client
+  paginating across the upgrade starts the listing again.
+
 ### Added
 
-- `AuthError` is `Clone`.
+- `ServerConfig::with_cancellation_grace` and the builder's: how long a
+  cooperatively cancelled handler has to stop (default 30 s, `None` for no
+  limit).
+- `AsyncRateLimiter` (`charge`), for a limiter that asks a shared store.
+  Every `RateLimiter`, and every `Arc` of one, is one, and
+  `HttpConfig::with_rate_limiter` and `with_ip_rate_limiter` take an `Arc` of
+  either. `GovernorRateLimiter::with_max_keys` bounds how many callers hold
+  a bucket of their own (65,536 by default); past it, new callers share one.
+- `RemoteServerBuilder::with_baggage_forwarding`: pass a caller's W3C
+  `baggage` upstream (off by default; `traceparent` and `tracestate` always
+  cross).
+- `PolicyHttpClient`, with `public_only`; `NetworkPolicy::{policy_client,
+  build_policy_client, build_http_client}`; `try_new` and
+  `with_customized_http_client` on `HttpJwks`, `IntrospectionValidator`,
+  `OAuthClient`, `MachineAuthorization` and `EnterpriseAuthorization`;
+  `IntrospectionValidator::ACQUIRE_TIMEOUT`; `fetch_server_card_with`.
+- Facade features `http-server`, `http-client`, `websocket-server`,
+  `websocket-client` and `otlp`, for builds that need one half of a
+  transport.
+- `Client::close`; `WebSocketConfig::with_max_connections_per_client`
+  (default 64, by subject, else source IP); `StdinReader::try_new`;
+  `#[server(crate = path)]`; `SessionBackend` and `SessionStore`
+  `peek_owner_and_version`.
+- Telemetry: `init_otlp_providers`, `TelemetryGuard::{tracer_provider,
+  meter_provider, tracing_layer}`, `MetricsLayer::with_meter`,
+  `ClientTelemetry::{with_meter, with_server_address_metrics}`, and on
+  `SpanPolicy` a `resource_uri` policy (`ResourceUriPolicy`) and
+  `extract_baggage`.
+- Core: `McpError::{missing_required_capability, header_mismatch,
+  unsupported_protocol_version}`, `RequestContext::{with_log_level,
+  with_cancellation, with_extensions}`, `LogLevel::as_str` and `Display`,
+  `TraceContext::{new, with_tracestate, with_baggage}`, `RequestId: Display`,
+  `Ord`, `AsRef<str>`, `Borrow<str>` and `From<Arc<str>>` on `ConnectionId`
+  and `SessionId`, `scopes::satisfies_claims`.
+- The facade re-exports `DropGuard`, `TraceContext`, `CapabilityFlags`,
+  `RootsChangedHandler`, `StdioError`, `StdioTransport`, `ScopeChallenge`,
+  `bearer_of`, `AsyncRateLimiter` and `RateLimitFuture`, and the prelude
+  `ProtocolError`.
+- About 30 neutral types derive `PartialEq`, `Eq` and `Hash`; `ToolChoice` is
+  `Copy`; `AuthError` is `Clone`.
+- CLI: `--arg-str` passes an argument as a string, whatever it looks like.
 
 ### Changed
 
-- **Behavior change:** a JSON-RPC frame that gives an envelope key
-  (`jsonrpc`, `id`, `method`, `params`, `result`, `error`) twice is refused
-  as an Invalid Request (`-32600`). beta.2 kept the last copy. A peer or
-  gateway that reads the first copy would act on a different message than
-  the one this SDK answered.
+Each of these is a **behavior change**.
 
-- **Behavior change:** the HTTP server refuses a `2025-*` request whose
-  `Mcp-Session-Id` is given twice, or isn't visible ASCII, with `400` and an
-  Invalid Request (`-32600`). beta.2 used the first copy.
+- **JSON-RPC.** A frame that gives an envelope key (`jsonrpc`, `id`,
+  `method`, `params`, `result`, `error`) twice is refused as an Invalid
+  Request (`-32600`); beta.2 kept the last copy, so a peer or gateway reading
+  the first acted on a different message. A response's `result: null` is
+  kept as `null`.
+- **Trace context.** A request's `_meta` trace context is kept only when it
+  is well formed: a `traceparent` in W3C form, a `tracestate` of at most 512
+  bytes and `baggage` of at most 8 KiB, none with a control character.
+- **Sampling.** `CreateMessageParams` and `CreateMessageResult` from the
+  wire are stricter: an unknown `includeContext`, `toolChoice.mode` or
+  `role`, a malformed tool or a negative `maxTokens` is an error, as are
+  duplicate tool-use ids or results and a tool result without its call.
+- **Server.** `initialize` isn't tracked as in flight (it can't be
+  cancelled). A server serving only `2026-07-28` answers `ping` with
+  `-32601`. `logging/setLevel` on a session that's gone is an unknown
+  session. Extension methods get the request's cancellation token. Under a
+  visibility policy, a list or read cached `Public` is cached `Private`.
+  Invalid arguments name the field at fault. A `#[cfg]` on a handler applies
+  to everything the macro generates for it. A connection holds at most 64
+  `subscriptions/listen` subscriptions (`-32602` past it).
+- **Tasks.** Error masking covers a task's error result on both wires. A
+  cancelled `2025-11-25` task sends `notifications/tasks/status`. An empty
+  answer from the client fails the input request. A task's question to its
+  client is answered only by the task's owner. `tasks/list` items carry no
+  outcome. ext-tasks renders a failed task that stored a result as an error.
+- **Composite.** Every mount's `on_initialize` runs (the first error fails
+  the handshake), `on_cancelled` reaches every mount, `logging` is
+  advertised if any mount has it, and a repeated cursor is an error.
+- **Sessions.** Owner and version checks don't refresh a session's idle
+  time, and `update` never brings back a session that ended. A failed
+  `initialize` ends the session it began.
+- **HTTP server.** Authentication and rate limits run before the body is
+  read. A repeated or non-ASCII `Mcp-Session-Id` is a `400` Invalid Request,
+  and a repeated `Origin` or `Host`, or a `Host` other than the URI's, a
+  `403`. IPv4-mapped IPv6 addresses count as IPv4. The health path skips the
+  per-address limiter. A `subscriptions/listen` stream ends when its token
+  expires. An event too large for the event store clears that stream's
+  earlier events.
+- **WebSocket.** Origin, Host, authentication and rate limits are checked
+  before the upgrade, so a refused probe gets `403`, `401` or `429` rather
+  than `400`. One client holds at most 64 connections; one the endpoint
+  can't tell apart from others is held to the endpoint-wide limit only.
+- **Client.** `notifications/cancelled` also ends the call's own server
+  requests. A `listen` that ends in error ends as `SubscriptionEnd::Lost`.
+  `tasks/get` is sent again when its stream is lost. A server request that
+  reuses the id of one still in flight is ignored.
+- **HTTP client.** A non-`https` URL counts as cleartext for the bearer
+  check. A bare CR ends an SSE line. A request stream that fails at the
+  transport resumes (up to 8 times, with backoff); an oversized or malformed
+  event fails the call. A resume or re-initialize that gets `401` or `403`
+  asks `on_challenge` (twice at most), which runs one at a time and at most
+  256 scope sets per 10 minutes. Session recovery replays at most 1,024
+  subscriptions.
+- **Resource server.** The JWKS drops keys it can't decode or whose
+  `key_ops` lack `verify`, and a set with no usable key revokes the cached
+  one. Introspection refuses a malformed or fractional `exp` or `nbf`
+  (beta.1 read it as no expiry), and answers `503` after 2 s waiting for a
+  slot. `WWW-Authenticate` drops control characters and an empty `scope`.
+- **OAuth client.** `require_secure_url` refuses userinfo and fragments,
+  `complete()` refuses a resource other than the one asked for, refreshes
+  run one at a time per issuer, ID-JAG sends `resource` and requires
+  `jwt-bearer` where the server lists grant types, and a registration error
+  body is cut to 512 bytes.
+- **Gateway.** Upstream connections are pooled by principal too. A
+  WebSocket upstream's bearer replaces a static `Authorization`, and its TCP
+  connect times out at 30 s. Errors name the upstream's label, not its URL.
+  Listing, lookup and completion end when the caller cancels. A caller's
+  `baggage` stays at the gateway unless `with_baggage_forwarding` is on.
+  Input-request keys are SHA-256 over canonical JSON, so a question in
+  flight during a rolling upgrade is asked again. After `shutdown()` a
+  remote refuses new calls and its background tasks stop.
+- **CLI.** In a config, `$${…}` is a literal `${…}` and `${VAR:-x}` falls
+  back on an empty value too. URL schemes are case-insensitive. `tools` and
+  `prompts` print nothing for a server without the capability. A broken pipe
+  exits quietly, Ctrl-C during startup exits 0, and servers already started
+  shut down when startup fails.
+- **Telemetry.** Server and client spans record `mcp.resource.uri` without
+  userinfo, query or fragment, and server spans ignore `baggage`, unless the
+  `SpanPolicy` says otherwise. A metric's status or `error.type` outside the
+  known ranges is `_OTHER`, tool and prompt names leave the labels on errors
+  other than `-32603`, a span's status description is cut to 512 bytes, and
+  a cancelled request is marked. `init_otlp` installs its globals only once
+  its subscriber is installed. `OTEL_EXPORTER_OTLP_PROTOCOL` is read
+  case-insensitively.
+
+### Deprecated
+
+- `discover_protected_resource`, `discover_authorization_server` and
+  `obtain_credentials`, for their `_with` successors (see Upgrading).
 
 ### Fixed
 
-- A call answered by `ServerBuilder::with_call_timeout` keeps its place under
-  `ServeConfig::with_max_in_flight` until its handler ends, on stdio,
+- A call answered by `ServerBuilder::with_call_timeout` keeps its place
+  under `ServeConfig::with_max_in_flight` until its handler ends, on stdio,
   WebSocket and every stream the serve driver runs, as beta.2 made it do over
   HTTP. Under cooperative cancellation the handler runs on after the timeout
   answers it, and its place used to be given back with the answer: six calls
   ran at once on a connection limited to two.
-- A task polling interval that isn't positive counts as none, wherever it's
-  set (`TasksExtension::with_poll_interval_ms`, `NewTask`,
-  `TaskStore::with_poll_interval_ms`): the backend's suggestion stands, and
-  the store's own default suggests nothing. beta.2 sent such a value to
-  clients as their `pollIntervalMs`.
-- The client runs a server request that reuses the id of one still in
-  flight (a `2025-*` server breaking the spec's no-reuse rule) no more than
-  once, and answers that id once. beta.2 ran both and answered the id twice,
-  so the server could take one request's answer for the other's.
+- A call waiting on an upstream connection that another call failed to open
+  opens it itself, and the gateway keeps that connection. beta.2 dropped the
+  pool entry with the failed call, so the new connection wasn't counted
+  against the connection limits or closed at shutdown, and the next call for
+  the same caller opened another.
 - `IntrospectionValidator`: concurrent requests with the same token share
   one call to the introspection endpoint and its answer, a failure included.
-  They shared a lock instead, so while the endpoint was down each request
-  asked in turn: the tenth of ten waited for nine timeouts before its own.
+  beta.2 made one call per request.
+- The client answers a server request that reuses the id of one still in
+  flight (a `2025-*` server breaking the spec's no-reuse rule) once. beta.2
+  ran both and answered the id twice, so the server could take one
+  request's answer for the other's.
+- A task polling interval that isn't positive counts as none wherever it's
+  set (`TasksExtension::with_poll_interval_ms`, `NewTask`,
+  `TaskStore::with_poll_interval_ms`): the backend's suggestion stands, and
+  the store's own suggests nothing. beta.2 sent it to clients as their
+  `pollIntervalMs`.
+- A panic in a service's `poll_ready` or `call` answers the request with
+  `-32603` rather than ending the connection, and a full control budget no
+  longer deadlocks a connection whose handlers wait on the client.
+- The JWKS compares `alg` as an algorithm, not as text, and
+  `PendingAuthorization`'s `Debug` hides its secrets.
 
-- The gateway keeps an upstream connection that a waiting call opened after
-  the call that started opening it gave up or failed. The pool dropped the
-  entry with the first call, so the second call's connection was neither
-  counted against the connection limits nor closed at shutdown, and the
-  next call for the same caller opened another.
+### Documentation
+
+- `NetworkPolicy::build_http_client` says what it enforces: a
+  `resolve`/`resolve_to_addrs` override in its closure is never checked
+  against the policy. `with_network_policy` says to set the policy before
+  customizing the client, which it replaces.
+- The workspace's docs build with `-D warnings` on default features.
+
+### Internal
+
+- The largest modules are split (the protocol's neutral types, the client,
+  the HTTP transport's client and server, the macros, the server's MRTR and
+  crate root), and the facade's integration tests are grouped into six
+  suites.
+- CI lints the facade on default features, runs its doctests without
+  features, and builds the docs with `-D warnings`. `just fuzz` adds
+  `auth_parsers` and `telemetry_propagation`.
+- The conformance harness fails on corrupt results, refuses to bless a
+  failing run, and waits for its listener; interop gains two HTTP tests.
 
 ## [4.0.0-beta.2] - 2026-11-29
 

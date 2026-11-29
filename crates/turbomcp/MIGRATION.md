@@ -503,3 +503,28 @@ renames the compiler points at.
 - **The `turbomcp` command.** Move an entry's gateway settings into a
   `"turbomcp": { … }` object, use `--mode stateless|stateful`, and
   `call --args-json` for a JSON object of arguments.
+
+## beta.2 to beta.3
+
+The CHANGELOG's "Upgrading from 4.0.0-beta.2" list covers what fails to
+compile, and the compiler points at each: `client-oauth` builds that also
+serve HTTP add the `http` feature, and a `#[server]` marker argument given
+twice, or an argument on `#[completion]` or a hook, comes out. These compile
+unchanged and behave differently:
+
+- **A cancelled handler that ignores its token is stopped.** Under the
+  default, cooperative cancellation, a handler has 30 s after its token
+  fires to stop on its own, then is dropped at its next `.await`, as under
+  `Cancellation::Abort`. A handler that has to finish its work whatever
+  happens to the request should move that work onto a task of its own, or
+  the server can set `.with_cancellation_grace(None)` on its builder to keep
+  beta.2's run-to-completion.
+- **A frame that repeats an envelope key is refused.** A client that sends
+  `id` or `method` twice gets `-32600`; beta.2 used the last copy.
+- **Redacted span values change.** Subjects, addresses and session ids hash
+  to new values under the same `RedactionKey`. A dashboard or join that
+  matches hashes across the upgrade needs to start from the new ones.
+- **The deprecated OAuth discovery helpers still work.** Moving to
+  `discover_protected_resource_with` and the other `_with` functions is a
+  matter of passing a `PolicyHttpClient` (`PolicyHttpClient::public_only()`
+  for URLs a server named) where the `reqwest::Client` went.
