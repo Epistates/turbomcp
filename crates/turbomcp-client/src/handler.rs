@@ -549,20 +549,22 @@ pub(crate) async fn dispatch_server_request(
             // Parsing drops a malformed tool or `toolChoice`, which used to
             // make `"tools": [{}]` count as no tools.
             let provides_tools = raw.get("tools").is_some() || raw.get("toolChoice").is_some();
-            let params = neutral::CreateMessageParams::from_wire(&raw)
+            let mut params = neutral::CreateMessageParams::from_wire(&raw)
                 .map_err(|e| invalid_params(&e.to_string()))?;
             // "The client MUST return an error if this field is provided but
             // ClientCapabilities.sampling.tools is not declared" — the server
             // is supposed to have checked, so this is the backstop for one
-            // that did not. `includeContext` carries the same promise.
+            // that did not.
             let declared = handler.capability();
             if !declared.tools && (provides_tools || params.uses_tools()) {
                 return Err(invalid_params("this client did not declare sampling.tools"));
             }
+            // Context is a request every revision lets a client ignore ("The
+            // client MAY ignore this request"), and `2025-06-18` has no
+            // `sampling.context` to declare: undeclared, it is ignored.
             if !declared.context && params.uses_context() {
-                return Err(invalid_params(
-                    "this client did not declare sampling.context",
-                ));
+                tracing::debug!("sampling asked for context this client didn't declare; ignored");
+                params.include_context = None;
             }
             // The conversation the server sent has to obey the tool-use MUSTs
             // too; answering an unbalanced one would hand the model a prompt
@@ -1027,7 +1029,6 @@ mod must_tests {
         for params in [
             json!({ "messages": [], "maxTokens": 8, "tools": [tool] }),
             json!({ "messages": [], "maxTokens": 8, "toolChoice": { "mode": "auto" } }),
-            json!({ "messages": [], "maxTokens": 8, "includeContext": "allServers" }),
             // Provided, however malformed: still provided.
             json!({ "messages": [], "maxTokens": 8, "tools": [] }),
             json!({ "messages": [], "maxTokens": 8, "tools": [{ "bad": 1 }] }),
@@ -1051,6 +1052,45 @@ mod must_tests {
                 dispatch(&plain, request::SAMPLING_CREATE_MESSAGE, Some(params))
                     .await
                     .is_ok()
+            );
+        }
+    }
+
+    /// Context a client didn't declare is a request it ignores, as every
+    /// revision lets it ("The client MAY ignore this request"): `2025-06-18`
+    /// has no `sampling.context` to declare, so refusing would fail a valid
+    /// request. The handler is asked with no context.
+    #[tokio::test]
+    async fn undeclared_context_is_ignored_not_refused() {
+        struct Seen(Arc<parking_lot::Mutex<Option<Option<neutral::IncludeContext>>>>);
+        #[async_trait]
+        impl SamplingHandler for Seen {
+            async fn create_message(
+                &self,
+                _ctx: &HandlerContext,
+                p: neutral::CreateMessageParams,
+            ) -> ClientResult<neutral::CreateMessageResult> {
+                *self.0.lock() = Some(p.include_context);
+                Ok(neutral::CreateMessageResult::text("m", "hello"))
+            }
+        }
+        for context in ["thisServer", "allServers"] {
+            let seen = Arc::new(parking_lot::Mutex::new(None));
+            let handlers = ClientHandlers {
+                sampling: Some(Arc::new(Seen(Arc::clone(&seen)))),
+                ..ClientHandlers::default()
+            };
+            dispatch(
+                &handlers,
+                request::SAMPLING_CREATE_MESSAGE,
+                Some(json!({ "messages": [], "maxTokens": 8, "includeContext": context })),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{context}: {e:?}"));
+            let asked = (*seen.lock()).expect("the handler ran");
+            assert!(
+                matches!(asked, None | Some(neutral::IncludeContext::None)),
+                "{context}: {asked:?}"
             );
         }
     }
