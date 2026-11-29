@@ -8,14 +8,32 @@ use axum::response::{IntoResponse, Response};
 use turbomcp_core::{InvalidFrame, JsonRpcResponse, ProtocolVersion, RequestId};
 use turbomcp_service::ProtocolError;
 
-/// Build an auth-challenge response: the status (401/403) plus the
-/// `WWW-Authenticate` header.
+/// Build an auth-challenge response: the status (400/401/403) plus the
+/// `WWW-Authenticate` header. A `400` (RFC 6750 `invalid_request`, a
+/// malformed `Authorization`) also carries a `-32600` JSON-RPC error with no
+/// id, as every other `400` here does: a client that speaks both eras reads
+/// a `400` with no body as a legacy server's and falls back to `initialize`
+/// (`2026-07-28` §Backward Compatibility).
 pub(super) fn challenge_response(status: u16, www_authenticate: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::UNAUTHORIZED);
     tracing::debug!(status = status.as_u16(), "refused: authentication");
     let header = HeaderValue::from_str(www_authenticate)
         .unwrap_or_else(|_| HeaderValue::from_static("Bearer"));
-    (status, [(axum::http::header::WWW_AUTHENTICATE, header)]).into_response()
+    let mut response = if status == StatusCode::BAD_REQUEST {
+        transport_error(
+            status,
+            None,
+            turbomcp_core::codes::INVALID_REQUEST,
+            "Invalid Request: a malformed Authorization header".to_owned(),
+            None,
+        )
+    } else {
+        status.into_response()
+    };
+    response
+        .headers_mut()
+        .insert(axum::http::header::WWW_AUTHENTICATE, header);
+    response
 }
 
 /// `503` with `Retry-After` when the authenticator couldn't reach what it

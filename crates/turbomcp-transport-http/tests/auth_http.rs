@@ -389,6 +389,27 @@ async fn a_repeated_authorization_header_is_400_invalid_request() {
         challenge.contains("error=\"invalid_request\""),
         "{challenge}"
     );
+    // A `400` with no body reads, to a client that speaks both eras, as a
+    // legacy server's, and it falls back to `initialize` (2026-07-28
+    // §Backward Compatibility): it carries the JSON-RPC error.
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], -32600, "{body}");
+    assert!(body["id"].is_null(), "{body}");
+}
+
+/// A malformed `Bearer` header is the same `400`, with the same body.
+#[tokio::test]
+async fn a_bearer_header_with_no_token_is_400_with_a_json_rpc_error() {
+    let resp = app().oneshot(call_request(Some("Bearer "))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        resp.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .contains("error=\"invalid_request\"")
+    );
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], -32600, "{body}");
 }
 
 #[tokio::test]
