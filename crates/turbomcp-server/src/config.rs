@@ -295,12 +295,12 @@ impl ServerConfig {
     /// A handler running on after its request was cancelled keeps the
     /// request's place under the transport's in-flight limit until it ends,
     /// so a client can't run more at once than the limit by giving up on
-    /// calls. Without the grace, one that never looks at its token would
-    /// hold that place for as long as it ran. A handler still running when
-    /// its connection ends no longer counts against that connection's
-    /// limits, which end with it. `None` lets a handler run to completion
-    /// however long it takes, past its connection too; work that has to
-    /// outlive its request belongs on a task of its own instead.
+    /// calls, and a WebSocket connection keeps its place under the route's
+    /// connection limits until every call it started has ended. Without the
+    /// grace, one that never looks at its token would hold those places for
+    /// as long as it ran. `None` lets a handler run to completion however
+    /// long it takes, past its connection too; work that has to outlive its
+    /// request belongs on a task of its own instead.
     #[must_use]
     pub fn with_cancellation_grace(mut self, grace: Option<Duration>) -> Self {
         self.cancellation_grace = grace;

@@ -88,9 +88,12 @@ impl WebSocketConfig {
     /// ([`eof_grace`](ServeConfig::eof_grace)), and how long a frame may
     /// wait on a client that stopped reading
     /// ([`write_timeout`](ServeConfig::write_timeout)). The rest is the
-    /// route's: shutdown and the drain deadline follow the HTTP server, and
-    /// the identity, token and scope rules come from the upgrade's
-    /// authentication, so those fields of `config` are not used.
+    /// route's: shutdown and the drain deadline follow the HTTP server, the
+    /// identity, token and scope rules come from the upgrade's
+    /// authentication, and a connection always
+    /// [waits for its handlers](ServeConfig::await_handlers), so one that
+    /// closes keeps its place under the connection limits until the work it
+    /// started has ended. Those fields of `config` are not used.
     #[must_use]
     pub fn with_serve_config(mut self, config: ServeConfig) -> Self {
         self.serve = config;
@@ -316,7 +319,10 @@ async fn connection<H: ServerHandle>(
         .serve
         .clone()
         .with_shutdown(shutdown.clone())
-        .with_drain_timeout(state.drain);
+        .with_drain_timeout(state.drain)
+        // `_slot` is this connection's place under the limits: held until
+        // every call it started has ended, not only until it closes.
+        .with_await_handlers(true);
     config.identity = identity;
     config.subject_token = subject_token;
     config.scope_rules = state

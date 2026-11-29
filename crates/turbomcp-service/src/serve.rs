@@ -122,6 +122,15 @@ pub struct ServeConfig {
     /// ([`HttpAuthenticator::scope_rules`](crate::HttpAuthenticator::scope_rules)),
     /// attached to every request beside its identity. Default: `None`.
     pub scope_rules: Option<turbomcp_core::ScopeRules>,
+    /// Whether [`serve_with`] returns only once every handler it started has
+    /// ended, the ones still running after their request was cancelled or
+    /// timed out included (cooperative cancellation lets one run on through
+    /// the server's grace). A transport that counts connections against a
+    /// limit sets it, so a closed connection holds its place while its work
+    /// runs on: otherwise a client could start slow calls, close, connect
+    /// again, and run more at once than the limit allows. Default: `false`,
+    /// so a stdio server exits as soon as its peer has gone.
+    pub await_handlers: bool,
 }
 
 impl ServeConfig {
@@ -193,6 +202,13 @@ impl ServeConfig {
         self.scope_rules = Some(rules);
         self
     }
+
+    /// Set [`await_handlers`](Self::await_handlers).
+    #[must_use]
+    pub fn with_await_handlers(mut self, await_handlers: bool) -> Self {
+        self.await_handlers = await_handlers;
+        self
+    }
 }
 
 impl Default for ServeConfig {
@@ -207,6 +223,7 @@ impl Default for ServeConfig {
             identity: None,
             subject_token: None,
             scope_rules: None,
+            await_handlers: false,
         }
     }
 }
@@ -257,8 +274,10 @@ where
         identity,
         subject_token,
         scope_rules,
+        await_handlers,
     } = config;
-    let capacity = max_in_flight.max(1);
+    // At most `u32::MAX`, so `await_handlers` can take every permit back at once.
+    let capacity = max_in_flight.clamp(1, u32::MAX as usize);
     let network = transport.capabilities().network;
 
     // In-process connection identity: lets the dispatcher scope in-flight
@@ -488,12 +507,13 @@ where
         }
     };
 
-    // One way out of the drain.
-    'drained: {
+    // One way out, so `await_handlers` holds on every path.
+    let ended = 'drained: {
         // A failed or timed-out framed write may have emitted a partial frame.
         // Never append another frame to that stream during graceful drain.
         if result.is_err() {
             handlers.abort_all();
+            drop(transport);
             break 'drained result;
         }
         // At EOF the handlers get `eof_grace` to answer, then their
@@ -547,6 +567,7 @@ where
         }
 
         if let Some(ended) = write_broken {
+            drop(transport);
             break 'drained result.and(ended);
         }
 
@@ -579,7 +600,19 @@ where
             Err(e) => Err(e),
             Ok(()) => close,
         }
+    };
+    if await_handlers {
+        // The connection is closed by now: its transport was shut down or
+        // dropped on every path above. Without `rx`, a handler that runs on
+        // fails its sends at once. Every permit comes back once every handler
+        // has ended: the ones the drain aborted as they stop, and the ones
+        // running on past their request (each holds its own, and the
+        // server's cancellation grace bounds them) as they end.
+        drop(rx);
+        drop(handlers);
+        let _all = limiter.acquire_many(capacity as u32).await;
     }
+    ended
 }
 
 /// Marks its [`ReplyQueued`] when dropped: after the reply is sent, or when

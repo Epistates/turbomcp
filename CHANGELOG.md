@@ -86,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Facade features `http-server`, `http-client`, `websocket-server`,
   `websocket-client` and `otlp`, for builds that need one half of a
   transport.
+- `ServeConfig::await_handlers` (`with_await_handlers`): the serve driver
+  returns only once every handler it started has ended.
 - `WebSocketConfig::with_max_connections_per_client` (default 64, by
   subject, else source IP); `StdinReader::try_new`; `#[server(crate =
   path)]`; `SessionBackend` and `SessionStore` `peek_owner_and_version`.
@@ -310,6 +312,12 @@ Each of these is a **behavior change**.
   on the client, and with the outbound queue full the serve driver holds up
   to 64 refusals rather than ending the connection.
 - `PendingAuthorization`'s `Debug` hides its secrets.
+- A WebSocket connection keeps its place under `with_max_connections` and
+  `with_max_connections_per_client` until every call it started has ended.
+  A handler running on after its client closed (cooperative cancellation
+  gives it a grace) stopped counting when the socket did, so a client could
+  start slow calls, close, connect again, and run more at once than the
+  limits allow.
 - A WebSocket handshake in a version other than 13 gets `426 Upgrade
   Required` with `Sec-WebSocket-Version: 13`, as RFC 6455 requires, so the
   client can retry in it; it got a bare `400`.
@@ -325,8 +333,9 @@ Each of these is a **behavior change**.
   host names only, and to call `NetworkPolicy::validate_url` on a URL from
   elsewhere. `with_network_policy` says to set the policy before customizing
   the client, which it replaces.
-- `with_cancellation_grace` says a handler that outlives its connection no
-  longer counts against that connection's limits.
+- `with_cancellation_grace` says a handler that outlives its request keeps
+  its places under the in-flight and WebSocket connection limits until it
+  ends.
 - `IntrospectionValidator` says how it picks a token's principal (`sub`,
   else a client-credentials token's `client_id`, as RFC 9068 has a JWT
   carry it) and that this relies on the authorization server not letting
