@@ -59,20 +59,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AssertUnwindSafe` to pass it into `catch_unwind`), `ToolChoice` is
   `Copy`, and `HttpConfig::with_rate_limiter` and `with_ip_rate_limiter` are
   generic over the `Arc` they take, so a call names no type parameter.
-- A `tasks/list` cursor handed out by beta.2 reads as past the last page on
-  beta.3: a client paginating across the upgrade sees its listing end, and
-  starts again.
+- A `2025-11-25` `tasks/list` cursor handed out by beta.2, or by a server
+  since restarted, is refused with `-32602`, as the spec has a server answer
+  a cursor it didn't issue: a client paginating across the upgrade starts
+  again.
 - `turbomcp_ext_tasks::methods` is gone: its three constants are
   `turbomcp::methods::request::{TASKS_GET, TASKS_UPDATE, TASKS_CANCEL}`
   (`turbomcp_protocol::methods::request`), the same strings. It shared the
   name `methods` with `turbomcp::methods`, so code that glob-imported both
   could name neither.
 - **A client acting for itself is a principal of its own.** A token whose
-  subject is its own `client_id` (a client-credentials token) gets a
-  principal key apart from every user's (`Identity::principal_key`), so what
-  such a client created under beta.2 (a legacy session, a task) is another
-  principal's after the upgrade: the client opens a new session and doesn't
-  see its old tasks. A user's key is unchanged.
+  subject is its own client id (in `client_id`, `azp` or `cid`: a
+  client-credentials token) gets a principal key apart from every user's
+  (`Identity::principal_key`), so what such a client created under beta.2
+  (a legacy session, a task) is another principal's after the upgrade: the
+  client opens a new session and doesn't see its old tasks. A user's key is
+  unchanged, except under `IntrospectionValidator` for a token the
+  authorization server answers with no `sub`: its principal is now its
+  `username`, where it was its `client_id`.
 
 ### Added
 
@@ -328,16 +332,57 @@ Each of these is a **behavior change**.
   to 64 refusals rather than ending the connection.
 - `PendingAuthorization`'s `Debug` hides its secrets.
 - A WebSocket connection keeps its place under `with_max_connections` and
-  `with_max_connections_per_client` until every call it started has ended.
-  A handler running on after its client closed (cooperative cancellation
-  gives it a grace) stopped counting when the socket did, so a client could
-  start slow calls, close, connect again, and run more at once than the
-  limits allow.
+  `with_max_connections_per_client` until every call it started has ended,
+  while its session ends with the connection, as before. A handler running
+  on after its client closed (cooperative cancellation gives it a grace)
+  stopped counting when the socket did, so a client could start slow calls,
+  close, connect again, and run more at once than the limits allow.
 - A client-credentials token whose client id is the same text as a user's
   subject at the same issuer no longer shares that user's principal: their
   legacy sessions, tasks and per-caller quotas are apart. An authorization
   server that lets clients choose their ids (a Client ID Metadata
   Document's URL, say) let such a client act on what the user owned.
+- `IntrospectionValidator` keys a user's token that the authorization server
+  answers without a `sub` (RFC 7662 makes it optional) by its `username`.
+  It fell back to the token's `client_id`, so every user of one client was
+  one principal, with each other's sessions and tasks.
+- A cancelled request gets no response however its handler ends. One whose
+  handler was still stopping when `with_call_timeout` passed got the
+  timeout error, and one whose handler panicked as it stopped got `-32603`.
+- Streamable HTTP, on the spec's terms:
+  - A request POST cancelled before it said anything is answered at once
+    with a `text/event-stream` that ends empty, as the spec requires of a
+    request POST. It got a bare `202`, or, with an event store, a stream
+    only after the 5 s upgrade delay.
+  - `with_sse_polling` cuts only `2025-11-25` streams short. A `2025-06-18`
+    server "SHOULD NOT close the SSE stream before sending the JSON-RPC
+    response", and its streams have no priming event, so a call that sent
+    nothing before the cut left its client nothing to resume from.
+  - A `subscriptions/listen` stream that ends at its token's `exp` sends the
+    listen's completion result first, as the server ends a subscription at
+    shutdown. It stopped with nothing, which a client reads as a dropped
+    connection.
+  - A `400` for a malformed `Authorization` (two of them, or a `Bearer`
+    with no token) carries a `-32600` JSON-RPC error. With no body, a client
+    that speaks both eras read it as a legacy server's and fell back to
+    `initialize`.
+- The HTTP client cancels the requests a server's session asked of it when
+  the session is replaced (after a `404`), so their handlers stop, and an
+  answer to one never goes to the new session. A new session may reuse an
+  id, so the client ignored the new session's request as a duplicate, and
+  would have sent the old question's answer as the answer to it.
+- `tasks/list` on `2025-11-25` refuses a cursor the server didn't issue
+  (another server's, one from before a restart, or a position never handed
+  out) and one that isn't a string, with `-32602` ("Invalid or nonexistent
+  cursor"). It read one as a place in the list, so a client got a short or
+  empty last page, and a non-string one as the first page.
+- The client ignores `includeContext` it didn't declare `sampling.context`
+  for, as the schema lets it ("The client MAY ignore this request"), rather
+  than refusing the request: `2025-06-18` has no `sampling.context` to
+  declare, so a valid request from a server on it failed.
+- `ServeConfig::with_max_in_flight` and `with_max_control_in_flight` take
+  `usize::MAX`, read as no limit. Either past what a semaphore holds
+  (`usize::MAX`, say) panicked when a connection started.
 - A WebSocket handshake in a version other than 13 gets `426 Upgrade
   Required` with `Sec-WebSocket-Version: 13`, as RFC 6455 requires, so the
   client can retry in it; it got a bare `400`.
@@ -356,9 +401,9 @@ Each of these is a **behavior change**.
 - `with_cancellation_grace` says a handler that outlives its request keeps
   its places under the in-flight and WebSocket connection limits until it
   ends.
-- `IntrospectionValidator` says how it picks a token's principal (`sub`,
-  else a client-credentials token's `client_id`, as RFC 9068 has a JWT
-  carry it).
+- `IntrospectionValidator` says how it picks a token's principal (`sub`;
+  else `username`; else, for a client-credentials token, `client_id`, as
+  RFC 9068 has a JWT carry it).
 - The workspace's docs build with `-D warnings` on default features.
 
 ### Internal
