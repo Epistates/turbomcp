@@ -265,3 +265,47 @@ async fn exclusive_cfg_variants_may_share_a_tool_name() {
     .await;
     assert_eq!(body["result"]["content"][0]["text"], "here", "{body}");
 }
+
+/// A type of the application's own that happens to share a context's name.
+mod app {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    pub struct RequestContext {
+        pub trace: String,
+    }
+}
+
+/// Handlers that beta.2 compiled and the macro has to keep compiling: a
+/// lifetime parameter (only types and consts can't be chosen per request),
+/// and an argument of the application's own type named like a context.
+#[derive(Clone)]
+struct Borrowing;
+
+#[server(name = "borrowing", version = "1.0.0")]
+impl Borrowing {
+    #[tool]
+    async fn label<'a>(&'a self, ctx: &'a CallToolContext) -> String {
+        let _ = ctx;
+        "labelled".into()
+    }
+
+    #[tool]
+    async fn trace(&self, request: app::RequestContext) -> String {
+        request.trace
+    }
+}
+
+#[tokio::test]
+async fn lifetimes_and_look_alike_argument_types_compile() {
+    let body = call(
+        Borrowing.into_server().build(),
+        draft("tools/list", Map::new()),
+    )
+    .await;
+    let names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["label", "trace"]);
+}

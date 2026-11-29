@@ -987,7 +987,7 @@ impl CompletionHandler {
                 "handler methods must be `async`",
             ));
         }
-        if !f.sig.generics.params.is_empty() {
+        if super::chooses_types(&f.sig.generics) {
             return Err(syn::Error::new_spanned(
                 &f.sig.generics,
                 "handler methods may not declare their own generic parameters",

@@ -445,12 +445,29 @@ fn check_receiver(r: &syn::Receiver) -> syn::Result<()> {
     Ok(())
 }
 
+/// Whether a handler's own generics declare a type or a const: nothing
+/// could choose one when a request arrives. A lifetime is inferred at the
+/// call, as it always was.
+pub(super) fn chooses_types(generics: &syn::Generics) -> bool {
+    generics
+        .params
+        .iter()
+        .any(|param| !matches!(param, syn::GenericParam::Lifetime(_)))
+}
+
 /// Whether `ty` is this handler's context (`expected` is the marker and the
 /// context it receives). A reference to another `…Context` (or a by-value
 /// MCP context) is an error naming the right one: the generated code would
 /// otherwise fail with a type mismatch pointing at the attribute.
 fn check_context(ty: &Type, (marker, expected): (&str, &str)) -> syn::Result<bool> {
+    // A bare name, or a path through TurboMCP: `app::RequestContext` is the
+    // application's own type, an argument like any other.
     if let Type::Path(p) = ty
+        && (p.path.segments.len() == 1
+            || p.path
+                .segments
+                .first()
+                .is_some_and(|first| first.ident.to_string().starts_with("turbomcp")))
         && let Some(seg) = p.path.segments.last()
     {
         let name = seg.ident.to_string();

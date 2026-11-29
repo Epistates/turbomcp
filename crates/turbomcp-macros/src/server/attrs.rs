@@ -272,7 +272,7 @@ impl Hooks {
                 format!("a #[server] takes at most one {name} method"),
             ));
         }
-        if !f.sig.generics.params.is_empty() {
+        if super::chooses_types(&f.sig.generics) {
             return Err(syn::Error::new_spanned(
                 &f.sig.generics,
                 format!("{name} methods may not declare generic parameters"),
