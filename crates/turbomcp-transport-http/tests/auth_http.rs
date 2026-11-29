@@ -371,6 +371,26 @@ async fn invalid_token_is_401_invalid_token() {
     assert!(challenge.contains("error=\"invalid_token\""));
 }
 
+/// `Authorization` holds one credential. A request carrying two is
+/// refused, valid or not, so a proxy in front that checked one copy and
+/// this server can't each act on a different one.
+#[tokio::test]
+async fn a_repeated_authorization_header_is_400_invalid_request() {
+    let valid = format!("Bearer {}", token());
+    let mut req = call_request(Some(&valid));
+    req.headers_mut().append(
+        header::AUTHORIZATION,
+        valid.parse().expect("a header value"),
+    );
+    let resp = app().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let challenge = resp.headers()[header::WWW_AUTHENTICATE].to_str().unwrap();
+    assert!(
+        challenge.contains("error=\"invalid_request\""),
+        "{challenge}"
+    );
+}
+
 #[tokio::test]
 async fn valid_token_authorizes_and_reaches_handler_identity() {
     let auth = format!("Bearer {}", token());

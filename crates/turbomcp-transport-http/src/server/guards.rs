@@ -43,9 +43,17 @@ pub(super) async fn enforce_auth<S>(
     let Some(authenticator) = state.authenticator.as_ref() else {
         return Ok(None);
     };
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
+    // One credential per request: with two, a proxy in front that checked
+    // one copy and this server could each act on a different one.
+    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+    let first = credentials.next();
+    if credentials.next().is_some() {
+        return Err(Box::new(challenge_response(
+            400,
+            "Bearer error=\"invalid_request\", error_description=\"more than one Authorization header\"",
+        )));
+    }
+    let authorization = first.and_then(|v| v.to_str().ok());
     match authenticator.authenticate(authorization).await {
         AuthDecision::Allow(identity) => Ok(Some(Authenticated {
             subject: identity.principal_key(),
