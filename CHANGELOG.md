@@ -100,8 +100,9 @@ Each of these is a **behavior change**.
 
 - **JSON-RPC.** A frame that gives an envelope key (`jsonrpc`, `id`,
   `method`, `params`, `result`, `error`) twice is refused as an Invalid
-  Request (`-32600`); beta.2 kept the last copy, so a peer or gateway reading
-  the first acted on a different message. A `JsonRpcResponse` deserialized on
+  Request (`-32600`), with a null id when the key is `id`; beta.2 kept the
+  last copy, so a peer or gateway reading the first acted on a different
+  message. A `JsonRpcResponse` deserialized on
   its own keeps `result: null`, as a `JsonRpcMessage` already did.
 - **Trace context.** Of a request's `_meta` trace context, a `traceparent`
   is kept only in W3C form, and a `tracestate` over 512 bytes or `baggage`

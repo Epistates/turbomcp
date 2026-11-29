@@ -100,10 +100,48 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
             // it can make a message of a frame refused for repeating one.
             Ok(value) => {
                 let refused = InvalidFrame::invalid(&value, &first);
-                Err(JsonRpcMessage::from_value(value).err().unwrap_or(refused))
+                let mut refused = JsonRpcMessage::from_value(value).err().unwrap_or(refused);
+                // "If there was an error in detecting the id … it MUST be
+                // Null": a frame that gives `id` twice has no one id, and the
+                // value above kept the last, which whoever read the first
+                // couldn't route.
+                if codec.decode::<IdRepeated>(bytes).is_ok_and(|r| r.0) {
+                    refused.id = None;
+                }
+                Err(refused)
             }
             Err(_) => Err(InvalidFrame::unparseable(first)),
         },
+    }
+}
+
+/// Whether a frame's top-level object gives `id` more than once. Read only
+/// for a frame already refused, skipping every value.
+struct IdRepeated(bool);
+
+impl<'de> serde::Deserialize<'de> for IdRepeated {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = IdRepeated;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<IdRepeated, A::Error> {
+                let mut ids = 0u8;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "id" {
+                        ids = ids.saturating_add(1);
+                    }
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(IdRepeated(ids > 1))
+            }
+        }
+        deserializer.deserialize_map(Keys)
     }
 }
 
@@ -158,7 +196,7 @@ pub type DefaultCodec = SerdeJsonCodec;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{JsonRpcMessage, JsonRpcRequest};
+    use crate::{JsonRpcMessage, JsonRpcRequest, RequestId};
     use alloc::{vec, vec::Vec};
 
     fn sample() -> JsonRpcMessage {
@@ -257,6 +295,30 @@ mod tests {
                 "sonic-rs: {shown}"
             );
         }
+    }
+
+    /// JSON-RPC: "If there was an error in detecting the id in the Request
+    /// object (e.g. Parse error/Invalid Request), it MUST be Null." A frame
+    /// that gives `id` twice has no one id, and a gateway that read the first
+    /// couldn't route an error carrying the last; any other repeated key
+    /// leaves the id readable.
+    #[test]
+    fn a_frame_that_repeats_its_id_is_answered_with_none() {
+        let repeated_id = br#"{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}"#;
+        let refused = decode_message(&SerdeJsonCodec, repeated_id).unwrap_err();
+        assert_eq!(refused.id, None, "{refused:?}");
+        let repeated_method = br#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/list"}"#;
+        let refused = decode_message(&SerdeJsonCodec, repeated_method).unwrap_err();
+        assert_eq!(refused.id, Some(RequestId::Number(1)), "{refused:?}");
+        // An `id` nested in `params` is the params' business.
+        let nested = br#"{"jsonrpc":"2.0","id":1,"method":"x","params":{"id":2},"params":{}}"#;
+        let refused = decode_message(&SerdeJsonCodec, nested).unwrap_err();
+        assert_eq!(refused.id, Some(RequestId::Number(1)), "{refused:?}");
+        #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        assert_eq!(
+            decode_message(&SonicRsCodec, repeated_id).unwrap_err().id,
+            None
+        );
     }
 
     /// A frame is checked whole, its unknown keys included: a lone surrogate,
