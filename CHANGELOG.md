@@ -261,6 +261,10 @@ Each of these is a **behavior change**.
   the client, which it replaces.
 - `with_cancellation_grace` says a handler that outlives its connection no
   longer counts against that connection's limits.
+- `IntrospectionValidator` says how it picks a token's principal (`sub`,
+  else a client-credentials token's `client_id`, as RFC 9068 has a JWT
+  carry it) and that this relies on the authorization server not letting
+  clients choose their own ids.
 - The workspace's docs build with `-D warnings` on default features.
 
 ### Internal

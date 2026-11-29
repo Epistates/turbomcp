@@ -139,6 +139,13 @@ struct Cached {
 /// that runs before authentication (`HttpConfig::with_ip_rate_limiter` in
 /// `turbomcp-transport-http`) so the authorization server isn't paying for
 /// whoever can reach this one.
+///
+/// The principal is the answer's `sub`, or, for a client-credentials token
+/// that names no user, its `client_id`: the identifier RFC 9068 §2.2 has a
+/// JWT access token carry in `sub` for one, so a client is the same
+/// principal however its token is checked. A client whose id matched a
+/// user's `sub` would be that user, so this relies on the authorization
+/// server not letting clients choose their own ids (RFC 9068 §5).
 pub struct IntrospectionValidator {
     endpoint: String,
     auth: ClientAuth,
