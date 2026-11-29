@@ -487,20 +487,37 @@ impl IntrospectionValidator {
             return invalid("the token is not active");
         }
         let now = now();
-        let parse_time = |name: &str| -> Result<Option<u64>, AuthError> {
+        // A JWT NumericDate (RFC 7662 §2.2, RFC 7519 §2): seconds since the
+        // epoch, which may be non-integer. A fraction counts toward the
+        // token's expiring sooner (`exp` rounds down, `nbf` up); anything
+        // else is refused, never read as "no expiry".
+        let parse_time = |name: &str, round_up: bool| -> Result<Option<u64>, AuthError> {
+            let malformed = || AuthError::InvalidToken(format!("malformed `{name}` claim"));
             match claims.get(name) {
                 None | Some(Value::Null) => Ok(None),
-                Some(v) => v
-                    .as_u64()
-                    .map(Some)
-                    .ok_or_else(|| AuthError::InvalidToken(format!("malformed `{name}` claim"))),
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(seconds) => Ok(Some(seconds)),
+                    None => {
+                        let seconds = n.as_f64().filter(|s| s.is_finite() && *s >= 0.0);
+                        let seconds = seconds.ok_or_else(malformed)?;
+                        let whole = if round_up {
+                            seconds.ceil()
+                        } else {
+                            seconds.floor()
+                        };
+                        // Past `u64::MAX` seconds is as good as never.
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        Ok(Some(whole.min(u64::MAX as f64) as u64))
+                    }
+                },
+                Some(_) => Err(malformed()),
             }
         };
-        let exp = parse_time("exp")?;
+        let exp = parse_time("exp", false)?;
         if exp.is_some_and(|exp| exp.saturating_add(self.leeway) <= now) {
             return invalid("the token has expired");
         }
-        if parse_time("nbf")?.is_some_and(|nbf| nbf > now.saturating_add(self.leeway)) {
+        if parse_time("nbf", true)?.is_some_and(|nbf| nbf > now.saturating_add(self.leeway)) {
             return invalid("the token is not yet valid");
         }
         let audiences: Vec<&str> = match claims.get("aud") {

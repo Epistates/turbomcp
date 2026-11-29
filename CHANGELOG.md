@@ -175,9 +175,10 @@ Each of these is a **behavior change**.
   256 scope sets per 10 minutes. Session recovery replays at most 1,024
   subscriptions.
 - **Resource server.** The JWKS drops keys it can't decode or whose
-  `key_ops` lack `verify`. Introspection refuses a malformed or fractional
-  `exp` or `nbf` (beta.2 read it as no expiry), and answers `503` after 2 s
-  waiting for a slot. `WWW-Authenticate` drops control characters and an
+  `key_ops` lack `verify`. Introspection reads a fractional `exp` or `nbf` as the
+  NumericDate it is (rounded toward expiring sooner) and refuses a
+  malformed one (beta.2 read either as no expiry), and answers `503` after
+  2 s waiting for a slot. `WWW-Authenticate` drops control characters and an
   empty `scope`.
 - **OAuth client.** `require_secure_url` refuses userinfo and fragments,
   `complete()` refuses a resource other than the one asked for, refreshes

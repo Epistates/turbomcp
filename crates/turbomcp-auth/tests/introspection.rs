@@ -345,3 +345,42 @@ async fn a_cached_answer_ends_with_the_token() {
     ));
     assert_eq!(endpoint.calls(), 2);
 }
+
+/// RFC 7662's `exp` and `nbf` are JWT NumericDates, which RFC 7519 lets be
+/// non-integer: an authorization server that writes `1767225600.0` has to be
+/// read, or every token it vouches for is refused. A fraction counts toward
+/// the token's expiring sooner (`exp` rounds down, `nbf` up); anything that
+/// isn't a number of seconds since the epoch is refused, never read as "no
+/// expiry".
+#[tokio::test]
+async fn a_numeric_date_may_be_a_fraction_but_not_a_word() {
+    let (url, endpoint) = serve().await;
+    let v = validator(&url);
+    let soon = now() as f64 + 3600.5;
+    let past = now() as f64 - 3600.5;
+    endpoint.answer("float-exp", active(json!({ "exp": soon })));
+    v.validate("float-exp")
+        .await
+        .expect("a fractional exp in the future");
+    endpoint.answer("whole-float-exp", active(json!({ "exp": soon.floor() })));
+    v.validate("whole-float-exp")
+        .await
+        .expect("a whole-number float exp");
+    endpoint.answer("float-nbf", active(json!({ "nbf": past })));
+    v.validate("float-nbf")
+        .await
+        .expect("a fractional nbf in the past");
+    for (token, answer) in [
+        ("float-expired", active(json!({ "exp": past }))),
+        ("float-not-yet", active(json!({ "nbf": soon }))),
+        ("word-exp", active(json!({ "exp": "tomorrow" }))),
+        ("negative-exp", active(json!({ "exp": -1 }))),
+        ("bool-nbf", active(json!({ "nbf": true }))),
+    ] {
+        endpoint.answer(token, answer);
+        match v.validate(token).await {
+            Err(AuthError::InvalidToken(_)) => {}
+            other => panic!("{token}: expected InvalidToken, got {other:?}"),
+        }
+    }
+}
