@@ -378,21 +378,38 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
     // startup against SIGINT/SIGTERM so Ctrl-C exits immediately instead of
     // waiting out the retry window.
     let retry_for = Duration::from_secs(args.retry_for);
-    let connecting = futures::future::join_all(
-        servers
-            .into_iter()
-            .map(|server| connect(server, &args, retry_for)),
-    );
-    let results = tokio::select! {
-        biased;
-        () = &mut terminated => {
-            tracing::info!("shutdown signal received during startup");
-            return Ok(());
+    let mut connecting: futures::stream::FuturesUnordered<_> = servers
+        .into_iter()
+        .enumerate()
+        .map(|(at, server)| {
+            let args = &args;
+            async move { (at, connect(server, args, retry_for).await) }
+        })
+        .collect();
+    let mut results: Vec<(usize, (String, Result<RemoteServer, ProxyError>))> = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut terminated => {
+                tracing::info!("shutdown signal received during startup");
+                // What has connected is shut down cleanly; what's still
+                // connecting is dropped.
+                drop(connecting);
+                let connected = results.iter().filter_map(|(_, (_, r))| r.as_ref().ok());
+                futures::future::join_all(connected.map(RemoteServer::shutdown)).await;
+                return Ok(());
+            }
+            next = futures::StreamExt::next(&mut connecting) => match next {
+                Some(result) => results.push(result),
+                None => break,
+            },
         }
-        results = connecting => results,
-    };
+    }
+    // In the configuration's order, as they're mounted.
+    results.sort_by_key(|(at, _)| *at);
     let mut remotes = Vec::new();
-    for (name, connected) in results {
+    let mut failed = None;
+    for (_, (name, connected)) in results {
         match connected {
             Ok(remote) => remotes.push((name, remote)),
             Err(e) if !args.strict => {
@@ -403,13 +420,17 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
                 );
             }
             Err(e) => {
-                futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown()))
-                    .await;
-                return Err(anyhow::Error::new(e)
-                    .context(Failure::Connect)
-                    .context(format!("server `{name}`")));
+                failed.get_or_insert((name, e));
             }
         }
+    }
+    // Under `--strict`, one server that couldn't be reached ends startup, and
+    // every one that did connect, whatever its place, is shut down cleanly.
+    if let Some((name, e)) = failed {
+        futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown())).await;
+        return Err(anyhow::Error::new(e)
+            .context(Failure::Connect)
+            .context(format!("server `{name}`")));
     }
     if remotes.is_empty() {
         return Err(anyhow::anyhow!("no server could be reached").context(Failure::Connect));

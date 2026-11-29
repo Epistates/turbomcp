@@ -207,8 +207,9 @@ Each of these is a **behavior change**.
 - **CLI.** In a config, `$${…}` is a literal `${…}` and `${VAR:-x}` falls
   back on an empty value too. URL schemes are case-insensitive. `tools` and
   `prompts` print nothing for a server without the capability. A broken pipe
-  exits quietly, Ctrl-C during startup exits 0, servers already started shut
-  down when startup fails, and a gateway that can't bind its port exits 3
+  exits quietly, Ctrl-C during startup exits 0, every server that connected
+  is shut down cleanly when startup fails or is interrupted, and a gateway
+  that can't bind its port exits 3
   (it was 70). The gateway lets a session's upstream connections go when the
   session ends.
 - **Telemetry.** Server spans record `mcp.resource.uri` without userinfo,

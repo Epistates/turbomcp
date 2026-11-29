@@ -440,3 +440,44 @@ fn the_gateway_shuts_down_on_sigterm() {
     assert!(status.success(), "{status:?}");
     let _ = std::fs::remove_file(path);
 }
+
+/// Under `--strict`, one server that can't be reached ends startup, and
+/// every server that did connect is shut down cleanly, whichever order they
+/// connected in: those after the failing one used to be dropped, their
+/// processes killed with no grace. Each marker server writes its marker only
+/// once its input closes, so a marker means a clean shutdown.
+#[cfg(unix)]
+#[test]
+fn a_strict_startup_failure_shuts_every_connected_server_down() {
+    let dir = std::env::temp_dir().join(format!("turbomcp-strict-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = |name: &str| dir.join(format!("{name}.closed"));
+    let server = |name: &str| {
+        let script = format!("{} ; touch {}", hello(), marker(name).display());
+        serde_json::json!({ "command": "sh", "args": ["-c", script] })
+    };
+    let body = serde_json::json!({ "mcpServers": {
+        "a": server("a"),
+        "b": { "command": "/nonexistent/mcp-server" },
+        "c": server("c"),
+    }});
+    let path = config("strict-order", &body.to_string());
+    let output = turbomcp(&[
+        "proxy",
+        "--config",
+        &path.to_string_lossy(),
+        "--strict",
+        "--retry-for",
+        "0",
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    for name in ["a", "c"] {
+        assert!(
+            marker(name).exists(),
+            "`{name}` wasn't shut down cleanly: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_file(path);
+}
