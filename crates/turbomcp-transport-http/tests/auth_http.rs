@@ -540,3 +540,122 @@ async fn a_get_stream_ends_when_its_token_expires() {
     .await;
     assert!(ended.is_ok(), "the stream outlived its token");
 }
+
+/// A token past its `exp` that the validator still takes, inside its
+/// clock-skew allowance (60 s by default), serves a request as usual, but a
+/// stream it opens would end the moment it began: its deadline has passed.
+/// The client reconnected with the same token until the allowance ran out.
+/// Opening a stream is refused instead with `401 invalid_token`, the
+/// challenge naming the resource metadata, so the client gets a new token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_is_not_opened_on_a_token_already_past_its_exp() {
+    let k = URL_SAFE_NO_PAD.encode(SECRET);
+    let jwks = StaticJwks::from_json(
+        &json!({ "keys": [ { "kty": "oct", "k": k, "alg": "HS256", "kid": KID } ]}).to_string(),
+    )
+    .unwrap();
+    let validator = JwtValidator::new(jwks, RESOURCE, ISSUER)
+        .with_algorithms(vec![turbomcp_auth::Algorithm::HS256]);
+    let rs = ResourceServer::new(
+        validator,
+        ResourceMetadata::new(RESOURCE, [ISSUER]),
+        METADATA_URL,
+    );
+    let dispatcher = VersionDispatcher::new(Whoami, MethodRouter::new().with_tools());
+    let terminator = dispatcher.session_terminator();
+    let app = service(
+        dispatcher,
+        HttpConfig::new()
+            .with_authenticator(Arc::new(rs))
+            .with_session_terminator(Arc::new(terminator)),
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some(KID.to_owned());
+    let lapsed = encode(
+        &header,
+        &json!({ "sub": "alice", "aud": RESOURCE, "iss": ISSUER, "exp": now - 20 }),
+        &EncodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
+    )
+    .unwrap();
+    let bearer = format!("Bearer {lapsed}");
+
+    // An ordinary request is served: the validator's allowance covers it.
+    let init = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("accept", "application/json, text/event-stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": { "name": "t", "version": "1" },
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let sid = init.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let get = Request::builder()
+        .method("GET")
+        .uri("/mcp")
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &sid)
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+        .unwrap();
+    let listen = Request::builder()
+        .method("POST")
+        .header("accept", "application/json, text/event-stream")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "subscriptions/listen")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                    "notifications": {},
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    for (what, request) in [("GET", get), ("listen", listen)] {
+        let refused = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{what}");
+        let challenge = refused.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            challenge.contains("error=\"invalid_token\""),
+            "{what}: {challenge}"
+        );
+        assert!(challenge.contains(METADATA_URL), "{what}: {challenge}");
+    }
+}

@@ -159,9 +159,9 @@ async fn a_browser_origin_is_refused_before_the_upgrade() {
 }
 
 /// Allows `Bearer good` as `tester`, with a token that expires `ttl` seconds
-/// from now.
+/// from now (already expired, when negative).
 struct Tokens {
-    ttl: Option<u64>,
+    ttl: Option<i64>,
 }
 
 impl HttpAuthenticator for Tokens {
@@ -176,7 +176,7 @@ impl HttpAuthenticator for Tokens {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_secs();
-                claims.insert("exp".into(), json!(now + ttl));
+                claims.insert("exp".into(), json!(now.cast_signed() + ttl));
             }
             AuthDecision::Allow(Identity::bearer("tester", claims))
         })
@@ -524,4 +524,13 @@ async fn a_handshake_in_another_version_is_told_which_one() {
     let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
     assert!(head.starts_with("http/1.1 426"), "{head}");
     assert!(head.contains("\r\nsec-websocket-version: 13\r\n"), "{head}");
+}
+
+/// A credential its validator still takes past its `exp` (inside a clock-skew
+/// allowance) would open a connection that closes at once: the upgrade is
+/// refused with `401` instead, so the client gets a new token first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_already_past_its_exp_is_refused_before_the_upgrade() {
+    let server = spawn(with_ws().with_authenticator(Arc::new(Tokens { ttl: Some(-20) }))).await;
+    assert_eq!(refused(authorized(&server.url)).await, 401);
 }

@@ -30,7 +30,7 @@ use turbomcp_service::{ServeConfig, ServerHandle};
 
 use super::{
     HttpConfig, HttpState, PeerIp, StreamBudget, StreamSlot, check_host, check_origin, client_key,
-    enforce_auth, enforce_rate_limit, expires_at,
+    enforce_auth, enforce_rate_limit, expires_at, lapsed_token_rejection, token_lapsed,
 };
 use crate::ws_link::{Frame, Keepalive, Link, Read, WsError, close};
 
@@ -225,6 +225,11 @@ async fn upgrade<H: ServerHandle>(
         return rejection;
     }
     let authenticated = match enforce_auth(&state.http, &parts.headers).await {
+        // A connection on a credential past its `exp` would close the moment
+        // it opened: refused like any other stream.
+        Ok(Some(authenticated)) if token_lapsed(&authenticated.identity) => {
+            return lapsed_token_rejection(state.http.authenticator.as_deref());
+        }
         Ok(authenticated) => authenticated,
         Err(challenge) => return *challenge,
     };

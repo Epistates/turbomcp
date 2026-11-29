@@ -245,6 +245,19 @@ pub(super) fn session_header_rejection(detail: &str) -> Response {
     )
 }
 
+/// `401` for a stream opened on a token already past its `exp`, with the
+/// authenticator's challenge for it (a bare `invalid_token` one without).
+pub(super) fn lapsed_token_rejection(
+    authenticator: Option<&dyn turbomcp_service::HttpAuthenticator>,
+) -> Response {
+    let challenge = authenticator
+        .and_then(turbomcp_service::HttpAuthenticator::expired_token)
+        .unwrap_or_else(|| {
+            r#"Bearer error="invalid_token", error_description="the token has expired""#.to_owned()
+        });
+    challenge_response(401, &challenge)
+}
+
 /// `400` + `-32600` for a request with more than one `Host` line (RFC 9112
 /// §3.2).
 pub(super) fn repeated_host_rejection() -> Response {

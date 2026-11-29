@@ -69,6 +69,9 @@ where
     };
     let subject = authenticated.as_ref().and_then(|a| a.subject.clone());
     let expiry = authenticated.as_ref().and_then(|a| expires_at(&a.identity));
+    let lapsed = authenticated
+        .as_ref()
+        .is_some_and(|a| token_lapsed(&a.identity));
     let client_ip = peer.client_ip(&state.trusted_proxies);
     if let Some(rejection) = enforce_rate_limit(&state, subject.as_deref(), client_ip).await {
         return rejection;
@@ -308,6 +311,10 @@ where
         extensions: ext,
     };
     if is_listen {
+        // A stream on a token past its `exp` would end the moment it began.
+        if lapsed {
+            return lapsed_token_rejection(state.authenticator.as_deref());
+        }
         let client = client_key(subject.as_deref(), client_ip);
         return listen_sse(&state, request, client, expiry, &admission).await;
     }
@@ -773,6 +780,10 @@ where
     }
     // The GET stream is part of the protected resource; require auth too.
     let (subject, expiry) = match enforce_auth(&state, &headers).await {
+        // A stream on a token past its `exp` would end the moment it began.
+        Ok(Some(authenticated)) if token_lapsed(&authenticated.identity) => {
+            return lapsed_token_rejection(state.authenticator.as_deref());
+        }
         Ok(authenticated) => (
             authenticated.as_ref().and_then(|a| a.subject.clone()),
             authenticated.as_ref().and_then(|a| expires_at(&a.identity)),

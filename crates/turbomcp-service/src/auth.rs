@@ -49,6 +49,17 @@ pub trait HttpAuthenticator: Send + Sync {
         None
     }
 
+    /// The `WWW-Authenticate` value for an authorized request whose token
+    /// is already past its own `exp`, though the validator took it inside
+    /// its clock-skew allowance: `Bearer error="invalid_token", …`. Such a
+    /// token serves a request as usual, but a stream it opened would end at
+    /// once, so the transport refuses to open one with a `401` carrying this
+    /// challenge, and the client gets a new token. `None`, the default, sends
+    /// a bare `Bearer error="invalid_token"` challenge.
+    fn expired_token(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the transport keeps an authorized request's bearer token
     /// beside it, as a [`SubjectToken`], for a gateway to exchange (RFC 8693)
     /// for a token to an upstream on the caller's behalf. Default `false`:

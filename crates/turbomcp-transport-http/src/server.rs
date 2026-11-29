@@ -53,14 +53,15 @@ use turbomcp_service::{
 use config::{HostPolicy, OriginPolicy, RESOURCE_METADATA_PATH};
 use guards::{
     PeerIp, accepts, check_host, check_origin, client_key, enforce_auth, enforce_rate_limit,
-    expires_at, is_json,
+    expires_at, is_json, token_lapsed,
 };
 use reject::{
     body_read_rejection, deadline_passed, envelope_rejection, insufficient_scope,
-    invalid_frame_response, method_not_allowed, not_acceptable_rejection, protocol_error_response,
-    response_on_stateless_wire_rejection, service_unavailable, session_header_rejection,
-    session_not_found, session_required_rejection, sessions_need_an_owner, too_many_requests,
-    unknown_event_rejection, unsupported_media_type_rejection, version_header_rejection,
+    invalid_frame_response, lapsed_token_rejection, method_not_allowed, not_acceptable_rejection,
+    protocol_error_response, response_on_stateless_wire_rejection, service_unavailable,
+    session_header_rejection, session_not_found, session_required_rejection,
+    sessions_need_an_owner, too_many_requests, unknown_event_rejection,
+    unsupported_media_type_rejection, version_header_rejection,
 };
 use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, request_stream, sse_response};
 use streams::{StreamBudget, StreamSlot};

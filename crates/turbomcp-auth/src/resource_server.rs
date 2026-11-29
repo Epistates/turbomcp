@@ -118,6 +118,13 @@ impl<V: BearerValidator> ResourceServer<V> {
     /// "no token at all" (bare challenge) from "token present but bad"
     /// (`error="invalid_token"`, RFC 6750 §3).
     fn unauthorized(&self, invalid: bool) -> AuthDecision {
+        AuthDecision::challenge(401, self.unauthorized_challenge(invalid))
+    }
+
+    /// The `WWW-Authenticate` value of a `401`: `error="invalid_token"` when
+    /// a token was presented and refused, the required scopes, and where the
+    /// resource metadata is.
+    fn unauthorized_challenge(&self, invalid: bool) -> String {
         let mut params = Vec::new();
         if invalid {
             params.push(("error".to_owned(), "invalid_token".to_owned()));
@@ -126,7 +133,7 @@ impl<V: BearerValidator> ResourceServer<V> {
             params.push(("scope".to_owned(), self.required_scopes.join(" ")));
         }
         params.push(("resource_metadata".to_owned(), self.metadata_url.clone()));
-        AuthDecision::challenge(401, www_authenticate(&params))
+        www_authenticate(&params)
     }
 
     /// The 400 for a malformed Bearer `Authorization` header (RFC 6750 §3.1
@@ -213,6 +220,10 @@ impl<V: BearerValidator> HttpAuthenticator for ResourceServer<V> {
 
     fn retains_token(&self) -> bool {
         self.retain_token
+    }
+
+    fn expired_token(&self) -> Option<String> {
+        Some(self.unauthorized_challenge(true))
     }
 
     fn scope_rules(&self) -> Option<turbomcp_core::ScopeRules> {

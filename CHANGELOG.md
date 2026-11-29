@@ -62,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ServerConfig::with_cancellation_grace` and the builder's: how long a
   cooperatively cancelled handler has to stop (default 30 s, `None` for no
   limit).
+- `HttpAuthenticator::expired_token`: the challenge for a stream refused
+  because its token is past its `exp` (`ResourceServer` names its resource
+  metadata; the default is a bare `invalid_token`).
 - `AsyncRateLimiter` (`charge`), for a limiter that asks a shared store.
   Every `RateLimiter`, and every `Arc` of one, is one, and
   `HttpConfig::with_rate_limiter` and `with_ip_rate_limiter` take an `Arc` of
@@ -162,9 +165,12 @@ Each of these is a **behavior change**.
   an allowlist, a repeated `Origin` is `403`, and under `with_allowed_host`
   so is a `Host` other than the URI's. IPv4-mapped IPv6 addresses count as
   IPv4. The health path skips the per-address limiter. A
-  `subscriptions/listen` stream ends when its token expires. An event too
-  large for the event store clears that stream's earlier events, and the
-  `SsePolling` close event carries an empty `data:`.
+  `subscriptions/listen` stream ends when its token expires, and a `GET`,
+  `subscriptions/listen` or WebSocket upgrade whose token is already past
+  its `exp` (taken inside the validator's clock-skew allowance) is refused
+  with `401 invalid_token` rather than opening a stream that ends at once.
+  An event too large for the event store clears that stream's earlier
+  events, and the `SsePolling` close event carries an empty `data:`.
 - **WebSocket.** Origin, Host, authentication and rate limits are checked
   before the upgrade, so a refused probe gets `403`, `401` or `429` rather
   than `400`, and a refusal at capacity is a `503` with a JSON-RPC body and

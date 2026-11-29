@@ -244,6 +244,18 @@ pub(super) fn expires_at(identity: &turbomcp_core::Identity) -> Option<tokio::ti
     tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(exp.saturating_sub(now)))
 }
 
+/// Whether `identity`'s token is already past its `exp`, though its
+/// validator took it (inside a clock-skew allowance): it can serve a
+/// request, but not open a stream, which would end the moment it began.
+pub(super) fn token_lapsed(identity: &turbomcp_core::Identity) -> bool {
+    let Some(exp) = identity.claim("exp").and_then(serde_json::Value::as_u64) else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|now| exp <= now.as_secs())
+}
+
 /// Whether the request's `Content-Type` is `application/json` (parameters
 /// such as `charset` allowed).
 pub(super) fn is_json(headers: &HeaderMap) -> bool {
