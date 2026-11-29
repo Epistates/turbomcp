@@ -17,10 +17,11 @@ pub(crate) fn form_urlencode(value: &str) -> String {
 /// An HTTP client bound to the [`NetworkPolicy`] it was built under.
 ///
 /// Construct via [`NetworkPolicy::policy_client`] or
-/// [`NetworkPolicy::build_policy_client`]. Passing this to standalone
-/// discovery and registration helpers guarantees the client enforces the
-/// policy's redirect, proxy, and DNS-rebinding guards rather than accepting an
-/// unguarded `reqwest::Client`.
+/// [`NetworkPolicy::build_policy_client`]. The discovery and registration
+/// helpers that take one check each URL with
+/// [`NetworkPolicy::validate_url`] and send it through this client, whose
+/// redirects are off, which uses no proxy, and whose resolver checks every
+/// address a host name resolves to.
 #[derive(Clone, Debug)]
 pub struct PolicyHttpClient {
     http: reqwest::Client,
@@ -39,6 +40,11 @@ impl PolicyHttpClient {
     }
 
     /// The underlying [`reqwest::Client`], built with this client's policy.
+    ///
+    /// Its resolver checks host names only: a URL that names an IP address,
+    /// or the wrong scheme, isn't checked until something calls
+    /// [`NetworkPolicy::validate_url`], as this crate's helpers do. Check a
+    /// URL from elsewhere with it before sending through this client.
     #[must_use]
     pub fn client(&self) -> &reqwest::Client {
         &self.http
