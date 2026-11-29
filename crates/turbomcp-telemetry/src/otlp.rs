@@ -251,6 +251,7 @@ pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
 
     let tracer = provider.tracer("turbomcp");
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let had_subscriber = tracing::dispatcher::has_been_set();
     if let Err(e) = tracing_subscriber::registry()
         .with(filter)
         // stderr, never stdout: on stdio, stdout *is* the MCP channel ("The
@@ -261,11 +262,19 @@ pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
         .with(tracing_opentelemetry::layer().with_tracer(tracer))
         .try_init()
     {
-        // Shut down the background exporter tasks cleanly and avoid clobbering
-        // already-installed global providers when subscriber init fails.
-        let _ = provider.shutdown();
-        let _ = meter_provider.shutdown();
-        return Err(TelemetryError::Subscriber(e.to_string()));
+        // With `tracing-subscriber`'s `tracing-log` feature on, `try_init`
+        // installs the subscriber and then bridges the `log` crate, which
+        // fails if the application set up a `log` logger first. Ours is
+        // installed by then, so only the bridge is missing: carry on.
+        let ours_installed = !had_subscriber && tracing::dispatcher::has_been_set();
+        if !ours_installed {
+            // Shut down the background exporter tasks cleanly and avoid
+            // clobbering already-installed global providers.
+            let _ = provider.shutdown();
+            let _ = meter_provider.shutdown();
+            return Err(TelemetryError::Subscriber(e.to_string()));
+        }
+        tracing::debug!(error = %e, "OTLP subscriber installed without the `log` bridge");
     }
 
     global::set_meter_provider(meter_provider.clone());

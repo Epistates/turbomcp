@@ -3841,6 +3841,7 @@ dependencies = [
  "thread_local",
  "tracing",
  "tracing-core",
+ "tracing-log",
 ]
 
 [[package]]
@@ -4145,6 +4146,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hmac",
+ "log",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

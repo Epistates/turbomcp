@@ -63,7 +63,10 @@ turbomcp-server = { workspace = true }
 turbomcp-protocol = { workspace = true }
 # The in-memory exporters, to assert what the layers actually record.
 opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
-tracing-subscriber = { workspace = true }
+# With `tracing-log`, as feature unification turns it on in most applications:
+# the subscriber's `try_init` then also bridges the `log` crate.
+tracing-subscriber = { workspace = true, features = ["tracing-log"] }
+log = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true

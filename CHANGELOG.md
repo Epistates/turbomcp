@@ -212,7 +212,8 @@ Each of these is a **behavior change**.
   and a cancelled request is marked, a request the server answered
   nothing to (its client cancelled it) included, with its tool or prompt
   name off the labels. `init_otlp` installs its globals
-  only once its subscriber is installed. `OTEL_EXPORTER_OTLP_PROTOCOL` is
+  only once its subscriber is installed, and works in an application that
+  set up the `log` crate first. `OTEL_EXPORTER_OTLP_PROTOCOL` is
   read case-insensitively.
 - **no_std.** `CancellationToken::child_token` is hierarchical: cancelling a
   child no longer cancels its parent.
