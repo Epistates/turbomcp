@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A call answered by `ServerBuilder::with_call_timeout` keeps its place under
+  `ServeConfig::with_max_in_flight` until its handler ends, on stdio,
+  WebSocket and every stream the serve driver runs, as beta.2 made it do over
+  HTTP. Under cooperative cancellation the handler runs on after the timeout
+  answers it, and its place used to be given back with the answer: six calls
+  ran at once on a connection limited to two.
 - A task polling interval that isn't positive counts as none, wherever it's
   set (`TasksExtension::with_poll_interval_ms`, `NewTask`,
   `TaskStore::with_poll_interval_ms`): the backend's suggestion stands, and

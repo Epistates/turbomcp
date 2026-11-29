@@ -292,11 +292,12 @@ impl ServerConfig {
     /// then is dropped at its next `.await`, as under
     /// [`Cancellation::Abort`].
     ///
-    /// A cancelled request is no longer counted against the server's
-    /// concurrency limits, so without the grace a handler that never looks at
-    /// its token ran on with nothing bounding it, and a client could start
-    /// such calls and hang up as fast as it liked. `None` lets a handler run
-    /// to completion however long it takes; work that has to outlive its
+    /// A handler running on after its request was cancelled keeps the
+    /// request's place under the transport's in-flight limit until it ends,
+    /// so a client can't run more at once than the limit by giving up on
+    /// calls. Without the grace, one that never looks at its token would
+    /// hold that place for as long as it ran. `None` lets a handler run to
+    /// completion however long it takes; work that has to outlive its
     /// request belongs on a task of its own instead.
     #[must_use]
     pub fn with_cancellation_grace(mut self, grace: Option<Duration>) -> Self {
