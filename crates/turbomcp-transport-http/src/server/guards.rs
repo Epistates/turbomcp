@@ -14,7 +14,7 @@ use turbomcp_service::{AuthDecision, RateKey};
 
 use super::HttpState;
 use super::config::{HostPolicy, OriginPolicy};
-use super::reject::{challenge_response, forbidden, too_many_requests};
+use super::reject::{challenge_response, forbidden, repeated_host_rejection, too_many_requests};
 
 // ---- auth --------------------------------------------------------------------
 
@@ -307,15 +307,17 @@ pub(super) fn check_host(
     headers: &HeaderMap,
     uri: &axum::http::Uri,
 ) -> Option<Response> {
+    // RFC 9112 §3.2: a request with more than one Host line MUST be a `400`,
+    // whatever the policy: two readers can take it for two hosts.
+    let mut host_headers = headers.get_all(header::HOST).iter();
+    if host_headers.next().is_some() && host_headers.next().is_some() {
+        return Some(repeated_host_rejection());
+    }
     match policy {
         HostPolicy::Any => None,
         HostPolicy::Allowlist(list) => {
-            let mut host_headers = headers.get_all(header::HOST).iter();
-            let header_host = match host_headers.next() {
+            let header_host = match headers.get(header::HOST) {
                 Some(h) => {
-                    if host_headers.next().is_some() {
-                        return Some(forbidden("duplicate Host header"));
-                    }
                     let Ok(s) = h.to_str() else {
                         return Some(forbidden("host not allowed"));
                     };

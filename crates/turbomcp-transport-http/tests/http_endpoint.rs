@@ -312,6 +312,33 @@ async fn disallowed_host_is_rejected() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
+/// RFC 9112 §3.2: "A server MUST respond with a 400 (Bad Request) status
+/// code to any HTTP/1.1 request message that lacks a Host header field and
+/// to any request message that contains more than one Host header field
+/// line". Two `Host` lines are a request two readers can take two ways,
+/// allowlist or not.
+#[tokio::test]
+async fn a_repeated_host_is_400_with_or_without_an_allowlist() {
+    for config in [
+        HttpConfig::new(),
+        HttpConfig::new().with_allowed_host("mcp.example.com"),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .header("accept", "application/json, text/event-stream")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::HOST, "evil.example.com")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#,
+            ))
+            .unwrap();
+        let resp = app(config).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 #[tokio::test]
 async fn allowlisted_host_passes() {
     let req = Request::builder()

@@ -245,6 +245,18 @@ pub(super) fn session_header_rejection(detail: &str) -> Response {
     )
 }
 
+/// `400` + `-32600` for a request with more than one `Host` line (RFC 9112
+/// §3.2).
+pub(super) fn repeated_host_rejection() -> Response {
+    transport_error(
+        StatusCode::BAD_REQUEST,
+        None,
+        turbomcp_core::codes::INVALID_REQUEST,
+        "Invalid Request: more than one Host header".to_owned(),
+        None,
+    )
+}
+
 /// `400` + `-32602` for a stateless request whose `_meta` envelope is missing
 /// a field SEP-2575 requires.
 pub(super) fn envelope_rejection(id: &RequestId, field: &str) -> Response {

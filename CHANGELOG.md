@@ -149,10 +149,11 @@ Each of these is a **behavior change**.
   visible ASCII is a `400` Invalid Request, on `POST`, `GET` and `DELETE`. A
   request with two `Authorization` headers is `400 invalid_request`, and a
   bearer token with whitespace or a control character inside it is refused
-  as `401 invalid_token` before it reaches the validator. Under an
-  allowlist, a repeated `Origin` is `403`, and under `with_allowed_host` a
-  repeated `Host` or one other than the URI's. IPv4-mapped IPv6 addresses
-  count as IPv4. The health path skips the per-address limiter. A
+  as `401 invalid_token` before it reaches the validator. A request
+  with more than one `Host` line is `400` (RFC 9112), with or without an
+  allowlist. Under an allowlist, a repeated `Origin` is `403`, and under
+  `with_allowed_host` so is a `Host` other than the URI's. IPv4-mapped IPv6
+  addresses count as IPv4. The health path skips the per-address limiter. A
   `subscriptions/listen` stream ends when its token expires. An event too
   large for the event store clears that stream's earlier events, and the
   `SsePolling` close event carries an empty `data:`.
