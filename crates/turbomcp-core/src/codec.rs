@@ -259,6 +259,39 @@ mod tests {
         }
     }
 
+    /// A frame is checked whole, its unknown keys included: a lone surrogate,
+    /// a byte that isn't UTF-8, or nesting past the depth limit is a Parse
+    /// error wherever it sits, as it was when frames were parsed to a value
+    /// first.
+    #[test]
+    fn junk_under_an_unknown_key_is_still_a_parse_error() {
+        use crate::codes;
+        let deep = alloc::format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","x":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let mut raw_byte = br#"{"jsonrpc":"2.0","id":1,"method":"ping","x":"a"}"#.to_vec();
+        let at = raw_byte.iter().position(|b| *b == b'a').unwrap();
+        raw_byte[at] = 0xFF;
+        let frames: [&[u8]; 3] = [
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","x":"\ud800"}"#,
+            &raw_byte,
+            deep.as_bytes(),
+        ];
+        for frame in frames {
+            let refused = decode_message(&SerdeJsonCodec, frame)
+                .err()
+                .unwrap_or_else(|| panic!("accepted {}", String::from_utf8_lossy(frame)));
+            assert_eq!(
+                refused.code,
+                codes::PARSE_ERROR,
+                "{}",
+                String::from_utf8_lossy(frame)
+            );
+        }
+    }
+
     #[test]
     fn batch_array_is_decode_error() {
         // No `Batch` variant by design: a received JSON-RPC

@@ -285,8 +285,12 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
                             has_error = true;
                             error = map.next_value()?;
                         }
+                        // Parsed, then dropped: skipping it (`IgnoredAny`)
+                        // would let through what the frame isn't allowed to
+                        // hold anywhere, a lone surrogate, a byte that isn't
+                        // UTF-8, nesting past the depth limit.
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _ = map.next_value::<Value>()?;
                         }
                     }
                 }
