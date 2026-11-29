@@ -283,3 +283,99 @@ async fn a_cancel_right_behind_its_request_still_cancels_it() {
         h.driver.await.unwrap().expect("clean shutdown on EOF");
     }
 }
+
+/// Ignores its cancellation: `stubborn` answers after 400 ms, and
+/// `panics_late` panics after 150 ms.
+#[derive(Clone)]
+struct Stubborn {
+    started: mpsc::UnboundedSender<()>,
+}
+
+impl McpServerCore for Stubborn {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("stubborn", "0.1.0")
+    }
+
+    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+        router.with_tools()
+    }
+}
+
+impl WithTools for Stubborn {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![
+            neutral::Tool::new("stubborn", json!({"type":"object"})),
+            neutral::Tool::new("panics_late", json!({"type":"object"})),
+            neutral::Tool::new("fast", json!({"type":"object"})),
+        ]))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        match params.name.as_str() {
+            "stubborn" => {
+                let _ = self.started.send(());
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            "panics_late" => {
+                let _ = self.started.send(());
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                panic!("the handler panics as it stops");
+            }
+            _ => {}
+        }
+        Ok(neutral::CallToolResult::text("done"))
+    }
+}
+
+/// A cancelled request gets no response however its handler ends: past the
+/// server's call timeout while it stops, or by panicking as it stops. Each
+/// used to be answered (a `-32000` timeout error, a `-32603` from the panic
+/// guard) after the client had cancelled it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_call_stays_unanswered_however_its_handler_ends() {
+    use turbomcp_server::IntoServerBuilder as _;
+    for tool in ["stubborn", "panics_late"] {
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let service = Stubborn {
+            started: started_tx,
+        }
+        .into_server()
+        .with_call_timeout(Duration::from_millis(150))
+        .build();
+        let (in_tx, in_rx) = mpsc::channel(8);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let transport = MockTransport {
+            inbound: in_rx,
+            outbound: out_tx,
+        };
+        let driver = tokio::spawn(serve_with(transport, service, ServeConfig::default()));
+
+        in_tx.send(call_tool(1, tool)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.recv())
+            .await
+            .expect("the handler starts")
+            .unwrap();
+        in_tx.send(cancelled_note(json!(1))).await.unwrap();
+        // Past the call timeout, and past the panic.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        in_tx.send(call_tool(2, "fast")).await.unwrap();
+        let reply = recv_reply(&mut out_rx).await;
+        assert_eq!(
+            reply.id,
+            Some(RequestId::from(2i64)),
+            "{tool}: the cancelled call was answered: {reply:?}"
+        );
+
+        drop(in_tx);
+        driver.await.unwrap().expect("clean shutdown on EOF");
+    }
+}

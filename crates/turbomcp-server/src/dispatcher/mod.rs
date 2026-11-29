@@ -836,6 +836,7 @@ async fn handle<S: McpServerCore>(
                 let mut call = Box::pin(within_grace(call, cancel.clone(), grace));
                 let abandoned = cancel.clone().drop_guard();
                 let id = id.clone();
+                let cancelled = cancel.clone();
                 Box::pin(async move {
                     // Polled once here first: the request starts as it
                     // arrives (reading its session as it stands, before a
@@ -858,9 +859,20 @@ async fn handle<S: McpServerCore>(
                         // fired, so this answer is never sent.
                         Ok(None) => stopped(id),
                         // A panicking handler reaches the transport's panic
-                        // guard, as it does unspawned.
+                        // guard, as it does unspawned, unless its request
+                        // was cancelled: that one is owed no answer, the
+                        // guard's `-32603` included.
                         Err(e) => match e.try_into_panic() {
-                            Ok(panic) => std::panic::resume_unwind(panic),
+                            Ok(panic) if !cancelled.is_cancelled() => {
+                                std::panic::resume_unwind(panic)
+                            }
+                            Ok(panic) => {
+                                tracing::error!(
+                                    panic = panic_detail(&*panic),
+                                    "a handler panicked after its request was cancelled"
+                                );
+                                stopped(id)
+                            }
                             Err(_) => stopped(id),
                         },
                     }
@@ -874,9 +886,15 @@ async fn handle<S: McpServerCore>(
             // that notices `ctx.cancellation` returns in the very poll the
             // token fires, and an unbiased pick would answer it about half
             // the time.
+            // Whether the request was cancelled before its limit, read as
+            // the limit passes: `select!` drops `dispatch` before running the
+            // branch, which fires the token.
             let limit = async {
                 match call_timeout {
-                    Some(limit) => tokio::time::sleep(limit).await,
+                    Some(limit) => {
+                        tokio::time::sleep(limit).await;
+                        cancel.is_cancelled()
+                    }
                     None => std::future::pending().await,
                 }
             };
@@ -884,12 +902,17 @@ async fn handle<S: McpServerCore>(
                 biased;
                 () = cancel.cancelled(), if abort_on_cancel => return Ok(None),
                 out = dispatch => out,
-                () = limit => {
+                cancelled = limit => {
                     // The handler is dropped here; firing the token tells
                     // anything it spawned to stop too.
                     cancel.cancel();
                     if let Some(session) = abandoned_handshake {
                         handshake::abandon(&shared_for_handshake, &session).await;
+                    }
+                    // A request cancelled before its limit is owed nothing,
+                    // the timeout error included.
+                    if cancelled {
+                        return Ok(None);
                     }
                     return Ok(Some(error_response(
                         id,
@@ -1661,6 +1684,15 @@ async fn within_grace<F: Future>(
             tokio::time::sleep(grace).await;
         } => None,
     }
+}
+
+/// What a panic said, for the log.
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a non-string panic payload")
 }
 
 /// The answer a handler that was stopped leaves: its token has fired, so the
