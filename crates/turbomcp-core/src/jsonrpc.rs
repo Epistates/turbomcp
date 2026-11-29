@@ -38,16 +38,6 @@ impl From<i64> for RequestId {
         Self::Number(n)
     }
 }
-impl From<i32> for RequestId {
-    fn from(n: i32) -> Self {
-        Self::Number(i64::from(n))
-    }
-}
-impl From<u32> for RequestId {
-    fn from(n: u32) -> Self {
-        Self::Number(i64::from(n))
-    }
-}
 impl From<String> for RequestId {
     fn from(s: String) -> Self {
         Self::String(s)
@@ -629,6 +619,17 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use serde_json::json;
+
+    /// An untyped integer literal makes an `i64` id, however large: a
+    /// `From` impl for a narrower integer would make it fall back to `i32`,
+    /// and a literal past `i32::MAX` would stop compiling.
+    #[test]
+    fn an_integer_literal_id_is_an_i64() {
+        assert_eq!(
+            RequestId::from(3_000_000_000),
+            RequestId::Number(3_000_000_000)
+        );
+    }
 
     #[test]
     fn error_data_keeps_null_distinct_from_absent() {

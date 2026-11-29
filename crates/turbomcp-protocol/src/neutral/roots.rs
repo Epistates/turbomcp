@@ -9,7 +9,7 @@ use super::*;
 /// a bare deserialize: a root is a *permission* statement, so a server that
 /// accepted `https://…` or a bare path would be acting on a boundary the
 /// client never drew.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Root {
     /// The root's `file://` URI.
