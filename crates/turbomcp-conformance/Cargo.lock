@@ -3130,6 +3130,7 @@ dependencies = [
  "futures",
  "http",
  "http-body",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "ipnet",
