@@ -424,7 +424,18 @@ impl SessionStore {
 
     /// Terminate a session, returning it if it existed.
     pub fn remove(&self, id: &SessionId) -> Option<Arc<SessionState>> {
-        self.cache.remove(id.as_str())
+        // Under the same per-key lock `update` takes: a plain removal racing
+        // one could be undone by its write of the updated state.
+        match self
+            .cache
+            .entry_by_ref(id.as_str())
+            .and_compute_with(|entry| match entry {
+                Some(_) => moka::ops::compute::Op::Remove,
+                None => moka::ops::compute::Op::Nop,
+            }) {
+            moka::ops::compute::CompResult::Removed(entry) => Some(entry.into_value()),
+            _ => None,
+        }
     }
 
     /// Number of live sessions (settles pending maintenance first).
@@ -740,6 +751,34 @@ mod tests {
             Some(LogLevel::Warning)
         );
         assert!(!store.update(&"missing".into(), warn));
+    }
+
+    /// A session ended while an `update` (a `logging/setLevel`) is applied
+    /// to it stays ended: `update` never brings one back, and that holds
+    /// only if the removal takes the same per-key lock the update does.
+    #[test]
+    fn a_session_removed_during_an_update_stays_removed() {
+        let store = Arc::new(SessionStore::with_capacity(4));
+        let warn = |state: &mut SessionState| state.log_level = Some(LogLevel::Warning);
+        for round in 0..5_000 {
+            let id: SessionId = format!("s{round}").as_str().into();
+            store.insert(&id, state()).unwrap();
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let updater = {
+                let (store, gate, id) = (Arc::clone(&store), Arc::clone(&gate), id.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    store.update(&id, warn);
+                })
+            };
+            gate.wait();
+            store.remove(&id);
+            updater.join().unwrap();
+            assert!(
+                !store.contains(&id),
+                "round {round}: the ended session came back"
+            );
+        }
     }
 
     /// An external backend stores the state as bytes and builds it back.
