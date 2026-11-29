@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use turbomcp_core::{ConnectionId, JsonRpcNotification, RequestId};
+use turbomcp_core::{ConnectionId, JsonRpcMessage, JsonRpcNotification, RequestId};
 use turbomcp_server::{TaskBackend, TaskOwner};
 use turbomcp_service::{Delivery, Peer};
 
@@ -84,31 +84,16 @@ impl TaskSubscriptions {
             peer: peer.clone(),
             subscription_id: subscription_id.clone(),
         };
-        let map = self.lock();
-        let held = map
-            .values()
-            .flat_map(|t| t.subscribers.iter())
-            .filter(|s| s.peer.id() == peer.id())
-            .count();
-        let mut room = MAX_SUBSCRIPTIONS_PER_CONNECTION.saturating_sub(held);
-        task_ids
-            .into_iter()
-            .filter(|id| match map.get(id) {
-                Some(topic) if topic.subscribers.iter().any(|s| s.same(&subscriber)) => true,
-                Some(topic) if topic.subscribers.len() >= MAX_SUBSCRIBERS_PER_TASK => false,
-                _ if room == 0 => false,
-                _ => {
-                    room -= 1;
-                    true
-                }
-            })
-            .collect()
+        within_caps(&self.lock(), &subscriber, task_ids)
     }
 
     /// Record that the listen request `subscription_id` on `peer`, whose
     /// caller is `owner` and owns each of `task_ids`, wants status
     /// notifications for them. `task_ids` are the ones
-    /// [`admissible`](Self::admissible) kept, and all of them are recorded.
+    /// [`admissible`](Self::admissible) kept. The caps are checked again
+    /// here, under the lock the recording takes: two listens checked before
+    /// either was recorded can't pass them together. (Only then can one be
+    /// acknowledged for a task it isn't recorded for.)
     pub(crate) fn subscribe(
         &self,
         peer: &Peer,
@@ -126,7 +111,7 @@ impl TaskSubscriptions {
             topic.subscribers.retain(|s| s.peer.is_open());
             !topic.subscribers.is_empty()
         });
-        for task_id in task_ids {
+        for task_id in &within_caps(&map, &subscriber, task_ids.to_vec()) {
             let topic = map.entry(task_id.clone()).or_insert_with(|| Topic {
                 owner: owner.clone(),
                 subscribers: Vec::new(),
@@ -191,6 +176,38 @@ impl TaskSubscriptions {
     }
 }
 
+/// Of `task_ids`, the ones `subscriber` may hold given what `map` holds: at
+/// most [`MAX_SUBSCRIPTIONS_PER_CONNECTION`] on its connection in all, and
+/// none on a task that already has [`MAX_SUBSCRIBERS_PER_TASK`] subscribers.
+/// One it already holds always fits.
+fn within_caps(
+    map: &HashMap<String, Topic>,
+    subscriber: &Subscriber,
+    task_ids: Vec<String>,
+) -> Vec<String> {
+    let held = map
+        .values()
+        .flat_map(|t| t.subscribers.iter())
+        .filter(|s| s.peer.id() == subscriber.peer.id())
+        .count();
+    let mut room = MAX_SUBSCRIPTIONS_PER_CONNECTION.saturating_sub(held);
+    task_ids
+        .into_iter()
+        .filter(|id| match map.get(id) {
+            Some(topic) if topic.subscribers.iter().any(|s| s.same(subscriber)) => true,
+            Some(topic) if topic.subscribers.len() >= MAX_SUBSCRIBERS_PER_TASK => false,
+            _ if room == 0 => false,
+            _ => {
+                room -= 1;
+                true
+            }
+        })
+        .collect()
+}
+
+/// How long a task's final status waits for room on a listener's queue.
+const FINAL_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Push `notifications/tasks` for `task_id` to every subscriber, pruning
 /// connections whose writer has closed. No-op if nobody is subscribed or the
 /// task is gone.
@@ -213,10 +230,24 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
     let base = notification_params(&render::detailed(snapshot));
     for subscriber in &subscribers {
         let params = stamp_subscription_id(base.clone(), &subscriber.subscription_id);
-        let note = JsonRpcNotification::new(NOTIFICATIONS_TASKS, Some(params));
+        let note: JsonRpcMessage =
+            JsonRpcNotification::new(NOTIFICATIONS_TASKS, Some(params)).into();
+        let last_word = terminal.then(|| note.clone());
         // Never waits on one subscriber: see `Peer::offer`.
-        if subscriber.peer.offer(note.into()) == Delivery::Closed {
-            subs.drop_connection(&subscriber.peer);
+        match subscriber.peer.offer(note) {
+            Delivery::Closed => subs.drop_connection(&subscriber.peer),
+            // A status change is a hint a reader that far behind already
+            // has; the final one is never followed by another, so it waits
+            // for room, a bounded while, off this task.
+            Delivery::Dropped => {
+                if let Some(note) = last_word {
+                    let peer = subscriber.peer.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(FINAL_STATUS_WAIT, peer.send(note)).await;
+                    });
+                }
+            }
+            _ => {}
         }
     }
     if terminal {
@@ -339,6 +370,90 @@ mod tests {
             subs.topic("task-0").is_none(),
             "an empty topic is reclaimed"
         );
+    }
+
+    /// Two listens checked against the caps before either is recorded (each
+    /// waits on its acknowledgement in between) can't pass the caps together:
+    /// recording checks them again.
+    #[test]
+    fn concurrent_listens_stay_within_the_caps() {
+        let subs = TaskSubscriptions::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let peer = Peer::new("tasks-racing", &tx);
+        let (one, two) = (RequestId::from(1i64), RequestId::from(2i64));
+        let first = subs.admissible(&peer, &one, task_ids(MAX_SUBSCRIPTIONS_PER_CONNECTION));
+        let other: Vec<String> = (0..MAX_SUBSCRIPTIONS_PER_CONNECTION)
+            .map(|i| format!("other-{i}"))
+            .collect();
+        let second = subs.admissible(&peer, &two, other);
+        subs.subscribe(&peer, &one, &first, &TaskOwner::Anonymous);
+        subs.subscribe(&peer, &two, &second, &TaskOwner::Anonymous);
+        let held: usize = subs.lock().values().map(|t| t.subscribers.len()).sum();
+        assert!(
+            held <= MAX_SUBSCRIPTIONS_PER_CONNECTION,
+            "{held} bindings on one connection"
+        );
+
+        let subs = TaskSubscriptions::default();
+        let mut admitted = Vec::new();
+        for i in 0..=MAX_SUBSCRIBERS_PER_TASK {
+            let peer = Peer::new(format!("tasks-listener-{i}"), &tx);
+            let ids = subs.admissible(&peer, &one, task_ids(1));
+            admitted.push((peer, ids));
+        }
+        for (peer, ids) in &admitted {
+            subs.subscribe(peer, &one, ids, &TaskOwner::Anonymous);
+        }
+        let on_task = subs.topic("task-0").map_or(0, |(_, s)| s.len());
+        assert!(
+            on_task <= MAX_SUBSCRIBERS_PER_TASK,
+            "{on_task} subscribers on one task"
+        );
+    }
+
+    /// A task's final status reaches a listener whose queue is full when it
+    /// finishes, once there's room: it's the one status that is never
+    /// followed by another.
+    #[tokio::test]
+    async fn a_final_status_waits_for_a_listener_that_is_behind() {
+        let store = turbomcp_server::TaskStore::default();
+        let task = store
+            .create(
+                &TaskOwner::Anonymous,
+                turbomcp_server::NewTask::new(None),
+                turbomcp_core::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        store
+            .complete(
+                &task.task_id,
+                turbomcp_server::TaskOutcome::Completed(json!({ "content": [] })),
+            )
+            .await;
+        let subs = TaskSubscriptions::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let peer = Peer::new("tasks-behind", &tx);
+        subs.subscribe(
+            &peer,
+            &RequestId::from(1i64),
+            std::slice::from_ref(&task.task_id),
+            &TaskOwner::Anonymous,
+        );
+        // The queue is full when the status goes out.
+        tx.send(JsonRpcNotification::new("filler", None).into())
+            .await
+            .unwrap();
+        push_status(&subs, &store, &task.task_id).await;
+        assert!(rx.recv().await.is_some(), "the filler");
+        let last = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the final status arrives once there is room")
+            .expect("the connection is open");
+        let turbomcp_core::JsonRpcMessage::Notification(note) = last else {
+            panic!("expected a notification, got {last:?}");
+        };
+        assert_eq!(note.method, NOTIFICATIONS_TASKS);
     }
 
     /// What the acknowledgement echoes is exactly what gets recorded: a
