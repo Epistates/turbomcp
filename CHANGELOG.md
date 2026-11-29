@@ -221,6 +221,11 @@ Each of these is a **behavior change**.
 
 ### Fixed
 
+- A handshake answered by `with_call_timeout`, or abandoned by its client,
+  while `on_initialize` ran no longer creates its session afterwards. No
+  client knew that session's id, and it held a place in its owner's session
+  quota until it idled out, so a client that kept retrying a slow handshake
+  could fill its quota.
 - A `2026-07-28` response stream that breaks at the transport before its
   response loses the request, as one that ends early does: the client
   re-issues a read under a new id, and reports a tool call as a lost stream.

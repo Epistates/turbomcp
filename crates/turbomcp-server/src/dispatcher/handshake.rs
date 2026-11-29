@@ -8,8 +8,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use turbomcp_core::{
-    Extensions, Identity, Implementation, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
-    McpError, ProtocolVersion, RequestId, meta,
+    CancellationToken, Extensions, Identity, Implementation, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, McpError, ProtocolVersion, RequestId, meta,
 };
 use turbomcp_protocol::neutral;
 use turbomcp_protocol::v2025_06_18::types as v0618;
@@ -47,6 +47,7 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
     shared: &super::Shared,
     req: &JsonRpcRequest,
     ext: &Extensions,
+    cancel: &CancellationToken,
 ) -> Result<JsonRpcMessage, ProtocolError> {
     let tasks_enabled = shared.tasks.is_some() && router.has_tools();
     let id = req.id.clone();
@@ -128,11 +129,30 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
                 ext.get::<turbomcp_service::NetworkFacts>()
                     .and_then(|facts| facts.peer_address.clone()),
             );
+        // A handshake its client gave up on (its call timed out, or it hung
+        // up) while `on_initialize` ran is never answered, so nobody would
+        // hold the id of a session made now: it would sit in its owner's
+        // quota until it idled out.
+        if cancel.is_cancelled() {
+            return Ok(error_response(
+                id,
+                &McpError::internal("the handshake was abandoned"),
+            ));
+        }
         // A store that can't take the session (down, or full) fails the
         // handshake with `503`: answering success would hand the client a
         // session id that every later request finds unknown.
         shared.sessions.insert(session, state.clone()).await?;
         shared.session_started(sid, &state);
+        // Given up on while the store was inserting: end it again (an
+        // observer sees it start and end).
+        if cancel.is_cancelled() {
+            abandon(shared, session).await;
+            return Ok(error_response(
+                id,
+                &McpError::internal("the handshake was abandoned"),
+            ));
+        }
     }
 
     let result = legacy::InitializeResult {
@@ -422,4 +442,18 @@ fn to_draft_impl(i: Implementation) -> v0728::Implementation {
         version: i.version,
         website_url: None,
     })
+}
+
+/// End the session a handshake made, when the handshake's answer will never
+/// reach its client (its call timed out, or the client hung up, after the
+/// session was made): no client holds its id, and it would otherwise hold a
+/// place in its owner's quota until it idled out. A session that was never
+/// made, or that is already gone, is left alone.
+pub(super) async fn abandon(shared: &super::Shared, session: &SessionId) {
+    if let Err(e) = shared
+        .terminate_session(session, turbomcp_service::SessionEndReason::Closed)
+        .await
+    {
+        tracing::debug!(error = %e, "could not end an abandoned handshake's session");
+    }
 }

@@ -401,3 +401,49 @@ async fn an_owner_check_keeps_the_owners_session_alive() {
         );
     }
 }
+
+/// A server whose `on_initialize` takes longer than its call timeout.
+#[derive(Clone)]
+struct SlowHandshake;
+
+impl McpServerCore for SlowHandshake {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("slow-handshake", "1.0.0")
+    }
+
+    async fn on_initialize(&self, _ctx: &turbomcp_server::InitializeContext) -> McpResult<()> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(())
+    }
+}
+
+/// A handshake answered by `call_timeout` (or abandoned by its client) went
+/// on to create its session anyway, once `on_initialize` returned. No client
+/// knows that session's id, and it held a place in its owner's quota until
+/// it idled out, so a client that kept retrying could fill the quota.
+#[tokio::test]
+async fn a_handshake_answered_by_the_call_timeout_leaves_no_session() {
+    use turbomcp_service::SessionTerminator as _;
+    let dispatcher = SlowHandshake
+        .into_server()
+        .with_call_timeout(Duration::from_millis(50))
+        .build();
+    let terminator = dispatcher.session_terminator();
+    let session = SessionId::new("never-told");
+    let mut svc = dispatcher.clone();
+    let out = tower::ServiceExt::ready(&mut svc)
+        .await
+        .unwrap()
+        .call(McpRequest::new(initialize()).with(session.clone()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&out, Some(JsonRpcMessage::Response(r)) if r.is_error()),
+        "the call timeout answers the handshake: {out:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !terminator.owns(&session, None).await.unwrap(),
+        "a session its client was never told about"
+    );
+}

@@ -796,6 +796,13 @@ async fn handle<S: McpServerCore>(
             // logs) stops when it is answered: see `RequestLifetime`.
             let (lifetime, _ended) = crate::subscriptions::RequestLifetime::start();
             let ext = ext.with(lifetime);
+            // A handshake abandoned after it made its session (its call timed
+            // out, or its client hung up, as it finished) leaves a session no
+            // client was told the id of; see `handshake::abandon`.
+            let abandoned_handshake = (req.method == methods::request::INITIALIZE)
+                .then(|| ext.get::<SessionId>().cloned())
+                .flatten();
+            let shared_for_handshake = shared.clone();
             let call_timeout = shared.call_timeout;
             let abort_on_cancel = shared.cancellation == Cancellation::Abort;
             let admission = ext.get::<turbomcp_service::__private::Admission>().cloned();
@@ -881,6 +888,9 @@ async fn handle<S: McpServerCore>(
                     // The handler is dropped here; firing the token tells
                     // anything it spawned to stop too.
                     cancel.cancel();
+                    if let Some(session) = abandoned_handshake {
+                        handshake::abandon(&shared_for_handshake, &session).await;
+                    }
                     return Ok(Some(error_response(
                         id,
                         &McpError::timeout("the call exceeded the server's time limit"),
@@ -888,6 +898,9 @@ async fn handle<S: McpServerCore>(
                 }
             };
             if cancel.is_cancelled() {
+                if let Some(session) = abandoned_handshake {
+                    handshake::abandon(&shared_for_handshake, &session).await;
+                }
                 return Ok(None);
             }
             let mut out = out?;
@@ -1146,7 +1159,8 @@ async fn handle_request<S: McpServerCore>(
             // Bound stale-session growth: reclaim idle sessions (and their
             // routes) whenever a new one is minted.
             shared.sweep_idle_sessions().await;
-            let reply = handle_initialize(&server, router, supported, shared, &req, ext).await?;
+            let reply =
+                handle_initialize(&server, router, supported, shared, &req, ext, &cancel).await?;
             // A successfully initialized session gets a delivery route, so
             // list_changed notifications can reach it from the start.
             if matches!(&reply, JsonRpcMessage::Response(r) if r.error.is_none())
