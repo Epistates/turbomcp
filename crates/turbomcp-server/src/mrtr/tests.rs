@@ -492,6 +492,71 @@ async fn an_answer_from_elsewhere_is_ignored() {
     assert_eq!(rx.await.unwrap().result, Some(json!({ "from": "a" })));
 }
 
+/// A task's question to its client is answered only by the task's owner:
+/// the same principal from any session, or, for an anonymous task, only an
+/// unauthenticated response.
+#[tokio::test]
+async fn a_tasks_question_is_answered_only_by_its_owner() {
+    let pending = Arc::new(PendingRequests::default());
+    let answer =
+        |id: &RequestId, who: &str| JsonRpcResponse::success(id.clone(), json!({ "from": who }));
+
+    let id = RequestId::from("task-of-ada");
+    let (rx, _guard) = pending.register(id.clone(), PendingScope::Principal("iss|ada".into()));
+    assert!(!pending.complete_for(answer(&id, "bob"), &["session-ada"], Some("iss|bob")));
+    assert!(!pending.complete_for(answer(&id, "anyone"), &["session-ada"], None));
+    assert!(pending.complete_for(answer(&id, "ada"), &["another-session"], Some("iss|ada")));
+    assert_eq!(rx.await.unwrap().result, Some(json!({ "from": "ada" })));
+
+    let id = RequestId::from("anonymous-task");
+    let (rx, _guard) = pending.register(id.clone(), PendingScope::Anonymous);
+    assert!(!pending.complete_for(answer(&id, "ada"), &[], Some("iss|ada")));
+    assert!(pending.complete_for(answer(&id, "anyone"), &[], None));
+    assert_eq!(rx.await.unwrap().result, Some(json!({ "from": "anyone" })));
+}
+
+/// The state a round signs carries the answers from earlier rounds and the
+/// ones this round used, and nothing else: an answer to a question nobody
+/// asked doesn't ride along in every later round's state.
+#[tokio::test]
+async fn the_signed_state_carries_only_answers_carried_or_used() {
+    let caps = || Some(Arc::new(json!({ "elicitation": {} })));
+    let accept = || json!({ "action": "accept", "content": { "answer": "yes" } });
+    let ask = |keys: &[&'static str]| {
+        keys.iter()
+            .map(|key| (*key, neutral::ElicitParams::new(*key, form_schema())))
+            .collect::<Vec<_>>()
+    };
+    // Round one asks "first" and "second"; the client answers "first", and
+    // "stray", which nothing asked.
+    let one = ClientHandle::mrtr(
+        Route::default(),
+        caps(),
+        BTreeMap::from([
+            ("first".to_owned(), accept()),
+            ("stray".to_owned(), accept()),
+        ]),
+        None,
+        false,
+    );
+    one.elicit_all(ask(&["first", "second"]))
+        .await
+        .expect_err("second is unanswered");
+    // Round two answers "second". "first" comes from the state; "stray"
+    // wasn't kept, so a question with its key is asked afresh.
+    let two = ClientHandle::mrtr(
+        Route::default(),
+        caps(),
+        BTreeMap::from([("second".to_owned(), accept())]),
+        one.state_out(),
+        false,
+    );
+    two.elicit_all(ask(&["first", "second", "stray"]))
+        .await
+        .expect_err("stray was never kept");
+    assert_eq!(two.collected().keys().collect::<Vec<_>>(), ["stray"]);
+}
+
 #[tokio::test]
 async fn pending_requests_deliver_once_and_ignore_the_rest() {
     let pending = Arc::new(PendingRequests::default());
