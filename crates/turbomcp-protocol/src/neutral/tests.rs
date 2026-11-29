@@ -1511,3 +1511,25 @@ fn client_answers_keep_unknown_keys_without_shadowing_fields() {
     assert!(ElicitOutcome::from_wire(&json!({ "action": "maybe" })).is_err());
     assert!(ElicitOutcome::from_wire(&json!({ "content": {} })).is_err());
 }
+
+/// A sampling tool from a `2025-11-25` peer keeps its `execution`: parsed as
+/// the `2026-07-28` shape, `taskSupport` fell into `extra`, where neither
+/// wire puts it back.
+#[test]
+fn a_legacy_sampling_tool_keeps_its_task_support() {
+    let inbound = serde_json::json!({
+        "messages": [],
+        "maxTokens": 16,
+        "tools": [{
+            "name": "lookup",
+            "inputSchema": { "type": "object" },
+            "execution": { "taskSupport": "optional" }
+        }]
+    });
+    let params = CreateMessageParams::from_wire(&inbound).expect("valid params");
+    let tool = &params.tools[0];
+    assert_eq!(tool.task_support, Some(TaskSupport::Optional));
+    assert!(!tool.extra.contains_key("execution"), "{:?}", tool.extra);
+    let wire = params.to_wire(&ProtocolVersion::V2025_11_25).unwrap();
+    assert_eq!(wire["tools"][0]["execution"]["taskSupport"], "optional");
+}

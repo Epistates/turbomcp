@@ -997,9 +997,19 @@ fn tool_wire(tool: Tool, version: &ProtocolVersion) -> Result<Value, SamplingErr
 
 fn tool_from_wire(value: &Value) -> Result<Tool, SamplingError> {
     use serde::Deserialize;
-    v0728::Tool::deserialize(value)
-        .map(Into::into)
-        .map_err(|e| SamplingError::Invalid(alloc::format!("invalid sampling tool: {e}")))
+    let invalid =
+        |e: serde_json::Error| SamplingError::Invalid(alloc::format!("invalid sampling tool: {e}"));
+    // `execution` is the `2025-11-25` shape's: parsed as `2026-07-28`'s, its
+    // `taskSupport` would land in `extra`, where neither wire writes it.
+    if value.get("execution").is_some() {
+        legacy::Tool::deserialize(value)
+            .map(Into::into)
+            .map_err(invalid)
+    } else {
+        v0728::Tool::deserialize(value)
+            .map(Into::into)
+            .map_err(invalid)
+    }
 }
 
 fn model_preferences_wire(prefs: &ModelPreferences) -> Value {
