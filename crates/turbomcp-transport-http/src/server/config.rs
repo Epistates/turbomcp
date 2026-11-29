@@ -579,14 +579,15 @@ impl HttpConfig {
     }
 
     /// Don't hold resumable streams open (needs an
-    /// [event store](Self::with_event_store)): each response stream's
-    /// connection closes after `polling.close_after`, with a `retry` field,
+    /// [event store](Self::with_event_store)): each `2025-11-25` response
+    /// stream's connection closes after `polling.close_after`, with a `retry` field,
     /// and the client polls it back with `Last-Event-ID` ("the server MAY
     /// close the connection (without terminating the SSE stream) at any time
     /// in order to avoid holding a long-lived connection"). Nothing is lost:
     /// the stream keeps recording while no connection carries it. Useful
     /// behind proxies and load balancers that cut idle or long connections
-    /// anyway. Off by default.
+    /// anyway. A `2025-06-18` stream runs to its response, as that revision
+    /// asks. Off by default.
     #[must_use]
     pub fn with_sse_polling(mut self, polling: SsePolling) -> Self {
         self.sse_polling = Some(polling);

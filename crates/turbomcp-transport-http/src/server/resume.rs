@@ -824,6 +824,11 @@ pub(super) fn resumable_stream(
     (keepalive, polling): (Duration, Option<super::SsePolling>),
     hold: Option<Box<dyn Send + Sync>>,
 ) -> Response {
+    // Polling is `2025-11-25`'s, as the priming event is: a `2025-06-18`
+    // server "SHOULD NOT close the SSE stream before sending the JSON-RPC
+    // response", and a cut before any event would leave its client nothing
+    // to resume from.
+    let polling = polling.filter(|_| prime);
     let ended = events
         .iter()
         .any(|(_, m)| matches!(m, JsonRpcMessage::Response(_)));

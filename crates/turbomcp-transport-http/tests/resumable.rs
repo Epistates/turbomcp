@@ -490,6 +490,71 @@ async fn a_polled_stream_closes_its_connection_and_resumes() {
     );
 }
 
+/// Polling is `2025-11-25`'s. A `2025-06-18` server "SHOULD NOT close the
+/// SSE stream before sending the JSON-RPC response", and its streams carry
+/// no priming event, so a call that sent nothing before the cut would leave
+/// the client nothing to resume from: its stream runs to its response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_leaves_a_2025_06_18_stream_open_to_its_response() {
+    let dispatcher = VersionDispatcher::new(Stepped, MethodRouter::new().with_tools());
+    let terminator = dispatcher.session_terminator();
+    let app = service(
+        dispatcher,
+        HttpConfig::new()
+            .with_session_terminator(Arc::new(terminator))
+            .with_event_store(Arc::new(InMemoryEventStore::new()))
+            .with_sse_polling(turbomcp_transport_http::SsePolling::new(
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )),
+    );
+    let init = json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "resume", "version": "1" },
+        }
+    });
+    let opened = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("accept", "application/json, text/event-stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(init.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sid = opened.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut call = call(&sid);
+    call.headers_mut()
+        .insert("MCP-Protocol-Version", "2025-06-18".parse().unwrap());
+    let resp = app.clone().oneshot(call).await.unwrap();
+    let text = String::from_utf8(
+        tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+            .await
+            .expect("the stream ends")
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        events_of(&text)
+            .iter()
+            .any(|(_, v)| v.get("result").is_some()),
+        "the stream carries its response: {text:?}"
+    );
+    assert!(!text.contains("retry:"), "and isn't polled: {text:?}");
+}
+
 /// The `(id, data)` of each event in `text` that carries data.
 fn events_of(text: &str) -> Vec<(String, Value)> {
     text.split("\n\n")
