@@ -1,0 +1,5 @@
+error: #[completion] takes no arguments
+ --> tests/ui/completion_with_arguments.rs:9:5
+  |
+9 |     #[completion(name = "complete")]
+  |     ^

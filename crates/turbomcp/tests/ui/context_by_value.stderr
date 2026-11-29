@@ -1,0 +1,5 @@
+error: a #[tool] takes `&CallToolContext` by reference, not `CallToolContext` by value
+  --> tests/ui/context_by_value.rs:10:32
+   |
+10 |     async fn greet(&self, ctx: CallToolContext) -> String {
+   |                                ^^^^^^^^^^^^^^^

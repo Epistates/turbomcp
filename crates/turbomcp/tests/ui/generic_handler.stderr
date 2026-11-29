@@ -1,0 +1,5 @@
+error: handler methods may not declare their own generic parameters (put generics on the `#[server] impl<…>` block instead)
+  --> tests/ui/generic_handler.rs:11:19
+   |
+11 |     async fn greet<T: Default>(&self) -> String {
+   |                   ^^^^^^^^^^^^

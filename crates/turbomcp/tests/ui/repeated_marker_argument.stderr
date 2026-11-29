@@ -1,0 +1,5 @@
+error: duplicate `description` argument
+  --> tests/ui/repeated_marker_argument.rs:10:36
+   |
+10 |     #[tool(description = "Greets", description = "Says hello")]
+   |                                    ^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: #[server] applies to an inherent `impl` block, not a trait impl
+  --> tests/ui/server_on_trait_impl.rs:12:6
+   |
+12 | impl Greeter for S {
+   |      ^^^^^^^
