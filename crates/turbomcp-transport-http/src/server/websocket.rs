@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, State};
 use axum::response::{IntoResponse, Response};
@@ -235,6 +236,16 @@ async fn upgrade<H: ServerHandle>(
     }
     let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(upgrade) => upgrade,
+        // RFC 6455 §4.2.2: a version the server doesn't speak MUST be told
+        // which ones it does, so the client can retry with one.
+        Err(WebSocketUpgradeRejection::InvalidWebSocketVersionHeader(_)) => {
+            return (
+                axum::http::StatusCode::UPGRADE_REQUIRED,
+                [(axum::http::header::SEC_WEBSOCKET_VERSION, "13")],
+                "unsupported WebSocket version; this server speaks 13",
+            )
+                .into_response();
+        }
         Err(rejection) => return rejection.into_response(),
     };
     let key = client_key(subject, client_ip);

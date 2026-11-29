@@ -485,3 +485,43 @@ async fn without_a_peer_address_clients_share_only_the_endpoint_limit() {
     );
     serving.abort();
 }
+
+/// RFC 6455 §4.2.2: a handshake whose `Sec-WebSocket-Version` the server
+/// doesn't speak MUST get "an appropriate HTTP error code (such as 426
+/// Upgrade Required) and a |Sec-WebSocket-Version| header field indicating
+/// the version(s) the server is capable of understanding", so the client
+/// can retry with one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handshake_in_another_version_is_told_which_one() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = spawn(with_ws()).await;
+    let addr = server
+        .url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/ws")
+        .to_owned();
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(
+            stream.read(&mut byte).await.unwrap(),
+            1,
+            "the server hung up"
+        );
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 426"), "{head}");
+    assert!(head.contains("\r\nsec-websocket-version: 13\r\n"), "{head}");
+}

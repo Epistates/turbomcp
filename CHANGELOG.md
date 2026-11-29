@@ -281,6 +281,9 @@ Each of these is a **behavior change**.
   the outbound queue full the serve driver holds up to 64 refusals rather
   than ending the connection.
 - `PendingAuthorization`'s `Debug` hides its secrets.
+- A WebSocket handshake in a version other than 13 gets `426 Upgrade
+  Required` with `Sec-WebSocket-Version: 13`, as RFC 6455 requires, so the
+  client can retry in it; it got a bare `400`.
 
 ### Documentation
 
