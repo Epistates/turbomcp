@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   panicked on most of them). `HttpConfig::with_path` panics on such a path
   where it's set, rather than in the router later or by matching more than
   the one path.
+- Three changes the semver check counts as breaking compile unchanged in
+  practice: `MemoryCredentialStore` is no longer `UnwindSafe` (it holds the
+  per-issuer locks that run refreshes one at a time; wrap it in
+  `AssertUnwindSafe` to pass it into `catch_unwind`), `ToolChoice` is
+  `Copy`, and `HttpConfig::with_rate_limiter` and `with_ip_rate_limiter` are
+  generic over the `Arc` they take, so a call names no type parameter.
 - A `tasks/list` cursor handed out by beta.2 reads as past the last page on
   beta.3: a client paginating across the upgrade sees its listing end, and
   starts again.
