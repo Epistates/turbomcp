@@ -374,12 +374,22 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
         owner: Option<&'a str>,
     ) -> turbomcp_service::TerminateFuture<'a> {
         Box::pin(async move {
-            Ok(self
+            // A stranger's probe must not keep someone else's session alive,
+            // so the owner is read without refreshing the idle clock.
+            let Some((session_owner, _)) = self
                 .shared
                 .sessions
                 .peek_owner_and_version(session_id)
                 .await?
-                .is_some_and(|(session_owner, _)| session_owner.as_deref() == owner))
+            else {
+                return Ok(false);
+            };
+            if session_owner.as_deref() != owner {
+                return Ok(false);
+            }
+            // The owner's own request is activity, a `GET` stream that only
+            // checks ownership included: refresh the idle clock for it.
+            Ok(self.shared.sessions.get(session_id).await?.is_some())
         })
     }
     fn terminate<'a>(

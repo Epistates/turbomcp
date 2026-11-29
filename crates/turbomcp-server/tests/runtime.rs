@@ -370,3 +370,34 @@ async fn the_session_observer_hears_how_sessions_end() {
     wait_for(&endings, 1).await;
     assert_eq!(endings.0.lock().unwrap()[0].0, SessionEndReason::Expired);
 }
+
+/// The owner's own requests keep its session alive, a `GET` stream's
+/// ownership check included; only a stranger's probe must not. A listen-only
+/// client that reconnects its stream would otherwise lose its session at the
+/// idle timeout while it is still there.
+#[tokio::test]
+async fn an_owner_check_keeps_the_owners_session_alive() {
+    use turbomcp_service::SessionTerminator as _;
+    let dispatcher = Echo
+        .into_server()
+        .with_session_idle_timeout(Duration::from_millis(300))
+        .build();
+    let terminator = dispatcher.session_terminator();
+    let session = SessionId::new("kept-alive");
+    let mut svc = dispatcher.clone();
+    let out = tower::ServiceExt::ready(&mut svc)
+        .await
+        .unwrap()
+        .call(McpRequest::new(initialize()).with(session.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(out, Some(JsonRpcMessage::Response(r)) if !r.is_error()));
+    for tick in 0..8 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            terminator.owns(&session, None).await.unwrap(),
+            "the session expired {}ms in, though its owner checked in every 100ms",
+            (tick + 1) * 100
+        );
+    }
+}

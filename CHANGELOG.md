@@ -139,9 +139,10 @@ Each of these is a **behavior change**.
 - **Composite.** Each mount's `on_initialize` runs in turn and the first to
   fail fails the handshake; `on_cancelled` reaches every mount; `logging` is
   advertised if any mount has it; a repeated cursor is an error.
-- **Sessions.** Owner and version checks don't refresh a session's idle
-  time, and `update` never brings back a session that ended. A failed
-  `initialize` ends the session it began.
+- **Sessions.** A check that finds someone other than the owner doesn't
+  refresh a session's idle time (the owner's own requests still do), and
+  `update` never brings back a session that ended. A failed `initialize`
+  ends the session it began.
 - **HTTP server.** Authentication and rate limits run before the body is
   read. A `2025-*` request whose `Mcp-Session-Id` is repeated, empty or not
   visible ASCII is a `400` Invalid Request, on `POST`, `GET` and `DELETE`. A

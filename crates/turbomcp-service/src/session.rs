@@ -39,7 +39,9 @@ pub trait SessionTerminator: Send + Sync {
     ) -> TerminateFuture<'a>;
 
     /// Check session ownership without changing it. Implementations must match
-    /// anonymous sessions only to anonymous callers.
+    /// anonymous sessions only to anonymous callers. A match is the owner's
+    /// own request (a `GET` stream may check nothing else), so it should keep
+    /// the session alive; a mismatch must not.
     fn owns<'a>(&'a self, session_id: &'a SessionId, owner: Option<&'a str>)
     -> TerminateFuture<'a>;
 
