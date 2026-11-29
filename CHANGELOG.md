@@ -389,6 +389,12 @@ Each of these is a **behavior change**.
 - A WebSocket URL written with an uppercase scheme (`WSS://`) connects, in
   `connect_websocket`, the gateway's upstreams and the CLI: schemes are
   case-insensitive, but the socket library took only `ws` and `wss`.
+- A graceful shutdown ends at `ServeConfig::with_drain_timeout`'s deadline
+  when a write was already going as it began. That write had all of
+  `with_write_timeout` (30 s by default) to finish, so a client that stopped
+  reading held the connection, and the shutdown, past the drain the caller
+  asked for. The write still gets until the deadline, so its reply isn't
+  lost when the client is only slow.
 
 ### Documentation
 
