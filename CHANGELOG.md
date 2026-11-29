@@ -254,7 +254,10 @@ Each of these is a **behavior change**.
   the store's own suggests nothing. beta.2 sent it to clients as their
   `pollIntervalMs`.
 - The HTTP client counts an SSE event's size as it reads it, so an event
-  over `max_response_bytes` fails before it's buffered whole.
+  over `max_response_bytes` fails before it's buffered whole. On the
+  standalone stream, the client then reconnects without replay: resuming
+  replayed the same event and failed on it every time, so nothing the
+  server sent after it arrived.
 - A detached resumable `GET` stream on a busy session expires as an idle
   one does.
 - A panic in a service's `poll_ready` or `call` answers the request with

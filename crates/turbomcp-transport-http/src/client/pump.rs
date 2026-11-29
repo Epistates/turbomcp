@@ -46,6 +46,17 @@ impl std::fmt::Display for EventTooLarge {
 
 impl std::error::Error for EventTooLarge {}
 
+/// Whether a stream failed because its connection dropped, so resuming from
+/// the last event seen is worth it. An event too large, or one that isn't
+/// UTF-8 or SSE, comes back the same on every replay.
+fn connection_dropped(error: &eventsource_stream::EventStreamError<std::io::Error>) -> bool {
+    matches!(
+        error,
+        eventsource_stream::EventStreamError::Transport(io)
+            if !io.get_ref().is_some_and(|inner| inner.is::<EventTooLarge>())
+    )
+}
+
 /// Cap each SSE event at `max_bytes`: the count restarts at every blank line
 /// (an event boundary), so a long stream of small events is fine and one
 /// endless event is not.
@@ -527,14 +538,7 @@ pub(super) async fn pump_sse(
             let event = match event {
                 Ok(event) => event,
                 Err(e) => {
-                    // Only a dropped connection is worth resuming: an event
-                    // too large, or one that isn't UTF-8 or SSE, comes back
-                    // the same on every replay.
-                    let resumable = matches!(
-                        &e,
-                        eventsource_stream::EventStreamError::Transport(io)
-                            if !io.get_ref().is_some_and(|inner| inner.is::<EventTooLarge>())
-                    );
+                    let resumable = connection_dropped(&e);
                     let message = format!("sse stream error: {e}");
                     if !resumable {
                         return Err(message.into());
@@ -761,7 +765,23 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                 let mut delivered = false;
                 let mut events = bounded_sse(resp, shared.limits.max_response_bytes).eventsource();
                 while let Some(event) = events.next().await {
-                    let Ok(event) = event else { break };
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(e) => {
+                            // Resuming after an event that can't be read
+                            // would replay it, and fail on it, every time:
+                            // what the server sends after it would never
+                            // arrive. Start again from what's new.
+                            if !connection_dropped(&e) {
+                                tracing::warn!(
+                                    error = %e,
+                                    "standalone stream event unreadable; reconnecting without replay"
+                                );
+                                last_event_id = None;
+                            }
+                            break;
+                        }
+                    };
                     if !delivered {
                         delivered = true;
                         refusals = 0;

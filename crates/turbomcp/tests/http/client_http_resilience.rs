@@ -768,3 +768,70 @@ async fn a_resume_refused_for_a_while_is_tried_again() {
     let resumes = mock.seen("<resume>");
     assert_eq!(resumes.len(), 3, "two refused, then served");
 }
+
+/// An event larger than the client accepts fails the standalone stream, and
+/// the client reconnects. Resuming from the last event it saw meant the server
+/// replayed the same event every time, failing it again, so everything the
+/// server sent after it (its requests, its notifications) never arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_event_does_not_wedge_the_standalone_stream() {
+    // A small event sets the client's cursor; the next is too large. A resume
+    // from that cursor replays the large one.
+    let small = json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": {
+        "level": "info", "data": "hello"
+    }});
+    let big = format!(
+        "id: e-1\ndata: {}\n\n",
+        json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": {
+            "level": "info", "data": "x".repeat(4096)
+        }})
+    );
+    let mock = Mock::new(move |mock, rpc, msg, _| match rpc {
+        "initialize" => initialize(mock, &msg["id"]),
+        // The first stream, and any resume from after it, carries the event
+        // that's too large.
+        "<stream>" if mock.seen("<stream>").len() == 1 => {
+            // Two writes, as a live stream sends them.
+            let first = format!("id: e-0\ndata: {small}\n\n");
+            let then = big.clone();
+            let body = Body::from_stream(futures::StreamExt::chain(
+                futures::stream::once(async move { Ok::<_, Infallible>(first) }),
+                futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(then)
+                }),
+            ));
+            ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        }
+        "<resume>" => ([(header::CONTENT_TYPE, "text/event-stream")], big.clone()).into_response(),
+        // A fresh stream carries a request the client has to answer.
+        "<stream>" => {
+            let ping = json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "ping" });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("id: e-2\ndata: {ping}\n\n"),
+            )
+                .into_response()
+        }
+        _ => StatusCode::ACCEPTED.into_response(),
+    });
+    let url = serve(Arc::clone(&mock)).await;
+    let mut limits = HttpClientLimits::default();
+    limits.max_response_bytes = 1024;
+    let _client = ClientBuilder::new("small", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_timeout(Duration::from_secs(20))
+        .connect(HttpClientTransport::new(&url).unwrap().with_limits(limits))
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mock.seen("<response>").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the server's request never arrived: {} resumes replayed the oversized event",
+            mock.seen("<resume>").len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
