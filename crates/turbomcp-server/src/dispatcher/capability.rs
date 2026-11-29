@@ -875,6 +875,13 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
     }) {
         return Err(Box::new(unknown()));
     }
+    // Found and visible: telemetry may name it, whatever happens next.
+    if let Some(found) = ctx
+        .extensions
+        .get::<turbomcp_service::__private::TargetFound>()
+    {
+        found.set();
+    }
     // Declared scopes are checked here, before any path can act on the call:
     // a task-augmented call refused inside its handler would already have
     // answered `CreateTaskResult`, so its caller would get a failed task

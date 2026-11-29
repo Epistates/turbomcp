@@ -41,6 +41,7 @@ mod ratelimit;
 mod serve;
 mod session;
 mod session_observer;
+mod target;
 mod transport;
 
 pub use auth::{
@@ -81,6 +82,7 @@ pub mod __private {
     };
     pub use crate::peer::{SessionStreams, StreamGuard};
     pub use crate::serve::ReplyQueued;
+    pub use crate::target::TargetFound;
 }
 
 use turbomcp_core::JsonRpcMessage;

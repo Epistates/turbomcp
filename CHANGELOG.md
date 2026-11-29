@@ -234,7 +234,9 @@ Each of these is a **behavior change**.
   `SpanPolicy` says otherwise; client spans always sanitize the URI. Server
   metrics count `isError` on `tools/call` only. A metric's status or
   `error.type` outside the known ranges is `_OTHER`, tool and prompt names
-  leave the labels on errors other than `-32603`, a span's status
+  leave the labels on errors other than `-32603`, and on a `-32603` too
+  unless the server found the tool (a lookup that failed answers `-32603`
+  for any name), a span's status
   description is cut to 512 bytes (a client span's too, which counts
   `isError` on tool calls only), and a cancelled request is marked, a
   request the server answered nothing to (its client cancelled it) included,

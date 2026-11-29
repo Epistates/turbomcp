@@ -189,6 +189,9 @@ struct Pending {
     target: Option<Target>,
     /// No answer at all means it was cancelled (see [`Outcome::of_for`]).
     expects_response: bool,
+    /// Set by the server once it found the request's tool: a failed call
+    /// names its tool on a label only then.
+    found: Option<turbomcp_service::__private::TargetFound>,
 }
 
 impl<S, E> Service<McpRequest> for Metrics<S>
@@ -203,7 +206,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: McpRequest) -> Self::Future {
+    fn call(&mut self, mut req: McpRequest) -> Self::Future {
         // Only requests are measured: they are the operations with a result.
         let pending = match &req.message {
             JsonRpcMessage::Request(r) => {
@@ -217,16 +220,23 @@ where
                 if let Some(network) = req.extensions.get::<turbomcp_service::NetworkFacts>() {
                     base.extend(semconv::network_labels(network));
                 }
+                let target = Target::of(&req.message);
+                let found = matches!(target, Some(Target::Tool(_)))
+                    .then(turbomcp_service::__private::TargetFound::default);
                 Some(Pending {
                     base,
-                    target: Target::of(&req.message),
+                    target,
                     expects_response: semconv::expects_response(&req.message),
+                    found,
                 })
             }
             _ => None,
         };
         if let Some(pending) = &pending {
             self.instruments.in_flight.add(1, &pending.base);
+            if let Some(found) = &pending.found {
+                req.extensions.insert(found.clone());
+            }
         }
         MetricsFuture {
             inner: self.inner.call(req),
@@ -267,17 +277,22 @@ fn record(instruments: &Instruments, pending: Pending, outcome: &Outcome, start:
     let elapsed = start.elapsed().as_secs_f64();
     instruments.in_flight.add(-1, &pending.base);
     let mut labels = pending.base;
+    // A failed call names its tool only if the server found it.
+    let unresolved =
+        outcome.error_type.is_some() && pending.found.as_ref().is_some_and(|found| !found.is_set());
     match &pending.target {
         Some(Target::Tool(name)) => {
             labels.push(KeyValue::new(
                 semconv::GEN_AI_OPERATION_NAME,
                 "execute_tool",
             ));
-            if !outcome.unknown_target {
+            if !outcome.unknown_target && !unresolved {
                 labels.push(KeyValue::new(semconv::GEN_AI_TOOL_NAME, name.clone()));
             }
         }
-        Some(Target::Prompt(name)) if !outcome.unknown_target => {
+        // Nothing looks a prompt up before its handler runs, so a failed
+        // `prompts/get` never proves its name was checked.
+        Some(Target::Prompt(name)) if !outcome.unknown_target && outcome.error_type.is_none() => {
             labels.push(KeyValue::new(semconv::GEN_AI_PROMPT_NAME, name.clone()));
         }
         _ => {}
@@ -670,6 +685,146 @@ mod tests {
             ),
             0,
             "a listen answers nothing when it works"
+        );
+    }
+
+    /// An inner service that answers every request `-32603`, as a lookup
+    /// that failed does (an upstream down behind the gateway) for any name,
+    /// made up or not.
+    #[derive(Clone)]
+    struct LookupFails;
+
+    impl Service<McpRequest> for LookupFails {
+        type Response = Option<JsonRpcMessage>;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: McpRequest) -> Self::Future {
+            let JsonRpcMessage::Request(r) = request.message else {
+                return std::future::ready(Ok(None));
+            };
+            let error = JsonRpcError {
+                code: turbomcp_core::codes::INTERNAL_ERROR,
+                message: "the upstream is down".into(),
+                data: None,
+            };
+            std::future::ready(Ok(Some(JsonRpcResponse::error(r.id, error).into())))
+        }
+    }
+
+    /// A `-32603` doesn't say the name was ever checked: the lookup itself
+    /// can fail that way for any name. So a tool's name reaches a label on
+    /// an error only once the server found the tool.
+    #[tokio::test]
+    async fn a_name_nobody_resolved_stays_off_the_labels_on_an_internal_error() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let mut svc = MetricsLayer::with_meter(&provider.meter("test")).layer(LookupFails);
+        let call: JsonRpcMessage = JsonRpcRequest::new(
+            1,
+            "tools/call",
+            Some(json!({ "name": "made-up-9b2e", "arguments": {} })),
+        )
+        .into();
+        svc.ready().await.unwrap().call(call.into()).await.unwrap();
+
+        let get: JsonRpcMessage = JsonRpcRequest::new(
+            2,
+            "prompts/get",
+            Some(json!({ "name": "made-up-prompt-3c1a" })),
+        )
+        .into();
+        svc.ready().await.unwrap().call(get.into()).await.unwrap();
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        assert_eq!(
+            histogram_count_with(
+                &finished,
+                "mcp.server.operation.duration",
+                &[("gen_ai.tool.name", "made-up-9b2e")]
+            ),
+            0,
+            "a name nobody resolved is no label"
+        );
+        assert_eq!(
+            histogram_count_with(
+                &finished,
+                "mcp.server.operation.duration",
+                &[("gen_ai.prompt.name", "made-up-prompt-3c1a")]
+            ),
+            0,
+            "nor is a prompt's, which nothing looks up first"
+        );
+    }
+
+    /// Answers `-32603` after marking the request's tool found, as the
+    /// dispatcher does for a tool it found whose call then failed.
+    #[derive(Clone)]
+    struct FoundThenFails;
+
+    impl Service<McpRequest> for FoundThenFails {
+        type Response = Option<JsonRpcMessage>;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: McpRequest) -> Self::Future {
+            if let Some(found) = request
+                .extensions
+                .get::<turbomcp_service::__private::TargetFound>()
+            {
+                found.set();
+            }
+            LookupFails.call(request)
+        }
+    }
+
+    /// A tool the server found keeps its name on the label when its call
+    /// fails with `-32603`: that's the failure worth telling apart by tool.
+    #[tokio::test]
+    async fn a_tool_the_server_found_is_named_when_its_call_fails() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let mut svc = MetricsLayer::with_meter(&provider.meter("test")).layer(FoundThenFails);
+        let call: JsonRpcMessage = JsonRpcRequest::new(
+            1,
+            "tools/call",
+            Some(json!({ "name": "real-tool", "arguments": {} })),
+        )
+        .into();
+        svc.ready().await.unwrap().call(call.into()).await.unwrap();
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        assert_eq!(
+            histogram_count_with(
+                &finished,
+                "mcp.server.operation.duration",
+                &[("gen_ai.tool.name", "real-tool"), ("error.type", "-32603")]
+            ),
+            1
         );
     }
 

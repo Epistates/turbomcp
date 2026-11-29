@@ -447,3 +447,35 @@ async fn a_handshake_answered_by_the_call_timeout_leaves_no_session() {
         "a session its client was never told about"
     );
 }
+
+/// The dispatcher marks a `tools/call`'s target found once it has the tool
+/// (and the caller may see it), so telemetry can tell a failed call of a
+/// real tool from a name nobody resolved; an unknown name stays unmarked.
+#[tokio::test]
+async fn a_found_tool_is_marked_for_telemetry() {
+    use turbomcp_service::__private::TargetFound;
+    let dispatcher = Echo.into_server().build();
+    for (name, expected) in [("echo", true), ("nowhere", false)] {
+        let found = TargetFound::default();
+        let mut svc = dispatcher.clone();
+        let call = JsonRpcRequest::new(
+            1,
+            "tools/call",
+            Some(json!({
+                "name": name,
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            })),
+        );
+        let _ = tower::ServiceExt::ready(&mut svc)
+            .await
+            .unwrap()
+            .call(McpRequest::new(JsonRpcMessage::from(call)).with(found.clone()))
+            .await
+            .unwrap();
+        assert_eq!(found.is_set(), expected, "{name}");
+    }
+}
