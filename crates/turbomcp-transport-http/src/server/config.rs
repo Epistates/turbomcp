@@ -311,16 +311,26 @@ impl HttpConfig {
         self
     }
 
-    /// Set the endpoint path (default `/mcp`).
+    /// Set the endpoint path (default `/mcp`), a literal path.
     ///
     /// # Panics
-    /// If `path` does not start with `/`.
+    /// If `path` does not start with `/`, or reads as a route pattern: a
+    /// `{…}` capture, or a segment starting with `:` or `*`. The router would
+    /// panic on the last two later, or match more than the one path.
     #[must_use]
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
         let path = path.into();
         assert!(
             path.starts_with('/'),
             "HttpConfig::with_path: `{path}` must start with `/`"
+        );
+        assert!(
+            !path.contains(['{', '}'])
+                && !path
+                    .split('/')
+                    .any(|segment| segment.starts_with([':', '*'])),
+            "HttpConfig::with_path: `{path}` must be a literal path, with no `{{…}}` \
+             capture and no segment starting with `:` or `*`"
         );
         self.path = path;
         self

@@ -379,6 +379,33 @@ fn an_open_gateway_beyond_loopback_is_refused() {
     let _ = std::fs::remove_file(path);
 }
 
+/// `--path` is the endpoint's literal path. One axum reads as a route
+/// pattern (`:x`, `*x`, `{x}`) is refused with a reason before anything is
+/// bound, rather than panicking or quietly matching more than it says.
+#[test]
+fn a_path_that_reads_as_a_pattern_is_refused() {
+    let hello = serde_json::to_string(&hello()).unwrap();
+    let path = config(
+        "pattern-path",
+        &format!(r#"{{"mcpServers": {{"hi": {{"command": {hello}}}}}}}"#),
+    );
+    for pattern in ["/mcp/:tenant", "/mcp/*rest", "/mcp/{tenant}"] {
+        let output = turbomcp(&[
+            "proxy",
+            "--config",
+            &path.to_string_lossy(),
+            "--http",
+            "127.0.0.1:0",
+            "--path",
+            pattern,
+        ]);
+        assert_eq!(output.status.code(), Some(2), "{pattern}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--path"), "{pattern}: {stderr}");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 /// `SIGTERM` (what `docker stop` and systemd send) ends the gateway
 /// cleanly: it stops serving, shuts its upstreams down, and exits `0`.
 #[cfg(unix)]

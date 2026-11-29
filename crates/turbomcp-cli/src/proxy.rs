@@ -136,6 +136,20 @@ fn front_door(args: &ProxyArgs, requested: SocketAddr) -> Result<()> {
     if !args.path.starts_with('/') {
         bail!("--path `{}` must start with `/`", args.path);
     }
+    // As `HttpConfig::with_path` requires: the router would panic on a
+    // segment starting with `:` or `*`, and take `{…}` for a capture.
+    if args.path.contains(['{', '}'])
+        || args
+            .path
+            .split('/')
+            .any(|segment| segment.starts_with([':', '*']))
+    {
+        bail!(
+            "--path `{}` must be a literal path, with no `{{…}}` capture and no segment \
+             starting with `:` or `*`",
+            args.path
+        );
+    }
     let (Some(_), Some(jwks)) = (&args.auth_issuer, &args.auth_jwks) else {
         if !requested.ip().is_loopback() && !args.insecure {
             bail!(

@@ -467,3 +467,15 @@ async fn the_health_check_reports_ok_then_draining() {
     assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(draining).await["status"], "draining");
 }
+
+/// The endpoint path is literal: one the router would read as a pattern is
+/// refused where it's configured, not by a panic inside the router later
+/// (`:x`, `*x`) or a route that matches more than the one path (`{x}`).
+#[test]
+fn an_endpoint_path_that_reads_as_a_pattern_is_refused() {
+    for pattern in ["/mcp/:tenant", "/mcp/*rest", "/mcp/{tenant}"] {
+        let refused = std::panic::catch_unwind(|| HttpConfig::new().with_path(pattern));
+        assert!(refused.is_err(), "{pattern} was taken");
+    }
+    let _ = HttpConfig::new().with_path("/api/v1/mcp");
+}

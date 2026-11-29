@@ -47,7 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `turbomcp` command refuses words after a server URL (beta.2 ran the
   URL as a stdio command), `args` or `cwd` on a URL server in a config file,
   a relative `proxy --auth-audience`, and a `--path` that doesn't start with
-  `/` (beta.2's router panicked on one).
+  `/` or reads as a route pattern (`:x`, `*x`, `{x}`; beta.2's router
+  panicked on most of them). `HttpConfig::with_path` panics on such a path
+  where it's set, rather than in the router later or by matching more than
+  the one path.
 - A `tasks/list` cursor handed out by beta.2 reads as past the last page on
   beta.3: a client paginating across the upgrade sees its listing end, and
   starts again.
