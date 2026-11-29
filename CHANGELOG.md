@@ -13,13 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`client-oauth` no longer turns on the HTTP server.** It enables the
   HTTP client (`http-client`) the OAuth flow needs, so an OAuth client builds
-  no axum server. A build that also serves HTTP, or names `turbomcp::http`,
-  `HttpAuthenticator` or `GovernorRateLimiter`, adds `http` (or
-  `http-server`).
+  no axum server. A build that also serves HTTP, or names anything the HTTP
+  server brings (`turbomcp::http`, the prelude's `Http` and `HttpConfig`,
+  `HttpAuthenticator`, `GovernorRateLimiter`, `RateLimiter`), adds `http`
+  (or `http-server`).
 - **`#[server]` refuses what it used to drop without a word.** An argument
   given twice, in `#[server(…)]`, in a marker (`#[tool(description = "a",
   description = "b")]`) or in `icon(…)`, comes out; beta.2 kept the last. So
-  do arguments on `#[completion]` or a lifecycle hook. And `#[mcp_header]`
+  do arguments on `#[completion]` or a lifecycle hook, and an empty
+  `scopes("")` entry. And `#[mcp_header]`
   goes only on one of a tool's own primitive parameters: on a context, on
   `Params<T>`, on a non-tool handler, with arguments, or on two parameters
   whose names collide as HTTP headers, it's an error. beta.2 stripped it.
@@ -148,22 +150,27 @@ Each of these is a **behavior change**.
   `update` never brings back a session that ended. A failed `initialize`
   ends the session it began.
 - **HTTP server.** Authentication and rate limits run before the body is
-  read. A `2025-*` request whose `Mcp-Session-Id` is repeated, empty or not
-  visible ASCII is a `400` Invalid Request, on `POST`, `GET` and `DELETE`. A
-  request with two `Authorization` headers is `400 invalid_request`, and a
-  bearer token with whitespace or a control character inside it is refused
-  as `401 invalid_token` before it reaches the validator. A request
-  with more than one `Host` line is `400` (RFC 9112), with or without an
-  allowlist. Under an allowlist, a repeated `Origin` is `403`, and under
-  `with_allowed_host` so is a `Host` other than the URI's. IPv4-mapped IPv6
-  addresses count as IPv4. The health path skips the per-address limiter. A
+  read. `GovernorRateLimiter` gives at most 65,536 callers a bucket of their
+  own; past that, new callers share one until the table has room
+  (`with_max_keys` sets the bound). A `2025-*` request whose
+  `Mcp-Session-Id` is repeated, empty or not visible ASCII is a `400`
+  Invalid Request, on `POST`, `GET` and `DELETE`. A request with two
+  `Authorization` headers is `400 invalid_request`, and a bearer token with
+  whitespace or a control character inside it is refused as `401
+  invalid_token` before it reaches the validator. A request with more than
+  one `Host` line is `400` (RFC 9112), with or without an allowlist. Under
+  an allowlist, a repeated `Origin` is `403`, and under `with_allowed_host`
+  so is a `Host` other than the URI's. IPv4-mapped IPv6 addresses count as
+  IPv4. The health path skips the per-address limiter. A
   `subscriptions/listen` stream ends when its token expires. An event too
   large for the event store clears that stream's earlier events, and the
   `SsePolling` close event carries an empty `data:`.
 - **WebSocket.** Origin, Host, authentication and rate limits are checked
   before the upgrade, so a refused probe gets `403`, `401` or `429` rather
   than `400`, and a refusal at capacity is a `503` with a JSON-RPC body and
-  `Retry-After`. One client holds at most 64 connections (`429` past it); one
+  `Retry-After`. One client holds at most 64 connections (`429` past it;
+  behind a reverse proxy, set `with_trusted_proxies`, or every anonymous
+  client counts as the proxy's address); one
   the endpoint can't tell apart from others is held to the endpoint-wide
   limit only.
 - **Client.** On Streamable HTTP, `notifications/cancelled` also ends the
@@ -181,10 +188,10 @@ Each of these is a **behavior change**.
   subscriptions, and finishes the replay even when the call that found the
   session expired is given up on partway through.
 - **Resource server.** The JWKS drops keys it can't decode or whose
-  `key_ops` lack `verify`. Introspection reads a fractional `exp` or `nbf` as the
-  NumericDate it is (rounded toward expiring sooner) and refuses a
-  malformed one (beta.2 read either as no expiry), and answers `503` after
-  2 s waiting for a slot. `WWW-Authenticate` drops control characters and an
+  `key_ops` lack `verify`. Introspection reads a fractional `exp` or `nbf`
+  as the NumericDate it is (rounded toward expiring sooner) and refuses a
+  malformed one (beta.2 read either as no expiry), and answers `503` after 2
+  s waiting for a slot. `WWW-Authenticate` drops control characters and an
   empty `scope`.
 - **OAuth client.** `require_secure_url` refuses userinfo and fragments,
   `complete()` refuses a resource other than the one asked for, refreshes
@@ -213,19 +220,22 @@ Each of these is a **behavior change**.
   that can't bind its port exits 3
   (it was 70). The gateway lets a session's upstream connections go when the
   session ends.
-- **Telemetry.** Server spans record `mcp.resource.uri` without userinfo,
-  query or fragment and ignore `baggage`, unless the `SpanPolicy` says
-  otherwise; client spans always sanitize the URI. Server metrics count
-  `isError` on `tools/call` only. A metric's status or `error.type` outside
-  the known ranges is `_OTHER`, tool and prompt names leave the labels on
-  errors other than `-32603`, a span's status description is cut to 512
-  bytes (a client span's too, which counts `isError` on tool calls only),
-  and a cancelled request is marked, a request the server answered
-  nothing to (its client cancelled it) included, with its tool or prompt
-  name off the labels. `init_otlp` installs its globals
-  only once its subscriber is installed, and works in an application that
-  set up the `log` crate first. `OTEL_EXPORTER_OTLP_PROTOCOL` is
-  read case-insensitively.
+- **Telemetry.** The `telemetry` feature no longer turns on
+  `opentelemetry_sdk`'s `rt-tokio`; `otlp` does. An application that names
+  `opentelemetry_sdk::runtime::Tokio` adds that feature to its own
+  `opentelemetry_sdk` dependency. Server spans record `mcp.resource.uri`
+  without userinfo, query or fragment and ignore `baggage`, unless the
+  `SpanPolicy` says otherwise; client spans always sanitize the URI. Server
+  metrics count `isError` on `tools/call` only. A metric's status or
+  `error.type` outside the known ranges is `_OTHER`, tool and prompt names
+  leave the labels on errors other than `-32603`, a span's status
+  description is cut to 512 bytes (a client span's too, which counts
+  `isError` on tool calls only), and a cancelled request is marked, a
+  request the server answered nothing to (its client cancelled it) included,
+  with its tool or prompt name off the labels. `init_otlp` installs its
+  globals only once its subscriber is installed, and works in an application
+  that set up the `log` crate first. `OTEL_EXPORTER_OTLP_PROTOCOL` is read
+  case-insensitively.
 - **no_std.** `CancellationToken::child_token` is hierarchical: cancelling a
   child no longer cancels its parent.
 
@@ -281,10 +291,10 @@ Each of these is a **behavior change**.
 - A detached resumable `GET` stream on a busy session expires as an idle
   one does.
 - A panic in a service's `poll_ready` or `call` (a layer's, say) answers the
-  request with `-32603` rather than ending the connection, over HTTP too, a full control budget no
-  longer deadlocks a connection whose handlers wait on the client, and with
-  the outbound queue full the serve driver holds up to 64 refusals rather
-  than ending the connection.
+  request with `-32603` rather than ending the connection, over HTTP too, a
+  full control budget no longer deadlocks a connection whose handlers wait
+  on the client, and with the outbound queue full the serve driver holds up
+  to 64 refusals rather than ending the connection.
 - `PendingAuthorization`'s `Debug` hides its secrets.
 - A WebSocket handshake in a version other than 13 gets `426 Upgrade
   Required` with `Sec-WebSocket-Version: 13`, as RFC 6455 requires, so the
@@ -318,8 +328,8 @@ Each of these is a **behavior change**.
 - CI lints the facade on default features, runs its doctests without
   features, and builds the docs (all features) with `-D warnings`. `just
   fuzz` adds `auth_parsers` and `telemetry_propagation`.
-- The conformance harness fails on corrupt results, refuses to bless a
-  failing run, and waits for its listener; interop gains two HTTP tests.
+- The conformance harness refuses corrupt or failing results and waits for
+  its listener, and the interop suite also runs over Streamable HTTP.
 
 ## [4.0.0-beta.2] - 2026-11-29
 

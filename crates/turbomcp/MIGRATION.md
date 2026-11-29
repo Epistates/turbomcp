@@ -397,7 +397,7 @@ catalogue change no longer needs a restart). The CLI is one binary,
 | `generate` (Rust codegen), `schema openapi\|graphql\|protobuf` | Not carried over. An OpenAPI adapter is planned post-GA, on the same seam as `RemoteServer`. |
 | `RuntimeProxy`, `ProxyService`, `BackendConnector` | `RemoteServer` (`builder`, `connect`, `dial`, `over`), mounted with `Composite::mount` |
 | `turbomcp-cli tools list --command "./server"` | `turbomcp tools ./server` |
-| `turbomcp-cli tools call NAME --arguments '{…}'` | `turbomcp call NAME --args '{…}' …` or `-a key=value` |
+| `turbomcp-cli tools call NAME --arguments '{…}'` | `turbomcp call NAME --args-json '{…}' …` or `-a key=value` |
 | `turbomcp-cli resources list --url …`, `prompts list` | `turbomcp resources …`, `turbomcp prompts …` (plus `read`, `prompt`) |
 | `--auth TOKEN` / `MCP_AUTH` | `--bearer TOKEN` / `TURBOMCP_BEARER`, and `--header 'Name: value'` |
 | `new`, `build`, `deploy`, `install`, `dev` | Not carried over: use `cargo` and your host's own configuration. |
@@ -510,8 +510,9 @@ The CHANGELOG's "Upgrading from 4.0.0-beta.2" list covers what fails to
 compile, and the compiler points at each: `client-oauth` builds that also
 serve HTTP add the `http` feature; an argument given twice to `#[server]`, a
 marker or `icon(…)`, or one on `#[completion]` or a hook, comes out; and
-`#[mcp_header]` stays only on a tool's own primitive parameters. These
-compile unchanged and behave differently:
+`#[mcp_header]` stays only on a tool's own primitive parameters, and an
+empty `scopes("")` entry is refused. These compile unchanged and behave
+differently:
 
 - **A cancelled handler that ignores its token is stopped.** Under the
   default, cooperative cancellation, a handler has 30 s after its token
@@ -522,10 +523,19 @@ compile unchanged and behave differently:
   beta.2's run-to-completion.
 - **A frame that repeats an envelope key is refused.** A client that sends
   `id` or `method` twice gets `-32600`; beta.2 used the last copy.
+- **New default limits refuse traffic beta.2 took.** One client holds at
+  most 64 WebSocket connections (`429` past it): behind a reverse proxy,
+  set `HttpConfig::with_trusted_proxies`, or every anonymous client counts
+  as the proxy's address and shares those 64
+  (`WebSocketConfig::with_max_connections_per_client` raises it). A
+  connection holds at most 64 `subscriptions/listen` subscriptions. And
+  `GovernorRateLimiter` gives at most 65,536 callers a bucket of their own,
+  the rest sharing one (`with_max_keys`).
 - **Redacted span values change.** Subjects, addresses and session ids hash
   to new values under the same `RedactionKey`. A dashboard or join that
   matches hashes across the upgrade needs to start from the new ones.
 - **The deprecated OAuth discovery helpers still work.** Moving to
   `discover_protected_resource_with` and the other `_with` functions is a
-  matter of passing a `PolicyHttpClient` (`PolicyHttpClient::public_only()`
-  for URLs a server named) where the `reqwest::Client` went.
+  matter of passing a `PolicyHttpClient` where the `reqwest::Client` went:
+  for URLs a server named, build one with `PolicyHttpClient::public_only()?`
+  (it returns a `Result`) and pass `&http`.
