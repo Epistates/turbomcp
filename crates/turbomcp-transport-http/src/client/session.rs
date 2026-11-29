@@ -136,7 +136,7 @@ pub(super) async fn reinitialize(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("re-initialize failed: {e}"))?;
+            .map_err(|e| format!("re-initialize failed: {}", e.without_url()))?;
         let status = resp.status();
         if status.is_success() {
             break resp;
@@ -212,7 +212,7 @@ pub(super) async fn reinitialize(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("initialized notification failed: {e}"))?;
+        .map_err(|e| format!("initialized notification failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!(
             "initialized notification answered {}",
@@ -243,7 +243,7 @@ pub(super) async fn reinitialize(
             Ok(resp) => {
                 let _ = bounded_body(resp, &shared.limits).await;
             }
-            Err(e) => tracing::debug!(error = %e, "could not restore session state"),
+            Err(e) => tracing::debug!(error = %e.without_url(), "could not restore session state"),
         }
     }
     Ok(())

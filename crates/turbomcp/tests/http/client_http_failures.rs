@@ -196,6 +196,34 @@ async fn an_unreachable_endpoint_fails_the_handshake() {
     );
 }
 
+/// An endpoint URL may carry a credential, in its query or its userinfo, and
+/// the HTTP library's errors name the URL they were for: a failure must not
+/// repeat it to whoever sees the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_endpoint_names_no_credential_in_its_error() {
+    for url in [
+        "http://127.0.0.1:1/mcp?api_key=k3y-in-the-query",
+        "http://user:k3y-in-the-userinfo@127.0.0.1:1/mcp",
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_http(
+                ClientBuilder::new("http-failures", "1.0.0")
+                    .with_connect_mode(ConnectMode::Stateless)
+                    .with_timeout(Duration::from_secs(2)),
+                url,
+            ),
+        )
+        .await
+        .expect("the connect attempt gives up rather than hanging");
+        let Err(error) = result else {
+            panic!("an unreachable endpoint is not a connection");
+        };
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("k3y"), "{shown}");
+    }
+}
+
 /// Non-frame SSE events — the primer (`id:` with empty `data`) and keep-alive
 /// comments — must be skipped, not decoded. Decoding an empty `data` would
 /// fail the whole request, and this server sends a primer on every draft

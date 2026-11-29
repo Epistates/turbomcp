@@ -185,6 +185,10 @@ Each of these is a **behavior change**.
 
 ### Fixed
 
+- The HTTP client transport, and the OAuth helpers' requests, no longer put
+  the endpoint's URL in their errors and logs. An error from the HTTP
+  library names the URL, query and userinfo included, so a credential
+  carried in an endpoint URL could reach whoever saw the error.
 - A call answered by `ServerBuilder::with_call_timeout` keeps its place
   under `ServeConfig::with_max_in_flight` until its handler ends, on stdio,
   WebSocket and every stream the serve driver runs, as beta.2 made it do over

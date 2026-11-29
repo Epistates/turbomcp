@@ -6,7 +6,11 @@ pub(super) async fn bounded_body(
 ) -> Result<Vec<u8>, String> {
     tokio::time::timeout(limits.body_timeout, async {
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
             if chunk.len() > limits.max_response_bytes.saturating_sub(body.len()) {
                 return Err("HTTP body limit exceeded".into());
             }
@@ -24,7 +28,7 @@ pub(super) fn bounded_sse(
     bounded_events(
         response
             .bytes_stream()
-            .map(|chunk| chunk.map_err(std::io::Error::other)),
+            .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.without_url()))),
         max_bytes,
     )
 }
@@ -294,7 +298,9 @@ pub(super) async fn pump(
         let resp = attempt
             .send()
             .await
-            .map_err(|e| format!("request failed: {e}"))?;
+            // A reqwest error names its URL, query and userinfo included, and an
+            // endpoint URL may carry a credential, so errors are shown without it.
+            .map_err(|e| format!("request failed: {}", e.without_url()))?;
         let status = resp.status();
         if status.is_success() {
             break resp;
@@ -626,7 +632,7 @@ pub(super) async fn pump_sse(
             let resp = get
                 .send()
                 .await
-                .map_err(|e| format!("SSE resume failed: {e}"))?;
+                .map_err(|e| format!("SSE resume failed: {}", e.without_url()))?;
             let status = resp.status();
             if status.is_success() {
                 break resp;
@@ -842,7 +848,7 @@ pub(super) async fn listen(shared: Arc<Shared>) {
             }
             Err(e) => {
                 refusals = refusals.saturating_add(1);
-                tracing::debug!(error = %e, "standalone sse stream failed; retrying");
+                tracing::debug!(error = %e.without_url(), "standalone sse stream failed; retrying");
             }
         }
 
