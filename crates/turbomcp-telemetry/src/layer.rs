@@ -113,6 +113,7 @@ where
 
     fn call(&mut self, req: McpRequest) -> Self::Future {
         let is_tool = matches!(Target::of(&req.message), Some(Target::Tool(_)));
+        let expects_response = semconv::expects_response(&req.message);
         let span = self.make_span(&req);
         // Enter the span synchronously so work performed inside `inner.call`
         // (before the returned future is polled) inherits it too.
@@ -124,6 +125,7 @@ where
             inner: fut.instrument(span.clone()),
             span,
             is_tool,
+            expects_response,
             finished: false,
         }
     }
@@ -137,6 +139,7 @@ pin_project! {
         inner: tracing::instrument::Instrumented<F>,
         span: tracing::Span,
         is_tool: bool,
+        expects_response: bool,
         finished: bool,
     }
 
@@ -161,7 +164,7 @@ where
         let this = self.project();
         let result = std::task::ready!(this.inner.poll(cx));
         *this.finished = true;
-        let outcome = Outcome::of_for(&result, *this.is_tool);
+        let outcome = Outcome::of_for(&result, *this.is_tool, *this.expects_response);
         if let Some(code) = outcome.status_code {
             this.span
                 .record(semconv::RPC_RESPONSE_STATUS_CODE, code.to_string());

@@ -208,7 +208,9 @@ Each of these is a **behavior change**.
   `isError` on `tools/call` only. A metric's status or `error.type` outside
   the known ranges is `_OTHER`, tool and prompt names leave the labels on
   errors other than `-32603`, a span's status description is cut to 512
-  bytes, and a cancelled request is marked. `init_otlp` installs its globals
+  bytes, and a cancelled request is marked, a request the server answered
+  nothing to (its client cancelled it) included, with its tool or prompt
+  name off the labels. `init_otlp` installs its globals
   only once its subscriber is installed. `OTEL_EXPORTER_OTLP_PROTOCOL` is
   read case-insensitively.
 - **no_std.** `CancellationToken::child_token` is hierarchical: cancelling a

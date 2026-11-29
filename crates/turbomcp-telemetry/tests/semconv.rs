@@ -21,6 +21,8 @@ use turbomcp_telemetry::TraceContextLayer;
 enum Answer {
     Result(Value),
     Fail(i32),
+    /// Nothing, as the dispatcher answers a request its client cancelled.
+    Nothing,
 }
 
 impl Service<McpRequest> for Answer {
@@ -37,6 +39,7 @@ impl Service<McpRequest> for Answer {
             return std::future::ready(Ok(None));
         };
         let reply = match self {
+            Answer::Nothing => return std::future::ready(Ok(None)),
             Answer::Result(v) => JsonRpcResponse::success(r.id, v.clone()),
             Answer::Fail(code) => JsonRpcResponse::error(
                 r.id,
@@ -180,4 +183,12 @@ async fn a_resource_read_records_its_uri_but_keeps_it_out_of_the_name() {
         attr_str(&span, "mcp.resource.uri").as_deref(),
         Some("file:///etc/hosts")
     );
+}
+
+/// A request the server never answered (its client cancelled it) is a
+/// cancelled span, as one dropped mid-flight is, not a success.
+#[tokio::test]
+async fn an_unanswered_request_is_a_cancelled_span() {
+    let span = export(Answer::Nothing, call("add")).await;
+    assert_eq!(attr_str(&span, "error.type").as_deref(), Some("cancelled"));
 }

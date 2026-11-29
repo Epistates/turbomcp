@@ -233,10 +233,24 @@ fn counts_as_failure(code: i32) -> bool {
     )
 }
 
+/// Whether `message` is a request the server answers with a JSON-RPC
+/// response: every request but `subscriptions/listen`, whose acknowledgement
+/// goes out through the connection's writer instead.
+pub(crate) fn expects_response(message: &JsonRpcMessage) -> bool {
+    matches!(message, JsonRpcMessage::Request(r)
+        if r.method != turbomcp_protocol::methods::request::SUBSCRIPTIONS_LISTEN)
+}
+
 impl Outcome {
     /// Classify a finished request (checking `isError` only when `is_tool` is
-    /// true, since only `CallToolResult` defines `isError`).
-    pub(crate) fn of_for<E>(result: &Result<Option<JsonRpcMessage>, E>, is_tool: bool) -> Self {
+    /// true, since only `CallToolResult` defines `isError`). A request that
+    /// `expects_response` and got none was cancelled: the dispatcher answers
+    /// nothing to one its client cancelled.
+    pub(crate) fn of_for<E>(
+        result: &Result<Option<JsonRpcMessage>, E>,
+        is_tool: bool,
+        expects_response: bool,
+    ) -> Self {
         match result {
             Err(_) => Self::unanswered("_OTHER"),
             Ok(Some(JsonRpcMessage::Response(r))) => match &r.error {
@@ -244,6 +258,7 @@ impl Outcome {
                 None if is_tool => r.result.as_ref().map(Self::result).unwrap_or_default(),
                 None => Self::default(),
             },
+            Ok(None) if expects_response => Self::unanswered("cancelled"),
             Ok(_) => Self::default(),
         }
     }
@@ -251,7 +266,7 @@ impl Outcome {
     /// Classify a finished request (assuming a tool result may carry `isError`).
     #[cfg(test)]
     pub(crate) fn of<E>(result: &Result<Option<JsonRpcMessage>, E>) -> Self {
-        Self::of_for(result, true)
+        Self::of_for(result, true, true)
     }
 
     /// A JSON-RPC error response with `code`.

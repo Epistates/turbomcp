@@ -187,6 +187,8 @@ struct Pending {
     /// counter's labels.
     base: Vec<KeyValue>,
     target: Option<Target>,
+    /// No answer at all means it was cancelled (see [`Outcome::of_for`]).
+    expects_response: bool,
 }
 
 impl<S, E> Service<McpRequest> for Metrics<S>
@@ -218,6 +220,7 @@ where
                 Some(Pending {
                     base,
                     target: Target::of(&req.message),
+                    expects_response: semconv::expects_response(&req.message),
                 })
             }
             _ => None,
@@ -302,12 +305,8 @@ where
         let result = std::task::ready!(this.inner.poll(cx));
         if let Some(pending) = this.pending.take() {
             let is_tool = matches!(pending.target, Some(Target::Tool(_)));
-            record(
-                this.instruments,
-                pending,
-                &Outcome::of_for(&result, is_tool),
-                *this.start,
-            );
+            let outcome = Outcome::of_for(&result, is_tool, pending.expects_response);
+            record(this.instruments, pending, &outcome, *this.start);
         }
         Poll::Ready(result)
     }
@@ -586,6 +585,92 @@ mod tests {
             })
             .expect("a duration data point");
         assert_eq!(bounds, DURATION_BOUNDARIES.to_vec());
+    }
+
+    /// An inner service that answers nothing, as the dispatcher does for a
+    /// request its client cancelled with `notifications/cancelled`.
+    #[derive(Clone)]
+    struct Silent;
+
+    impl Service<McpRequest> for Silent {
+        type Response = Option<JsonRpcMessage>;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: McpRequest) -> Self::Future {
+            std::future::ready(Ok(None))
+        }
+    }
+
+    /// A request the server never answered was cancelled, not a success,
+    /// and the name its client sent stays off the labels: a client could
+    /// otherwise call made-up tools and cancel each one to mint a series per
+    /// name. `subscriptions/listen` answers nothing as a matter of course
+    /// (its acknowledgement goes through the connection's writer).
+    #[tokio::test]
+    async fn an_unanswered_request_is_cancelled_and_keeps_its_name_off_the_labels() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let mut svc = MetricsLayer::with_meter(&provider.meter("test")).layer(Silent);
+        let call: JsonRpcMessage = JsonRpcRequest::new(
+            1,
+            "tools/call",
+            Some(json!({ "name": "made-up-4f1c", "arguments": {} })),
+        )
+        .into();
+        let listen: JsonRpcMessage =
+            JsonRpcRequest::new(2, "subscriptions/listen", Some(json!({}))).into();
+        svc.ready().await.unwrap().call(call.into()).await.unwrap();
+        svc.ready()
+            .await
+            .unwrap()
+            .call(listen.into())
+            .await
+            .unwrap();
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let duration = "mcp.server.operation.duration";
+        assert_eq!(
+            histogram_count_with(&finished, duration, &[("gen_ai.tool.name", "made-up-4f1c")]),
+            0,
+            "a cancelled call's tool name is no label"
+        );
+        assert_eq!(
+            histogram_count_with(
+                &finished,
+                duration,
+                &[
+                    ("mcp.method.name", "tools/call"),
+                    ("error.type", "cancelled")
+                ]
+            ),
+            1,
+            "an unanswered call counts as cancelled"
+        );
+        assert_eq!(
+            histogram_count_with(
+                &finished,
+                duration,
+                &[
+                    ("mcp.method.name", "subscriptions/listen"),
+                    ("error.type", "cancelled")
+                ]
+            ),
+            0,
+            "a listen answers nothing when it works"
+        );
     }
 
     #[test]
