@@ -93,6 +93,21 @@ fn initialize(mock: &Mock, id: &Value) -> Response {
     ([("mcp-session-id", format!("session-{n}"))], Json(body)).into_response()
 }
 
+/// An SSE stream that sends `first`, then breaks at the transport, as a
+/// connection a proxy or a restarting server drops does.
+fn broken_stream(first: &'static str) -> Response {
+    // The break comes a moment after the first event, so the headers and that
+    // event are on the wire first.
+    let body = Body::from_stream(futures::StreamExt::chain(
+        futures::stream::once(async move { Ok::<_, std::io::Error>(first.to_owned()) }),
+        futures::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err(std::io::Error::other("the connection dropped"))
+        }),
+    ));
+    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
 /// A stream that stays open, sending nothing.
 fn idle_stream() -> Response {
     let body = Body::from_stream(futures::stream::pending::<Result<String, Infallible>>());
@@ -110,8 +125,15 @@ async fn serve(mock: Arc<Mock>) -> String {
         (mock.script)(&mock, &rpc, &msg, session.as_deref())
     }
     async fn on_get(State(mock): State<Arc<Mock>>, headers: HeaderMap) -> Response {
-        let session = mock.record("<stream>", &headers);
-        (mock.script)(&mock, "<stream>", &Value::Null, session.as_deref())
+        // A GET naming the last event it saw resumes a request's stream; any
+        // other is the standalone stream.
+        let rpc = if headers.contains_key("last-event-id") {
+            "<resume>"
+        } else {
+            "<stream>"
+        };
+        let session = mock.record(rpc, &headers);
+        (mock.script)(&mock, rpc, &Value::Null, session.as_deref())
     }
     async fn on_delete(State(mock): State<Arc<Mock>>, headers: HeaderMap) -> Response {
         mock.record("<delete>", &headers);
@@ -660,4 +682,89 @@ async fn the_standalone_stream_answers_an_auth_challenge() {
             .any(|s| s.auth.as_deref() == Some("Bearer fresh")),
         "the stream came back with the refreshed token: {gets:?}"
     );
+}
+
+/// 2026-07-28: "A broken response stream loses the in-flight request; clients
+/// MUST re-issue it as a new request with a new request ID". A stream that
+/// broke at the transport, rather than ending cleanly, was reported as an
+/// error the server never sent, and a read was never re-issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_stream_broken_at_the_transport_is_lost_and_a_read_re_issued() {
+    let lists = Arc::new(AtomicUsize::new(0));
+    let mock = {
+        let lists = Arc::clone(&lists);
+        Mock::new(move |_, rpc, msg, _| match rpc {
+            "server/discover" => discover(&msg["id"]),
+            "tools/list" if lists.fetch_add(1, Ordering::SeqCst) == 0 => {
+                broken_stream(": working on it\n\n")
+            }
+            "tools/list" => result(
+                &msg["id"],
+                json!({ "resultType": "complete", "ttlMs": 0, "cacheScope": "private", "tools": [] }),
+            ),
+            _ => StatusCode::ACCEPTED.into_response(),
+        })
+    };
+    let url = serve(Arc::clone(&mock)).await;
+    let client = ClientBuilder::new("lossy", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateless)
+        .with_timeout(Duration::from_secs(20))
+        .connect(HttpClientTransport::new(&url).unwrap())
+        .await
+        .unwrap();
+
+    client
+        .list_tools(None)
+        .await
+        .expect("the read is re-issued after its stream broke");
+    assert_eq!(
+        lists.load(Ordering::SeqCst),
+        2,
+        "the lost request and its re-issue"
+    );
+}
+
+/// A resumable stream that drops is resumed with `Last-Event-ID`, and a
+/// resume the server can't take yet (it is restarting, or a proxy in front
+/// answers 503) is tried again with backoff, up to the limit, rather than
+/// failing the call on the first try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_refused_for_a_while_is_tried_again() {
+    let asked = Arc::new(Mutex::new(Value::Null));
+    let mock = Mock::new(move |mock, rpc, msg, _| match rpc {
+        "initialize" => initialize(mock, &msg["id"]),
+        "tools/list" => {
+            *asked.lock().unwrap() = msg["id"].clone();
+            broken_stream("id: s-1\nretry: 100\ndata: \n\n")
+        }
+        "<resume>" if mock.seen("<resume>").len() <= 2 => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        "<resume>" => {
+            let id = asked.lock().unwrap().clone();
+            let frame = json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("id: s-2\ndata: {frame}\n\n"),
+            )
+                .into_response()
+        }
+        "<stream>" => idle_stream(),
+        _ => StatusCode::ACCEPTED.into_response(),
+    });
+    let url = serve(Arc::clone(&mock)).await;
+    let client = ClientBuilder::new("resumer", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_timeout(Duration::from_secs(20))
+        .connect(HttpClientTransport::new(&url).unwrap())
+        .await
+        .unwrap();
+
+    let tools = client
+        .list_tools(None)
+        .await
+        .expect("resumed after two refusals");
+    assert!(tools.tools.is_empty());
+    let resumes = mock.seen("<resume>");
+    assert_eq!(resumes.len(), 3, "two refused, then served");
 }

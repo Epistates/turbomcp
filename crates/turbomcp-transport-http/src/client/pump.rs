@@ -525,10 +525,7 @@ pub(super) async fn pump_sse(
         let mut stream_err: Option<String> = None;
         while let Some(event) = events.next().await {
             let event = match event {
-                Ok(event) => {
-                    resume_failures = 0;
-                    event
-                }
+                Ok(event) => event,
                 Err(e) => {
                     // Only a dropped connection is worth resuming: an event
                     // too large, or one that isn't UTF-8 or SSE, comes back
@@ -555,6 +552,9 @@ pub(super) async fn pump_sse(
             if event.data.is_empty() {
                 continue;
             }
+            // A message got through: the stream works again. (The priming
+            // event every resumed stream opens with, empty, proves nothing.)
+            resume_failures = 0;
             let frame: JsonRpcMessage = serde_json::from_str(&event.data)
                 .map_err(|e| format!("sse frame decode failed: {e}"))?;
             let finished = matches!(&frame, JsonRpcMessage::Response(r)
@@ -582,33 +582,35 @@ pub(super) async fn pump_sse(
             .as_deref()
             .filter(|_| stateful && matches!(request, JsonRpcMessage::Request(_)))
         else {
-            if let Some(err) = stream_err {
-                return Err(err.into());
-            }
+            // A request's stream that broke at the transport, or ended, without
+            // its response lost it (the caller may re-issue it under a new id);
+            // a notification's or response's had nothing to wait for.
             return if matches!(request, JsonRpcMessage::Request(_)) {
                 Err(PumpFailure::StreamLost)
+            } else if let Some(err) = stream_err {
+                Err(err.into())
             } else {
                 Ok(())
             };
         };
-        if stream_err.is_some() {
+        if let Some(err) = stream_err {
             resume_failures = resume_failures.saturating_add(1);
             if resume_failures > MAX_RESUME_FAILURES {
-                return Err(stream_err
-                    .unwrap_or_else(|| "SSE resume limit exceeded".into())
-                    .into());
+                return Err(err.into());
             }
         }
         // "Clients MUST respect the `retry` field", however long: the call's
         // own timeout bounds the wait. Apply backoff on consecutive errors.
-        let wait = if resume_failures > 0 {
-            retry
-                .saturating_mul(1 << resume_failures.min(5))
-                .min(MAX_SSE_RETRY.max(retry))
-        } else {
-            retry
+        let backoff = |failures: u32| {
+            if failures > 0 {
+                retry
+                    .saturating_mul(1 << failures.min(5))
+                    .min(MAX_SSE_RETRY.max(retry))
+            } else {
+                retry
+            }
         };
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(backoff(resume_failures)).await;
         let mut auth_attempts = 0u8;
         response = loop {
             let token = match &shared.bearer {
@@ -629,13 +631,31 @@ pub(super) async fn pump_sse(
             if let Some(token) = &token {
                 get = get.bearer_auth(token.as_str());
             }
-            let resp = get
-                .send()
-                .await
-                .map_err(|e| format!("SSE resume failed: {}", e.without_url()))?;
+            let resp = match get.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let failure = format!("SSE resume failed: {}", e.without_url());
+                    resume_failures = resume_failures.saturating_add(1);
+                    if resume_failures > MAX_RESUME_FAILURES {
+                        return Err(failure.into());
+                    }
+                    tokio::time::sleep(backoff(resume_failures)).await;
+                    continue;
+                }
+            };
             let status = resp.status();
             if status.is_success() {
                 break resp;
+            }
+            // A server or proxy that's restarting or busy answers the resume
+            // like this for a while; anything else won't change on a retry.
+            if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+                resume_failures = resume_failures.saturating_add(1);
+                if resume_failures > MAX_RESUME_FAILURES {
+                    return Err(format!("SSE resume refused: {status}").into());
+                }
+                tokio::time::sleep(backoff(resume_failures)).await;
+                continue;
             }
             if matches!(status.as_u16(), 401 | 403)
                 && auth_attempts < 2

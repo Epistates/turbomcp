@@ -167,7 +167,9 @@ Each of these is a **behavior change**.
   ignored.
 - **HTTP client.** A non-`https` URL counts as cleartext for the bearer
   check. A request stream that fails at the transport resumes (up to 8
-  times, with backoff). A resume or re-initialize that gets `401` or `403`
+  times, with backoff), and a resume that can't connect or gets a `5xx`,
+  `408` or `429` is tried again within the same limit. A resume or
+  re-initialize that gets `401` or `403`
   asks `on_challenge` (twice at most), which runs one at a time and at most
   256 scope sets per 10 minutes. Session recovery replays at most 1,024
   subscriptions.
@@ -219,6 +221,10 @@ Each of these is a **behavior change**.
 
 ### Fixed
 
+- A `2026-07-28` response stream that breaks at the transport before its
+  response loses the request, as one that ends early does: the client
+  re-issues a read under a new id, and reports a tool call as a lost stream.
+  beta.2 reported it as a `-32000` error the server never sent.
 - The HTTP client transport, and the OAuth helpers' requests, no longer put
   the endpoint's URL in their errors and logs, and a failed Server Card
   fetch names only the scheme, host and port it tried. An error from the
