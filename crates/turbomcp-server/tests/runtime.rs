@@ -11,7 +11,8 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tower::{Layer, Service};
 use turbomcp_core::{
-    Implementation, JsonRpcMessage, JsonRpcRequest, McpRequest, McpResult, SessionId,
+    Implementation, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, McpRequest, McpResult,
+    SessionId,
 };
 use turbomcp_protocol::neutral;
 use turbomcp_server::{
@@ -477,5 +478,151 @@ async fn a_found_tool_is_marked_for_telemetry() {
             .await
             .unwrap();
         assert_eq!(found.is_set(), expected, "{name}");
+    }
+}
+
+/// A tool that runs on through its cancellation.
+#[derive(Clone)]
+struct Lingerer(Arc<AtomicUsize>);
+
+impl McpServerCore for Lingerer {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("lingerer", "1.0.0")
+    }
+
+    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+        router.with_tools()
+    }
+}
+
+impl WithTools for Lingerer {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![neutral::Tool::new(
+            "linger",
+            json!({"type": "object", "properties": {}}),
+        )]))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        self.0.fetch_sub(1, Ordering::SeqCst);
+        Ok(neutral::CallToolResult::text("lingered"))
+    }
+}
+
+/// A connection served with `await_handlers` (as the WebSocket route is)
+/// returns only once its calls have ended, but its session ends with the
+/// connection, its tasks and routes with it: waiting on the calls used to
+/// keep the session alive too, for as long as a call ran on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_for_its_calls_doesnt_keep_a_closed_connections_session() {
+    #[derive(Default)]
+    struct Removals {
+        inner: SessionStore,
+        removed: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SessionBackend for Removals {
+        async fn insert(&self, id: &SessionId, state: SessionState) -> Result<(), SessionError> {
+            SessionBackend::insert(&self.inner, id, state).await
+        }
+        async fn get(&self, id: &SessionId) -> Result<Option<Arc<SessionState>>, SessionError> {
+            SessionBackend::get(&self.inner, id).await
+        }
+        async fn update(
+            &self,
+            id: &SessionId,
+            change: &(dyn for<'s> Fn(&'s mut SessionState) + Send + Sync),
+        ) -> Result<bool, SessionError> {
+            SessionBackend::update(&self.inner, id, change).await
+        }
+        async fn remove(&self, id: &SessionId) -> Result<Option<Arc<SessionState>>, SessionError> {
+            self.removed.fetch_add(1, Ordering::SeqCst);
+            SessionBackend::remove(&self.inner, id).await
+        }
+        async fn sweep_expired(&self) -> Result<Vec<ExpiredSession>, SessionError> {
+            SessionBackend::sweep_expired(&self.inner).await
+        }
+    }
+
+    // Ended by the client going away, and by the server shutting down.
+    for eof in [true, false] {
+        let running = Arc::new(AtomicUsize::new(0));
+        let sessions = Arc::new(Removals::default());
+        let shutdown = CancellationToken::new();
+        let (transport, in_tx, mut out_rx) = pipe();
+        let pipe = Pipe::new(transport).with_config(
+            ServeConfig::new()
+                .with_await_handlers(true)
+                .with_eof_grace(Duration::from_millis(50))
+                .with_drain_timeout(Duration::from_millis(100))
+                .with_shutdown(shutdown.clone()),
+        );
+        let serving = tokio::spawn(
+            Lingerer(Arc::clone(&running))
+                .into_server()
+                .with_session_backend(Arc::clone(&sessions) as Arc<dyn SessionBackend>)
+                .serve(pipe),
+        );
+        in_tx.send(initialize()).await.unwrap();
+        assert!(matches!(next(&mut out_rx).await, JsonRpcMessage::Response(r) if !r.is_error()));
+        in_tx
+            .send(JsonRpcNotification::new("notifications/initialized", None).into())
+            .await
+            .unwrap();
+        in_tx
+            .send(
+                JsonRpcRequest::new(
+                    1,
+                    "tools/call",
+                    Some(json!({ "name": "linger", "arguments": {} })),
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while running.load(Ordering::SeqCst) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "the call never ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        if eof {
+            drop(in_tx);
+        } else {
+            shutdown.cancel();
+        }
+        // Past the drain, well short of the call's end.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            running.load(Ordering::SeqCst),
+            1,
+            "eof={eof}: the call runs on"
+        );
+        assert!(
+            !serving.is_finished(),
+            "eof={eof}: serving waits for the call"
+        );
+        assert_eq!(
+            sessions.removed.load(Ordering::SeqCst),
+            1,
+            "eof={eof}: the session ended with its connection"
+        );
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("serving returns once the call ends")
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.load(Ordering::SeqCst), 0);
     }
 }

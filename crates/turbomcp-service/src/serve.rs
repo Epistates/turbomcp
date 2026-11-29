@@ -276,8 +276,9 @@ where
         scope_rules,
         await_handlers,
     } = config;
-    // At most `u32::MAX`, so `await_handlers` can take every permit back at once.
-    let capacity = max_in_flight.clamp(1, u32::MAX as usize);
+    // What a semaphore can hold, and at most `u32::MAX`, so `await_handlers`
+    // can take every permit back at once: `usize::MAX` reads as no limit.
+    let capacity = max_in_flight.clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
     let network = transport.capabilities().network;
 
     // In-process connection identity: lets the dispatcher scope in-flight
@@ -298,7 +299,9 @@ where
     // Fired at EOF: see `ConnectionClosed`.
     let closed = turbomcp_core::CancellationToken::new();
     let mut eof = false;
-    let controls = Arc::new(Semaphore::new(max_control_in_flight.max(1)));
+    let controls = Arc::new(Semaphore::new(
+        max_control_in_flight.clamp(1, Semaphore::MAX_PERMITS),
+    ));
     let mut handlers: JoinSet<()> = JoinSet::new();
     // `svc` is always the instance most recently driven to readiness; we call a
     // clone of it and keep a fresh clone for the next frame (the canonical tower
@@ -601,13 +604,19 @@ where
             Ok(()) => close,
         }
     };
+    // The connection is over, however it ended: whatever still runs for it
+    // hears so (at EOF it heard already, after `eof_grace`).
+    closed.cancel();
     if await_handlers {
         // The connection is closed by now: its transport was shut down or
-        // dropped on every path above. Without `rx`, a handler that runs on
-        // fails its sends at once. Every permit comes back once every handler
-        // has ended: the ones the drain aborted as they stop, and the ones
-        // running on past their request (each holds its own, and the
-        // server's cancellation grace bounds them) as they end.
+        // dropped on every path above. The service goes first, so the
+        // connection's session ends now, its tasks and routes with it, and
+        // not when its last handler does; without `rx`, a handler that runs
+        // on fails its sends at once. Every permit comes back once every
+        // handler has ended: the ones the drain aborted as they stop, and
+        // the ones running on past their request (each holds its own, and
+        // the server's cancellation grace bounds them) as they end.
+        drop(svc);
         drop(rx);
         drop(handlers);
         let _all = limiter.acquire_many(capacity as u32).await;
