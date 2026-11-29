@@ -27,6 +27,9 @@ struct Mock {
     no_profile: bool,
     /// The IdP's policy refuses the exchange.
     idp_denies: bool,
+    /// The authorization server lists grant types, the JWT bearer grant not
+    /// among them.
+    no_jwt_bearer: bool,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -64,6 +67,9 @@ async fn as_metadata(State((mock, base)): State<(Shared, String)>) -> impl IntoR
     });
     if !mock.lock().unwrap().no_profile {
         meta["authorization_grant_profiles_supported"] = json!([ID_JAG_PROFILE]);
+    }
+    if mock.lock().unwrap().no_jwt_bearer {
+        meta["grant_types_supported"] = json!(["authorization_code"]);
     }
     axum::Json(meta)
 }
@@ -212,4 +218,23 @@ async fn the_idps_refusal_is_reported() {
 fn assertions_never_print() {
     let assertion = IdentityAssertion::id_token("secret-id-token");
     assert!(!format!("{assertion:?}").contains("secret"));
+}
+
+/// An authorization server that lists its grant types without the JWT bearer
+/// grant can't take an ID-JAG, so the flow stops before it asks the identity
+/// provider for one: each refused attempt otherwise had the IdP mint an
+/// ID-JAG that went nowhere.
+#[tokio::test]
+async fn an_authorization_server_without_the_jwt_bearer_grant_is_refused_before_the_idp() {
+    let mock: Shared = Arc::default();
+    mock.lock().unwrap().no_jwt_bearer = true;
+    let base = spawn(Arc::clone(&mock)).await;
+    let refused = flow(&base)
+        .authorize(&IdentityAssertion::id_token("the-id-token"), None)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        mock.lock().unwrap().idp_forms.is_empty(),
+        "the identity provider was asked for an ID-JAG nobody can use"
+    );
 }

@@ -186,9 +186,9 @@ Each of these is a **behavior change**.
   when its access token differs from the caller's (another refresh got
   there first), or redeems that set's refresh token when it's about to
   expire, rather than replaying the caller's retired one. ID-JAG sends
-  `resource`
-  and requires `jwt-bearer` where the server lists grant types, and a
-  registration error body is cut to 512 bytes.
+  `resource` and requires `jwt-bearer` where the server lists grant types,
+  checked before it asks the identity provider, and a registration error
+  body is cut to 512 bytes.
 - **Gateway.** The caller's `traceparent` and `tracestate` go upstream (beta.2
   passed no trace context), and `baggage` only under
   `with_baggage_forwarding`. Under `UpstreamKey::Session`, connections are

@@ -292,15 +292,21 @@ impl EnterpriseAuthorization {
     /// authorization server, asking for `scopes` (RFC 8693).
     ///
     /// # Errors
-    /// [`OAuthClientError::TokenExchange`] when the IdP refuses (its policy
-    /// said no, or the assertion is stale) or answers with something other
-    /// than an ID-JAG.
+    /// [`OAuthClientError::Discovery`] when the authorization server lists
+    /// its grant types without the JWT bearer grant (checked before the IdP
+    /// is asked); [`OAuthClientError::TokenExchange`] when the IdP refuses
+    /// (its policy said no, or the assertion is stale) or answers with
+    /// something other than an ID-JAG.
     pub async fn request_id_jag(
         &self,
         discovered: &Discovered,
         assertion: &IdentityAssertion,
         scopes: &[String],
     ) -> Result<IdJag, OAuthClientError> {
+        // An ID-JAG is only worth having if the authorization server takes
+        // the JWT bearer grant it's presented with: don't have the identity
+        // provider mint one that goes nowhere.
+        require_grant(&discovered.server, JWT_BEARER_GRANT)?;
         let scope = scopes.join(" ");
         let mut form = vec![
             ("grant_type", TOKEN_EXCHANGE_GRANT),
