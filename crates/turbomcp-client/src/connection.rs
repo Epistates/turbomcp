@@ -1249,6 +1249,14 @@ fn route_inbound(
             tracing::debug!(method = %req.method, "server request on a wire with no replies; ignored");
             None
         }
+        // The spec forbids reusing an id within a session. Answering this one
+        // too, even with an error or a ping's `{}`, would give the id two
+        // answers, and the server would take whichever came first as the
+        // answer to the first. Checked before every arm that answers.
+        JsonRpcMessage::Request(req) if dispatch.has_inbound_id(&req.id) => {
+            tracing::warn!(id = ?req.id, method = %req.method, "server reused the id of a request still in flight; ignored");
+            None
+        }
         JsonRpcMessage::Request(req) if req.method == request::PING => {
             Some(JsonRpcResponse::success(req.id, serde_json::json!({})).into())
         }
@@ -1272,13 +1280,6 @@ fn route_inbound(
                     data: None,
                 },
             )))
-        }
-        // The spec forbids reusing an id within a session. Answering this one
-        // too, even with an error, would give the id two answers, and the
-        // server would take whichever came first as the answer to the first.
-        JsonRpcMessage::Request(req) if dispatch.has_inbound_id(&req.id) => {
-            tracing::warn!(id = ?req.id, method = %req.method, "server reused the id of a request still in flight; ignored");
-            None
         }
         JsonRpcMessage::Request(req) if dispatch.held() >= MAX_INBOUND_REQUESTS => {
             tracing::warn!(method = %req.method, "too many server requests in flight; refusing one");

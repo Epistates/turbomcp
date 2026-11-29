@@ -167,7 +167,7 @@ Each of these is a **behavior change**.
   call's own server requests. A `listen` that ends in error ends as
   `SubscriptionEnd::Lost`. `tasks/get` is sent again when its stream is
   lost. A server request that reuses the id of one still in flight is
-  ignored.
+  ignored, a `ping` included.
 - **HTTP client.** A non-`https` URL counts as cleartext for the bearer
   check. A request stream that fails at the transport resumes (up to 8
   times, with backoff), and a resume that can't connect or gets a `5xx`,

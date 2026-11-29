@@ -385,3 +385,60 @@ async fn a_reused_in_flight_server_request_id_is_answered_once() {
         "the reused id ran a second handler"
     );
 }
+
+/// A `ping` that reuses the id of a request still in flight is a reused id
+/// like any other: answering it, even with `{}`, gives the id two answers,
+/// and the server could take the ping's for the elicitation's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ping_that_reuses_an_in_flight_id_is_not_answered() {
+    let held = Held {
+        started: Arc::default(),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let (started, release) = (Arc::clone(&held.started), Arc::clone(&held.release));
+    let elicit = json!({
+        "jsonrpc": "2.0", "id": "dup", "method": "elicitation/create",
+        "params": { "message": "Who?", "requestedSchema": { "type": "object", "properties": {} } }
+    });
+    let ping = json!({ "jsonrpc": "2.0", "id": "dup", "method": "ping" });
+    let (_client, answers) = connect(
+        ClientBuilder::new("edges", "1.0.0")
+            .with_connect_mode(turbomcp_client::ConnectMode::Stateful)
+            .with_elicitation(held),
+        move |method, frame| match method {
+            "initialize" => vec![result_for(
+                frame,
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "serverInfo": { "name": "dup", "version": "1.0.0" }
+                }),
+            )],
+            "notifications/initialized" => vec![elicit.clone(), ping.clone()],
+            _ => Vec::new(),
+        },
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while started.load(SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the elicitation never ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    release.add_permits(1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while answers.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the client never answered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let answers = answers.lock().unwrap().clone();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["result"]["action"], "accept", "{answers:?}");
+}
