@@ -37,11 +37,24 @@ pub const DEFAULT_HTTP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60 *
 pub const DEFAULT_MAX_HTTP_SESSIONS: usize = 10_000;
 
 /// Origin validation configuration for HTTP transports.
-#[derive(Debug, Clone)]
+///
+/// The default admits no browser origin, localhost ones included: add each
+/// browser client's exact origin to `allowed_origins`. A client that sends no
+/// `Origin`, which isn't a browser, is admitted from a loopback address, or
+/// from anywhere under `allow_missing_origin`.
+#[derive(Debug, Clone, Default)]
 pub struct OriginValidationConfig {
     /// Explicitly allowed origins.
     pub allowed_origins: HashSet<String>,
-    /// Whether to allow localhost/browser-dev origins.
+    /// Whether to admit a browser page on any `localhost`, `127.0.0.1` or
+    /// `[::1]` origin, whatever its port.
+    ///
+    /// Off by default. A page on another local port (a dev server, another
+    /// app's page, or an XSS in either) isn't this server's client, and over
+    /// WebSocket there's no CORS to stop it reading the replies. To admit a
+    /// local browser client, add its exact origin to `allowed_origins`. A local
+    /// client that sends no `Origin`, which isn't a browser, is admitted
+    /// either way.
     pub allow_localhost: bool,
     /// Whether to disable origin checks entirely.
     pub allow_any: bool,
@@ -65,19 +78,6 @@ pub struct OriginValidationConfig {
     /// Off by default. A browser-based client on an allowlisted origin needs it
     /// to read responses at all, and in particular to see `Mcp-Session-Id`.
     pub cors: bool,
-}
-
-impl Default for OriginValidationConfig {
-    fn default() -> Self {
-        Self {
-            allowed_origins: HashSet::new(),
-            allow_localhost: true,
-            allow_any: false,
-            trusted_proxies: Vec::new(),
-            allow_missing_origin: false,
-            cors: false,
-        }
-    }
 }
 
 impl OriginValidationConfig {
@@ -256,7 +256,9 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Control whether localhost origins are accepted.
+    /// Control whether a page on any localhost origin, whatever its port, is
+    /// accepted. Off by default; prefer adding the one origin with
+    /// [`Self::allow_origin`].
     #[must_use]
     pub fn allow_localhost_origins(mut self, allow: bool) -> Self {
         self.origin_validation
@@ -1205,7 +1207,7 @@ mod tests {
         // Default configuration should always succeed
         let config = ServerConfig::builder().build();
         assert_eq!(config.max_message_size, DEFAULT_MAX_MESSAGE_SIZE);
-        assert!(config.origin_validation.allow_localhost);
+        assert!(!config.origin_validation.allow_localhost);
         assert!(config.origin_validation.allowed_origins.is_empty());
     }
 

@@ -47,7 +47,7 @@ impl SecurityConfigBuilder {
         self
     }
 
-    /// Allow localhost origins (localhost and 127.0.0.1)
+    /// Admit a page on any localhost origin, whatever its port (default: false)
     pub fn allow_localhost(mut self, allow: bool) -> Self {
         self.origin_config.allow_localhost = allow;
         self
@@ -221,7 +221,7 @@ mod tests {
         let builder = SecurityConfigBuilder::new();
         let validator = builder.build();
 
-        assert!(validator.origin_config().allow_localhost);
+        assert!(!validator.origin_config().allow_localhost);
         assert!(!validator.auth_config().require_auth);
         assert!(validator.rate_limiter().is_some());
     }

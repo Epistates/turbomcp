@@ -133,7 +133,7 @@ impl StreamableHttpConfigBuilder {
             endpoint_path: "/mcp".to_string(),
             keep_alive: Duration::from_secs(30),
             replay_buffer_size: MAX_REPLAY_BUFFER,
-            allow_localhost: true,
+            allow_localhost: false,
             allow_any_origin: false,
             require_authentication: false,
             rate_limit: Some((100, Duration::from_secs(60))), // Default: 100 req/min
@@ -195,7 +195,7 @@ impl StreamableHttpConfigBuilder {
         self
     }
 
-    /// Allow localhost connections (default: true)
+    /// Admit a page on any localhost origin, whatever its port (default: false)
     pub fn allow_localhost(mut self, allow: bool) -> Self {
         self.allow_localhost = allow;
         self
@@ -333,6 +333,14 @@ mod tests {
         assert_eq!(config.bind_addr, "127.0.0.1:8080");
         assert_eq!(config.endpoint_path, "/mcp");
         assert_eq!(config.keep_alive, Duration::from_secs(30));
+    }
+
+    /// The builder's default trusts no localhost origin, as `OriginConfig`'s
+    /// doesn't.
+    #[tokio::test]
+    async fn the_default_trusts_no_localhost_origin() {
+        let config = StreamableHttpConfig::default();
+        assert!(!config.security_validator.origin_config().allow_localhost);
     }
 
     #[tokio::test]

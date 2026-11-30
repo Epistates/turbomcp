@@ -714,5 +714,19 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
+    /// Both the default config and no config refuse a page on another local
+    /// port.
+    #[test]
+    fn websocket_origin_validation_refuses_other_local_pages_by_default() {
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", "http://localhost:4321".parse().unwrap());
+
+        let default = ServerConfig::default();
+        for config in [Some(&default), None] {
+            let result = validate_websocket_origin(&headers, loopback_peer(), config);
+            assert_eq!(result, Err(StatusCode::FORBIDDEN));
+        }
+    }
+
     // WebSocket tests are in /tests/ as they require network access
 }

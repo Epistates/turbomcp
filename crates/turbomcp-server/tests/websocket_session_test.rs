@@ -563,3 +563,30 @@ async fn a_request_that_is_not_a_websocket_handshake_is_refused() {
         .unwrap();
     assert_eq!(no_key.status(), reqwest::StatusCode::BAD_REQUEST);
 }
+
+/// A page on another local port can't open the socket, and a WebSocket has
+/// no CORS to stop it reading the replies: the `Origin` check is all there
+/// is. The default refuses the upgrade with 403. A client that sends no
+/// `Origin`, which isn't a browser, still connects.
+#[tokio::test]
+async fn a_page_on_another_local_port_is_refused_by_default() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let url = spawn_server().await;
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", "http://localhost:4321".parse().unwrap());
+
+    match tokio_tungstenite::connect_async(request).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 403);
+        }
+        Err(other) => panic!("expected a 403, got {other}"),
+        Ok((_, response)) => panic!("expected a 403, got {}", response.status()),
+    }
+
+    tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("a client without an Origin connects");
+}

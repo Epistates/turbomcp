@@ -283,7 +283,9 @@ impl<H: McpHandler> ServerBuilder<H> {
         self
     }
 
-    /// Control whether localhost origins are accepted for HTTP transports.
+    /// Control whether a page on any localhost origin, whatever its port, is
+    /// accepted by the HTTP and WebSocket transports. Off by default; prefer
+    /// adding the one origin with [`Self::with_allowed_origin`].
     #[must_use]
     pub fn allow_localhost_origins(mut self, allow: bool) -> Self {
         self.config = self.config.allow_localhost_origins(allow);

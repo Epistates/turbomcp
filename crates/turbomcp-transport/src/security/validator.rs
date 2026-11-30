@@ -163,7 +163,7 @@ mod tests {
         let validator = SecurityValidator::default();
 
         // Should have default configurations
-        assert!(validator.origin_config().allow_localhost);
+        assert!(!validator.origin_config().allow_localhost);
         assert!(!validator.auth_config().require_auth);
         assert!(validator.rate_limiter().is_some());
     }

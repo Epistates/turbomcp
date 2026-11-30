@@ -1127,6 +1127,39 @@ async fn rejects_untrusted_origin() {
     handle.abort();
 }
 
+/// A page on another local port (a dev server, another app's page, or an XSS
+/// in either) isn't this server's client, and a browser lets it send a
+/// cross-origin request. The default refuses it. A local client that sends no
+/// `Origin`, which isn't a browser, still gets in.
+#[tokio::test]
+async fn rejects_a_page_on_another_local_port_by_default() {
+    let (base_url, handle) = spawn_server().await;
+    let client = Client::new();
+
+    for origin in ["http://localhost:4321", "http://127.0.0.1:5173"] {
+        let response = client
+            .post(format!("{}/mcp", base_url))
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::ORIGIN, origin)
+            .json(&initialize_request())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin}");
+    }
+
+    let response = client
+        .post(format!("{}/mcp", base_url))
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .json(&initialize_request())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    handle.abort();
+}
+
 #[tokio::test]
 async fn allows_configured_origin() {
     let config = ServerConfig::builder()

@@ -87,7 +87,7 @@ on every `McpHandler`). The methods available on it:
 | `.with_protocol(ProtocolConfig)` | Configure protocol version negotiation |
 | `.with_allowed_origin(impl Into<String>)` | Allow a specific HTTP origin |
 | `.with_origin_validation(OriginValidationConfig)` | Replace the full origin config |
-| `.allow_localhost_origins(bool)` | Accept/deny localhost origins |
+| `.allow_localhost_origins(bool)` | Accept/deny a page on any localhost origin (default: deny) |
 | `.allow_any_origin(bool)` | Disable origin checks entirely |
 | `.with_config(ServerConfig)` | Apply a `ServerConfig` (protocol, rate limit, connection limits, required capabilities, message size, origin validation) |
 | `.serve()` | Start the server (async, blocks until shutdown) |
@@ -144,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `connection_limits` | `ConnectionLimits` | 1000 per transport |
 | `required_capabilities` | `RequiredCapabilities` | none |
 | `max_message_size` | `usize` | 10 MB |
-| `origin_validation` | `OriginValidationConfig` | `allow_localhost = true`, no explicit origins, `allow_any = false`, `allow_missing_origin = false`, `cors = false` |
+| `origin_validation` | `OriginValidationConfig` | `allow_localhost = false`, no explicit origins, `allow_any = false`, `allow_missing_origin = false`, `cors = false` |
 | `http_sessions` | `HttpSessionConfig` | 1 hour idle timeout, 10,000 sessions |
 | `authorization` | `Option<HttpAuthorization>` (`http` feature) | `None` |
 

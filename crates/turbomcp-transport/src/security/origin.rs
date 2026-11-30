@@ -66,21 +66,21 @@ fn is_loopback_origin_parsed(scheme: &str, host: &str) -> bool {
 
 /// Origin validation configuration.
 ///
-/// # Production deployments must override the default
-///
-/// `Default` is **dev-only**: it sets `allow_localhost = true`. In production,
-/// always supply an explicit `OriginConfig` with `allow_localhost: false` and an
-/// explicit `allowed_origins` allowlist (the public origins the browser-facing
-/// client will use). Behind a reverse proxy, also ensure your `client_ip`
-/// extraction reflects the *real* client and not the proxy hop, otherwise the
-/// loopback heuristic can be satisfied by the proxy's local connection.
-#[derive(Clone, Debug)]
+/// The default admits no browser origin, localhost ones included. Add each
+/// browser client's exact origin to `allowed_origins`. A client that sends no
+/// `Origin`, which isn't a browser, is admitted from a loopback address, or
+/// from anywhere under `allow_missing`. Behind a reverse proxy, make sure the
+/// `client_ip` you pass is the real client's, not the proxy's.
+#[derive(Clone, Debug, Default)]
 pub struct OriginConfig {
     /// Allowed origins for CORS
     pub allowed_origins: HashSet<String>,
-    /// Whether to allow localhost origins (for development).
+    /// Whether to admit a page on any `localhost`, `127.0.0.1` or `[::1]`
+    /// origin, whatever its port.
     ///
-    /// **Production should set this to `false`** and rely on `allowed_origins`.
+    /// Off by default. A page on another local port (a dev server, another
+    /// app's page, or an XSS in either) isn't this server's client; list a
+    /// local browser client's exact origin in `allowed_origins` instead.
     pub allow_localhost: bool,
     /// Whether to allow any origin (DANGEROUS - only for testing)
     pub allow_any: bool,
@@ -95,20 +95,6 @@ pub struct OriginConfig {
     /// against the rest of this policy — this relaxes absence, never a bad
     /// value. Pair it with authentication.
     pub allow_missing: bool,
-}
-
-impl Default for OriginConfig {
-    /// Returns a development-friendly configuration: `allow_localhost = true`,
-    /// no public origins allowlisted. **Do not use this directly in production**
-    /// — provide an explicit allowlist instead.
-    fn default() -> Self {
-        Self {
-            allowed_origins: HashSet::new(),
-            allow_localhost: true,
-            allow_any: false,
-            allow_missing: false,
-        }
-    }
 }
 
 impl OriginConfig {
@@ -250,9 +236,32 @@ mod tests {
     #[test]
     fn test_origin_config_default() {
         let config = OriginConfig::default();
-        assert!(config.allow_localhost);
+        assert!(!config.allow_localhost);
         assert!(!config.allow_any);
         assert!(config.allowed_origins.is_empty());
+    }
+
+    /// A page on another local port (a dev server, another app's page, or an
+    /// XSS in either) isn't this server's client. The default refuses it, and
+    /// still admits a local client that sends no `Origin`, which isn't a
+    /// browser.
+    #[test]
+    fn the_default_refuses_a_page_on_another_local_port() {
+        let config = OriginConfig::default();
+        let loopback = "127.0.0.1".parse().unwrap();
+
+        for origin in [
+            "http://localhost:4321",
+            "http://127.0.0.1:5173",
+            "http://[::1]:3000",
+        ] {
+            let headers = HashMap::from([("Origin".to_string(), origin.to_string())]);
+            assert!(
+                validate_origin(&config, &headers, loopback).is_err(),
+                "{origin}"
+            );
+        }
+        assert!(validate_origin(&config, &HashMap::new(), loopback).is_ok());
     }
 
     #[test]

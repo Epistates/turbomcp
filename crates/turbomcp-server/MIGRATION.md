@@ -167,7 +167,7 @@ The following methods are available on `ServerBuilder<H>`:
 | `.with_protocol(ProtocolConfig)` | Configure protocol version negotiation |
 | `.with_allowed_origin(impl Into<String>)` | Allow a specific HTTP origin |
 | `.with_origin_validation(OriginValidationConfig)` | Replace the full origin config |
-| `.allow_localhost_origins(bool)` | Accept/deny localhost origins |
+| `.allow_localhost_origins(bool)` | Accept/deny a page on any localhost origin (default: deny) |
 | `.allow_any_origin(bool)` | Disable origin checks entirely |
 | `.with_config(ServerConfig)` | Apply a fully constructed `ServerConfig` |
 | `.serve()` | Start the server (async, blocks until shutdown) |
