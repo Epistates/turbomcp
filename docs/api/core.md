@@ -11,10 +11,10 @@ are also re-exported by `turbomcp-protocol` for async protocol users.
 
 ```toml
 [dependencies]
-turbomcp-core = "3.7.1"
+turbomcp-core = "3.7.2"
 
 # For no_std environments
-turbomcp-core = { version = "3.7.1", default-features = false }
+turbomcp-core = { version = "3.7.2", default-features = false }
 ```
 
 ## Feature Flags

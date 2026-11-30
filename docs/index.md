@@ -250,7 +250,7 @@ Add TurboMCP to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-turbomcp = "3.7.1"
+turbomcp = "3.7.2"
 tokio = { version = "1", features = ["full"] }
 ```
 

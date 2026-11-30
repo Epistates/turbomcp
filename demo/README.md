@@ -44,7 +44,7 @@ use turbomcp::prelude::*;
 #[derive(Clone)]
 struct DemoServer;
 
-#[server(name = "turbomcp-demo", version = "3.7.1")]
+#[server(name = "turbomcp-demo", version = "3.7.2")]
 impl DemoServer {
     #[tool]
     async fn hello(&self, name: Option<String>) -> String {

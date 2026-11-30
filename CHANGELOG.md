@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.2] - 2026-11-30
+
+A security patch: a web page could run a local server's tools. Any page can
+make a browser send an HTTP request to a port on the same machine, and two
+of a server's transports let one through.
+
+### Security
+
+- **A TCP connection whose first line isn't JSON is closed without an
+  answer.** The server's TCP transport answered a line it couldn't parse
+  with `-32700` and read on, and `turbomcp-tcp` skipped one, so a page's
+  `fetch` to the port ran each line of the request's body as MCP:
+  `initialize`, then any tool call. The page can't read the replies, but a
+  call that writes or deletes doesn't need them. An HTTP request line is
+  never JSON, so the connection now ends before the body is read.
+  `turbomcp-tcp` closes it whatever `strict_mode` says. Lines after the
+  first JSON one are handled as before.
+- **No localhost origin is trusted by default.** `OriginValidationConfig`,
+  `OriginConfig` and `StreamableHttpConfigBuilder` admitted a page on any
+  `localhost`, `127.0.0.1` or `[::1]` origin, whatever its port. A page on
+  another local port (a dev server, another app's page, or an XSS in
+  either) could call the HTTP endpoint and open the WebSocket, and a
+  WebSocket has no CORS to stop it reading the replies. All three now
+  default to `allow_localhost = false`. A client that sends no `Origin`,
+  which isn't a browser, is admitted from loopback as before.
+
+### Upgrading
+
+- A browser client served from a localhost origin, a page the server serves
+  itself included, now gets `403`. Add its exact origin with
+  `ServerBuilder::with_allowed_origin("http://localhost:5173")` (or
+  `ServerConfig::builder().allow_origin(...)`), or bring back the old
+  behavior with `allow_localhost_origins(true)`.
+
 ## [3.7.1] - 2026-11-22
 
 A security patch: a server could crash a TurboMCP HTTP client. `url` before
