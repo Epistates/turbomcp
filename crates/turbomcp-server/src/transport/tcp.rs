@@ -2,6 +2,10 @@
 //!
 //! Provides line-based JSON-RPC over TCP sockets with connection limiting
 //! and graceful shutdown support.
+//!
+//! A connection whose first line isn't JSON is closed without an answer. Any
+//! web page can make a browser send an HTTP request to a local port, and
+//! reading on past its request line would run the body as MCP.
 
 use std::sync::Arc;
 use tokio::io::BufReader;
@@ -157,7 +161,11 @@ pub async fn run_with_shutdown<H: McpHandler>(
                     let (reader, writer) = stream.into_split();
                     let reader = BufReader::new(reader);
 
-                    let runner = LineTransportRunner::with_config(handler, conn_config);
+                    // A browser can send an HTTP request here; its request
+                    // line isn't JSON, so the connection ends before its body
+                    // is read as MCP.
+                    let runner =
+                        LineTransportRunner::with_config(handler, conn_config).requiring_json_first();
                     if let Err(e) = runner.run(reader, writer, RequestContext::tcp).await {
                         tracing::error!("TCP connection error from {}: {}", peer_addr, e);
                     }

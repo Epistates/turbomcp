@@ -51,6 +51,22 @@ enum LineRead {
     NotUtf8,
 }
 
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Log the end of a connection whose first line wasn't JSON.
+fn refuse_non_json_peer() {
+    tracing::warn!(
+        "Closing a connection whose first line isn't JSON (an HTTP request, say); nothing was run"
+    );
+}
+
 /// Read one newline-terminated line, holding at most `limit` bytes of it.
 ///
 /// `read_line` buffers the whole line before the caller can look at its
@@ -113,6 +129,9 @@ fn finish_line(line: Vec<u8>) -> LineRead {
 pub struct LineTransportRunner<H: McpHandler> {
     handler: H,
     config: Option<ServerConfig>,
+    /// Close the connection when its first line isn't JSON. See
+    /// [`Self::requiring_json_first`].
+    require_json_first: bool,
 }
 
 impl<H: McpHandler> LineTransportRunner<H> {
@@ -123,6 +142,7 @@ impl<H: McpHandler> LineTransportRunner<H> {
         Self {
             handler,
             config: None,
+            require_json_first: false,
         }
     }
 
@@ -134,7 +154,23 @@ impl<H: McpHandler> LineTransportRunner<H> {
         Self {
             handler,
             config: Some(config),
+            require_json_first: false,
         }
+    }
+
+    /// Close the connection, answering nothing, if its first line isn't JSON.
+    ///
+    /// For a socket a browser can reach. A page on any website can send an
+    /// HTTP request to a local port, and a runner that answers an unparseable
+    /// line with `-32700` and reads on would run each line of its body. The
+    /// request line comes first and is never JSON, so this ends the
+    /// connection before anything is dispatched. An oversized line is
+    /// discarded unread and settles nothing: a request's `Host` line, short
+    /// and not JSON, still follows it. Lines after the first JSON one are
+    /// handled as usual.
+    pub(crate) fn requiring_json_first(mut self) -> Self {
+        self.require_json_first = true;
+        self
     }
 
     /// Run the transport loop.
@@ -183,6 +219,10 @@ impl<H: McpHandler> LineTransportRunner<H> {
         // before any other requests are processed, and prevents duplicate init.
         let mut session_state = SessionState::Uninitialized;
 
+        // Still waiting for the first JSON line from a peer that must open
+        // with one.
+        let mut awaiting_json = self.require_json_first;
+
         // Read on a dedicated task rather than inside the `select!` below.
         //
         // Reading a line is not cancel safe: when it loses a `select!` race,
@@ -197,7 +237,7 @@ impl<H: McpHandler> LineTransportRunner<H> {
         // entirely: nothing ever cancels it mid-line, and the loop awaits
         // `recv()`, which IS cancel safe.
         let (line_tx, mut line_rx) = mpsc::channel::<std::io::Result<LineRead>>(32);
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut reader = reader;
             loop {
                 match read_bounded_line(&mut reader, max_message_size).await {
@@ -215,6 +255,9 @@ impl<H: McpHandler> LineTransportRunner<H> {
                 }
             }
         });
+        // However this returns, stop reading: a peer that sends nothing more
+        // would otherwise keep the socket open after its connection is done.
+        let _stop_reading = AbortOnDrop(reader_task.abort_handle());
 
         loop {
             tokio::select! {
@@ -231,6 +274,10 @@ impl<H: McpHandler> LineTransportRunner<H> {
                         LineRead::Line(line) => line,
                         // Reported as an error and skipped, so an oversized
                         // frame does not take the connection down with it.
+                        LineRead::NotUtf8 if awaiting_json => {
+                            refuse_non_json_peer();
+                            break;
+                        }
                         LineRead::TooLong => {
                             self.send_error(
                                 &mut writer,
@@ -259,11 +306,16 @@ impl<H: McpHandler> LineTransportRunner<H> {
                     // Try parsing as a general JSON-RPC message
                     let value: serde_json::Value = match serde_json::from_str(trimmed) {
                         Ok(v) => v,
+                        Err(_) if awaiting_json => {
+                            refuse_non_json_peer();
+                            break;
+                        }
                         Err(e) => {
                             self.send_error(&mut writer, None, McpError::parse_error(e.to_string())).await?;
                             continue;
                         }
                     };
+                    awaiting_json = false;
 
                     // A response to one of our server-to-client requests.
                     if outbound.resolve(&value) {
@@ -831,6 +883,76 @@ mod tests {
             output_str.contains("\"id\":1"),
             "Should continue processing after parse error"
         );
+    }
+
+    /// A browser's POST to a TCP port, carrying MCP in its body.
+    #[tokio::test]
+    async fn requiring_json_first_runs_nothing_behind_an_http_request_line() {
+        let runner = LineTransportRunner::new(TestHandler).requiring_json_first();
+
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}"#;
+        let input = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n\r\n{}{call}\n",
+            init_handshake()
+        );
+        let reader = BufReader::new(Cursor::new(input));
+        let mut output = Vec::new();
+
+        runner
+            .run(reader, &mut output, RequestContext::tcp)
+            .await
+            .unwrap();
+
+        assert!(
+            output.is_empty(),
+            "nothing is answered: {}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    /// An oversized request line is skipped, and the short `Host` line after
+    /// it still ends the connection.
+    #[tokio::test]
+    async fn requiring_json_first_sees_past_an_oversized_request_line() {
+        let config = ServerConfig::builder().max_message_size(256).build();
+        let runner = LineTransportRunner::with_config(TestHandler, config).requiring_json_first();
+
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}"#;
+        let input = format!(
+            "POST /{} HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n\r\n{}{call}\n",
+            "a".repeat(1024),
+            init_handshake()
+        );
+        let reader = BufReader::new(Cursor::new(input));
+        let mut output = Vec::new();
+
+        runner
+            .run(reader, &mut output, RequestContext::tcp)
+            .await
+            .unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("\"result\""), "nothing is run: {output}");
+    }
+
+    /// Once a peer has opened with JSON, a bad line is answered as usual.
+    #[tokio::test]
+    async fn requiring_json_first_answers_a_later_bad_line() {
+        let runner = LineTransportRunner::new(TestHandler).requiring_json_first();
+
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\nnot valid json\n\
+                     {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let reader = BufReader::new(Cursor::new(input));
+        let mut output = Vec::new();
+
+        runner
+            .run(reader, &mut output, RequestContext::tcp)
+            .await
+            .unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("-32700"), "a parse error: {output}");
+        assert!(output.contains("\"id\":2"), "and reading goes on: {output}");
     }
 
     /// A handler that is still emitting when the client disconnects.

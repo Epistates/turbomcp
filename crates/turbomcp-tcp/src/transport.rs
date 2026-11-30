@@ -54,7 +54,8 @@ pub struct TcpTransport {
     max_connections: usize,
     /// Idle connection timeout (zombie connection prevention)
     idle_timeout: std::time::Duration,
-    /// Strict mode: disconnect on invalid JSON (default: false, log and continue)
+    /// Strict mode: disconnect on invalid JSON (default: false, log and continue).
+    /// A connection whose first line isn't JSON is closed either way.
     strict_mode: bool,
     /// Longest newline-delimited message accepted, in bytes
     max_message_size: usize,
@@ -313,6 +314,14 @@ fn register_connection(
     outgoing_receiver
 }
 
+/// Log the end of a connection whose first line wasn't JSON.
+fn refuse_non_json_peer(addr: SocketAddr, conn_id: &str) {
+    warn!(
+        "Closing TCP connection from {} (ID: {}): its first line isn't JSON (an HTTP request, say)",
+        addr, conn_id
+    );
+}
+
 /// Handle a TCP connection using tokio-util::codec::Framed with LinesCodec
 /// This provides proven newline-delimited JSON framing with proper bidirectional communication.
 /// The connection must already be registered with [`register_connection`],
@@ -363,6 +372,13 @@ async fn handle_tcp_connection_framed(
         debug!("TCP send handler finished for {}", send_conn_id);
     });
 
+    // Any web page can make a browser send an HTTP request to a local port.
+    // Its request line isn't JSON, so a connection must open with JSON or be
+    // closed, strict mode or not; skipping lines would read the request's
+    // body as messages. An oversized line is discarded unread and settles
+    // nothing: a request's `Host` line, short and not JSON, still follows it.
+    let mut awaiting_json = true;
+
     // Handle incoming messages using StreamExt with idle timeout
     loop {
         match tokio::time::timeout(idle_timeout, stream.next()).await {
@@ -386,7 +402,13 @@ async fn handle_tcp_connection_framed(
 
                         // Parse and validate JSON-RPC message
                         match serde_json::from_str::<serde_json::Value>(&line) {
+                            Err(_) if awaiting_json => {
+                                refuse_non_json_peer(addr, &conn_id);
+                                break;
+                            }
                             Ok(value) => {
+                                awaiting_json = false;
+
                                 // Extract message ID for transport tracking
                                 let id = value.get("id").cloned().unwrap_or_else(|| {
                                     serde_json::Value::String(uuid::Uuid::new_v4().to_string())
@@ -681,7 +703,8 @@ pub struct TcpConfig {
     pub max_connections: usize,
     /// Idle connection timeout in seconds (zombie connection prevention)
     pub idle_timeout_secs: u64,
-    /// Strict mode: disconnect on invalid JSON (default: false, log and continue)
+    /// Strict mode: disconnect on invalid JSON (default: false, log and continue).
+    /// A connection whose first line isn't JSON is closed either way.
     pub strict_mode: bool,
 }
 
@@ -768,7 +791,8 @@ impl TcpTransportBuilder {
         self
     }
 
-    /// Enable strict mode: disconnect on invalid JSON (default: false, log and continue)
+    /// Enable strict mode: disconnect on invalid JSON (default: false, log and continue).
+    /// A connection whose first line isn't JSON is closed either way.
     #[must_use]
     pub const fn strict_mode(mut self, enabled: bool) -> Self {
         self.config.strict_mode = enabled;
@@ -976,6 +1000,109 @@ mod tests {
         let mut line = String::new();
         BufReader::new(peer).read_line(&mut line).await.unwrap();
         assert_eq!(line.trim_end(), ping);
+    }
+
+    /// The request a page's `fetch(..., {method: "POST", mode: "no-cors"})`
+    /// sends to a local port, with MCP in its body. Its request line isn't
+    /// JSON, so the connection closes before the body is read as messages,
+    /// with strict mode off as it is by default.
+    #[tokio::test]
+    async fn a_connection_that_does_not_open_with_json_is_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let transport = TcpTransportBuilder::new().bind_addr(addr).build();
+        transport.connect().await.unwrap();
+
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete","arguments":{}}}"#;
+        let request =
+            format!("POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\n\r\n{call}\n");
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(request.as_bytes()).await.unwrap();
+
+        // A browser holds its end open waiting for an HTTP response, so the
+        // transport has to be the one to close.
+        let mut reply = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            peer.read_to_end(&mut reply),
+        )
+        .await
+        .expect("the transport closes the connection")
+        .unwrap();
+        assert!(reply.is_empty());
+
+        let received =
+            tokio::time::timeout(std::time::Duration::from_millis(200), transport.receive()).await;
+        assert!(received.is_err(), "no message came of it: {received:?}");
+    }
+
+    /// An oversized request line is skipped, and the short `Host` line after
+    /// it still closes the connection.
+    #[tokio::test]
+    async fn an_oversized_request_line_does_not_hide_the_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let transport = TcpTransportBuilder::new()
+            .bind_addr(addr)
+            .max_message_size(256)
+            .build();
+        transport.connect().await.unwrap();
+
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let request = format!(
+            "POST /{} HTTP/1.1\r\nHost: {addr}\r\n\r\n{call}\n",
+            "a".repeat(1024)
+        );
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(request.as_bytes()).await.unwrap();
+
+        let mut reply = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            peer.read_to_end(&mut reply),
+        )
+        .await
+        .expect("the transport closes the connection")
+        .unwrap();
+        let received =
+            tokio::time::timeout(std::time::Duration::from_millis(200), transport.receive()).await;
+        assert!(received.is_err(), "no message came of it: {received:?}");
+    }
+
+    /// A peer that opens with JSON keeps its connection through a bad line
+    /// later, as before.
+    #[tokio::test]
+    async fn a_bad_line_after_the_first_message_is_skipped() {
+        use tokio::io::AsyncWriteExt;
+
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let transport = TcpTransportBuilder::new().bind_addr(addr).build();
+        transport.connect().await.unwrap();
+
+        let first = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let second = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(format!("{first}\nnot json\n{second}\n").as_bytes())
+            .await
+            .unwrap();
+
+        for expected in [first, second] {
+            let message =
+                tokio::time::timeout(std::time::Duration::from_secs(5), transport.receive())
+                    .await
+                    .expect("the message arrives")
+                    .unwrap()
+                    .expect("a message");
+            assert_eq!(message.payload.as_ref(), expected.as_bytes());
+        }
     }
 
     #[tokio::test]
