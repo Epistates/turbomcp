@@ -7,7 +7,9 @@
 
 use futures::future::BoxFuture;
 use jsonwebtoken::DecodingKey;
-use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse};
+use jsonwebtoken::jwk::{
+    AlgorithmParameters, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
+};
 
 use crate::error::AuthError;
 use crate::keys::{Algorithm, VerifyingKey};
@@ -69,11 +71,55 @@ fn usable_for_verify(jwk: &Jwk) -> bool {
     signing_use && verify_op
 }
 
+/// Key type family (`kty`) derived from a JWK's algorithm parameters, checked
+/// even when the JWK omits `alg` to prevent cross-family algorithm confusion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyFamily {
+    Rsa,
+    Ec,
+    Okp,
+    Oct,
+    Unknown,
+}
+
+impl KeyFamily {
+    fn of(params: &AlgorithmParameters) -> Self {
+        match params {
+            AlgorithmParameters::RSA(_) => Self::Rsa,
+            AlgorithmParameters::EllipticCurve(_) => Self::Ec,
+            AlgorithmParameters::OctetKeyPair(_) => Self::Okp,
+            AlgorithmParameters::OctetKey(_) => Self::Oct,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn matches(self, alg: Algorithm) -> bool {
+        matches!(
+            (self, alg),
+            (
+                Self::Rsa,
+                Algorithm::RS256
+                    | Algorithm::RS384
+                    | Algorithm::RS512
+                    | Algorithm::PS256
+                    | Algorithm::PS384
+                    | Algorithm::PS512
+            ) | (Self::Ec, Algorithm::ES256 | Algorithm::ES384)
+                | (Self::Okp, Algorithm::EdDSA)
+                | (
+                    Self::Oct,
+                    Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
+                )
+        )
+    }
+}
+
 /// Pre-compiled verification entry from a [`JwkSet`] so hot-path token
 /// verification avoids re-parsing JWK parameters on every request.
 struct CompiledJwk {
     kid: Option<String>,
     alg: Option<KeyAlgorithm>,
+    family: KeyFamily,
     key: VerifyingKey,
 }
 
@@ -92,6 +138,7 @@ impl CompiledJwks {
                 Some(CompiledJwk {
                     kid: jwk.common.key_id.clone(),
                     alg: jwk.common.key_algorithm,
+                    family: KeyFamily::of(&jwk.algorithm),
                     key: VerifyingKey(key),
                 })
             })
@@ -100,9 +147,13 @@ impl CompiledJwks {
     }
 
     fn select(&self, kid: Option<&str>, alg: Option<Algorithm>) -> Option<VerifyingKey> {
-        let matches_alg = |entry: &&CompiledJwk| match (entry.alg, alg) {
-            (Some(published), Some(alg)) => matches_key_algorithm(published, alg),
-            _ => true,
+        let matches_alg = |entry: &&CompiledJwk| {
+            let family_ok = alg.is_none_or(|a| entry.family.matches(a));
+            let alg_ok = match (entry.alg, alg) {
+                (Some(published), Some(alg)) => matches_key_algorithm(published, alg),
+                _ => true,
+            };
+            family_ok && alg_ok
         };
         match kid {
             Some(kid) => self
@@ -305,7 +356,7 @@ mod http {
         /// Configure outbound network policy and a redirect-disabled HTTP client.
         ///
         /// Builds a fresh HTTP client, so set the policy first: a client set
-        /// earlier (`with_customized_http_client`, `with_http_client`) is replaced.
+        /// earlier (`with_customized_http_client`) is replaced.
         ///
         /// # Errors
         /// Returns an error if HTTP initialization fails.
@@ -335,14 +386,6 @@ mod http {
                 .build_http_client(customize)
                 .map_err(|e| AuthError::KeyUnavailable(e.to_string()))?;
             Ok(self)
-        }
-
-        /// Supply TLS/proxy customization. The caller must disable redirects
-        /// and preserve the configured address policy on this custom client.
-        #[must_use]
-        pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
-            self.client = client;
-            self
         }
 
         async fn fetch(&self) -> Result<Arc<CompiledJwks>, AuthError> {
@@ -404,13 +447,21 @@ mod http {
             // Expired, not forced: while one caller refreshes, the rest go on
             // with the set they have (stale-while-revalidate) rather than
             // queueing behind a fetch that may take the policy's whole
-            // timeout.
-            let stale = (!force)
-                .then(|| self.cached_within(self.ttl.saturating_add(self.stale_if_error)))
-                .flatten();
+            // timeout. On a forced refresh (unknown `kid`, attacker-chosen),
+            // never block behind an already-running refresh and fall back to
+            // the warm cached set on fetch failure so forged `kid`s answer
+            // `401 invalid_token`, not `503 Service Unavailable`.
+            let warm = self.cached_within(self.ttl.saturating_add(self.stale_if_error));
+            let stale = (!force).then(|| warm.clone()).flatten();
             let mut last_failure = match (&stale, self.refresh.try_lock()) {
                 (_, Ok(guard)) => guard,
                 (Some(set), Err(_)) => return Ok(Arc::clone(set)),
+                (None, Err(_)) if force => {
+                    if let Some(set) = warm {
+                        return Ok(set);
+                    }
+                    self.refresh.lock().await
+                }
                 (None, Err(_)) => self.refresh.lock().await,
             };
             // Recheck after joining the in-flight refresh. Only one caller
@@ -421,7 +472,10 @@ mod http {
             if let Some((at, error)) = &*last_failure
                 && at.elapsed() < self.refresh_cooldown
             {
-                return stale.ok_or_else(|| AuthError::Unavailable(error.clone()));
+                if let Some(set) = stale.or_else(|| force.then_some(warm).flatten()) {
+                    return Ok(set);
+                }
+                return Err(AuthError::Unavailable(error.clone()));
             }
             match self.fetch().await {
                 Ok(set) => {
@@ -430,7 +484,7 @@ mod http {
                 }
                 Err(error) => {
                     *last_failure = Some((Instant::now(), error.to_string()));
-                    match stale {
+                    match stale.or_else(|| force.then_some(warm).flatten()) {
                         Some(set) => {
                             tracing::warn!(%error, "JWKS refresh failed; serving the last good set");
                             Ok(set)

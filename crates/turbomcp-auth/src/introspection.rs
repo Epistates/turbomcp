@@ -293,7 +293,7 @@ impl IntrospectionValidator {
     /// operator's own).
     ///
     /// Builds a fresh HTTP client, so set the policy first: a client set
-    /// earlier (`with_customized_http_client`, `with_http_client`) is replaced.
+    /// earlier (`with_customized_http_client`) is replaced.
     ///
     /// # Errors
     /// [`AuthError::KeyUnavailable`] if the HTTP client can't be built.
@@ -307,7 +307,7 @@ impl IntrospectionValidator {
 
     /// Customize the HTTP client (TLS roots, client certs, headers) while
     /// preserving the active [`NetworkPolicy`]'s redirect, proxy, and DNS
-    /// defenses. Prefer this over [`with_http_client`](Self::with_http_client).
+    /// defenses.
     ///
     /// # Errors
     /// [`AuthError::KeyUnavailable`] if the HTTP client can't be built.
@@ -320,14 +320,6 @@ impl IntrospectionValidator {
             .build_http_client(customize)
             .map_err(|e| AuthError::KeyUnavailable(e.to_string()))?;
         Ok(self)
-    }
-
-    /// Use `client` (TLS or proxy settings). It must not follow redirects,
-    /// and must keep the network policy's address restrictions itself.
-    #[must_use]
-    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
-        self.client = client;
-        self
     }
 
     fn cached_answer(&self, key: &[u8; 32]) -> Option<Result<AuthPrincipal, AuthError>> {
@@ -351,14 +343,19 @@ impl IntrospectionValidator {
     /// The call in flight for `key`, joined or started.
     fn flight(&self, key: [u8; 32]) -> Arc<Flight> {
         let mut map = self.flights.lock();
-        if map.len() > 256 {
-            map.retain(|_, w| w.strong_count() > 0);
-        }
         if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
             return existing;
         }
+        // Only sweep dead entries when the table grows far past normal
+        // concurrency (and only if it is a power-of-two boundary) to avoid
+        // O(N^2) lock scans under bursts of unique bogus tokens.
+        if map.len() >= 1024 && map.len().is_power_of_two() {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
         let flight = Arc::new(Flight::new());
-        map.insert(key, Arc::downgrade(&flight));
+        if map.len() < 4096 {
+            map.insert(key, Arc::downgrade(&flight));
+        }
         flight
     }
 
@@ -548,10 +545,19 @@ impl IntrospectionValidator {
         // present names the caller, so a later one never stands in for it;
         // and an empty one names nobody, since every token carrying it would
         // be one principal.
+        // RFC 7662 §2.1: `token_type_hint` is only a hint; if the server
+        // reports `token_type`, refuse non-Bearer tokens (e.g. refresh tokens).
+        if let Some(token_type) = claims.get("token_type").and_then(Value::as_str)
+            && !token_type.eq_ignore_ascii_case("bearer")
+            && !token_type.eq_ignore_ascii_case("access_token")
+        {
+            return invalid("the token is not a Bearer access token");
+        }
         let subject = claims
             .get("sub")
-            .or_else(|| claims.get("username"))
-            .or_else(|| claims.get("client_id"))
+            .filter(|v| !v.is_null())
+            .or_else(|| claims.get("username").filter(|v| !v.is_null()))
+            .or_else(|| claims.get("client_id").filter(|v| !v.is_null()))
             .and_then(Value::as_str)
             .filter(|subject| !subject.is_empty())
             .ok_or_else(|| AuthError::InvalidToken("the token names no subject".into()))?

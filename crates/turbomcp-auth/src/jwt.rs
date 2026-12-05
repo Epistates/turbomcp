@@ -160,6 +160,15 @@ struct IssOnly {
 pub struct IssuerValidators(
     std::collections::BTreeMap<String, std::sync::Arc<dyn BearerValidator>>,
 );
+
+impl core::fmt::Debug for IssuerValidators {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IssuerValidators")
+            .field("issuers", &self.0.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 impl IssuerValidators {
     /// Add a validator with its own key source, audience, and issuer validation.
     #[must_use]
@@ -196,6 +205,13 @@ impl BearerValidator for IssuerValidators {
     }
 
     fn audiences(&self) -> Vec<String> {
-        self.0.values().flat_map(|v| v.audiences()).collect()
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for aud in self.0.values().flat_map(|v| v.audiences()) {
+            if seen.insert(aud.clone()) {
+                out.push(aud);
+            }
+        }
+        out
     }
 }

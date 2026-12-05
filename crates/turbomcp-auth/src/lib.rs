@@ -16,7 +16,7 @@
 //! implements; wire it into the HTTP transport with
 //! `HttpConfig::with_authenticator`.
 //!
-//! ```no_run
+//! ```ignore
 //! use std::sync::Arc;
 //! use turbomcp_auth::{JwtValidator, ResourceMetadata, ResourceServer, StaticJwks};
 //!
@@ -72,6 +72,7 @@ mod jwt;
 #[cfg(feature = "jwt")]
 mod keys;
 mod metadata;
+#[cfg(feature = "resource-server")]
 mod resource_server;
 mod validator;
 
@@ -89,6 +90,8 @@ pub use keys::SigningKey;
 #[cfg_attr(docsrs, doc(cfg(feature = "jwt")))]
 pub use keys::{Algorithm, VerifyingKey};
 pub use metadata::ResourceMetadata;
+#[cfg(feature = "resource-server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "resource-server")))]
 pub use resource_server::ResourceServer;
 pub use validator::{AuthPrincipal, BearerValidator};
 

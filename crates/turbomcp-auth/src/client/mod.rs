@@ -22,6 +22,7 @@ pub mod challenge;
 pub mod discovery;
 pub mod enterprise;
 pub mod flow;
+pub mod loopback;
 pub mod machine;
 pub mod registration;
 pub mod store;
@@ -37,6 +38,7 @@ pub use enterprise::{
     IdentityProvider,
 };
 pub use flow::{CallbackParams, Discovered, OAuthClient, PendingAuthorization};
+pub use loopback::LoopbackListener;
 pub use machine::MachineAuthorization;
 pub use registration::{
     ApplicationType, ClientCredentials, DynamicRegistration, RegistrationStrategy,

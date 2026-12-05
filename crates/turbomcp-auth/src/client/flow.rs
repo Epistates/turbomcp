@@ -1,27 +1,23 @@
 //! The OAuth 2.1 authorization-code + PKCE flow, MCP-shaped.
 //!
 //! [`OAuthClient`] drives everything after the interactive step: discovery
-//! ([RFC 9728]/[RFC 8414]), registration, PKCE (`S256`, via the `oauth2`
-//! crate — never hand-rolled), the RFC 8707 `resource` parameter on both the
-//! authorization and token requests, RFC 9207 `iss` validation of the
-//! authorization response, token exchange, and refresh. The one thing it
-//! cannot do is open a browser: [`begin`](OAuthClient::begin) hands back the
-//! authorization URL, the embedding application delivers the user to it and
-//! returns the redirect callback to [`complete`](OAuthClient::complete).
+//! ([RFC 9728]/[RFC 8414]), registration, PKCE ([RFC 7636] `S256`), the
+//! RFC 8707 `resource` parameter on both the authorization and token requests,
+//! RFC 9207 `iss` validation of the authorization response, token exchange, and
+//! refresh. The one thing it cannot do is open a browser:
+//! [`begin`](OAuthClient::begin) hands back the authorization URL, the
+//! embedding application delivers the user to it and returns the redirect
+//! callback to [`complete`](OAuthClient::complete).
 //!
+//! [RFC 7636]: https://datatracker.ietf.org/doc/html/rfc7636
 //! [RFC 9728]: https://datatracker.ietf.org/doc/html/rfc9728
 //! [RFC 8414]: https://datatracker.ietf.org/doc/html/rfc8414
 
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
-
-use oauth2::basic::BasicClient;
-use oauth2::{
-    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl,
-};
 
 use super::challenge::BearerChallenge;
 use super::discovery::{
@@ -31,6 +27,7 @@ use super::discovery::{
 };
 use super::registration::{ClientCredentials, RegistrationStrategy};
 use super::store::{CredentialStore, MemoryCredentialStore};
+use super::token_endpoint::{ClientAuth, TokenResponse, post_form, random_urlsafe};
 use super::{OAuthClientError, TokenSet};
 
 /// The most authorization servers discovery tries from one resource's
@@ -122,9 +119,12 @@ impl CallbackParams {
     /// redirect URL.
     #[must_use]
     pub fn from_query(query_or_url: &str) -> Self {
-        let query = query_or_url
+        let without_fragment = query_or_url
+            .split_once('#')
+            .map_or(query_or_url, |(before, _)| before);
+        let query = without_fragment
             .split_once('?')
-            .map_or(query_or_url, |(_, q)| q);
+            .map_or(without_fragment, |(_, q)| q);
         let mut out = Self::default();
         for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
             match k.as_ref() {
@@ -241,7 +241,7 @@ impl OAuthClient {
     /// Configure outbound address policy and rebuild the redirect-disabled client.
     ///
     /// Builds a fresh HTTP client, so set the policy first: a client set
-    /// earlier (`with_customized_http_client`, `with_http_client`) is replaced.
+    /// earlier (`with_customized_http_client`) is replaced.
     ///
     /// # Errors
     /// Returns an error if HTTP client initialization fails.
@@ -278,15 +278,6 @@ impl OAuthClient {
     #[must_use]
     pub fn with_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
         self.store = store;
-        self
-    }
-
-    /// Use a custom HTTP client (proxies, TLS pinning, timeouts).
-    /// The caller must disable redirects and preserve the configured address
-    /// policy. Prefer `with_network_policy` for SDK-enforced defaults.
-    #[must_use]
-    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
-        self.http = http;
         self
     }
 
@@ -476,20 +467,36 @@ impl OAuthClient {
                 .validate_url(endpoint)
                 .map_err(OAuthClientError::Discovery)?;
         }
-        let client = build_oauth2_client(discovered, credentials, &self.redirect_uri)?;
-        let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut request = client
-            .authorize_url(CsrfToken::new_random)
-            .set_pkce_challenge(pkce_challenge)
-            .add_extra_param("resource", &discovered.resource.resource);
-        for scope in scopes {
-            request = request.add_scope(Scope::new(scope.clone()));
+        require_secure_url(&self.redirect_uri, "the redirect URI")?;
+        require_secure_url(
+            &discovered.server.authorization_endpoint,
+            "authorization_endpoint",
+        )?;
+        require_secure_url(&discovered.server.token_endpoint, "token_endpoint")?;
+        // RFC 7636 §4.1: 32 random bytes -> 43-char base64url verifier, S256 challenge.
+        let pkce_verifier = Zeroizing::new(random_urlsafe(32)?);
+        let pkce_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(pkce_verifier.as_bytes()));
+        let state = random_urlsafe(24)?;
+        let mut authorize_url = url::Url::parse(&discovered.server.authorization_endpoint)
+            .map_err(|e| OAuthClientError::Discovery(format!("authorization_endpoint: {e}")))?;
+        {
+            let mut q = authorize_url.query_pairs_mut();
+            q.append_pair("response_type", "code")
+                .append_pair("client_id", &credentials.client_id)
+                .append_pair("redirect_uri", &self.redirect_uri)
+                .append_pair("code_challenge", &pkce_challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &state)
+                .append_pair("resource", &discovered.resource.resource);
+            if !scopes.is_empty() {
+                q.append_pair("scope", &scopes.join(" "));
+            }
         }
-        let (authorize_url, state) = request.url();
         Ok(PendingAuthorization {
             authorize_url: authorize_url.to_string(),
-            state: state.secret().clone(),
-            pkce_verifier: pkce_verifier.secret().clone().into(),
+            state,
+            pkce_verifier,
             expected_issuer: discovered.server.issuer.clone(),
             expected_resource: discovered.resource.resource.clone(),
             iss_advertised: discovered
@@ -595,25 +602,30 @@ impl OAuthClient {
                 .validate_url(endpoint)
                 .map_err(OAuthClientError::Discovery)?;
         }
-        let client = build_oauth2_client(discovered, credentials, &self.redirect_uri)?;
-        let http = self.http.clone();
-        let policy = self.network.clone();
-        let token = client
-            .exchange_code(AuthorizationCode::new(code.clone()))
-            .set_pkce_verifier(PkceCodeVerifier::new(pending.pkce_verifier.to_string()))
-            .add_extra_param("resource", &discovered.resource.resource)
-            .request_async(&move |req| {
-                let http = http.clone();
-                let policy = policy.clone();
-                async move { oauth_http_call(&http, req, &policy).await }
-            })
-            .await
-            .map_err(token_request_error);
+        require_secure_url(&self.redirect_uri, "the redirect URI")?;
+        let auth = ClientAuth::for_server(&discovered.server);
+        let form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", self.redirect_uri.as_str()),
+            ("code_verifier", pending.pkce_verifier.as_str()),
+            ("resource", discovered.resource.resource.as_str()),
+        ];
+        let token = post_form::<TokenResponse>(
+            &self.http,
+            &self.network,
+            &discovered.server.token_endpoint,
+            "authorization_code exchange",
+            credentials,
+            auth,
+            form,
+        )
+        .await;
         let token = self
             .unless_client_rejected(token, &discovered.server.issuer)
             .await?;
 
-        let tokens = to_token_set(&token, &pending.scopes);
+        let tokens = token.into_token_set(&pending.scopes);
         self.store
             .store_tokens(&discovered.server.issuer, &self.resource, &tokens)
             .await;
@@ -657,6 +669,9 @@ impl OAuthClient {
         let issuer = &discovered.server.issuer;
         let in_proc_lock = {
             let mut locks = self.refresh_locks.lock();
+            if locks.len() >= 256 {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
             Arc::clone(
                 locks
                     .entry(issuer.clone())
@@ -704,19 +719,22 @@ impl OAuthClient {
                 .validate_url(endpoint)
                 .map_err(OAuthClientError::Discovery)?;
         }
-        let client = build_oauth2_client(discovered, credentials, &self.redirect_uri)?;
-        let http = self.http.clone();
-        let policy = self.network.clone();
-        let token = client
-            .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
-            .add_extra_param("resource", &discovered.resource.resource)
-            .request_async(&move |req| {
-                let http = http.clone();
-                let policy = policy.clone();
-                async move { oauth_http_call(&http, req, &policy).await }
-            })
-            .await
-            .map_err(token_request_error);
+        let auth = ClientAuth::for_server(&discovered.server);
+        let form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("resource", discovered.resource.resource.as_str()),
+        ];
+        let token = post_form::<TokenResponse>(
+            &self.http,
+            &self.network,
+            &discovered.server.token_endpoint,
+            "refresh_token exchange",
+            credentials,
+            auth,
+            form,
+        )
+        .await;
         let token = self
             .unless_client_rejected(token, &discovered.server.issuer)
             .await;
@@ -726,7 +744,7 @@ impl OAuthClient {
             self.store.refresh_rejected(issuer, &self.resource).await;
         }
         let token = token?;
-        let mut rotated = to_token_set(&token, &tokens.scopes);
+        let mut rotated = token.into_token_set(&tokens.scopes);
         // An AS that doesn't rotate the refresh token keeps the old one live.
         if rotated.refresh_token.is_none() {
             rotated.refresh_token = tokens.refresh_token.clone();
@@ -752,135 +770,6 @@ impl OAuthClient {
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     bool::from(a.ct_eq(b))
-}
-
-/// Assemble the `oauth2` client from discovered endpoints + credentials.
-fn build_oauth2_client(
-    discovered: &Discovered,
-    credentials: &ClientCredentials,
-    redirect_uri: &str,
-) -> Result<
-    BasicClient<
-        oauth2::EndpointSet,
-        oauth2::EndpointNotSet,
-        oauth2::EndpointNotSet,
-        oauth2::EndpointNotSet,
-        oauth2::EndpointSet,
-    >,
-    OAuthClientError,
-> {
-    let bad_url =
-        |what: &str, e: url::ParseError| OAuthClientError::Discovery(format!("{what}: {e}"));
-    // The redirect URI is the caller's, so it never passed through discovery's
-    // checks. It is where the authorization code lands, and the spec names it
-    // directly: redirect URIs MUST be `localhost` or HTTPS.
-    require_secure_url(redirect_uri, "the redirect URI")?;
-    let mut client = BasicClient::new(ClientId::new(credentials.client_id.clone()))
-        .set_auth_uri(
-            AuthUrl::new(discovered.server.authorization_endpoint.clone())
-                .map_err(|e| bad_url("authorization_endpoint", e))?,
-        )
-        .set_token_uri(
-            TokenUrl::new(discovered.server.token_endpoint.clone())
-                .map_err(|e| bad_url("token_endpoint", e))?,
-        )
-        .set_redirect_uri(
-            RedirectUrl::new(redirect_uri.to_owned()).map_err(|e| bad_url("redirect_uri", e))?,
-        );
-    if let Some(secret) = &credentials.client_secret {
-        client = client
-            .set_client_secret(ClientSecret::new(secret.to_string()))
-            .set_auth_type(token_endpoint_auth_type(&discovered.server));
-    }
-    Ok(client)
-}
-
-/// Where to put the client secret at the token endpoint.
-///
-/// RFC 8414 §2 makes `client_secret_basic` the default when the AS advertises
-/// nothing, and `oauth2` defaults the same way — but an AS that supports *only*
-/// `client_secret_post` rejects a Basic header outright, so the advertised list
-/// has to be honoured when there is one. Basic stays preferred wherever both
-/// are offered, per OAuth 2.1's own preference.
-fn token_endpoint_auth_type(server: &AuthorizationServerMetadata) -> AuthType {
-    match super::token_endpoint::ClientAuth::for_server(server) {
-        super::token_endpoint::ClientAuth::Basic => AuthType::BasicAuth,
-        _ => AuthType::RequestBody,
-    }
-}
-
-fn to_token_set(
-    token: &oauth2::basic::BasicTokenResponse,
-    requested_scopes: &[String],
-) -> TokenSet {
-    let expires_at_epoch_secs = token.expires_in().map(|ttl: Duration| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .saturating_add(ttl.as_secs())
-    });
-    // Granted scopes when the AS echoed them; else what we asked for.
-    let scopes = token
-        .scopes()
-        .map(|s| s.iter().map(|v| v.to_string()).collect())
-        .unwrap_or_else(|| requested_scopes.to_vec());
-    TokenSet {
-        access_token: token.access_token().secret().clone().into(),
-        refresh_token: token.refresh_token().map(|t| t.secret().clone().into()),
-        expires_at_epoch_secs,
-        scopes,
-    }
-}
-
-/// The server's own OAuth error as [`OAuthClientError::TokenRejected`]; a
-/// failure to get one as [`OAuthClientError::TokenExchange`].
-fn token_request_error(
-    e: oauth2::RequestTokenError<OAuthClientError, oauth2::basic::BasicErrorResponse>,
-) -> OAuthClientError {
-    match e {
-        oauth2::RequestTokenError::ServerResponse(response) => OAuthClientError::TokenRejected {
-            error: response.error().to_string(),
-            description: response.error_description().cloned(),
-        },
-        other => OAuthClientError::TokenExchange(other.to_string()),
-    }
-}
-
-/// Bridge `oauth2`'s HTTP request/response types over our `reqwest` client
-/// (byte-level conversions, so the two crates' `http` versions never need to
-/// agree).
-async fn oauth_http_call(
-    http: &reqwest::Client,
-    request: oauth2::HttpRequest,
-    policy: &crate::NetworkPolicy,
-) -> Result<oauth2::HttpResponse, OAuthClientError> {
-    let (parts, body) = request.into_parts();
-    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
-        .map_err(|e| OAuthClientError::TokenExchange(format!("bad method: {e}")))?;
-    let mut req = http.request(method, parts.uri.to_string());
-    for (name, value) in &parts.headers {
-        req = req.header(name.as_str(), value.as_bytes());
-    }
-    let resp = policy
-        .send(http, req.body(body))
-        .await
-        .map_err(OAuthClientError::TokenExchange)?;
-
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let bytes = policy
-        .body(resp)
-        .await
-        .map_err(OAuthClientError::TokenExchange)?;
-
-    let mut builder = oauth2::http::Response::builder().status(status);
-    for (name, value) in &headers {
-        builder = builder.header(name.as_str(), value.as_bytes());
-    }
-    builder
-        .body(bytes.to_vec())
-        .map_err(|e| OAuthClientError::TokenExchange(format!("response conversion: {e}")))
 }
 
 #[cfg(test)]

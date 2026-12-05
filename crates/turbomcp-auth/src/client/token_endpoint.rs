@@ -5,8 +5,18 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::Deserialize;
 use zeroize::Zeroizing;
+
+/// Generate `n` cryptographically random bytes encoded as unpadded base64url
+/// (for PKCE verifiers, CSRF `state`, and `private_key_jwt` `jti`s).
+pub(crate) fn random_urlsafe(n: usize) -> Result<String, OAuthClientError> {
+    let mut buf = Zeroizing::new(vec![0u8; n]);
+    getrandom::fill(&mut buf)
+        .map_err(|e| OAuthClientError::TokenExchange(format!("OS CSPRNG unavailable: {e}")))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*buf))
+}
 
 use super::discovery::{AuthorizationServerMetadata, require_secure_url};
 use super::registration::ClientCredentials;
@@ -73,13 +83,14 @@ impl ClientAssertion {
             .map_or(0, |d| d.as_secs());
         let mut header = jsonwebtoken::Header::new(self.algorithm.to_jwt());
         header.kid.clone_from(&self.key_id);
+        let jti = random_urlsafe(24)?;
         let claims = serde_json::json!({
             "iss": client_id,
             "sub": client_id,
             "aud": audience,
             "iat": now,
             "exp": now.saturating_add(60),
-            "jti": oauth2::CsrfToken::new_random().secret(),
+            "jti": jti,
         });
         jsonwebtoken::encode(&header, &claims, &self.key.0).map_err(|e| {
             OAuthClientError::TokenExchange(format!("could not sign the client assertion: {e}"))

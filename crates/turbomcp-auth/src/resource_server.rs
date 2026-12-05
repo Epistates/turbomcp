@@ -275,7 +275,10 @@ fn www_authenticate(params: &[(String, String)]) -> String {
     let quote = |v: &str| {
         let mut out = String::with_capacity(v.len());
         for c in v.chars() {
-            if c.is_ascii_control() {
+            // HTTP header values (`HeaderValue::from_str`) require visible
+            // ASCII; dropping non-ASCII here prevents a bad value from
+            // collapsing the whole challenge to bare `Bearer`.
+            if !c.is_ascii() || c.is_ascii_control() {
                 continue;
             }
             if c == '\\' || c == '"' {
