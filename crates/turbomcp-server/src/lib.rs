@@ -28,6 +28,7 @@
 //! [`macro@async_trait`], re-exported here and by the facade.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod adapter;
 mod builder;
@@ -93,25 +94,29 @@ pub use subscriptions::ServerNotifier;
 pub use task_handle::{TaskHandle, TaskLink};
 pub use tasks::{
     InputWaiter, NewTask, TaskBackend, TaskError, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,
-    TaskStore, TaskUpdate,
+    TaskStore, TaskUpdate, quota_key, spawn_task_work,
 };
 pub use traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 pub use uri_template::{UriTemplate, UriTemplateError};
 pub use visibility::{ComponentKind, Visibility, VisibilityPolicy, VisibleComponent};
-
-/// What the TurboMCP crates share with each other and nobody else. Not public
-/// API: it can change in any release, which is safe because the crates require
-/// each other at exactly the same version.
-#[doc(hidden)]
-pub mod __private {
-    pub use crate::tasks::{quota_key, spawn_task_work};
-}
 
 /// Support items called by `#[server]`-generated code. Not part of the stable
 /// API — do not depend on it directly.
 #[doc(hidden)]
 #[path = "macro_support.rs"]
 pub mod __macro_support;
+
+/// Alias for `#[server]` macro expansion when targeting `turbomcp-server`
+/// directly without the `turbomcp` umbrella facade.
+#[doc(hidden)]
+pub use __macro_support as __macros;
+
+/// Core re-exports needed by `#[server]`-generated code when targeting
+/// `turbomcp-server` directly.
+pub use turbomcp_core::{Implementation, McpError, McpResult, ProtocolVersion};
+pub use turbomcp_protocol::neutral;
+pub use turbomcp_service::ProtocolError;
+pub use turbomcp_service::io::stdio;
 
 #[cfg(test)]
 mod tests;

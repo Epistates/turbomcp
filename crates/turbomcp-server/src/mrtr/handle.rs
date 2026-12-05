@@ -906,6 +906,7 @@ fn checked_outcome(
     raw: &Value,
 ) -> McpResult<neutral::ElicitOutcome> {
     let outcome = parse_elicit_outcome(raw)?;
+    #[cfg(feature = "schema-validation")]
     if outcome.accepted() {
         let validator = jsonschema::validator_for(&params.requested_schema)
             .map_err(|e| McpError::internal(format!("invalid requestedSchema: {e}")))?;
@@ -916,6 +917,8 @@ fn checked_outcome(
             )));
         }
     }
+    #[cfg(not(feature = "schema-validation"))]
+    let _ = params;
     Ok(outcome)
 }
 

@@ -33,9 +33,13 @@
 //! templates sit far inside both limits. A gateway's come from its upstreams,
 //! and the limits are what make those safe to compile and cache.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
+#[cfg(feature = "uri-templates")]
+use std::sync::LazyLock;
 
+#[cfg(feature = "uri-templates")]
 use percent_encoding::percent_decode_str;
+#[cfg(feature = "uri-templates")]
 use regex::Regex;
 
 /// Why a string is not a URI template this matcher can use.
@@ -51,6 +55,7 @@ impl core::fmt::Display for UriTemplateError {
 impl std::error::Error for UriTemplateError {}
 
 /// How one captured value is recovered from its match.
+#[cfg(feature = "uri-templates")]
 #[derive(Clone, Debug)]
 struct Capture {
     name: String,
@@ -59,9 +64,13 @@ struct Capture {
     /// The template promises one segment (`{var}`, `{/var}`, `{.var}`), so
     /// the decoded value may not contain a path separator.
     segment: bool,
+    /// Optional RFC 6570 prefix length modifier (`{var:max}`): decoded char
+    /// count must not exceed this bound.
+    max_len: Option<usize>,
 }
 
 /// What surrounds the value inside the captured text.
+#[cfg(feature = "uri-templates")]
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     /// The capture is the value.
@@ -70,6 +79,10 @@ enum Kind {
     Exploded,
     /// `;name` or `;name=value`, captured whole so a bare `;name` still counts.
     Parameter,
+    /// One variable inside a multi-variable query expression (`{?a,b}` /
+    /// `{&a,b}`), extracted by name from the shared query-block capture group
+    /// regardless of parameter ordering or omitted leading variables.
+    QueryItem,
 }
 
 /// Why [`validate`] refuses a template. The text is built in a `const`, so
@@ -286,7 +299,9 @@ const fn validate_varspec(b: &[u8], start: usize, end: usize) -> Result<(), &'st
 #[derive(Clone, Debug)]
 pub struct UriTemplate {
     source: String,
+    #[cfg(feature = "uri-templates")]
     regex: Regex,
+    #[cfg(feature = "uri-templates")]
     captures: Vec<Capture>,
 }
 
@@ -305,6 +320,7 @@ impl UriTemplate {
     ///
     /// # Errors
     /// The [`UriTemplateError`] saying what the template breaks.
+    #[cfg(feature = "uri-templates")]
     pub fn parse(template: &str) -> Result<Self, UriTemplateError> {
         validate(template)
             .map_err(|e| UriTemplateError(format!("{e} in `{}`", quoted(template))))?;
@@ -333,6 +349,25 @@ impl UriTemplate {
         })
     }
 
+    /// Parse `template` when the `uri-templates` feature is disabled (supports
+    /// exact literal URIs only).
+    ///
+    /// # Errors
+    /// Returns an error if `template` is invalid or contains `{…}` expressions.
+    #[cfg(not(feature = "uri-templates"))]
+    pub fn parse(template: &str) -> Result<Self, UriTemplateError> {
+        validate(template)
+            .map_err(|e| UriTemplateError(format!("{e} in `{}`", quoted(template))))?;
+        if template.contains('{') {
+            return Err(UriTemplateError(
+                "URI template expressions require the `uri-templates` feature".to_owned(),
+            ));
+        }
+        Ok(Self {
+            source: template.to_owned(),
+        })
+    }
+
     /// `template` parsed, from a cache the whole process shares: each
     /// template compiles once, however often it's matched. The cache is
     /// bounded by an estimate of the memory its templates hold, so templates
@@ -340,8 +375,18 @@ impl UriTemplate {
     ///
     /// # Errors
     /// As [`parse`](Self::parse); a refusal is cached as well.
+    #[cfg(feature = "uri-templates")]
     pub fn cached(template: &str) -> Result<Arc<Self>, UriTemplateError> {
         COMPILED.get_with_by_ref(template, || Self::parse(template).map(Arc::new))
+    }
+
+    /// Parse `template` without caching when the `uri-templates` feature is disabled.
+    ///
+    /// # Errors
+    /// As [`parse`](Self::parse).
+    #[cfg(not(feature = "uri-templates"))]
+    pub fn cached(template: &str) -> Result<Arc<Self>, UriTemplateError> {
+        Self::parse(template).map(Arc::new)
     }
 
     /// The template as written.
@@ -351,12 +396,28 @@ impl UriTemplate {
     }
 
     /// The variable names, in template order.
+    #[cfg(feature = "uri-templates")]
     pub fn variables(&self) -> impl Iterator<Item = &str> {
         self.captures.iter().map(|c| c.name.as_str())
     }
 
+    /// The variable names (always empty when `uri-templates` is disabled).
+    #[cfg(not(feature = "uri-templates"))]
+    pub fn variables(&self) -> impl Iterator<Item = &str> {
+        core::iter::empty()
+    }
+
     /// Match `uri`, returning each variable it binds with its decoded value.
     /// A value that does not decode to UTF-8 is not a match.
+    #[cfg(not(feature = "uri-templates"))]
+    #[must_use]
+    pub fn matches(&self, uri: &str) -> Option<Vec<(String, String)>> {
+        (self.source == uri).then(Vec::new)
+    }
+
+    /// Match `uri`, returning each variable it binds with its decoded value.
+    /// A value that does not decode to UTF-8 is not a match.
+    #[cfg(feature = "uri-templates")]
     #[must_use]
     pub fn matches(&self, uri: &str) -> Option<Vec<(String, String)>> {
         let caps = self.regex.captures(uri)?;
@@ -373,9 +434,28 @@ impl UriTemplate {
                     let rest = raw.get(1 + c.name.len()..).unwrap_or_default();
                     rest.strip_prefix('=').unwrap_or(rest)
                 }
+                Kind::QueryItem => {
+                    let found = raw
+                        .split(['?', '&'])
+                        .filter(|pair| !pair.is_empty())
+                        .find_map(|pair| {
+                            let (k, v) = pair.split_once('=')?;
+                            (k == c.name).then_some(v)
+                        });
+                    let Some(v) = found else {
+                        continue;
+                    };
+                    v
+                }
             };
             let value = percent_decode_str(raw).decode_utf8().ok()?;
-            if (c.segment && value.contains(['/', '\\']))
+            if let Some(max) = c.max_len
+                && value.chars().count() > max
+            {
+                return None;
+            }
+            if value.contains('\0')
+                || (c.segment && value.contains(['/', '\\']))
                 || value
                     .split(['/', '\\'])
                     .any(|seg| seg == "." || seg == "..")
@@ -390,6 +470,7 @@ impl UriTemplate {
 
 /// One `{…}` expression: an optional operator and a comma-separated list of
 /// variable specs.
+#[cfg(feature = "uri-templates")]
 fn compile_expression(
     body: &str,
     pattern: &mut String,
@@ -403,6 +484,29 @@ fn compile_expression(
     };
     let specs: Vec<VarSpec> = list.split(',').map(VarSpec::parse).collect();
     let many = specs.len() > 1;
+    // Multi-variable query expressions (`{?q,limit}`, `{&a,b}`) without explode
+    // allow query parameters to arrive in any order and with any subset omitted
+    // (including the first variable). Capture the whole block once and extract
+    // each declared variable by name in `matches()`.
+    if matches!(op, Some('?' | '&')) && many && specs.iter().all(|s| !s.explode) {
+        *group += 1;
+        let names = specs
+            .iter()
+            .map(|s| regex::escape(&s.name))
+            .collect::<Vec<_>>()
+            .join("|");
+        pattern.push_str(&format!("((?:[?&](?:{names})=[^&#]*)*)"));
+        for spec in &specs {
+            captures.push(Capture {
+                name: spec.name.clone(),
+                group: *group,
+                kind: Kind::QueryItem,
+                segment: false,
+                max_len: spec.max_len,
+            });
+        }
+        return Ok(());
+    }
     for (i, spec) in specs.iter().enumerate() {
         *group += 1;
         let fragment = match op {
@@ -432,8 +536,12 @@ fn compile_expression(
                 }
             }
             Some(';') => {
-                let name = regex::escape(&spec.name);
-                format!("(;{name}(?:=[^;/?#]*)?)?")
+                if spec.explode {
+                    "((?:;[^;/?#]*)+)?".to_owned()
+                } else {
+                    let name = regex::escape(&spec.name);
+                    format!("(;{name}(?:=[^;/?#]*)?)?")
+                }
             }
             Some('?' | '&') => {
                 if spec.explode {
@@ -450,32 +558,41 @@ fn compile_expression(
             name: spec.name.clone(),
             group: *group,
             kind: match op {
+                Some(';') if spec.explode => Kind::Exploded,
                 Some(';') => Kind::Parameter,
                 Some('.' | '/' | '?' | '&') if spec.explode => Kind::Exploded,
                 _ => Kind::Value,
             },
             segment: matches!(op, None | Some('.' | '/')) && !spec.explode,
+            max_len: spec.max_len,
         });
     }
     Ok(())
 }
 
+#[cfg(feature = "uri-templates")]
 struct VarSpec {
     name: String,
     explode: bool,
+    max_len: Option<usize>,
 }
 
+#[cfg(feature = "uri-templates")]
 impl VarSpec {
     /// A spec [`validate`] accepted: `varname`, `varname*` or
     /// `varname:max`.
     fn parse(spec: &str) -> Self {
-        let (name, explode) = match spec.strip_suffix('*') {
-            Some(name) => (name, true),
-            None => (spec.split_once(':').map_or(spec, |(name, _)| name), false),
+        let (name, explode, max_len) = match spec.strip_suffix('*') {
+            Some(name) => (name, true, None),
+            None => match spec.split_once(':') {
+                Some((name, digits)) => (name, false, digits.parse::<usize>().ok()),
+                None => (spec, false, None),
+            },
         };
         Self {
             name: name.to_owned(),
             explode,
+            max_len,
         }
     }
 }
@@ -486,6 +603,7 @@ fn quoted(template: &str) -> String {
 }
 
 /// What the cache of compiled templates may hold, in estimated bytes.
+#[cfg(feature = "uri-templates")]
 const CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// Templates are compiled once. A server lists the same handful every time,
@@ -493,6 +611,7 @@ const CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 /// every template it tries. It's bounded by [`weight`], an estimate of
 /// memory, rather than by a count that a few large templates could fill with
 /// gigabytes.
+#[cfg(feature = "uri-templates")]
 static COMPILED: LazyLock<moka::sync::Cache<String, Result<Arc<UriTemplate>, UriTemplateError>>> =
     LazyLock::new(|| {
         moka::sync::Cache::builder()
@@ -505,6 +624,7 @@ static COMPILED: LazyLock<moka::sync::Cache<String, Result<Arc<UriTemplate>, Uri
 /// a fixed cost, about 340 bytes for each byte of the template, and up to
 /// about 16 KiB for each variable once a URI has matched. A refusal holds
 /// only its text.
+#[cfg(feature = "uri-templates")]
 fn weight(template: &str, compiled: &Result<Arc<UriTemplate>, UriTemplateError>) -> u32 {
     let len = u32::try_from(template.len()).unwrap_or(u32::MAX);
     match compiled {
@@ -518,7 +638,7 @@ fn weight(template: &str, compiled: &Result<Arc<UriTemplate>, UriTemplateError>)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "uri-templates"))]
 mod tests {
     use super::*;
 

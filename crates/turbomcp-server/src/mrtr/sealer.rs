@@ -42,6 +42,32 @@ impl StateKey {
     }
 }
 
+/// Ephemeral per-process key vs explicitly configured rotating key ring.
+#[derive(Clone)]
+enum KeyRing {
+    Ephemeral(StateKey),
+    Configured(Arc<[StateKey]>),
+}
+
+impl KeyRing {
+    fn primary(&self) -> &StateKey {
+        match self {
+            Self::Ephemeral(key) => key,
+            Self::Configured(keys) => &keys[0],
+        }
+    }
+
+    fn all(&self) -> &[StateKey] {
+        match self {
+            Self::Ephemeral(key) => core::slice::from_ref(key),
+            Self::Configured(keys) => keys,
+        }
+    }
+}
+
+/// Maximum number of redeemed `jti` nonces tracked for replay protection.
+const MAX_REPLAY_ENTRIES: u64 = 65_536;
+
 /// Seals and opens `requestState` blobs with XChaCha20-Poly1305.
 ///
 /// A state round-trips through the client, so it is both attacker-controlled
@@ -59,16 +85,31 @@ impl StateKey {
 #[derive(Clone)]
 pub(crate) struct StateSealer {
     /// The key states are sealed with first, then the ones still accepted.
-    keys: Arc<[StateKey]>,
+    keys: KeyRing,
     limit: usize,
     ttl: Duration,
+    /// Bounded cache of redeemed token ids (`jti`) to prevent replay within the
+    /// token's TTL window.
+    redeemed: moka::sync::Cache<[u8; 16], ()>,
+}
+
+fn build_replay_cache(ttl: Duration) -> moka::sync::Cache<[u8; 16], ()> {
+    moka::sync::Cache::builder()
+        .max_capacity(MAX_REPLAY_ENTRIES)
+        .time_to_live(ttl.max(Duration::from_secs(1)))
+        .build()
 }
 
 impl StateSealer {
     pub(crate) fn new() -> Self {
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *key).expect("the OS random source is unavailable");
-        Self::from_keys(*key, [])
+        Self {
+            keys: KeyRing::Ephemeral(StateKey::new(*key)),
+            limit: DEFAULT_STATE_BYTES,
+            ttl: DEFAULT_STATE_TTL,
+            redeemed: build_replay_cache(DEFAULT_STATE_TTL),
+        }
     }
 
     /// A sealer that seals with `current` and also opens states sealed with
@@ -82,9 +123,10 @@ impl StateSealer {
             .map(StateKey::new)
             .collect();
         Self {
-            keys: keys.into(),
+            keys: KeyRing::Configured(keys.into()),
             limit: DEFAULT_STATE_BYTES,
             ttl: DEFAULT_STATE_TTL,
+            redeemed: build_replay_cache(DEFAULT_STATE_TTL),
         }
     }
 
@@ -97,27 +139,38 @@ impl StateSealer {
     /// The same sealer with a different redemption window.
     pub(crate) fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
+        self.redeemed = build_replay_cache(ttl);
         self
     }
 
     /// Seal handler `data` into the opaque wire string. The sealed payload
     /// binds the originating `method` (a request binding), the authenticated
     /// `subject` (a state minted for one principal can't be replayed by
-    /// another; `None` for an unauthenticated request), and an expiry.
+    /// another; `None` for an unauthenticated request), a single-use `jti`,
+    /// and an expiry.
     pub(crate) fn seal(
         &self,
         method: &str,
         subject: Option<&str>,
         data: &Value,
     ) -> McpResult<String> {
-        let expires = SystemTime::now()
+        let expires_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs()
-            .saturating_add(self.ttl.as_secs());
-        let payload =
-            serde_json::to_vec(&json!({ "m": method, "sub": subject, "exp": expires, "d": data }))
-                .map_err(|e| McpError::internal(format!("serialize request state: {e}")))?;
+            .as_millis()
+            .saturating_add(self.ttl.as_millis());
+        let expires_ms = u64::try_from(expires_ms).unwrap_or(u64::MAX);
+        let mut jti = [0u8; 16];
+        getrandom::fill(&mut jti)
+            .map_err(|_| McpError::internal("the OS random source is unavailable"))?;
+        let payload = serde_json::to_vec(&json!({
+            "m": method,
+            "sub": subject,
+            "exp_ms": expires_ms,
+            "jti": URL_SAFE_NO_PAD.encode(jti),
+            "d": data
+        }))
+        .map_err(|e| McpError::internal(format!("serialize request state: {e}")))?;
         // The server's own configuration, not anything the client sent: an
         // `invalid_params` here told the client to fix a request it cannot
         // change, and every retry failed the same way.
@@ -133,7 +186,7 @@ impl StateSealer {
     }
 
     pub(super) fn seal_bytes(&self, payload: &[u8]) -> McpResult<String> {
-        let key = &self.keys[0];
+        let key = self.keys.primary();
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce)
             .map_err(|_| McpError::internal("the OS random source is unavailable"))?;
@@ -184,6 +237,7 @@ impl StateSealer {
         let nonce = XNonce::try_from(nonce).map_err(|_| rejected())?;
         let payload = self
             .keys
+            .all()
             .iter()
             .filter(|key| key.kid == kid)
             .find_map(|key| {
@@ -207,12 +261,30 @@ impl StateSealer {
         if parsed.get("sub").and_then(Value::as_str) != subject {
             return Err(rejected());
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if parsed.get("exp").and_then(Value::as_u64).unwrap_or(0) < now {
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let expired = if let Some(exp_ms) = parsed.get("exp_ms").and_then(Value::as_u64) {
+            exp_ms <= now_ms
+        } else {
+            let now_secs = now_ms / 1000;
+            parsed.get("exp").and_then(Value::as_u64).unwrap_or(0) <= now_secs
+        };
+        if expired {
             return Err(rejected());
+        }
+        if let Some(jti_str) = parsed.get("jti").and_then(Value::as_str) {
+            let decoded = URL_SAFE_NO_PAD.decode(jti_str).map_err(|_| rejected())?;
+            let jti: [u8; 16] = decoded.try_into().map_err(|_| rejected())?;
+            let already_used = self.redeemed.get(&jti).is_some();
+            if already_used {
+                return Err(rejected());
+            }
+            self.redeemed.insert(jti, ());
         }
         Ok(parsed.get("d").cloned().unwrap_or(Value::Null))
     }

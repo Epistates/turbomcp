@@ -122,6 +122,13 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
     }
 
     if let Some(session) = ext.get::<SessionId>() {
+        // Reject duplicate `initialize` on an already-initialized session.
+        if shared.sessions.get(session).await?.is_some() {
+            return Ok(error_response(
+                id,
+                &McpError::invalid_request("session is already initialized"),
+            ));
+        }
         let sid = session.as_str();
         let state = SessionState::new(negotiated.clone(), client_info, client_capabilities)
             .with_owner(ext.get::<Identity>().and_then(Identity::principal_key))

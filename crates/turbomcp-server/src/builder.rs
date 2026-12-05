@@ -63,7 +63,8 @@ impl<S: McpServerCore> ServerBuilder<S> {
     /// ([`McpServerCore::register`]).
     #[must_use]
     pub fn new(server: S) -> Self {
-        Self::from_parts(server, S::register(MethodRouter::new()))
+        let router = server.register(MethodRouter::new());
+        Self::from_parts(server, router)
     }
 
     /// Start from a server and a router built for it elsewhere: a server
@@ -172,8 +173,12 @@ impl<S: McpServerCore> ServerBuilder<S> {
         with_schema_cache_capacity(capacity: u64)
     );
     config_setting!(
-        /// Send clients a reference instead of an internal error's text.
+        /// Send clients a reference instead of an internal error's text (default).
         with_masked_internal_errors()
+    );
+    config_setting!(
+        /// Expose raw internal error messages on the wire (development/tests).
+        with_verbose_internal_errors()
     );
     config_setting!(
         /// Seal MRTR `requestState` with a key of your own.
@@ -324,7 +329,12 @@ impl<S: McpServerCore> ServerBuilder<S> {
     /// Finish: produce the `tower::Service<McpRequest>` for this server.
     #[must_use]
     pub fn build(self) -> VersionDispatcher<S> {
-        VersionDispatcher::with_config(self.server, self.router, self.config)
+        let router = if self.config.logging {
+            self.router.with_logging()
+        } else {
+            self.router
+        };
+        VersionDispatcher::with_config(self.server, router, self.config)
     }
 }
 

@@ -9,8 +9,9 @@ pub(super) fn gen_core_impl(
     hooks: &Hooks,
 ) -> syn::Result<TokenStream> {
     let facade = target.facade();
-    let on_initialize = hooks.initialize.as_ref().map(|m| {
+    let on_initialize = hooks.initialize.as_ref().map(|(m, cfgs)| {
         quote! {
+            #(#cfgs)*
             fn on_initialize(
                 &self,
                 ctx: &#facade::InitializeContext,
@@ -19,8 +20,9 @@ pub(super) fn gen_core_impl(
             }
         }
     });
-    let on_cancelled = hooks.cancelled.as_ref().map(|m| {
+    let on_cancelled = hooks.cancelled.as_ref().map(|(m, cfgs)| {
         quote! {
+            #(#cfgs)*
             fn on_cancelled(
                 &self,
                 ctx: &#facade::CancelledContext,
@@ -98,9 +100,12 @@ pub(super) fn gen_core_impl(
             #on_initialize
             #on_cancelled
             fn register(
-                router: #facade::MethodRouter<Self>,
+                &self,
+                #[allow(unused_mut)]
+                mut router: #facade::MethodRouter<Self>,
             ) -> #facade::MethodRouter<Self> {
-                router #registrations
+                #registrations
+                router
             }
         }
     })
@@ -115,18 +120,20 @@ pub(super) fn gen_tools_impl(target: &Target, tools: &[Handler]) -> TokenStream 
         .iter()
         .filter(|t| t.params.is_none())
         .map(|t| gen_args_struct(target, t));
-    // Marking any tool `#[tool(task)]` makes tasks opt-in for this server:
-    // the rest say `forbidden` themselves (the spec's default), as data on
-    // each tool, so it holds wherever the tools are served, mounted included.
-    let opt_in = tools.iter().any(|t| t.task);
     // One definition per tool, behind a hidden associated fn that both the
     // list and the lookup use: on concrete servers its schema is generated
     // once via `LazyLock`; on generic impls it builds directly to avoid E0401.
-    let tool_fn = |t: &Handler| format_ident!("__tmcp_tool_{}", t.method.unraw());
+    let tool_fn = |t: &Handler| {
+        format_ident!(
+            "__tmcp_tool_{}",
+            t.method.unraw(),
+            span = Span::mixed_site()
+        )
+    };
     let definitions = tools.iter().map(|t| {
         let cfgs = &t.cfgs;
         let f = tool_fn(t);
-        let entry = gen_tool_list_entry(target, t, opt_in);
+        let entry = gen_tool_list_entry(target, t);
         quote! {
             #(#cfgs)*
             #[doc(hidden)]
@@ -261,6 +268,30 @@ pub(super) fn gen_args_struct(target: &Target, t: &Handler) -> TokenStream {
             .map(|d| quote!(#[schemars(description = #d)]));
         quote! { #desc pub #name: #ty, }
     });
+    let (impl_generics, _, where_clause) = target.generics.split_for_impl();
+    let phantom = target.is_generic().then(|| {
+        let marker_elems: Vec<TokenStream> = target
+            .generics
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                syn::GenericParam::Type(tp) => {
+                    let id = &tp.ident;
+                    Some(quote!(#id))
+                }
+                syn::GenericParam::Lifetime(lt) => {
+                    let l = &lt.lifetime;
+                    Some(quote!(&#l ()))
+                }
+                syn::GenericParam::Const(_) => None,
+            })
+            .collect();
+        quote! {
+            #[serde(skip)]
+            #[schemars(skip)]
+            __tmcp_phantom: ::core::marker::PhantomData<fn() -> (#(#marker_elems,)*)>,
+        }
+    });
     quote! {
         #(#cfgs)*
         #[derive(
@@ -270,20 +301,24 @@ pub(super) fn gen_args_struct(target: &Target, t: &Handler) -> TokenStream {
         #[serde(crate = #serde_crate)]
         #[schemars(crate = #schemars_crate)]
         #[allow(non_camel_case_types, dead_code)]
-        struct #ident { #(#fields)* }
+        struct #ident #impl_generics #where_clause {
+            #(#fields)*
+            #phantom
+        }
     }
 }
 
-pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler, opt_in: bool) -> TokenStream {
+pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
     let self_ty = target.ty;
     let facade = target.facade();
     let ident = args_struct_ident(self_ty, t);
+    let (_, ty_generics, _) = target.generics.split_for_impl();
     // The input schema: a `Params<T>`'s `T`, else the generated argument
     // struct.
     let input_ty = t
         .params
         .as_ref()
-        .map_or_else(|| quote!(#ident), ToTokens::to_token_stream);
+        .map_or_else(|| quote!(#ident #ty_generics), ToTokens::to_token_stream);
     let name = t.wire_name();
     let desc = t.description.as_ref().map(|d| {
         let d = d.tokens(facade);
@@ -317,17 +352,20 @@ pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler, opt_in: bool) ->
             )
         ))
     });
-    // `#[tool(task)]` advertises per-tool task support: `Optional`, or
-    // `Required` for `task = "required"`.
-    let task_support = if t.task {
-        Some(if t.task_required {
-            quote!(.with_task_support(#facade::neutral::TaskSupport::Required))
-        } else {
+    // Explicit `#[tool(task = ...)]` support: `Optional`, `Required`, or
+    // `Forbidden`. Unspecified tools leave `task_support` unset so the server's
+    // `with_undeclared_task_support` policy decides without side-channel coupling.
+    let task_support = t.task_support.map(|kind| match kind {
+        TaskSupportKind::Optional => {
             quote!(.with_task_support(#facade::neutral::TaskSupport::Optional))
-        })
-    } else {
-        opt_in.then(|| quote!(.with_task_support(#facade::neutral::TaskSupport::Forbidden)))
-    };
+        }
+        TaskSupportKind::Required => {
+            quote!(.with_task_support(#facade::neutral::TaskSupport::Required))
+        }
+        TaskSupportKind::Forbidden => {
+            quote!(.with_task_support(#facade::neutral::TaskSupport::Forbidden))
+        }
+    });
     let title = t.title.as_ref().map(|s| quote!(.with_title(#s)));
     // Behavior hints (`read_only`, `destructive`, …) → `ToolAnnotations`.
     let annotations = t.hints.any().then(|| {
@@ -410,10 +448,11 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
             }
         }
     });
+    let (_, ty_generics, _) = target.generics.split_for_impl();
     let binding = if let Some(ty) = &t.params {
         quote!(__tmcp_whole: #ty)
     } else {
-        quote!(__args: #ident)
+        quote!(__args: #ident #ty_generics)
     };
     quote! {
         #(#cfgs)*
@@ -553,39 +592,84 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         let cfgs = &r.cfgs;
         let uri = r.resource_uri();
         let method = &r.method;
+        let scope_guard = (!r.scopes.is_empty()).then(|| {
+            let scopes = &r.scopes;
+            quote! {
+                if !__tmcp_ctx.base.has_scopes(&[#(#scopes),*]) {
+                    return ::core::result::Result::Err(
+                        #facade::McpError::insufficient_scope([#(#scopes),*])
+                    );
+                }
+            }
+        });
         let call_args = r.call_args(facade, |_| {
             quote!(::core::compile_error!("fixed resource takes no args"))
         });
         let default_mime = declared_mime_default(r);
         quote! {
             #(#cfgs)*
-            #uri => return #facade::IntoReadResourceResult::into_read_resource_result(
-                self.#method(#(#call_args),*).await,
-                #uri,
-            ) #default_mime,
+            #uri => {
+                #scope_guard
+                return #facade::IntoReadResourceResult::into_read_resource_result(
+                    self.#method(#(#call_args),*).await,
+                    #uri,
+                ) #default_mime;
+            }
         }
     });
 
     // Each templated resource: try to match the incoming URI, bind vars by name.
+    // If a typed variable's `FromStr` fails, fall through to try the next
+    // template rather than aborting immediately (only returning NotFound if no
+    // template matches).
     let template_matches = templated.iter().map(|r| {
         let cfgs = &r.cfgs;
         let uri = r.resource_uri();
         let method = &r.method;
         let default_mime = declared_mime_default(r);
+        let scope_guard = (!r.scopes.is_empty()).then(|| {
+            let scopes = &r.scopes;
+            quote! {
+                if !__tmcp_ctx.base.has_scopes(&[#(#scopes),*]) {
+                    return ::core::result::Result::Err(
+                        #facade::McpError::insufficient_scope([#(#scopes),*])
+                    );
+                }
+            }
+        });
         let extracts = r.args.iter().map(|a| {
+            let ident = &a.ident;
+            let ty = &a.ty;
             let arg_name = a.ident.unraw().to_string();
-            // A variable the URI left out is simply absent.
-            parsed_binding(
-                facade,
-                a,
-                &quote!(__vars.iter().find(|(k, _)| k == #arg_name).map(|(_, v)| v)),
-                &quote!(
-                    return ::core::result::Result::Err(#facade::McpError::internal(
-                        ::std::format!("template var '{}' missing", #arg_name)
-                    ))
-                ),
-                Some(&quote!(#facade::McpError::resource_not_found(__uri))),
-            )
+            let inner = option_inner(ty);
+            let parse = quote_spanned! {inner.span()=>
+                #facade::__macros::parse_argument::<#inner>(#arg_name, __v)
+            };
+            if a.is_option {
+                quote! {
+                    let #ident: #ty = match __vars.iter().find(|(k, _)| k == #arg_name).map(|(_, v)| v) {
+                        ::core::option::Option::Some(__v) => match #parse {
+                            ::core::result::Result::Ok(__parsed) => ::core::option::Option::Some(__parsed),
+                            ::core::result::Result::Err(_) => break '__tmcp_try_tmpl,
+                        },
+                        ::core::option::Option::None => ::core::option::Option::None,
+                    };
+                }
+            } else {
+                quote! {
+                    let #ident: #ty = match __vars.iter().find(|(k, _)| k == #arg_name).map(|(_, v)| v) {
+                        ::core::option::Option::Some(__v) => match #parse {
+                            ::core::result::Result::Ok(__parsed) => __parsed,
+                            ::core::result::Result::Err(_) => break '__tmcp_try_tmpl,
+                        },
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(#facade::McpError::internal(
+                                ::std::format!("template var '{}' missing", #arg_name)
+                            ));
+                        }
+                    };
+                }
+            }
         });
         let call_args = r.call_args(facade, |a| {
             let f = &a.ident;
@@ -593,14 +677,17 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         });
         quote! {
             #(#cfgs)*
-            if let ::core::option::Option::Some(__vars) =
-                #facade::__macros::match_uri_template(#uri, __uri)
-            {
-                #(#extracts)*
-                return #facade::IntoReadResourceResult::into_read_resource_result(
-                    self.#method(#(#call_args),*).await,
-                    __uri,
-                ) #default_mime;
+            '__tmcp_try_tmpl: {
+                if let ::core::option::Option::Some(__vars) =
+                    #facade::__macros::match_uri_template(#uri, __uri)
+                {
+                    #(#extracts)*
+                    #scope_guard
+                    return #facade::IntoReadResourceResult::into_read_resource_result(
+                        self.#method(#(#call_args),*).await,
+                        __uri,
+                    ) #default_mime;
+                }
             }
         }
     });
@@ -727,6 +814,7 @@ pub(super) fn resource_metadata(r: &Handler, facade: &TokenStream) -> TokenStrea
     let title = r.title.as_ref().map(|t| quote!(.with_title(#t)));
     let mime = r.mime_type.as_ref().map(|m| quote!(.with_mime_type(#m)));
     let tags = r.tags_meta(facade);
+    let scopes = r.scopes_meta(facade);
     let extras = r.icons_and_meta(facade);
     let size = r.size.as_ref().map(|n| quote!(.with_size(#n)));
     let annotations = (!r.audience.is_empty() || r.priority.is_some()).then(|| {
@@ -742,7 +830,7 @@ pub(super) fn resource_metadata(r: &Handler, facade: &TokenStream) -> TokenStrea
             __annotations
         }))
     });
-    quote!(#desc #title #mime #size #annotations #tags #extras)
+    quote!(#desc #title #mime #size #annotations #tags #scopes #extras)
 }
 
 // ---- codegen: prompts --------------------------------------------------------
@@ -857,7 +945,9 @@ pub(super) fn gen_prompt_list_entry(p: &Handler, facade: &TokenStream) -> TokenS
     });
     let tags = p.tags_meta(facade);
     let extras = p.icons_and_meta(facade);
-    let prompt = quote!(#facade::neutral::Prompt::new(#name) #desc #title #tags #extras #(#args)*);
+    let scopes = p.scopes_meta(facade);
+    let prompt =
+        quote!(#facade::neutral::Prompt::new(#name) #desc #title #tags #scopes #extras #(#args)*);
     // A `Params<T>` prompt's arguments are `T`'s properties.
     match &p.params {
         Some(ty) => quote! {{
@@ -948,6 +1038,16 @@ pub(super) fn gen_prompt_get_arm(p: &Handler, facade: &TokenStream) -> TokenStre
             };
         }
     });
+    let scope_guard = (!p.scopes.is_empty()).then(|| {
+        let scopes = &p.scopes;
+        quote! {
+            if !__tmcp_ctx.base.has_scopes(&[#(#scopes),*]) {
+                return ::core::result::Result::Err(
+                    #facade::McpError::insufficient_scope([#(#scopes),*])
+                );
+            }
+        }
+    });
     let call_args = p.call_args(facade, |a| {
         let f = &a.ident;
         quote!(#f)
@@ -955,6 +1055,7 @@ pub(super) fn gen_prompt_get_arm(p: &Handler, facade: &TokenStream) -> TokenStre
     quote! {
         #(#cfgs)*
         #name => {
+            #scope_guard
             #(#extracts)*
             #whole
             #facade::IntoGetPromptResult::into_get_prompt_result(
@@ -977,6 +1078,7 @@ pub(super) enum CompletionSlot {
 pub(super) struct CompletionHandler {
     pub(super) method: Ident,
     pub(super) slots: Vec<CompletionSlot>,
+    pub(super) cfgs: Vec<Attribute>,
 }
 
 impl CompletionHandler {
@@ -1033,9 +1135,16 @@ impl CompletionHandler {
                  argument (plus an optional `&CompleteContext`)",
             ));
         }
+        let cfgs = f
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("cfg"))
+            .cloned()
+            .collect();
         Ok(Self {
             method: f.sig.ident.clone(),
             slots,
+            cfgs,
         })
     }
 }
@@ -1044,11 +1153,13 @@ pub(super) fn gen_completions_impl(target: &Target, c: &CompletionHandler) -> To
     let facade = target.facade();
     let head = target.head(Some(quote!(#facade::WithCompletions)));
     let method = &c.method;
+    let cfgs = &c.cfgs;
     let args = c.slots.iter().map(|s| match s {
         CompletionSlot::Ctx => quote!(__tmcp_ctx),
         CompletionSlot::Params => quote!(__tmcp_params),
     });
     quote! {
+        #(#cfgs)*
         #head {
             #[allow(unused_variables)]
             async fn complete(

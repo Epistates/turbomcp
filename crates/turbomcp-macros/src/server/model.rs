@@ -42,12 +42,9 @@ pub(super) struct Handler {
     /// The declared return type (`None` for `-> ()`), used to detect a
     /// `Json<T>` result and generate the tool's `outputSchema`.
     pub(super) ret_ty: Option<Type>,
-    /// `#[tool(task)]`: the tool may run as a task (on `2025-11-25` core Tasks
-    /// and the `2026-07-28` Tasks extension alike). Tools only.
-    pub(super) task: bool,
-    /// `#[tool(task = "required")]`: it can only run as a task.
-    pub(super) task_required: bool,
-    /// `#[tool(scopes(…))]`: OAuth scopes the caller must hold. Tools only.
+    /// `#[tool(task)]` / `#[tool(task = "optional" | "required" | "forbidden")]`.
+    pub(super) task_support: Option<TaskSupportKind>,
+    /// `scopes(…)`: OAuth scopes the caller must hold (tools, resources, prompts).
     pub(super) scopes: Vec<String>,
     /// `tags(…)`: categorization for catalog policy, carried in the
     /// component's `_meta`. All three kinds.
@@ -85,8 +82,7 @@ impl Handler {
         self.wire_name = args.name;
         self.title = args.title;
         self.mime_type = args.mime_type;
-        self.task = args.task;
-        self.task_required = args.task_required;
+        self.task_support = args.task_support;
         self.scopes = args.scopes;
         self.tags = args.tags;
         self.hints = args.hints;
@@ -370,8 +366,7 @@ impl Handler {
             args,
             slots,
             ret_ty,
-            task: false,
-            task_required: false,
+            task_support: None,
             scopes: Vec::new(),
             tags: Vec::new(),
             title: None,

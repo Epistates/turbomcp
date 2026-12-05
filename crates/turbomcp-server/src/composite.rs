@@ -381,6 +381,7 @@ pub struct Composite {
     instructions: Option<String>,
     versions: &'static [ProtocolVersion],
     mounts: Vec<Mount>,
+    cursor_key: zeroize::Zeroizing<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Composite {
@@ -422,14 +423,21 @@ impl Composite {
     pub const DEFAULT_SEPARATOR: &str = "__";
 
     /// Start an empty composite identified by `info`.
+    ///
+    /// # Panics
+    /// Panics if the OS random source is unavailable when generating the cursor
+    /// HMAC key.
     #[must_use]
     pub fn new(info: Implementation) -> Self {
+        let mut cursor_key = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *cursor_key).expect("the OS random source is unavailable");
         Self {
             info,
             separator: Self::DEFAULT_SEPARATOR.to_owned(),
             instructions: None,
             versions: ProtocolVersion::SUPPORTED,
             mounts: Vec::new(),
+            cursor_key,
         }
     }
 
@@ -608,7 +616,7 @@ impl Composite {
     /// advertises `tools` and nothing else, just as a single server does.
     #[must_use]
     pub fn into_server(self) -> ServerBuilder<CompositeServer> {
-        self.build().into_server()
+        ServerBuilder::new(self.build())
     }
 }
 
@@ -648,7 +656,7 @@ fn validate_prefix(prefix: &str, separator: &str) -> McpResult<()> {
 
 /// The server value a [`Composite`] freezes into. Implements every capability
 /// trait by delegating to the mounts; which capabilities are *advertised* is
-/// decided by [`into_server`](CompositeServer::into_server).
+/// decided by [`McpServerCore::register`].
 #[derive(Clone)]
 pub struct CompositeServer {
     inner: Arc<Composite>,
@@ -664,42 +672,6 @@ impl std::fmt::Debug for CompositeServer {
 }
 
 impl CompositeServer {
-    /// Begin building the dispatcher, registering exactly the capabilities the
-    /// mounts provide. Shadows the blanket
-    /// [`IntoServerBuilder::into_server`](crate::IntoServerBuilder::into_server),
-    /// which would register none.
-    #[must_use]
-    pub fn into_server(self) -> ServerBuilder<Self> {
-        let (tools, resources, prompts, completions, logging) = (
-            self.any(Mounted::has_tools),
-            self.any(Mounted::has_resources),
-            self.any(Mounted::has_prompts),
-            self.any(Mounted::has_completions),
-            self.any(Mounted::has_logging),
-        );
-        let mut builder = ServerBuilder::new(self);
-        if tools {
-            builder = builder.with_tools();
-        }
-        if resources {
-            builder = builder.with_resources();
-        }
-        if prompts {
-            builder = builder.with_prompts();
-        }
-        if completions {
-            builder = builder.with_completions();
-        }
-        if logging {
-            builder = builder.with_logging();
-        }
-        builder
-    }
-
-    fn any(&self, has: impl Fn(&dyn Mounted) -> bool) -> bool {
-        self.inner.mounts.iter().any(|m| has(m.server.as_ref()))
-    }
-
     /// Walk every list this composite serves, as `request` would see them, and
     /// report the first name or URI two mounts both claim.
     ///
@@ -974,13 +946,51 @@ pub(crate) fn resume_at<'a>(
     Ok((at, Some(own.to_owned())))
 }
 
-/// Wrap a mount's own cursor so the next request resumes at that mount.
-fn resume_cursor(mount: &Mount, own: &str) -> String {
-    let mut out = String::with_capacity(mount.cursor_id.len() + 1 + own.len());
-    out.push_str(&mount.cursor_id);
-    out.push(CURSOR_SEP);
-    out.push_str(own);
-    out
+/// Wrap a mount's own cursor and authenticate it with the composite's HMAC key
+/// so forged, tampered, or cross-server cursors are rejected.
+fn sign_resume_cursor(key: &[u8; 32], mount: &Mount, own: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    let mut plain = String::with_capacity(mount.cursor_id.len() + 1 + own.len());
+    plain.push_str(&mount.cursor_id);
+    plain.push(CURSOR_SEP);
+    plain.push_str(own);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("32-byte HMAC key");
+    mac.update(plain.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut raw = Vec::with_capacity(16 + plain.len());
+    raw.extend_from_slice(&tag[..16]);
+    raw.extend_from_slice(plain.as_bytes());
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// Verify an HMAC-signed composite cursor and decode it into `(mount_index, own_cursor)`.
+fn verify_resume_at<'a>(
+    key: &[u8; 32],
+    cursor_ids: impl IntoIterator<Item = &'a str>,
+    cursor: Option<&str>,
+) -> McpResult<(usize, Option<String>)> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    let Some(cursor) = cursor else {
+        return Ok((0, None));
+    };
+    let bad = || {
+        McpError::invalid_params(format!(
+            "not a cursor this server issued: `{}`",
+            turbomcp_core::budget::shortened(cursor, 120)
+        ))
+    };
+    let raw = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad())?;
+    if raw.len() <= 16 {
+        return Err(bad());
+    }
+    let (tag, payload) = raw.split_at(16);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("32-byte HMAC key");
+    mac.update(payload);
+    mac.verify_truncated_left(tag).map_err(|_| bad())?;
+    let plain = core::str::from_utf8(payload).map_err(|_| bad())?;
+    resume_at(cursor_ids, Some(plain))
 }
 
 /// One page of a composed list.
@@ -999,12 +1009,15 @@ macro_rules! page_through {
     ($self:ident, $ctx:ident, $params:ident, $dispatch:ident, $field:ident, $result:ty,
      |$mount:ident, $item:ident| $adapt:block) => {{
         let mounts = &$self.inner.mounts;
-        let (start, mut own) = resume_at(
+        let (start, mut own) = verify_resume_at(
+            &$self.inner.cursor_key,
             mounts.iter().map(|m| m.cursor_id.as_str()),
             $params.cursor.as_deref(),
         )?;
         let mut items = Vec::new();
         let mut next = None;
+        let mut meta = serde_json::Map::new();
+        let mut extra = serde_json::Map::new();
         for $mount in &mounts[start..] {
             let mut params = $params.clone();
             // Only the mount the cursor names gets one; the rest start fresh.
@@ -1013,18 +1026,26 @@ macro_rules! page_through {
                 continue;
             };
             let page = fut.await?;
+            for (k, v) in page.meta {
+                meta.entry(k).or_insert(v);
+            }
+            for (k, v) in page.extra {
+                extra.entry(k).or_insert(v);
+            }
             #[allow(unused_mut)]
             for mut $item in page.$field {
                 $adapt
                 items.push($item);
             }
             if let Some(cursor) = page.next_cursor {
-                next = Some(resume_cursor($mount, &cursor));
+                next = Some(sign_resume_cursor(&$self.inner.cursor_key, $mount, &cursor));
                 break;
             }
         }
         let mut out = <$result>::new(items);
         out.next_cursor = next;
+        out.meta = meta;
+        out.extra = extra;
         Ok(out)
     }};
 }
@@ -1040,6 +1061,35 @@ impl McpServerCore for CompositeServer {
 
     fn instructions(&self) -> Option<String> {
         self.inner.instructions.clone()
+    }
+
+    fn register(&self, mut router: MethodRouter<Self>) -> MethodRouter<Self> {
+        let (mut tools, mut resources, mut prompts, mut completions, mut logging) =
+            (false, false, false, false, false);
+        for mount in &self.inner.mounts {
+            let s = mount.server.as_ref();
+            tools |= s.has_tools();
+            resources |= s.has_resources();
+            prompts |= s.has_prompts();
+            completions |= s.has_completions();
+            logging |= s.has_logging();
+        }
+        if tools {
+            router = router.with_tools();
+        }
+        if resources {
+            router = router.with_resources();
+        }
+        if prompts {
+            router = router.with_prompts();
+        }
+        if completions {
+            router = router.with_completions();
+        }
+        if logging {
+            router = router.with_logging();
+        }
+        router
     }
 
     async fn on_initialize(&self, ctx: &crate::InitializeContext) -> McpResult<()> {
@@ -1448,11 +1498,23 @@ impl WithCompletions for CompositeServer {
                     None => Ok(neutral::CompleteResult::new(vec![])),
                 }
             }
-            // A resource-template reference names a URI, which is not
-            // prefixed. Ask each mount that completes and take the first
-            // non-empty answer: an empty completion is always a legal reply, so
-            // a mount that doesn't own the template declines by returning one.
-            neutral::CompletionReference::ResourceTemplate { .. } => {
+            // A resource-template reference names a URI template, which is not
+            // prefixed. Route directly to the mount that declares the template
+            // when possible, falling back to scanning completing mounts.
+            neutral::CompletionReference::ResourceTemplate { uri, .. } => {
+                let template_uri = uri.clone();
+                for mount in &self.inner.mounts {
+                    if let Some(lookup) = mount.server.lookup_resource_template(
+                        ListResourceTemplatesContext::new(ctx.base.clone()),
+                        template_uri.clone(),
+                    ) && lookup.await?.is_some()
+                    {
+                        return match mount.server.complete(ctx.clone(), params) {
+                            Some(fut) => fut.await,
+                            None => Ok(neutral::CompleteResult::new(vec![])),
+                        };
+                    }
+                }
                 for mount in &self.inner.mounts {
                     let Some(fut) = mount.server.complete(ctx.clone(), params.clone()) else {
                         continue;

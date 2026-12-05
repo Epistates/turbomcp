@@ -83,7 +83,7 @@ pub trait McpServerCore: Clone + Send + Sync + 'static {
     /// overrides it (`router.with_tools()`, …) or leaves it empty and chains
     /// the builder's `with_*` methods instead.
     #[must_use]
-    fn register(router: crate::MethodRouter<Self>) -> crate::MethodRouter<Self>
+    fn register(&self, router: crate::MethodRouter<Self>) -> crate::MethodRouter<Self>
     where
         Self: Sized,
     {

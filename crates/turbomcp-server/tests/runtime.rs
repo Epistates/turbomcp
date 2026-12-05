@@ -71,7 +71,7 @@ impl McpServerCore for Echo {
         Implementation::new("echo", "1.0.0")
     }
 
-    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
         router.with_tools()
     }
 }
@@ -454,7 +454,7 @@ async fn a_handshake_answered_by_the_call_timeout_leaves_no_session() {
 /// real tool from a name nobody resolved; an unknown name stays unmarked.
 #[tokio::test]
 async fn a_found_tool_is_marked_for_telemetry() {
-    use turbomcp_service::__private::TargetFound;
+    use turbomcp_service::spi::TargetFound;
     let dispatcher = Echo.into_server().build();
     for (name, expected) in [("echo", true), ("nowhere", false)] {
         let found = TargetFound::default();
@@ -490,7 +490,7 @@ impl McpServerCore for Lingerer {
         Implementation::new("lingerer", "1.0.0")
     }
 
-    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
         router.with_tools()
     }
 }

@@ -290,14 +290,21 @@ async fn failed_tool_reports_failed_status_and_error_result() {
     .await;
     let task_id = created["task"]["taskId"].as_str().unwrap().to_owned();
 
-    // The result is the JSON-RPC error the underlying call would have raised.
+    // The result is the JSON-RPC error the underlying call would have raised
+    // (internal errors are masked by default on the wire).
     let r = raw(
         &mut svc,
         JsonRpcRequest::new(2, "tasks/result", Some(json!({ "taskId": task_id }))),
     )
     .await;
     let err = r.error.expect("failed task error");
-    assert!(err.message.contains("tool exploded"));
+    assert_eq!(err.code, turbomcp_core::codes::INTERNAL_ERROR);
+    assert!(
+        err.message.starts_with("internal error (ref: "),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert!(!err.message.contains("tool exploded"));
 
     let got = ok(
         &mut svc,
@@ -309,7 +316,7 @@ async fn failed_tool_reports_failed_status_and_error_result() {
         got["statusMessage"]
             .as_str()
             .unwrap()
-            .contains("tool exploded")
+            .starts_with("internal error (ref: ")
     );
 }
 

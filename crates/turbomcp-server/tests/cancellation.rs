@@ -296,7 +296,7 @@ impl McpServerCore for Stubborn {
         Implementation::new("stubborn", "0.1.0")
     }
 
-    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
         router.with_tools()
     }
 }

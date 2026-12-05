@@ -1,6 +1,10 @@
 //! Support items called by `#[server]`-generated code. Not part of the stable
 //! API — do not depend on it directly.
 
+pub use schemars;
+pub use serde;
+pub use serde_json;
+
 use serde_json::Value;
 
 /// A prompt argument or template capture as a handler's parameter type:

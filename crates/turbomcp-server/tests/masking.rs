@@ -22,7 +22,7 @@ impl McpServerCore for Leaky {
         Implementation::new("leaky", "1.0.0")
     }
 
-    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
         router.with_tools().with_resources()
     }
 }
@@ -80,7 +80,7 @@ async fn call(masked: bool, method: &str, params: Value) -> Value {
     let builder = if masked {
         builder.with_masked_internal_errors()
     } else {
-        builder
+        builder.with_verbose_internal_errors()
     };
     let mut svc = builder.build();
     let mut params = params;
@@ -141,9 +141,35 @@ async fn a_tool_failure_is_not_masked() {
     );
 }
 
-/// Off by default.
+/// Masked by default; `with_verbose_internal_errors` opts out for dev/tests.
 #[tokio::test]
-async fn unmasked_by_default() {
+async fn masked_by_default_and_verbose_opts_out() {
+    let mut svc = Leaky.into_server().build();
+    let request: McpRequest = JsonRpcRequest::new(
+        1,
+        "tools/call",
+        Some(json!({
+            "name": "query",
+            "arguments": {},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+        })),
+    )
+    .into();
+    let Some(JsonRpcMessage::Response(response)) =
+        svc.ready().await.unwrap().call(request).await.unwrap()
+    else {
+        panic!("expected response");
+    };
+    let default_reply = serde_json::to_value(response).unwrap();
+    assert!(
+        is_reference(default_reply["error"]["message"].as_str().unwrap()),
+        "default should mask internal errors: {default_reply}"
+    );
+    assert!(!default_reply.to_string().contains("hunter2"));
+
     let reply = call(false, "tools/call", tool("query")).await;
     assert!(
         reply["error"]["message"]

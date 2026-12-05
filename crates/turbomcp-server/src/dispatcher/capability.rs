@@ -22,7 +22,7 @@ use turbomcp_protocol::v2025_06_18::types as v0618;
 use turbomcp_protocol::v2025_11_25::types as legacy;
 use turbomcp_protocol::v2026_07_28::types as v0728;
 use turbomcp_protocol::{methods, neutral};
-use turbomcp_service::__private::mcp_headers;
+use turbomcp_service::spi::mcp_headers;
 
 use crate::context::{
     CallToolContext, CompleteContext, GetPromptContext, ListPromptsContext,
@@ -244,7 +244,7 @@ pub(crate) fn check_header_mirrors(
             Value::Array(_) | Value::Object(_) => true,
             Value::Number(n) => n
                 .as_f64()
-                .is_some_and(|f| f.abs() > 9_007_199_254_740_991.0),
+                .is_some_and(|f| f.fract() != 0.0 || f.abs() > 9_007_199_254_740_991.0),
             _ => false,
         };
         if let Some(body) = body
@@ -567,6 +567,9 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             finish::<_, W::ListResourceTemplates>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_READ => {
+            if !router.has_resources() {
+                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
+            }
             let params = match parse_read_resource_params(req.params.as_ref()) {
                 Ok(p) => p,
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
@@ -636,7 +639,7 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             let fut = with_cache_default(
                 fut,
                 shared.cache.resources_read,
-                shared.visibility.is_some(),
+                shared.visibility.is_some() || ctx.identity.is_authenticated(),
             );
             finish_mrtr::<_, W::ReadResource>(
                 id,
@@ -659,11 +662,17 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                 list_params,
             );
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_prompts);
-            let fut =
-                with_cache_default(fut, shared.cache.prompts_list, shared.visibility.is_some());
+            let fut = with_cache_default(
+                fut,
+                shared.cache.prompts_list,
+                shared.visibility.is_some() || ctx.identity.is_authenticated(),
+            );
             finish::<_, W::ListPrompts>(id, method, &W::VERSION, fut).await
         }
         methods::request::PROMPTS_GET => {
+            if !router.has_prompts() {
+                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
+            }
             let params = match parse_get_prompt_params(req.params.as_ref()) {
                 Ok(p) => p,
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
@@ -719,6 +728,11 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             .await
         }
         methods::request::COMPLETION_COMPLETE => {
+            // An unadvertised capability is `-32601` before anything else is
+            // looked at, whatever the request names or carries.
+            if !router.has_completions() {
+                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
+            }
             let params = match parse_complete_params(req.params.as_ref()) {
                 Ok(p) => p,
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
@@ -732,11 +746,6 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             // be visibility-checked, so it is refused rather than waved
             // through — the same answer `parse_complete_params` gives an
             // unknown `ref` type, which is the only way to reach it.
-            // An unadvertised capability is `-32601` before anything else is
-            // looked at, whatever the request names.
-            if !router.has_completions() {
-                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
-            }
             match completion_refusal(shared, router, &server, &ctx, &params.reference).await {
                 Ok(None) => {}
                 Ok(Some(refusal)) | Err(refusal) => {
@@ -836,6 +845,13 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
     shared: &Shared,
     id: RequestId,
 ) -> Result<(neutral::CallToolParams, Arc<neutral::Tool>), Box<JsonRpcMessage>> {
+    if !router.has_tools() {
+        return Err(Box::new(error_response_for(
+            id,
+            &W::VERSION,
+            &McpError::method_not_found(methods::request::TOOLS_CALL),
+        )));
+    }
     if W::MRTR {
         validate_mrtr_envelope(req).map_err(|e| error_response_for(id.clone(), &W::VERSION, &e))?;
     }
@@ -876,10 +892,7 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
         return Err(Box::new(unknown()));
     }
     // Found and visible: telemetry may name it, whatever happens next.
-    if let Some(found) = ctx
-        .extensions
-        .get::<turbomcp_service::__private::TargetFound>()
-    {
+    if let Some(found) = ctx.extensions.get::<turbomcp_service::spi::TargetFound>() {
         found.set();
     }
     // Declared scopes are checked here, before any path can act on the call:
@@ -900,14 +913,25 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
     // The request's own `arguments`, borrowed: the parsed params hold a copy,
     // and cloning it again per call only to validate was waste. Anything but
     // an object (absent, `null`) is validated as the parsed params read it.
+    // For optional `x-mcp-header` properties, strip explicit `null` values
+    // before schema validation so omitted optional mirrored arguments validate
+    // cleanly against non-nullable property schemas.
     let parsed;
-    let arguments = match req.params.as_ref().and_then(|p| p.get("arguments")) {
+    let stripped;
+    let raw_arguments = match req.params.as_ref().and_then(|p| p.get("arguments")) {
         Some(raw @ Value::Object(_)) => raw,
         _ if params.arguments.is_empty() => &*EMPTY_ARGUMENTS,
         _ => {
             parsed = Value::Object(params.arguments.clone());
             &parsed
         }
+    };
+    let arguments = match strip_optional_null_header_args(&tool.input_schema, raw_arguments) {
+        Some(cleaned) => {
+            stripped = cleaned;
+            &stripped
+        }
+        None => raw_arguments,
     };
     shared
         .validators
@@ -930,6 +954,34 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
 /// What a `tools/call` without `arguments` is validated as.
 static EMPTY_ARGUMENTS: std::sync::LazyLock<Value> =
     std::sync::LazyLock::new(|| Value::Object(Map::new()));
+
+/// Strip `Value::Null` entries for optional top-level `x-mcp-header` properties
+/// so omitted optional header-mirrored arguments do not fail schema validation.
+/// Returns `None` when no stripping is needed (zero allocation on the hot path).
+fn strip_optional_null_header_args(schema: &Value, arguments: &Value) -> Option<Value> {
+    let args = arguments.as_object()?;
+    let props = schema.get("properties")?.as_object()?;
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let needs_strip = args.iter().any(|(k, v)| {
+        v.is_null()
+            && !required.contains(&k.as_str())
+            && props.get(k).and_then(|p| p.get("x-mcp-header")).is_some()
+    });
+    if !needs_strip {
+        return None;
+    }
+    let mut cleaned = args.clone();
+    cleaned.retain(|k, v| {
+        !(v.is_null()
+            && !required.contains(&k.as_str())
+            && props.get(k).and_then(|p| p.get("x-mcp-header")).is_some())
+    });
+    Some(Value::Object(cleaned))
+}
 
 /// A digest of the request a `requestState` belongs to: "the method name and a
 /// digest of its salient parameters". The params are RFC 8785 canonical JSON,

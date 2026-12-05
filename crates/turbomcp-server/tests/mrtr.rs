@@ -425,7 +425,8 @@ async fn undeclared_elicitation_capability_is_an_error_not_input_required() {
 /// instead.
 #[tokio::test]
 async fn a_bare_input_required_sentinel_is_a_server_error() {
-    let mut svc = dispatcher();
+    let mut svc =
+        dispatcher_with(turbomcp_server::ServerConfig::new().with_verbose_internal_errors());
     let out = call(
         &mut svc,
         JsonRpcRequest::new(
@@ -462,8 +463,11 @@ async fn an_oversized_resume_state_fails_the_turn_cleanly() {
             Some(json!({ "name": "hoard", "arguments": {}, "_meta": meta() })),
         )
     };
-    let mut tight =
-        dispatcher_with(turbomcp_server::ServerConfig::new().with_request_state_limit(32 * 1024));
+    let mut tight = dispatcher_with(
+        turbomcp_server::ServerConfig::new()
+            .with_verbose_internal_errors()
+            .with_request_state_limit(32 * 1024),
+    );
     let out = call(&mut tight, hoard()).await;
     assert_eq!(out["error"]["code"], -32603, "{out}");
     assert!(

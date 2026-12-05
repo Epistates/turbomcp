@@ -132,7 +132,7 @@ pub(super) async fn task_augmented_call<S: McpServerCore>(
     let task_owner = owner(&sid, &ctx.extensions);
     let reply_queued = ctx
         .extensions
-        .get::<turbomcp_service::__private::ReplyQueued>()
+        .get::<turbomcp_service::spi::ReplyQueued>()
         .cloned();
     let quota = crate::tasks::quota_key(&ctx);
     // The call outlives its request: what it sends on the call's behalf may
@@ -238,7 +238,7 @@ pub(super) async fn task_augmented_call<S: McpServerCore>(
                 }
             }
             Ok(Err(e)) => TaskOutcome::Error(crate::masking::mask_jsonrpc_error(
-                e.to_jsonrpc_error(&VERSION),
+                e.to_jsonrpc_error_verbose(&VERSION),
                 mask,
             )),
             Err(panic) => {

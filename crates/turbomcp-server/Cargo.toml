@@ -12,9 +12,16 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "server", "llm", "ai", "tools"]
 categories = ["network-programming", "asynchronous"]
 
+[features]
+default = ["schema-validation", "uri-templates"]
+# Validate tool inputs and structured outputs against their JSON Schemas.
+schema-validation = ["dep:jsonschema"]
+# RFC 6570 URI template matching for `#[resource("…/{var}")]`.
+uri-templates = ["dep:regex", "dep:percent-encoding"]
+
 [dependencies]
 parking_lot = { workspace = true }
-jsonschema = { workspace = true }
+jsonschema = { workspace = true, optional = true }
 moka = { workspace = true, features = ["sync"] }
 turbomcp-core = { workspace = true, features = ["std"] }
 turbomcp-protocol = { workspace = true }
@@ -35,11 +42,12 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 time = { workspace = true, features = ["std", "formatting"] }
 chacha20poly1305 = { workspace = true }
 serde_json_canonicalizer = { workspace = true }
+hmac = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
 getrandom = { workspace = true }
-regex = { workspace = true }
-percent-encoding = { workspace = true }
+regex = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

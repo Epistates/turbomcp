@@ -47,6 +47,14 @@ impl IconSpec {
     }
 }
 
+/// Explicit `#[tool(task = ...)]` support mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskSupportKind {
+    Optional,
+    Required,
+    Forbidden,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum RoleKind {
     User,
@@ -256,8 +264,8 @@ pub(super) enum Hook {
 /// The methods implementing each hook, at most one each.
 #[derive(Default)]
 pub(super) struct Hooks {
-    pub(super) initialize: Option<Ident>,
-    pub(super) cancelled: Option<Ident>,
+    pub(super) initialize: Option<(Ident, Vec<Attribute>)>,
+    pub(super) cancelled: Option<(Ident, Vec<Attribute>)>,
 }
 
 impl Hooks {
@@ -296,7 +304,13 @@ impl Hooks {
                 ));
             }
         }
-        *slot = Some(f.sig.ident.clone());
+        let cfgs = f
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("cfg"))
+            .cloned()
+            .collect();
+        *slot = Some((f.sig.ident.clone(), cfgs));
         Ok(())
     }
 }
@@ -361,7 +375,7 @@ impl MarkerKind {
             ),
             Self::Prompt => matches!(
                 key,
-                "description" | "name" | "title" | "tags" | "icon" | "meta"
+                "description" | "name" | "title" | "scopes" | "tags" | "icon" | "meta"
             ),
             Self::Resource => matches!(
                 key,
@@ -369,6 +383,7 @@ impl MarkerKind {
                     | "name"
                     | "title"
                     | "mime_type"
+                    | "scopes"
                     | "tags"
                     | "icon"
                     | "meta"
@@ -423,8 +438,8 @@ pub(super) enum ArgKind {
     Name(LitStr),
     Title(Expr),
     MimeType(Expr),
-    /// `task` / `task = "optional"` (`false`) or `task = "required"` (`true`).
-    Task(bool),
+    /// `task` / `task = "optional"` / `task = "required"` / `task = "forbidden"`.
+    Task(TaskSupportKind),
     Scopes(Vec<String>),
     Tags(Vec<String>),
     Hint(HintKind, bool),
@@ -529,7 +544,7 @@ impl Parse for MarkerArg {
         // `task` is a flag; the rest take a value, so their shape is checked here
         // and the marker gate (which key belongs on which marker) runs later.
         let kind = match key.as_str() {
-            "task" => ArgKind::Task(task_required(&meta)?),
+            "task" => ArgKind::Task(task_support(&meta)?),
             "description" => ArgKind::Desc(name_value_expr(&meta, &key)?),
             "name" => ArgKind::Name(name_value_lit(&meta, &key)?),
             "title" => ArgKind::Title(name_value_expr(&meta, &key)?),
@@ -643,27 +658,28 @@ pub(super) fn name_value_lit(meta: &Meta, key: &str) -> syn::Result<LitStr> {
     }
 }
 
-/// `task` alone or `task = "optional"` is `false`; `task = "required"` is
-/// `true`; anything else is an error at the value.
-pub(super) fn task_required(meta: &Meta) -> syn::Result<bool> {
+/// `task` alone or `task = "optional"` is `Optional`; `task = "required"` is
+/// `Required`; `task = "forbidden"` is `Forbidden`.
+pub(super) fn task_support(meta: &Meta) -> syn::Result<TaskSupportKind> {
     match meta {
-        Meta::Path(_) => Ok(false),
+        Meta::Path(_) => Ok(TaskSupportKind::Optional),
         Meta::NameValue(_) => {
             let value = name_value_str(meta, "task")?;
             match value.as_str() {
-                "optional" => Ok(false),
-                "required" => Ok(true),
+                "optional" => Ok(TaskSupportKind::Optional),
+                "required" => Ok(TaskSupportKind::Required),
+                "forbidden" => Ok(TaskSupportKind::Forbidden),
                 _ => Err(syn::Error::new(
                     meta.span(),
                     format!(
-                        "`task` is `task`, `task = \"optional\"` or `task = \"required\"`, not `{value}`"
+                        "`task` is `task`, `task = \"optional\"`, `task = \"required\"`, or `task = \"forbidden\"`, not `{value}`"
                     ),
                 )),
             }
         }
         Meta::List(_) => Err(syn::Error::new(
             meta.span(),
-            "`task` is `task`, `task = \"optional\"` or `task = \"required\"`",
+            "`task` is `task`, `task = \"optional\"`, `task = \"required\"`, or `task = \"forbidden\"`",
         )),
     }
 }
@@ -788,7 +804,7 @@ pub(super) fn meta_arg(meta: &Meta) -> syn::Result<Vec<(LitStr, TokenStream)>> {
         .into_iter()
         .map(|Entry(key, value)| {
             let k = key.value();
-            if k.starts_with("io.modelcontextprotocol/") || k.starts_with("io.turbomcp/") {
+            if is_reserved_meta_prefix(&k) {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
@@ -799,6 +815,37 @@ pub(super) fn meta_arg(meta: &Meta) -> syn::Result<Vec<(LitStr, TokenStream)>> {
             Ok((key, value))
         })
         .collect()
+}
+
+/// Mirror `turbomcp_core::meta::is_reserved_mcp_prefix` + TurboMCP's own
+/// `io.turbomcp/` / `turbomcp.org/` namespace at compile time.
+fn is_reserved_meta_prefix(key: &str) -> bool {
+    let Some((prefix, _)) = key.split_once('/') else {
+        return false;
+    };
+    let lower = prefix.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if matches!(
+        lower.as_str(),
+        "io.modelcontextprotocol" | "modelcontextprotocol.io" | "io.turbomcp" | "turbomcp.org"
+    ) {
+        return true;
+    }
+    // Reverse-DNS subdomains of modelcontextprotocol.{io,org} or *.modelcontextprotocol.*
+    if labels.len() >= 2 {
+        let first_two = (labels[0], labels[1]);
+        let last_two = (labels[labels.len() - 2], labels[labels.len() - 1]);
+        if matches!(
+            first_two,
+            ("io", "modelcontextprotocol") | ("org", "modelcontextprotocol") | ("io", "turbomcp")
+        ) || matches!(
+            last_two,
+            ("modelcontextprotocol", "io") | ("modelcontextprotocol", "org") | ("turbomcp", "org")
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `audience("user", "assistant")`, as parsed [`RoleKind`]s.
@@ -823,23 +870,23 @@ pub(super) fn audience_arg(meta: &Meta) -> syn::Result<Vec<RoleKind>> {
 /// literals like `-0.5`, and coercing integer `0`/`1` to `f64`).
 pub(super) fn priority_arg(meta: &Meta) -> syn::Result<Expr> {
     let value = name_value_expr(meta, "priority")?;
+    if matches!(
+        &value,
+        Expr::Unary(syn::ExprUnary {
+            op: syn::UnOp::Neg(_),
+            ..
+        })
+    ) {
+        return Err(syn::Error::new(
+            value.span(),
+            "`priority` is a number from 0.0 to 1.0",
+        ));
+    }
     let literal_number = match &value {
         Expr::Lit(ExprLit { lit, .. }) => match lit {
             Lit::Float(f) => Some(f.base10_parse::<f64>().ok()),
             Lit::Int(i) => Some(i.base10_parse::<f64>().ok()),
             _ => Some(None),
-        },
-        Expr::Unary(syn::ExprUnary {
-            op: syn::UnOp::Neg(_),
-            expr,
-            ..
-        }) => match &**expr {
-            Expr::Lit(ExprLit { lit, .. }) => match lit {
-                Lit::Float(f) => Some(f.base10_parse::<f64>().ok().map(|n| -n)),
-                Lit::Int(i) => Some(i.base10_parse::<f64>().ok().map(|n| -n)),
-                _ => Some(None),
-            },
-            _ => None,
         },
         _ => None,
     };
@@ -921,8 +968,7 @@ pub(super) struct MarkerArgs {
     pub(super) name: Option<LitStr>,
     pub(super) title: Option<Expr>,
     pub(super) mime_type: Option<Expr>,
-    pub(super) task: bool,
-    pub(super) task_required: bool,
+    pub(super) task_support: Option<TaskSupportKind>,
     pub(super) scopes: Vec<String>,
     pub(super) tags: Vec<String>,
     pub(super) hints: ToolHints,
@@ -982,12 +1028,8 @@ impl MarkerArgs {
                 ArgKind::Name(s) => set_once(&mut parsed.name, s, a.span, "name")?,
                 ArgKind::Title(s) => set_once(&mut parsed.title, s, a.span, "title")?,
                 ArgKind::MimeType(s) => set_once(&mut parsed.mime_type, s, a.span, "mime_type")?,
-                ArgKind::Task(required) => {
-                    if parsed.task {
-                        return Err(syn::Error::new(a.span, "duplicate `task` argument"));
-                    }
-                    parsed.task = true;
-                    parsed.task_required = required;
+                ArgKind::Task(support) => {
+                    set_once(&mut parsed.task_support, support, a.span, "task")?;
                 }
                 ArgKind::Scopes(s) => {
                     if seen_scopes {
@@ -1049,7 +1091,24 @@ impl MarkerArgs {
 /// matching the bare identifier alone let the qualified spellings through
 /// as plain methods that registered nothing.
 pub(super) fn attr_named(attr: &Attribute, name: &str) -> bool {
-    attr.path().segments.last().is_some_and(|s| s.ident == name)
+    let segs = &attr.path().segments;
+    match segs.len() {
+        1 => segs[0].ident == name,
+        2 => {
+            let first = segs[0].ident.to_string();
+            !matches!(
+                first.as_str(),
+                "serde" | "schemars" | "tokio" | "tracing" | "clippy" | "rustfmt" | "core" | "std"
+            ) && segs[1].ident == name
+        }
+        3 => {
+            let first = &segs[0].ident;
+            (first == "turbomcp" || first == "turbomcp_server")
+                && segs[1].ident == "prelude"
+                && segs[2].ident == name
+        }
+        _ => false,
+    }
 }
 
 pub(super) const MARKERS: [&str; 6] = [

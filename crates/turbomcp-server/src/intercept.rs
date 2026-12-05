@@ -358,3 +358,43 @@ closure_interceptor!(
     neutral::ListToolsResult,
     NextListTools
 );
+closure_interceptor!(
+    /// An interceptor around every `prompts/list` page.
+    on_list_prompts,
+    OnListPrompts,
+    list_prompts,
+    ListPromptsContext,
+    neutral::ListParams,
+    neutral::ListPromptsResult,
+    NextListPrompts
+);
+closure_interceptor!(
+    /// An interceptor around every `resources/list` page.
+    on_list_resources,
+    OnListResources,
+    list_resources,
+    ListResourcesContext,
+    neutral::ListParams,
+    neutral::ListResourcesResult,
+    NextListResources
+);
+closure_interceptor!(
+    /// An interceptor around every `resources/templates/list` page.
+    on_list_resource_templates,
+    OnListResourceTemplates,
+    list_resource_templates,
+    ListResourceTemplatesContext,
+    neutral::ListParams,
+    neutral::ListResourceTemplatesResult,
+    NextListResourceTemplates
+);
+closure_interceptor!(
+    /// An interceptor around every `completion/complete`.
+    on_complete,
+    OnComplete,
+    complete,
+    CompleteContext,
+    neutral::CompleteParams,
+    neutral::CompleteResult,
+    NextComplete
+);

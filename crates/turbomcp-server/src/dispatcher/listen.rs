@@ -187,6 +187,9 @@ pub(super) async fn handle_subscriptions_listen<S: McpServerCore>(
                         extension.id(),
                     )));
                 }
+                SubscribeOutcome::InvalidParams(message) => {
+                    return Ok(Some(error_response(id, &McpError::invalid_params(message))));
+                }
                 SubscribeOutcome::Subscribed(contribution) => {
                     if let (Some(ack_obj), Some(extra)) =
                         (ack_notifications.as_object_mut(), contribution.as_object())

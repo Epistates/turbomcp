@@ -134,16 +134,17 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
 
     let mut registrations = TokenStream::new();
     if !tools.is_empty() {
-        registrations.extend(quote!(.with_tools()));
+        registrations.extend(quote!(router = router.with_tools();));
     }
     if !resources.is_empty() {
-        registrations.extend(quote!(.with_resources()));
+        registrations.extend(quote!(router = router.with_resources();));
     }
     if !prompts.is_empty() {
-        registrations.extend(quote!(.with_prompts()));
+        registrations.extend(quote!(router = router.with_prompts();));
     }
-    if completion.is_some() {
-        registrations.extend(quote!(.with_completions()));
+    if let Some(c) = completion.as_ref() {
+        let cfgs = &c.cfgs;
+        registrations.extend(quote!(#(#cfgs)* { router = router.with_completions(); }));
     }
     let core_impl = gen_core_impl(&target, &args, &registrations, &hooks)?;
     let entry_head = target.head(None);
@@ -545,14 +546,29 @@ fn option_inner(ty: &Type) -> &Type {
     ty
 }
 
-/// Whether a type is `Option<…>`.
+/// Whether a type is `Option<T>` (`Option<T>`, `core::option::Option<T>`, or
+/// `std::option::Option<T>` with an angle-bracketed type argument).
 fn type_is_option(ty: &Type) -> bool {
-    if let Type::Path(p) = ty
-        && let Some(seg) = p.path.segments.last()
-    {
-        return seg.ident == "Option";
+    let Type::Path(p) = ty else { return false };
+    if p.qself.is_some() {
+        return false;
     }
-    false
+    let Some(last) = p.path.segments.last() else {
+        return false;
+    };
+    if last.ident != "Option" || first_generic_type(last).is_none() {
+        return false;
+    }
+    match p.path.segments.len() {
+        1 => true,
+        3 => {
+            let mut it = p.path.segments.iter();
+            let first = it.next().unwrap();
+            let second = it.next().unwrap();
+            (first.ident == "core" || first.ident == "std") && second.ident == "option"
+        }
+        _ => false,
+    }
 }
 
 /// The first angle-bracketed generic type argument of a path segment, if any

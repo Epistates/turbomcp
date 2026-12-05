@@ -37,7 +37,7 @@ use turbomcp_core::{
 };
 use turbomcp_protocol::methods;
 use turbomcp_protocol::v2026_07_28::types as v0728;
-use turbomcp_service::__private::SessionStreams;
+use turbomcp_service::spi::SessionStreams;
 use turbomcp_service::{Delivery, Peer, Reserved};
 
 /// How long a `*_list_changed` burst is allowed to accumulate before the one
@@ -147,10 +147,16 @@ struct Subscription {
 #[derive(Default)]
 pub(crate) struct SubscriptionRegistry {
     inner: Mutex<HashMap<(String, RequestId), Subscription>>,
+    /// Inverted index: URI → draft `(connection_id, request_id)` subscribers.
+    draft_by_uri: Mutex<HashMap<String, HashSet<(String, RequestId)>>>,
     /// Legacy (`2025-11-25`) per-session routes, keyed by session id.
     legacy: Mutex<HashMap<String, LegacyRoute>>,
-    /// One pending-flush flag per [`ListChangedKind`] slot.
+    /// Inverted index: URI → legacy `session_id` subscribers.
+    legacy_by_uri: Mutex<HashMap<String, HashSet<String>>>,
+    /// One pending-flush flag per [`ListChangedKind`] slot (local delivery).
     pending: [AtomicBool; 3],
+    /// One pending-flush flag per [`ListChangedKind`] slot (bus publish).
+    bus_pending: [AtomicBool; 3],
     /// The most legacy routes kept: the session backend's capacity (`0` for
     /// [`SessionStore::DEFAULT_CAPACITY`]).
     ///
@@ -162,12 +168,15 @@ pub(crate) struct SubscriptionRegistry {
     watcher: std::sync::OnceLock<Watcher>,
 }
 
+/// Bounded capacity of the watcher hook event channel.
+const WATCHER_QUEUE_CAPACITY: usize = 4096;
+
 /// Runs the server's watch hooks, in the order the registry saw the events,
 /// on one task of its own (started with the first event, which always comes
 /// from inside the runtime).
 pub(crate) struct Watcher {
-    tx: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
-    rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<(String, bool)>>>,
+    tx: tokio::sync::mpsc::Sender<(String, bool)>,
+    rx: Mutex<Option<tokio::sync::mpsc::Receiver<(String, bool)>>>,
     run: Arc<dyn Fn(String, bool) -> Option<futures::future::BoxFuture<'static, ()>> + Send + Sync>,
 }
 
@@ -177,7 +186,7 @@ impl Watcher {
             dyn Fn(String, bool) -> Option<futures::future::BoxFuture<'static, ()>> + Send + Sync,
         >,
     ) -> Self {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(WATCHER_QUEUE_CAPACITY);
         Self {
             tx,
             rx: Mutex::new(Some(rx)),
@@ -196,7 +205,9 @@ impl Watcher {
                 }
             });
         }
-        let _ = self.tx.send((uri, start));
+        if let Err(err) = self.tx.try_send((uri, start)) {
+            tracing::warn!(error = %err, "resource watcher queue full; dropping watch transition");
+        }
     }
 }
 
@@ -273,6 +284,7 @@ impl SubscriptionRegistry {
         under_lock: impl FnOnce(),
     ) -> Result<(), McpError> {
         let mut live = self.lock();
+        let mut draft_by_uri = self.draft_by_uri.lock();
         let mut gone = Vec::new();
         // Reclaim subscriptions whose connection has since closed. `publish`
         // does this too, but a server whose data never changes never publishes,
@@ -281,9 +293,17 @@ impl SubscriptionRegistry {
         // is also where it shrinks; a closed peer *is* what dead means, so
         // this can never disturb a live subscription. O(n) under a lock, but n
         // is the number of open subscriptions and a listen is a rare event.
-        live.retain(|_, sub| {
+        live.retain(|k, sub| {
             let open = sub.peer.is_open();
             if !open {
+                for uri in &sub.uris {
+                    if let Some(set) = draft_by_uri.get_mut(uri) {
+                        set.remove(k);
+                        if set.is_empty() {
+                            draft_by_uri.remove(uri);
+                        }
+                    }
+                }
                 gone.extend(sub.filter.resource_subscriptions.iter().cloned());
             }
             open
@@ -292,6 +312,7 @@ impl SubscriptionRegistry {
         if !live.contains_key(&key) {
             let per_conn = live.keys().filter(|(conn, _)| conn == &key.0).count();
             if per_conn >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
+                drop(draft_by_uri);
                 drop(live);
                 self.watch([], gone);
                 return Err(McpError::invalid_params(format!(
@@ -301,16 +322,29 @@ impl SubscriptionRegistry {
         }
         under_lock();
         let watching = filter.resource_subscriptions.clone();
+        let new_uris: HashSet<String> = filter.resource_subscriptions.iter().cloned().collect();
         if let Some(replaced) = live.insert(
-            key,
+            key.clone(),
             Subscription {
                 peer: peer.clone(),
-                uris: filter.resource_subscriptions.iter().cloned().collect(),
+                uris: new_uris.clone(),
                 filter,
             },
         ) {
+            for uri in &replaced.uris {
+                if let Some(set) = draft_by_uri.get_mut(uri) {
+                    set.remove(&key);
+                    if set.is_empty() {
+                        draft_by_uri.remove(uri);
+                    }
+                }
+            }
             gone.extend(replaced.filter.resource_subscriptions);
         }
+        for uri in new_uris {
+            draft_by_uri.entry(uri).or_default().insert(key.clone());
+        }
+        drop(draft_by_uri);
         drop(live);
         self.watch(watching, gone);
         Ok(())
@@ -319,7 +353,23 @@ impl SubscriptionRegistry {
     /// Drop the subscription opened by `(connection, id)`, if any. Wired to
     /// `notifications/cancelled` referencing the listen request id.
     pub(crate) fn remove(&self, connection: &str, id: &RequestId) -> bool {
-        let removed = self.lock().remove(&(connection.to_owned(), id.clone()));
+        let key = (connection.to_owned(), id.clone());
+        let removed = {
+            let mut live = self.lock();
+            let mut draft_by_uri = self.draft_by_uri.lock();
+            let removed = live.remove(&key);
+            if let Some(ref sub) = removed {
+                for uri in &sub.uris {
+                    if let Some(set) = draft_by_uri.get_mut(uri) {
+                        set.remove(&key);
+                        if set.is_empty() {
+                            draft_by_uri.remove(uri);
+                        }
+                    }
+                }
+            }
+            removed
+        };
         match removed {
             Some(sub) => {
                 self.watch([], sub.filter.resource_subscriptions);
@@ -385,10 +435,19 @@ impl SubscriptionRegistry {
             // route would otherwise deliver every notification twice and keep
             // sending updates for URIs the new session never subscribed to.
             if let Some(peer) = peer {
-                routes.retain(|_, route| {
+                let mut legacy_by_uri = self.legacy_by_uri.lock();
+                routes.retain(|sid, route| {
                     let keep = route.connection.as_ref().map(Peer::id) != Some(peer.id());
                     if !keep {
-                        gone.extend(route.uris.drain());
+                        for uri in route.uris.drain() {
+                            if let Some(set) = legacy_by_uri.get_mut(&uri) {
+                                set.remove(sid);
+                                if set.is_empty() {
+                                    legacy_by_uri.remove(&uri);
+                                }
+                            }
+                            gone.push(uri);
+                        }
                     }
                     keep
                 });
@@ -449,7 +508,15 @@ impl SubscriptionRegistry {
                      unsubscribe from one first"
                 )));
             }
-            route.uris.insert(uri.clone())
+            let inserted = route.uris.insert(uri.clone());
+            if inserted {
+                self.legacy_by_uri
+                    .lock()
+                    .entry(uri.clone())
+                    .or_default()
+                    .insert(session.to_owned());
+            }
+            inserted
         };
         if added {
             self.watch([uri], gone);
@@ -461,10 +528,22 @@ impl SubscriptionRegistry {
 
     /// Legacy `resources/unsubscribe` (idempotent — unknown URIs are a no-op).
     pub(crate) fn legacy_unsubscribe(&self, session: &str, uri: &str) {
-        let removed = self
-            .lock_legacy()
-            .get_mut(session)
-            .is_some_and(|route| route.uris.remove(uri));
+        let removed = {
+            let mut routes = self.lock_legacy();
+            let removed = routes
+                .get_mut(session)
+                .is_some_and(|route| route.uris.remove(uri));
+            if removed {
+                let mut by_uri = self.legacy_by_uri.lock();
+                if let Some(set) = by_uri.get_mut(uri) {
+                    set.remove(session);
+                    if set.is_empty() {
+                        by_uri.remove(uri);
+                    }
+                }
+            }
+            removed
+        };
         if removed {
             self.watch([], [uri.to_owned()]);
         }
@@ -476,7 +555,22 @@ impl SubscriptionRegistry {
     /// receiving `*_list_changed`/`resources/updated`. Returns whether a route
     /// existed.
     pub(crate) fn legacy_remove(&self, session: &str) -> bool {
-        let Some(mut route) = self.lock_legacy().remove(session) else {
+        let Some(mut route) = ({
+            let mut routes = self.lock_legacy();
+            let removed = routes.remove(session);
+            if let Some(ref r) = removed {
+                let mut by_uri = self.legacy_by_uri.lock();
+                for uri in &r.uris {
+                    if let Some(set) = by_uri.get_mut(uri) {
+                        set.remove(session);
+                        if set.is_empty() {
+                            by_uri.remove(uri);
+                        }
+                    }
+                }
+            }
+            removed
+        }) else {
             return false;
         };
         self.watch([], route.uris.drain());
@@ -511,20 +605,55 @@ impl SubscriptionRegistry {
     }
 
     /// Immediate `notifications/resources/updated` to every subscription that
-    /// listed `uri` (draft filters and legacy `resources/subscribe` alike).
+    /// listed `uri` (draft filters and legacy `resources/subscribe` alike),
+    /// using the inverted URI indices for O(subscribers_of_uri) fan-out.
     pub(crate) async fn publish_resource_updated(&self, uri: &str) {
-        self.publish(
-            methods::notification::RESOURCES_UPDATED,
-            Some(("uri", json!(uri))),
-            |sub| sub.uris.contains(uri),
-        )
-        .await;
-        self.publish_legacy(
-            methods::notification::RESOURCES_UPDATED,
-            Some(("uri", json!(uri))),
-            |route| route.uris.contains(uri),
-        )
-        .await;
+        let draft_targets: Vec<(String, RequestId, Peer)> = {
+            let live = self.lock();
+            let by_uri = self.draft_by_uri.lock();
+            by_uri
+                .get(uri)
+                .map(|keys| {
+                    keys.iter()
+                        .filter_map(|k| {
+                            live.get(k)
+                                .map(|sub| (k.0.clone(), k.1.clone(), sub.peer.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for (connection, id, peer) in draft_targets {
+            let note = subscription_notification(
+                methods::notification::RESOURCES_UPDATED,
+                &id,
+                Some(("uri", json!(uri))),
+            );
+            if peer.offer(note) == Delivery::Closed {
+                self.remove(&connection, &id);
+            }
+        }
+
+        let legacy_targets: Vec<Peer> = {
+            let routes = self.lock_legacy();
+            let by_uri = self.legacy_by_uri.lock();
+            by_uri
+                .get(uri)
+                .map(|sessions| {
+                    sessions
+                        .iter()
+                        .filter_map(|sid| routes.get(sid).and_then(|r| r.peer(sid)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for peer in legacy_targets {
+            let note = JsonRpcNotification::new(
+                methods::notification::RESOURCES_UPDATED,
+                Some(json!({ "uri": uri })),
+            );
+            peer.offer(note.into());
+        }
     }
 
     /// Deliver `method` to every legacy session whose route passes `wants`,
@@ -596,6 +725,7 @@ impl SubscriptionRegistry {
         let mut gone = Vec::new();
         let targets: Vec<(RequestId, Peer)> = {
             let mut live = self.lock();
+            self.draft_by_uri.lock().clear();
             live.drain()
                 .map(|((_, id), sub)| {
                     gone.extend(sub.filter.resource_subscriptions);
@@ -818,8 +948,17 @@ impl ServerNotifier {
             deliver_list_changed(&self.subs, self.advertised, kind);
             return;
         }
+        // Coalesce bursts inside `COALESCE_WINDOW_MS` before publishing to the
+        // shared bus so bulk mutations don't flood cross-replica transports.
+        if self.subs.bus_pending[kind.slot()].swap(true, Ordering::AcqRel) {
+            return;
+        }
         let notifier = self.clone();
-        tokio::spawn(async move { notifier.announce(kind.change()).await });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(COALESCE_WINDOW_MS)).await;
+            notifier.subs.bus_pending[kind.slot()].store(false, Ordering::Release);
+            notifier.announce(kind.change()).await;
+        });
     }
 
     /// The tool list changed (`notifications/tools/list_changed`). A no-op on

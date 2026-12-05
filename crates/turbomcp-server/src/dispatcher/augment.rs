@@ -29,7 +29,7 @@ use crate::traits::McpServerCore;
 const VERSION: ProtocolVersion = ProtocolVersion::V2026_07_28;
 
 fn wire_error(err: &McpError) -> JsonRpcError {
-    err.to_jsonrpc_error(&VERSION)
+    err.to_jsonrpc_error_verbose(&VERSION)
 }
 
 /// Outcome of offering a draft `tools/call` to call-augmenting extensions.

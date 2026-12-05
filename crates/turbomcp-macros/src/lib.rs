@@ -264,15 +264,19 @@ fn unconsumed(name: &str, item: TokenStream) -> TokenStream {
 }
 
 /// Resolve the path to the `turbomcp` facade crate (honoring Cargo package
-/// renames like `sdk = { package = "turbomcp", ... }`), returning both its
-/// token path and its string spelling for `#[serde(crate = ...)]` /
-/// `#[schemars(crate = ...)]`.
+/// renames like `sdk = { package = "turbomcp", ... }`), falling back to
+/// `turbomcp-server` for standalone server users who don't depend on the
+/// umbrella facade.
 pub(crate) fn default_facade() -> (proc_macro2::TokenStream, String) {
     let name = match proc_macro_crate::crate_name("turbomcp") {
         Ok(proc_macro_crate::FoundCrate::Name(name)) => name,
-        // The facade exposes `extern crate self as turbomcp`, including tests.
-        Ok(proc_macro_crate::FoundCrate::Itself) | Err(_) => "turbomcp".to_owned(),
+        Ok(proc_macro_crate::FoundCrate::Itself) => "turbomcp".to_owned(),
+        Err(_) => match proc_macro_crate::crate_name("turbomcp-server") {
+            Ok(proc_macro_crate::FoundCrate::Name(name)) => name,
+            Ok(proc_macro_crate::FoundCrate::Itself) => "turbomcp_server".to_owned(),
+            Err(_) => "turbomcp".to_owned(),
+        },
     };
-    let ident = proc_macro2::Ident::new(&name, proc_macro2::Span::call_site());
+    let ident = proc_macro2::Ident::new(&name, proc_macro2::Span::mixed_site());
     (quote::quote!(::#ident), format!("::{name}"))
 }

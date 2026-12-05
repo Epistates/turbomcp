@@ -20,7 +20,7 @@
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use tokio::sync::Mutex;
 use turbomcp_core::{JsonRpcNotification, meta};
 use turbomcp_protocol::methods;
 
@@ -147,18 +147,19 @@ impl ProgressReporter {
             finite
         });
 
-        {
-            let mut last = inner.last.lock();
-            if last.is_some_and(|prev| progress <= prev) {
-                tracing::warn!(
-                    progress,
-                    previous = last.unwrap_or_default(),
-                    "progress must strictly increase (spec MUST); report dropped"
-                );
-                return;
-            }
-            *last = Some(progress);
+        // Hold the async mutex across the monotonicity check and wire send so
+        // concurrent callers cannot overtake each other on the transport and
+        // emit out-of-order progress values.
+        let mut last = inner.last.lock().await;
+        if last.is_some_and(|prev| progress <= prev) {
+            tracing::warn!(
+                progress,
+                previous = last.unwrap_or_default(),
+                "progress must strictly increase (spec MUST); report dropped"
+            );
+            return;
         }
+        *last = Some(progress);
 
         if inner.task.is_task() {
             let status = match (message, total) {

@@ -50,6 +50,7 @@ pub struct ServerConfig {
     pub(crate) cancellation_grace: Option<Duration>,
     pub(crate) schema_cache_capacity: Option<u64>,
     pub(crate) mask_internal_errors: bool,
+    pub(crate) logging: bool,
     pub(crate) state_keys: Option<(StateKeyBytes, Vec<StateKeyBytes>)>,
     pub(crate) request_state_limit: Option<usize>,
     pub(crate) request_state_ttl: Option<Duration>,
@@ -78,7 +79,8 @@ impl Default for ServerConfig {
             cancellation: Cancellation::default(),
             cancellation_grace: Some(DEFAULT_CANCELLATION_GRACE),
             schema_cache_capacity: None,
-            mask_internal_errors: false,
+            mask_internal_errors: true,
+            logging: false,
             state_keys: None,
             request_state_limit: None,
             request_state_ttl: None,
@@ -320,18 +322,41 @@ impl ServerConfig {
 
     /// Send clients a reference instead of an internal error's text.
     ///
-    /// An internal error is written for the operator, and often wraps what a
-    /// client should not see: a SQL statement, a hostname, a connection
-    /// string. With this set, every internal error the server answers (a
-    /// JSON-RPC `-32603`, or a tool's `isError` text) reads
+    /// **Enabled by default.** An internal error is written for the operator,
+    /// and often wraps what a client should not see: a SQL statement, a
+    /// hostname, a connection string. Every internal error the server answers
+    /// (a JSON-RPC `-32603`, or a tool's `isError` text) reads
     /// `internal error (ref: <id>)`, and the original is logged through
     /// `tracing` at `error` under the same `error_ref`. Errors meant for the
     /// model (`McpError::tool_execution_failed`, invalid arguments) are
-    /// unchanged. Recommended in production.
+    /// unchanged. Use [`with_verbose_internal_errors`](Self::with_verbose_internal_errors)
+    /// in local development or tests if you want raw internal messages on the
+    /// wire.
     #[must_use]
     pub fn with_masked_internal_errors(mut self) -> Self {
         self.mask_internal_errors = true;
         self.mark("with_masked_internal_errors")
+    }
+
+    /// Expose raw internal error messages on the wire instead of masking them
+    /// with an operator reference id.
+    ///
+    /// Intended for local development and tests — do not enable in production
+    /// where internal errors may contain hostnames, SQL statements, or stack
+    /// details.
+    #[must_use]
+    pub fn with_verbose_internal_errors(mut self) -> Self {
+        self.mask_internal_errors = false;
+        self.mark("with_verbose_internal_errors")
+    }
+
+    /// Enable the `logging` capability so handlers receive a live `ctx.log`
+    /// when a client opts in via `logging/setLevel` (stateful) or per-request
+    /// `_meta` log level (`2026-07-28`).
+    #[must_use]
+    pub fn with_logging(mut self) -> Self {
+        self.logging = true;
+        self.mark("with_logging")
     }
 
     /// Seal MRTR `requestState` with `key` rather than a per-process random

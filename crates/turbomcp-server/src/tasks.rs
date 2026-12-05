@@ -254,11 +254,15 @@ where
 {
     let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
     let fut = async move {
+        let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
         let outcome = tokio::select! {
             // `tasks/cancel`, expiry purge in `TaskStore::live()`, or session
-            // teardown already transitioned the record; still notify subscribers.
+            // teardown already transitioned the record; notify subscribers
+            // immediately and give the handler a short cooperative grace window
+            // to unwind cleanly before dropping it.
             () = cancel.cancelled() => {
                 on_terminal(task_id).await;
+                let _ = tokio::time::timeout(Duration::from_millis(250), work).await;
                 return;
             }
             // Out of time: stop the work and fail the task now.
@@ -268,7 +272,7 @@ where
             }
             // Catch panics so a panicking handler never leaves the task
             // permanently `working`.
-            out = turbomcp_service::__private::catch_panic(work) => {
+            out = &mut work => {
                 map_result(out)
             }
         };
@@ -455,6 +459,8 @@ struct Entry {
     ttl_ms: Option<i64>,
     poll_interval_ms: Option<i64>,
     outcome: Option<Arc<Result<Value, JsonRpcError>>>,
+    /// Serialized byte size of `outcome` (for global `max_total_bytes` budget).
+    outcome_bytes: usize,
     cancel: CancellationToken,
     /// Wakes `wait_result` on every transition; dropped with the entry.
     notify: watch::Sender<()>,
@@ -507,10 +513,12 @@ impl Entry {
         status: TaskStatus,
         message: Option<String>,
         outcome: Result<Value, JsonRpcError>,
+        outcome_bytes: usize,
     ) {
         self.status = status;
         self.status_message = message;
         self.outcome = Some(Arc::new(outcome));
+        self.outcome_bytes = outcome_bytes;
         self.finished = Some(Instant::now());
         self.inputs.clear();
         self.touch();
@@ -559,14 +567,14 @@ type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 pub struct TaskStore {
     inner: Mutex<HashMap<String, Entry>>,
     next_seq: AtomicU64,
-    /// This store's mark on the cursors it issues, random per store, so a
-    /// cursor from another (a server since restarted, another replica) is
-    /// refused rather than read as a place in this one's list.
-    instance: String,
+    /// Per-store HMAC-SHA256 key signing opaque `tasks/list` pagination
+    /// cursors so forged, tampered, or cross-store cursors are rejected.
+    cursor_key: zeroize::Zeroizing<[u8; 32]>,
     capacity: usize,
     owner_limit: usize,
     poll_interval_ms: Option<i64>,
     max_result_bytes: usize,
+    max_total_bytes: usize,
     ids: IdGenerator,
 }
 
@@ -577,6 +585,7 @@ impl core::fmt::Debug for TaskStore {
             .field("owner_limit", &self.owner_limit)
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("max_result_bytes", &self.max_result_bytes)
+            .field("max_total_bytes", &self.max_total_bytes)
             .field("live", &self.inner.lock().len())
             .finish_non_exhaustive()
     }
@@ -584,14 +593,17 @@ impl core::fmt::Debug for TaskStore {
 
 impl Default for TaskStore {
     fn default() -> Self {
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *key).expect("the OS random source is unavailable");
         Self {
             inner: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(1),
-            instance: format!("{:016x}", uuid::Uuid::new_v4().as_u64_pair().0),
+            cursor_key: key,
             capacity: Self::DEFAULT_CAPACITY,
             owner_limit: Self::DEFAULT_OWNER_LIMIT,
             poll_interval_ms: Some(Self::DEFAULT_POLL_INTERVAL_MS),
             max_result_bytes: Self::DEFAULT_MAX_RESULT_BYTES,
+            max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
             ids: Arc::new(|| uuid::Uuid::new_v4().to_string()),
         }
     }
@@ -608,6 +620,9 @@ impl TaskStore {
     /// The largest result (serialized) a task keeps for `tasks/result`, by
     /// default: 16 MiB.
     pub const DEFAULT_MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+    /// Total serialized result bytes kept across all stored tasks, by default:
+    /// 256 MiB.
+    pub const DEFAULT_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
     /// Keep at most `bytes` of serialized result per task. A larger result
     /// fails the task with an error saying so, rather than holding it for
@@ -616,6 +631,16 @@ impl TaskStore {
     #[must_use]
     pub fn with_max_result_bytes(mut self, bytes: usize) -> Self {
         self.max_result_bytes = bytes;
+        self
+    }
+
+    /// Cap the cumulative serialized result bytes retained across all finished
+    /// tasks in this store (default: [`Self::DEFAULT_MAX_TOTAL_BYTES`]). When a
+    /// newly completed task would push the store over this budget, the oldest
+    /// finished tasks are evicted first to make room.
+    #[must_use]
+    pub fn with_max_total_bytes(mut self, bytes: usize) -> Self {
+        self.max_total_bytes = bytes;
         self
     }
 
@@ -669,17 +694,62 @@ impl TaskStore {
             if entry.overdue(now) {
                 entry.cancel.cancel();
                 let error = expired_error(entry.ttl_ms.unwrap_or_default());
-                entry.finish(TaskStatus::Failed, Some(error.message.clone()), Err(error));
+                entry.finish(
+                    TaskStatus::Failed,
+                    Some(error.message.clone()),
+                    Err(error),
+                    0,
+                );
             }
         }
         map.retain(|_, entry| !entry.collectable(now));
         map
     }
+
+    fn sign_cursor(&self, seq: u64, id: &str) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use hmac::{Hmac, KeyInit as _, Mac as _};
+        let payload = format!("{seq}:{id}");
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(&*self.cursor_key).expect("32-byte HMAC key");
+        mac.update(payload.as_bytes());
+        let tag = mac.finalize().into_bytes();
+        let mut raw = Vec::with_capacity(16 + payload.len());
+        raw.extend_from_slice(&tag[..16]);
+        raw.extend_from_slice(payload.as_bytes());
+        URL_SAFE_NO_PAD.encode(raw)
+    }
+
+    fn verify_cursor(&self, cursor: &str) -> Result<(u64, String), TaskError> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use hmac::{Hmac, KeyInit as _, Mac as _};
+        let raw = URL_SAFE_NO_PAD
+            .decode(cursor)
+            .map_err(|_| TaskError::InvalidCursor)?;
+        if raw.len() <= 16 {
+            return Err(TaskError::InvalidCursor);
+        }
+        let (tag, payload) = raw.split_at(16);
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(&*self.cursor_key).expect("32-byte HMAC key");
+        mac.update(payload);
+        mac.verify_truncated_left(tag)
+            .map_err(|_| TaskError::InvalidCursor)?;
+        let text = core::str::from_utf8(payload).map_err(|_| TaskError::InvalidCursor)?;
+        let (seq_str, id) = text.split_once(':').ok_or(TaskError::InvalidCursor)?;
+        let seq = seq_str
+            .parse::<u64>()
+            .map_err(|_| TaskError::InvalidCursor)?;
+        if seq >= self.next_seq.load(Ordering::Relaxed) {
+            return Err(TaskError::InvalidCursor);
+        }
+        Ok((seq, id.to_owned()))
+    }
 }
 
-/// Whether serializing `value` as JSON produces more than `limit` bytes,
-/// without allocating a buffer and stopping as soon as `limit` is exceeded.
-fn serialized_exceeds(value: &Value, limit: usize) -> bool {
+/// Measure `value`'s serialized JSON byte length without allocating, returning
+/// `None` as soon as `limit` is exceeded.
+fn serialized_size_capped(value: &Value, limit: usize) -> Option<usize> {
     struct CountingSink {
         written: usize,
         limit: usize,
@@ -697,7 +767,9 @@ fn serialized_exceeds(value: &Value, limit: usize) -> bool {
         }
     }
     let mut sink = CountingSink { written: 0, limit };
-    serde_json::to_writer(&mut sink, value).is_err()
+    serde_json::to_writer(&mut sink, value)
+        .ok()
+        .map(|()| sink.written)
 }
 
 /// `id`'s entry, if `owner` holds it.
@@ -772,6 +844,7 @@ impl TaskBackend for TaskStore {
                 .filter(|ms| *ms > 0)
                 .or(self.poll_interval_ms.filter(|ms| *ms > 0)),
             outcome: None,
+            outcome_bytes: 0,
             cancel,
             notify: watch::channel(()).0,
             inputs: Inputs::default(),
@@ -784,24 +857,27 @@ impl TaskBackend for TaskStore {
     async fn complete(&self, task_id: &str, outcome: TaskOutcome) {
         // Measure serialized result size *before* acquiring the global mutex
         // using a zero-allocation counting sink that aborts immediately past
-        // `max_result_bytes`.
-        let too_big = match &outcome {
+        // the effective limit.
+        let single_cap = self.max_result_bytes.min(self.max_total_bytes);
+        let measured = match &outcome {
             TaskOutcome::Completed(v) | TaskOutcome::FailedResult { result: v, .. } => {
-                serialized_exceeds(v, self.max_result_bytes)
+                serialized_size_capped(v, single_cap)
             }
-            TaskOutcome::Error(_) => false,
+            TaskOutcome::Error(_) => Some(0),
         };
-        let outcome = if too_big {
-            TaskOutcome::Error(JsonRpcError {
-                code: turbomcp_core::codes::INTERNAL_ERROR,
-                message: format!(
-                    "the task's result exceeds the {} bytes a task may keep",
-                    self.max_result_bytes
-                ),
-                data: None,
-            })
-        } else {
-            outcome
+        let (outcome, outcome_bytes) = match measured {
+            Some(bytes) => (outcome, bytes),
+            None => (
+                TaskOutcome::Error(JsonRpcError {
+                    code: turbomcp_core::codes::INTERNAL_ERROR,
+                    message: format!(
+                        "the task's result exceeds the {} bytes a task may keep",
+                        single_cap
+                    ),
+                    data: None,
+                }),
+                0,
+            ),
         };
         let (status, message, outcome) = match outcome {
             TaskOutcome::Completed(v) => (TaskStatus::Completed, None, Ok(v)),
@@ -813,13 +889,28 @@ impl TaskBackend for TaskStore {
         let mut map = self.lock();
         let now = Instant::now();
         map.retain(|id, entry| id == task_id || !entry.collectable(now));
-        let Some(entry) = map.get_mut(task_id) else {
-            return;
-        };
-        if entry.status.is_terminal() {
+        if map.get(task_id).is_none_or(|e| e.status.is_terminal()) {
             return;
         }
-        entry.finish(status, message, outcome);
+        // Evict oldest finished tasks to stay within `max_total_bytes`.
+        let mut total: usize = map.values().map(|e| e.outcome_bytes).sum();
+        while total.saturating_add(outcome_bytes) > self.max_total_bytes {
+            let oldest = map
+                .iter()
+                .filter(|(id, e)| id.as_str() != task_id && e.finished.is_some())
+                .min_by_key(|(_, e)| e.finished)
+                .map(|(id, e)| (id.clone(), e.outcome_bytes));
+            match oldest {
+                Some((evict_id, freed)) => {
+                    map.remove(&evict_id);
+                    total = total.saturating_sub(freed);
+                }
+                None => break,
+            }
+        }
+        if let Some(entry) = map.get_mut(task_id) {
+            entry.finish(status, message, outcome, outcome_bytes);
+        }
     }
 
     async fn update(&self, task_id: &str, update: TaskUpdate) -> Result<bool, TaskError> {
@@ -866,19 +957,7 @@ impl TaskBackend for TaskStore {
         // store's, or a position past every task it has handed out.
         let after = match cursor {
             None => None,
-            Some(c) => {
-                let mut parts = c.splitn(3, ':');
-                let (Some(instance), Some(seq), Some(id)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    return Err(TaskError::InvalidCursor);
-                };
-                let seq = seq.parse::<u64>().map_err(|_| TaskError::InvalidCursor)?;
-                if instance != self.instance || seq >= self.next_seq.load(Ordering::Relaxed) {
-                    return Err(TaskError::InvalidCursor);
-                }
-                Some((seq, id.to_owned()))
-            }
+            Some(c) => Some(self.verify_cursor(c)?),
         };
         let map = self.live();
         let key = |id: &String, e: &Entry| (e.seq, id.clone());
@@ -892,10 +971,7 @@ impl TaskBackend for TaskStore {
         let more = all.len() > page_size;
         all.truncate(page_size);
         let next = more
-            .then(|| {
-                all.last()
-                    .map(|((seq, id), _)| format!("{}:{seq}:{id}", self.instance))
-            })
+            .then(|| all.last().map(|((seq, id), _)| self.sign_cursor(*seq, id)))
             .flatten();
         let page = all
             .iter()
@@ -924,6 +1000,7 @@ impl TaskBackend for TaskStore {
             TaskStatus::Cancelled,
             Some("the task was cancelled by request".to_owned()),
             Err(error),
+            0,
         );
         Ok(entry.snapshot(task_id))
     }
@@ -1295,12 +1372,15 @@ mod tests {
                 "{stale}"
             );
         }
-        let (instance, _) = cursor.split_once(':').unwrap();
+        // Tampering with any character of the HMAC-signed cursor is refused.
+        let mut tampered = cursor.into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).unwrap();
         assert_eq!(
-            ours.list(&sess(), Some(&format!("{instance}:999:{first_id}")), 1)
-                .await,
+            ours.list(&sess(), Some(&tampered), 1).await,
             Err(TaskError::InvalidCursor),
-            "a position never handed out"
+            "a tampered cursor"
         );
     }
 

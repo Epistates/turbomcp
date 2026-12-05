@@ -56,8 +56,10 @@ struct Relayed {
     route: Route,
     /// The `tasks/result` calls in progress for the task, oldest first.
     result_streams: Vec<(u64, Peer)>,
-    /// The requests out with the client, by key, and the stream each went on.
-    in_flight: HashMap<String, Peer>,
+    /// The requests out with the client, by key: the stream each went on and
+    /// the abort handle of the task awaiting its answer (aborted on reconnect
+    /// or task teardown so stale pending guards don't linger).
+    in_flight: HashMap<String, (Peer, Option<tokio::task::AbortHandle>)>,
     /// Fired when the work ends, so nothing waits on an answer after it.
     done: CancellationToken,
 }
@@ -160,10 +162,18 @@ impl TaskInputRelay {
             };
             let mut sends = Vec::new();
             for (key, request) in snapshot.input_requests {
-                if entry.in_flight.get(&key).is_some_and(Peer::is_open) {
+                if entry
+                    .in_flight
+                    .get(&key)
+                    .is_some_and(|(peer, _)| peer.is_open())
+                {
                     continue;
                 }
-                entry.in_flight.insert(key.clone(), stream.clone());
+                if let Some((_, Some(prev_handle))) =
+                    entry.in_flight.insert(key.clone(), (stream.clone(), None))
+                {
+                    prev_handle.abort();
+                }
                 sends.push((key, request));
             }
             (stream, entry.done.clone(), sends)
@@ -189,17 +199,23 @@ impl TaskInputRelay {
                 self.release(task_id, &key);
                 continue;
             }
-            tokio::spawn(Arc::clone(self).await_answer(
+            let handle = tokio::spawn(Arc::clone(self).await_answer(
                 Answer {
                     task_id: task_id.to_owned(),
-                    key,
+                    key: key.clone(),
                     store: Arc::clone(&store),
                     owner: owner.clone(),
                     done: done.clone(),
                 },
                 answer,
                 guard,
-            ));
+            ))
+            .abort_handle();
+            if let Some(entry) = self.tasks().get_mut(task_id)
+                && let Some((_, slot)) = entry.in_flight.get_mut(&key)
+            {
+                *slot = Some(handle);
+            }
         }
     }
 
@@ -277,6 +293,11 @@ pub(super) struct Tracked {
 impl Drop for Tracked {
     fn drop(&mut self) {
         if let Some(entry) = self.relay.tasks().remove(&self.task_id) {
+            for (_, (_, handle)) in entry.in_flight {
+                if let Some(h) = handle {
+                    h.abort();
+                }
+            }
             entry.done.cancel();
         }
     }

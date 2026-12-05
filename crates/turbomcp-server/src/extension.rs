@@ -156,6 +156,9 @@ pub enum SubscribeOutcome {
     /// capability → the dispatcher answers `-32021` (Missing Required Client
     /// Capability), per SEP-2663.
     MissingCapability,
+    /// The request targets the extension but its subscription filter is
+    /// malformed → the dispatcher answers `-32602` (Invalid Params).
+    InvalidParams(String),
     /// The extension agreed; the returned object is merged into the
     /// acknowledgement's `notifications` (echoing the filters the server
     /// agreed to honor) and handed back to

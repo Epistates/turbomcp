@@ -22,8 +22,9 @@
 //!
 //! [`LegacySessionAdapter`]: crate::LegacySessionAdapter
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use std::time::{Duration, SystemTime};
@@ -64,6 +65,10 @@ pub struct SessionState {
     /// resolution), when the transport has one. `None` over a pipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_address: Option<String>,
+    /// Whether the client has sent `notifications/initialized` to complete the
+    /// stateful handshake.
+    #[serde(default)]
+    pub initialized: bool,
 }
 
 impl SessionState {
@@ -83,6 +88,7 @@ impl SessionState {
             log_level: None,
             created_at: SystemTime::now(),
             peer_address: None,
+            initialized: false,
         }
     }
 
@@ -124,10 +130,7 @@ impl SessionState {
             return Some(format!("principal:{owner}"));
         }
         let address = self.peer_address.as_deref()?;
-        Some(format!(
-            "ip:{}",
-            turbomcp_service::__private::client_key(address)
-        ))
+        Some(format!("ip:{}", turbomcp_service::spi::client_key(address)))
     }
 }
 
@@ -209,7 +212,9 @@ pub struct SessionStore {
     /// version probes (e.g. unauthorized `DELETE`) never extend a session's
     /// idle TTL.
     meta: Arc<Mutex<HashMap<String, SessionMeta>>>,
-    expired: Arc<Mutex<Vec<ExpiredSession>>>,
+    expired: Arc<Mutex<VecDeque<ExpiredSession>>>,
+    /// Exact live session count (moka's `entry_count` is eventually consistent).
+    live: Arc<AtomicUsize>,
 }
 
 impl core::fmt::Debug for SessionStore {
@@ -220,7 +225,7 @@ impl core::fmt::Debug for SessionStore {
             .field("capacity", &self.capacity)
             .field("idle_timeout", &self.idle_timeout)
             .field("owner_quota", &self.owner_quota)
-            .field("live", &self.cache.entry_count())
+            .field("live", &self.live.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -266,12 +271,15 @@ impl SessionStore {
     }
 
     fn build(capacity: usize, idle_timeout: Option<Duration>, owner_quota: Option<usize>) -> Self {
-        let expired: Arc<Mutex<Vec<ExpiredSession>>> = Arc::default();
+        let expired: Arc<Mutex<VecDeque<ExpiredSession>>> = Arc::default();
         let reported = Arc::clone(&expired);
+        let expired_cap = capacity.max(1024);
         let owners: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
         let counted = Arc::clone(&owners);
         let meta: Arc<Mutex<HashMap<String, SessionMeta>>> = Arc::default();
         let meta_evict = Arc::clone(&meta);
+        let live = Arc::new(AtomicUsize::new(0));
+        let live_evict = Arc::clone(&live);
         let mut builder = moka::sync::Cache::builder()
             // A backstop: inserts are refused at capacity first, so this
             // only trims what concurrent `initialize`s squeeze past the check.
@@ -280,15 +288,18 @@ impl SessionStore {
                 // A replaced session is the same session (a log level set);
                 // anything else leaving the table frees its owner's slot.
                 if cause != RemovalCause::Replaced {
+                    live_evict.fetch_sub(1, Ordering::Relaxed);
                     meta_evict.lock().remove(id.as_str());
                     if let Some(key) = state.quota_key() {
                         release(&mut counted.lock(), &key);
                     }
                 }
                 if matches!(cause, RemovalCause::Expired | RemovalCause::Size) {
-                    reported
-                        .lock()
-                        .push(ExpiredSession::new(id.as_ref().clone(), Some(state)));
+                    let mut q = reported.lock();
+                    if q.len() >= expired_cap {
+                        q.pop_front();
+                    }
+                    q.push_back(ExpiredSession::new(id.as_ref().clone(), Some(state)));
                 }
             });
         if let Some(timeout) = idle_timeout {
@@ -302,6 +313,7 @@ impl SessionStore {
             owners,
             meta,
             expired,
+            live,
         }
     }
 
@@ -345,7 +357,7 @@ impl SessionStore {
                         .insert(id_key.clone(), (next.owner.clone(), next.version.clone()));
                     return Ok(moka::ops::compute::Op::Put(Arc::new(next)));
                 }
-                if self.cache.entry_count() >= self.capacity as u64 {
+                if self.live.load(Ordering::Acquire) >= self.capacity {
                     return Err(SessionError::AtCapacity(self.capacity));
                 }
                 if let Some(key) = next.quota_key() {
@@ -356,6 +368,7 @@ impl SessionStore {
                     }
                     *held += 1;
                 }
+                self.live.fetch_add(1, Ordering::AcqRel);
                 self.meta
                     .lock()
                     .insert(id_key.clone(), (next.owner.clone(), next.version.clone()));
@@ -380,7 +393,7 @@ impl SessionStore {
     #[must_use]
     pub fn sweep_expired(&self) -> Vec<ExpiredSession> {
         self.cache.run_pending_tasks();
-        std::mem::take(&mut *self.expired.lock())
+        self.expired.lock().drain(..).collect()
     }
 
     /// Whether `id` is a live session (does not refresh it).

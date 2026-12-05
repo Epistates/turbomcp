@@ -2,7 +2,10 @@
 use serde_json::Value;
 use std::collections::HashSet;
 use std::future::Future;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(feature = "schema-validation")]
+use std::sync::Weak;
+#[cfg(feature = "schema-validation")]
 use turbomcp_core::budget::{
     MAX_PATTERN_BACKTRACK, MAX_PATTERN_BYTES, MAX_PATTERN_DFA_BYTES, SchemaBudget,
     schema_within_budget,
@@ -13,6 +16,7 @@ use turbomcp_protocol::neutral;
 /// Feed `value`'s structure into `hasher`, objects in key order. Two equal
 /// values with keys in different orders hash differently, which costs a
 /// cache miss and nothing else.
+#[cfg(feature = "schema-validation")]
 fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash as _;
     match value {
@@ -80,21 +84,54 @@ pub(crate) const DEFAULT_SCHEMA_CACHE: u64 = 256;
 /// allocation from being freed or reused, so while the `Weak` upgrades to
 /// this very `Arc` the schema is the one compiled, and a call neither hashes
 /// nor compares it.
+#[cfg(feature = "schema-validation")]
 pub(crate) struct Validators {
     by_schema: moka::sync::Cache<u64, Arc<BySchema>>,
     by_tool: moka::sync::Cache<usize, Arc<ByTool>>,
 }
 
+/// No-op validator stub when the `schema-validation` feature is disabled.
+#[cfg(not(feature = "schema-validation"))]
+pub(crate) struct Validators;
+
 /// A compiled validator and the schema it was compiled from.
+#[cfg(feature = "schema-validation")]
 type BySchema = (Value, Arc<jsonschema::Validator>);
 
 /// A compiled input validator and the shared tool it belongs to.
+#[cfg(feature = "schema-validation")]
 type ByTool = (Weak<neutral::Tool>, Arc<jsonschema::Validator>);
+
 impl Default for Validators {
     fn default() -> Self {
         Self::with_capacity(DEFAULT_SCHEMA_CACHE)
     }
 }
+
+#[cfg(not(feature = "schema-validation"))]
+impl Validators {
+    pub(crate) fn with_capacity(_capacity: u64) -> Self {
+        Self
+    }
+
+    pub(crate) fn input_for(
+        &self,
+        _tool: &Arc<neutral::Tool>,
+        _arguments: &Value,
+    ) -> McpResult<()> {
+        Ok(())
+    }
+
+    pub(crate) fn output(
+        &self,
+        _schema: Option<&Value>,
+        result: neutral::CallToolResult,
+    ) -> McpResult<neutral::CallToolResult> {
+        Ok(result)
+    }
+}
+
+#[cfg(feature = "schema-validation")]
 impl Validators {
     pub(crate) fn with_capacity(capacity: u64) -> Self {
         Self {
@@ -182,6 +219,7 @@ impl Validators {
     }
 }
 
+#[cfg(feature = "schema-validation")]
 /// `value` against a compiled `validator`.
 fn check(validator: &jsonschema::Validator, value: &Value) -> McpResult<()> {
     validator
@@ -189,6 +227,7 @@ fn check(validator: &jsonschema::Validator, value: &Value) -> McpResult<()> {
         .map_err(|e| McpError::invalid_params(format!("invalid arguments (inputSchema): {e}")))
 }
 
+#[cfg(feature = "schema-validation")]
 /// Compile `schema` within the budget. An unknown `$schema` is reported as an
 /// unsupported dialect (basic/index.mdx: "return an error indicating the
 /// dialect is not supported"), not as a malformed schema.
@@ -211,6 +250,7 @@ fn compile(schema: &Value) -> McpResult<jsonschema::Validator> {
         })
 }
 
+#[cfg(feature = "schema-validation")]
 /// How a schema someone else wrote is compiled: its regular expressions are
 /// held to the budget's size and backtracking limits, far below the engine's
 /// own defaults.
@@ -223,7 +263,7 @@ fn peer_schema_options() -> jsonschema::ValidationOptions<'static> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "schema-validation"))]
 mod tests {
     use super::*;
     use serde_json::{Map, json};

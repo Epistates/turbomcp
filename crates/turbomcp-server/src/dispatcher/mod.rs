@@ -805,7 +805,7 @@ async fn handle<S: McpServerCore>(
             let shared_for_handshake = shared.clone();
             let call_timeout = shared.call_timeout;
             let abort_on_cancel = shared.cancellation == Cancellation::Abort;
-            let admission = ext.get::<turbomcp_service::__private::Admission>().cloned();
+            let admission = ext.get::<turbomcp_service::spi::Admission>().cloned();
             let grace = shared.cancellation_grace;
             let id = req.id.clone();
             let call = {
@@ -847,9 +847,22 @@ async fn handle<S: McpServerCore>(
                         return out.unwrap_or_else(|| stopped(id));
                     }
                     let held = admission.as_ref().and_then(|slot| slot.take());
+                    let cancelled_in_task = cancelled.clone();
                     let out = tokio::spawn(async move {
                         let _held = held;
-                        call.await
+                        match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(call))
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(panic) if cancelled_in_task.is_cancelled() => {
+                                tracing::error!(
+                                    panic = panic_detail(&*panic),
+                                    "a handler panicked after its request was cancelled"
+                                );
+                                None
+                            }
+                            Err(panic) => std::panic::resume_unwind(panic),
+                        }
                     })
                     .await;
                     abandoned.disarm();
@@ -900,7 +913,19 @@ async fn handle<S: McpServerCore>(
             };
             let out = tokio::select! {
                 biased;
-                () = cancel.cancelled(), if abort_on_cancel => return Ok(None),
+                // Under `Cancellation::Abort`, dropping `dispatch` aborts the
+                // handler directly. Under `Cancellation::Cooperative`, the
+                // spawned `within_grace` task detaches and finishes within
+                // `cancellation_grace`, while `handle()` returns `Ok(None)`
+                // immediately so the SSE stream, `RequestLifetime`, and
+                // `InFlightGuard` release without stalling for 30s.
+                () = cancel.cancelled() => {
+                    let _ = abort_on_cancel;
+                    if let Some(session) = abandoned_handshake {
+                        handshake::abandon(&shared_for_handshake, &session).await;
+                    }
+                    return Ok(None);
+                }
                 out = dispatch => out,
                 cancelled = limit => {
                     // The handler is dropped here; firing the token tells
@@ -933,10 +958,24 @@ async fn handle<S: McpServerCore>(
             Ok(Some(out))
         }
         JsonRpcMessage::Notification(n) => {
-            handle_notification(&server, &shared, &n, &ext);
+            handle_notification(&server, &shared, &n, &ext).await;
             Ok(None)
         }
         JsonRpcMessage::Response(resp) => {
+            // Verify session ownership before routing a client→server response
+            // so another principal cannot forge an answer to someone else's
+            // pending inline bidi request.
+            if let Some(sid) = ext.get::<SessionId>() {
+                let caller = ext
+                    .get::<turbomcp_core::Identity>()
+                    .and_then(turbomcp_core::Identity::principal_key);
+                if let Ok(Some((owner, _))) = shared.sessions.peek_owner_and_version(sid).await
+                    && owner != caller
+                {
+                    tracing::warn!("ignoring client->server response from non-owner principal");
+                    return Ok(None);
+                }
+            }
             // A client→server response answers a server-initiated inline bidi
             // request (legacy elicitation/sampling/roots): route it to the
             // awaiting handler. Unsolicited responses are ignored.
@@ -966,12 +1005,29 @@ struct RawCancelledParams {
     reason: Option<String>,
 }
 
-fn handle_notification<S: McpServerCore>(
+async fn handle_notification<S: McpServerCore>(
     server: &S,
     shared: &Shared,
     n: &JsonRpcNotification,
     ext: &Extensions,
 ) {
+    // When a stateful session id is attached, verify that the caller owns the
+    // session before acting on notifications (`notifications/cancelled`,
+    // `notifications/initialized`, `notifications/roots/list_changed`).
+    if let Some(sid) = ext.get::<SessionId>() {
+        let caller = ext
+            .get::<turbomcp_core::Identity>()
+            .and_then(turbomcp_core::Identity::principal_key);
+        if let Ok(Some((owner, _))) = shared.sessions.peek_owner_and_version(sid).await
+            && owner != caller
+        {
+            tracing::warn!(
+                method = n.method.as_str(),
+                "ignoring notification from non-owner principal"
+            );
+            return;
+        }
+    }
     let (inflight, subs) = (&shared.inflight, &shared.subs);
     match n.method.as_str() {
         methods::notification::CANCELLED => {
@@ -1022,6 +1078,12 @@ fn handle_notification<S: McpServerCore>(
             );
         }
         methods::notification::INITIALIZED => {
+            if let Some(sid) = ext.get::<SessionId>() {
+                let _ = shared
+                    .sessions
+                    .update(sid, &|state| state.initialized = true)
+                    .await;
+            }
             tracing::debug!("received notifications/initialized");
         }
         // The one list-changed notification that travels client→server. It was
@@ -1173,6 +1235,14 @@ async fn handle_request<S: McpServerCore>(
         methods::request::PING => {
             if !supported.iter().any(ProtocolVersion::is_stateful) {
                 return Ok(error_response(id, &McpError::method_not_found(method)));
+            }
+            // If the transport attached a session id, verify it exists and
+            // belongs to the caller (never answer ping for another principal's
+            // or an expired session).
+            if ext.get::<SessionId>().is_some()
+                && let Err(response) = legacy_context(sessions.as_ref(), &req, ext).await?
+            {
+                return Ok(response);
             }
             Ok(JsonRpcResponse::success(id, serde_json::json!({})).into())
         }
@@ -1722,7 +1792,7 @@ fn error_response(id: RequestId, err: &McpError) -> JsonRpcMessage {
 /// Render `err` as `version` spells it (see `McpError::jsonrpc_code` for the
 /// codes that differ by revision).
 fn error_response_for(id: RequestId, version: &ProtocolVersion, err: &McpError) -> JsonRpcMessage {
-    JsonRpcResponse::error(id, err.to_jsonrpc_error(version)).into()
+    JsonRpcResponse::error(id, err.to_jsonrpc_error_verbose(version)).into()
 }
 
 /// The answer for a task-required tool no extension made a task of. "If a
@@ -1787,5 +1857,5 @@ pub(super) fn unsupported_version(
         requested,
         supported: supported.iter().map(|v| v.as_str().to_owned()).collect(),
     };
-    error_response(id, &err)
+    error_response_for(id, &ProtocolVersion::LATEST, &err)
 }
