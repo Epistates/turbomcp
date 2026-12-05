@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes & Security Hardening
+
+- **Safe-by-default internal error masking**: `turbomcp_core::McpError::to_jsonrpc_error` now redacts `Internal(_)` details to `"Internal error"` by default (use `to_jsonrpc_error_verbose` when operator detail is needed). `ServerConfig::mask_internal_errors` now defaults to `true` (clients receive `"internal error (ref: <uuid>)"` while full details remain logged under `error_ref`); opt out in development/tests via `ServerBuilder::with_verbose_internal_errors()`.
+- **Decoupled crate features & standalone ergonomics**:
+  - `turbomcp-transport-http` dropped its `turbomcp-client` dependency (`connect_http` moved to `turbomcp::client::connect_http`), and `websocket-client` is now standalone without pulling in `reqwest` or `eventsource-stream`.
+  - `turbomcp-service` gates stdio I/O (`pub mod io`) behind `default = ["stdio"]` and promotes its internal SPI to `pub mod spi`.
+  - `turbomcp-server` gates `jsonschema` (`schema-validation`) and `regex`/`percent-encoding` (`uri-templates`) behind default features, removes `CompositeServer::into_server` in favor of `McpServerCore::register`, and removes `__private` cross-crate shims.
+  - `turbomcp-client` gates subprocess stdio (`stdio`), schema validation (`schema-validation`), and SEP-2549 caching (`cache`) behind default features.
+  - `turbomcp-auth` dropped `oauth2 5` (eliminating `RUSTSEC-2026-0543` and 7 duplicate transitive crates from `deny.toml`), implementing RFC 7636 PKCE (`S256`), authorization URLs, and token exchanges directly over `token_endpoint::post_form`; added `resource-server` default feature; removed raw `with_http_client` SSRF bypasses; added RFC 8252 `client::LoopbackListener`.
+  - `turbomcp-telemetry` split `otlp` into `otlp-grpc` and `otlp-http`, added unified `TelemetryLayer`, defaulted `SpanPolicy::record_error_descriptions` and `ClientTelemetry::include_server_address_metrics` to `false`, defaulted `extract_context` baggage extraction to off (opt in via `extract_context_with_baggage`), and added `ParentPolicy`.
+  - `turbomcp` facade added `default = ["server"]`, `auth-jwks`, `auth-introspection`, and trimmed `prelude` to core handler ergonomics.
+- **Explicit per-tool task support**: `#[server]` removed the implicit `opt_in` side-channel for task support and added `#[tool(task = "forbidden")]`; `#[resource]` and `#[prompt]` now support `scopes(...)`; `#[on_initialize]`, `#[on_cancelled]`, and `#[completion]` propagate `#[cfg(...)]` attributes.
+- **HTTP, WebSocket, Proxy & CLI hardening**:
+  - Loopback `Http` listeners default to a loopback `Host` allowlist against DNS rebinding (`HttpConfig::with_any_host_allowed()` opts out), and `Host` checks apply to `.well-known/oauth-protected-resource` and Server Card routes.
+  - `DELETE /mcp` cancels in-flight session POST/GET work and tombstones the session against post-delete `EventStore` writes; detached resumable `GET` tasks are bounded by `HttpConfig::with_max_detached_streams`; accept loop enforces `HttpConfig::with_max_connections_per_ip` and bounds 0-byte/partial HTTP/2 preface sniffing under `header_read_timeout`; health checks bypass the admission semaphore.
+  - `GET /mcp` without `Mcp-Session-Id` on dual-stack/stateful endpoints now returns `400 Bad Request` (`405` is reserved for stateless-only endpoints or unsupported `DELETE`, with accurate `Allow` headers); RFC 9110 `Accept` specificity and duplicate `Content-Type` rejection enforced; WS inbound notifications are rate-limited.
+  - `HttpClientTransport` blocks `Authorization` in `with_headers`, adds `header_timeout` / `sse_idle_timeout`, wakes `listen()` on session rotation, and hardens `pump_sse` (`404`/`429` `Retry-After`/event-type filtering). `WebSocketClientTransport` adds `WebSocketClientConfig` with cleartext-bearer refusal and upgrade subprotocol validation.
+  - `turbomcp-client` catches panics in user callbacks (`dispatch_server_request`), enforces `input_timeout` in MRTR and task input loops, swaps `ToolCatalog` atomically in `list_all_tools`, and hardens `parse_elicit_url_params` against userinfo and BiDi phishing.
+  - `turbomcp-proxy` prevents upstream `insufficient_scope` scope widening past configured scopes, binds URL `elicitationId` exclusively, disables per-link response caches on shared/exchanged links, blocks `Authorization` and hop-by-hop/framing headers in `Upstream::with_header` consistently across HTTP and WebSocket upstreams, fails closed on WebSocket + dynamic OAuth, adds `RemoteServerBuilder::with_name` and `connect_with_policy`.
+  - `turbomcp-cli` adds `ping`, `--bearer-stdin`, `--bearer-file`, `--network-policy`, config size cap, nested `${FOO:-${BAR}}` / `$$${VAR}` interpolation, Unicode BiDi escaping, and `-32601` tolerance on `resources/templates/list`.
+
 ## [4.0.0-beta.3] - 2026-11-30
 
 ### Upgrading from 4.0.0-beta.2
