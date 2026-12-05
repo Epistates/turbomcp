@@ -461,7 +461,7 @@ impl CreateMessageParams {
     /// The [`SamplingError`] saying why `version` can't carry it.
     pub fn to_wire(&self, version: &ProtocolVersion) -> Result<Value, SamplingError> {
         self.validate()?;
-        let legacy_or_newer = !matches!(version, ProtocolVersion::V2025_06_18);
+        let legacy_or_newer = version.supports_agentic_sampling();
         if !legacy_or_newer && self.uses_tools() {
             return Err(SamplingError::Unsupported {
                 feature: "agentic sampling (`tools` / `toolChoice`)".into(),
@@ -885,7 +885,7 @@ fn sampling_message_wire(
         sampling_content_wire(&message.content, version)?,
     );
     // `SamplingMessage._meta` arrived with `2025-11-25`.
-    if !message.meta.is_empty() && !matches!(version, ProtocolVersion::V2025_06_18) {
+    if !message.meta.is_empty() && version.supports_agentic_sampling() {
         out.insert("_meta".into(), Value::Object(message.meta.clone()));
     }
     Ok(Value::Object(out))
@@ -898,7 +898,7 @@ fn sampling_content_wire(
     blocks: &[SamplingContent],
     version: &ProtocolVersion,
 ) -> Result<Value, SamplingError> {
-    let single_only = matches!(version, ProtocolVersion::V2025_06_18);
+    let single_only = !version.supports_agentic_sampling();
     if single_only && blocks.len() > 1 {
         return Err(SamplingError::Unsupported {
             feature: "a sampling message with more than one content block".into(),
@@ -919,7 +919,7 @@ fn sampling_block_wire(
     block: &SamplingContent,
     version: &ProtocolVersion,
 ) -> Result<Value, SamplingError> {
-    let tool_blocks = !matches!(version, ProtocolVersion::V2025_06_18);
+    let tool_blocks = version.supports_agentic_sampling();
     match block {
         SamplingContent::Media(
             c @ (Content::Text { .. } | Content::Image { .. } | Content::Audio { .. }),

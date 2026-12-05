@@ -1071,7 +1071,7 @@ impl ::core::convert::TryFrom<::alloc::string::String> for ElicitResultAction {
 #[serde(untagged)]
 pub enum ElicitResultContentValue {
     Boolean(bool),
-    Integer(i64),
+    Integer(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64),
     Number(#[serde(with = "crate::lenient::float")] f64),
     String(::alloc::string::String),
 }
@@ -2826,7 +2826,7 @@ pub struct ProgressNotificationParams {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum ProgressToken {
-    Integer(i64),
+    Integer(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64),
     String(::alloc::string::String),
 }
 impl ::core::fmt::Display for ProgressToken {
@@ -3133,7 +3133,7 @@ pub struct Request {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum RequestId {
-    Integer(i64),
+    Integer(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64),
     String(::alloc::string::String),
 }
 impl ::core::fmt::Display for RequestId {

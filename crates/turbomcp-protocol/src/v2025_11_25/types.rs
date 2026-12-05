@@ -1904,7 +1904,7 @@ impl ::core::convert::From<ElicitResultContentValueVariant1> for ElicitResultCon
 #[serde(untagged)]
 pub enum ElicitResultContentValueVariant1 {
     Boolean(bool),
-    Integer(i64),
+    Integer(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64),
     Number(#[serde(with = "crate::lenient::float")] f64),
     String(::alloc::string::String),
 }
@@ -4844,7 +4844,7 @@ pub struct ProgressNotificationParams {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum ProgressToken {
-    Integer(i64),
+    Integer(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64),
     String(::alloc::string::String),
 }
 impl ::core::fmt::Display for ProgressToken {
@@ -5271,7 +5271,7 @@ pub struct Request {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum RequestId {
-    Integer(i64),
+    Integer(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64),
     String(::alloc::string::String),
 }
 impl ::core::fmt::Display for RequestId {
@@ -8145,7 +8145,9 @@ pub struct UrlElicitationRequiredErrorError {
 ///`UrlElicitationRequiredErrorErrorCode`
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct UrlElicitationRequiredErrorErrorCode(i64);
+pub struct UrlElicitationRequiredErrorErrorCode(
+    #[serde(deserialize_with = "crate::lenient::exact_integer")] i64,
+);
 impl ::core::ops::Deref for UrlElicitationRequiredErrorErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {

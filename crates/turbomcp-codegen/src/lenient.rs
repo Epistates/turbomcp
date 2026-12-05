@@ -66,6 +66,11 @@ fn codec(field: &Field) -> Option<(&'static str, &'static str)> {
         "::std::option::Option<::serde_json::Value>" => Some(("deserialize_with", "present")),
         "u64" if renamed_to(field, "ttlMs") => Some(("deserialize_with", "ttl_ms")),
         "i64" if field.ident.is_some() => Some(("deserialize_with", "integer")),
+        // Tuple enum variants (`RequestId`, `ProgressToken`, `ElicitResult`)
+        // and newtype structs (`UnsupportedProtocolVersionErrorErrorCode`) stay
+        // exact (no `1.0` float coercion), while still reading through
+        // `serde_json::Number` so `serde_json/arbitrary_precision` works.
+        "i64" => Some(("deserialize_with", "exact_integer")),
         "::std::option::Option<i64>" if field.ident.is_some() => {
             Some(("deserialize_with", "option_integer"))
         }
@@ -179,13 +184,15 @@ mod tests {
                 "#[serde(default, deserialize_with = \"crate::lenient::option_integer\")]"
             )
         );
-        // A union's integer arm stays exact.
-        assert!(out.contains("Integer(i64)"));
+        // A union's integer arm stays exact, while still decoding via Number.
+        assert!(out.contains(
+            "Integer(#[serde(deserialize_with = \"crate::lenient::exact_integer\")] i64)"
+        ));
         // Required but nullable: typify's decoder is replaced, no `default`.
         assert!(!out.contains("Option::deserialize"));
         assert!(out.contains(
             "#[serde(deserialize_with = \"crate::lenient::option_integer\")]\n    pub retained"
         ));
-        assert_eq!(out.matches("crate::lenient::").count(), 8);
+        assert_eq!(out.matches("crate::lenient::").count(), 9);
     }
 }

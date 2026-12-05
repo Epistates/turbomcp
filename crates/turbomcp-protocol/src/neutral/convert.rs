@@ -149,12 +149,12 @@ impl From<v0728::SubscriptionFilter> for SubscriptionFilter {
     }
 }
 
-/// A result's `_meta` as sent: without the `io.modelcontextprotocol/` keys,
-/// which are the protocol's and which the framework sets itself (a handler,
-/// or an upstream relayed through a gateway, must not claim a
-/// `serverInfo` or a `related-task`).
+/// A result's `_meta` as sent: without any MCP-reserved prefix
+/// (`io.modelcontextprotocol/`, `modelcontextprotocol.io/`, `mcp.io/`, etc.),
+/// which the framework owns and sets itself (a handler, or an upstream relayed
+/// through a gateway, must not forge `serverInfo` or `related-task`).
 fn outgoing_meta(mut meta: Map<String, Value>) -> Map<String, Value> {
-    meta.retain(|key, _| !key.starts_with("io.modelcontextprotocol/"));
+    meta.retain(|key, _| !turbomcp_core::meta::is_reserved_mcp_prefix(key));
     meta
 }
 

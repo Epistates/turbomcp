@@ -119,8 +119,12 @@ impl Revision {
             // cloning the 500 KiB schema and compiling regexes.
             let mut schema = self.root.clone();
             schema["$ref"] = Value::String(format!("#/{}/{def}", self.defs_key));
-            let compiled =
-                Arc::new(jsonschema::validator_for(&schema).expect("a vendored schema compiles"));
+            let compiled = Arc::new(
+                jsonschema::options()
+                    .should_validate_formats(true)
+                    .build(&schema)
+                    .expect("a vendored schema compiles"),
+            );
             let mut guard = self.validators.lock();
             guard.entry(def.to_owned()).or_insert(compiled).clone()
         };
@@ -181,7 +185,29 @@ pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Opt
     let Some(rev) = revision(version) else {
         panic!("turbomcp-wire-check has no vendored schema for protocol version {version}");
     };
-    let json = serde_json::to_value(message).expect("a message serializes");
+    let encoded = turbomcp_core::codec::Codec::encode(&turbomcp_core::codec::DefaultCodec, message)
+        .expect("a message encodes through DefaultCodec");
+    let json: Value = serde_json::from_slice(&encoded).expect("encoded message is valid JSON");
+    // Enforce 2026-07-28 forbidden JSON-RPC error codes.
+    if *version == ProtocolVersion::V2026_07_28
+        && let JsonRpcMessage::Response(resp) = message
+        && let Some(err) = &resp.error
+    {
+        let forbidden = err.code == codes::LEGACY_RESOURCE_NOT_FOUND
+            || err.code == codes::URL_ELICITATION_REQUIRED
+            || ((-32099..=-32020).contains(&err.code)
+                && !matches!(
+                    err.code,
+                    codes::HEADER_MISMATCH
+                        | codes::MISSING_REQUIRED_CLIENT_CAPABILITY
+                        | codes::UNSUPPORTED_PROTOCOL_VERSION
+                ));
+        assert!(
+            !forbidden,
+            "wire-check ({version}): forbidden error code {} emitted on 2026-07-28: {json}",
+            err.code
+        );
+    }
     let problems = match message {
         JsonRpcMessage::Request(r) => rev
             .requests

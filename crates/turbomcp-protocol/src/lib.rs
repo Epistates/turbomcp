@@ -55,6 +55,7 @@
 
 extern crate alloc;
 
+pub mod ext_tasks;
 mod lenient;
 pub mod methods;
 pub mod neutral;

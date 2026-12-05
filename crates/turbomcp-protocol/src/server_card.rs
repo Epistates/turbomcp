@@ -190,16 +190,25 @@ impl ServerCard {
         if self
             .website_url
             .as_deref()
-            .is_some_and(|u| !looks_like_uri(u))
+            .is_some_and(|u| !looks_like_http_uri(u))
         {
-            return fail("websiteUrl", "must be a URI");
+            return fail("websiteUrl", "must be an http:// or https:// URI");
         }
-        if self
-            .repository
-            .as_ref()
-            .is_some_and(|r| !looks_like_uri(&r.url))
-        {
-            return fail("repository.url", "must be a URI");
+        if let Some(repo) = &self.repository {
+            if !looks_like_http_uri(&repo.url) {
+                return fail("repository.url", "must be an http:// or https:// URI");
+            }
+            if repo.source.trim().is_empty() {
+                return fail("repository.source", "must not be empty");
+            }
+            if repo.subfolder.as_deref().is_some_and(|sub| {
+                sub.starts_with('/') || sub.contains('\\') || sub.split('/').any(|seg| seg == "..")
+            }) {
+                return fail(
+                    "repository.subfolder",
+                    "must be a clean relative path without `..`",
+                );
+            }
         }
         if self.icons.iter().any(|i| !looks_like_uri(&i.src)) {
             return fail("icons[].src", "must be a URI");
@@ -513,6 +522,18 @@ fn is_version_range(version: &str) -> bool {
     // wildcards so valid semver tags like `1.0.0-x` or `1.0.0+x` are accepted.
     let core = version.split(['-', '+']).next().unwrap_or(version);
     core.split('.').any(|part| matches!(part, "x" | "X" | "*"))
+}
+
+/// An `http://` or `https://` URI with no whitespace or control characters.
+fn looks_like_http_uri(s: &str) -> bool {
+    let lower = s.as_bytes();
+    let ok_scheme = lower
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        || lower
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"));
+    ok_scheme && !s.bytes().any(|b| b <= 0x20 || b == 0x7f) && s.len() > 8
 }
 
 /// A scheme, then something: what `format: uri` asks for.

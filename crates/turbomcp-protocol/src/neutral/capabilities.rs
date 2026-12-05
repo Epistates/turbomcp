@@ -213,10 +213,10 @@ impl ClientCapabilities {
     /// statement, where a missing `capabilities` is a malformed handshake.
     #[must_use]
     pub fn to_wire(&self, version: &ProtocolVersion) -> Value {
-        // `2025-06-18` has the three capabilities but none of their
-        // sub-objects; declaring a sub-object there would assert something its
-        // schema cannot express.
-        let sub_capabilities = !matches!(version, ProtocolVersion::V2025_06_18);
+        // `2025-06-18` and earlier predate the elicitation/sampling
+        // sub-objects; declaring a sub-object there would assert something
+        // their schema cannot express.
+        let sub_capabilities = version.supports_url_elicitation();
         let mut out = Map::new();
         if let Some(e) = self.elicitation {
             let mut o = Map::new();
@@ -232,7 +232,7 @@ impl ClientCapabilities {
         }
         if let Some(s) = self.sampling {
             let mut o = Map::new();
-            if sub_capabilities {
+            if version.supports_agentic_sampling() {
                 if s.context {
                     o.insert("context".into(), Value::Object(Map::new()));
                 }
@@ -245,7 +245,7 @@ impl ClientCapabilities {
         if let Some(r) = self.roots {
             let mut o = Map::new();
             // `2026-07-28` dropped `listChanged` from the roots capability.
-            if r.list_changed && !matches!(version, ProtocolVersion::V2026_07_28) {
+            if r.list_changed && version.is_stateful() {
                 o.insert("listChanged".into(), Value::Bool(true));
             }
             out.insert("roots".into(), Value::Object(o));
@@ -257,7 +257,7 @@ impl ClientCapabilities {
         }
         if let Some(x) = &self.extensions
             && !x.is_empty()
-            && matches!(version, ProtocolVersion::V2026_07_28)
+            && version.supports_extensions()
         {
             out.insert("extensions".into(), Value::Object(x.clone()));
         }

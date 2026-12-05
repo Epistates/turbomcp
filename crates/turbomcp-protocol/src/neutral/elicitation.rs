@@ -147,6 +147,14 @@ fn validate_requested_schema(schema: &Value, primitives_only: bool) -> Result<()
             ));
         };
         if ELICIT_PRIMITIVES.contains(&ty) {
+            if property.get("$ref").is_some()
+                || property.get("allOf").is_some()
+                || property.get("properties").is_some()
+            {
+                return Err(alloc::format!(
+                    "requestedSchema property `{name}` uses disallowed schema keywords (`$ref`, `allOf`, or `properties`)"
+                ));
+            }
             if primitives_only
                 && (property.get("oneOf").is_some() || property.get("anyOf").is_some())
             {
@@ -190,12 +198,21 @@ fn validate_requested_schema(schema: &Value, primitives_only: bool) -> Result<()
 /// Whether a multi-select's `items` is a closed list of scalars, in either
 /// shape SEP-1330 defines.
 fn is_enum_items(items: &Value) -> bool {
-    let plain_enum =
-        items.get("type").and_then(Value::as_str) == Some("string") && items.get("enum").is_some();
+    let plain_enum = items.get("type").and_then(Value::as_str) == Some("string")
+        && items
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string));
     let labelled = items
         .get("anyOf")
         .and_then(Value::as_array)
-        .is_some_and(|alts| !alts.is_empty() && alts.iter().all(|a| a.get("const").is_some()));
+        .is_some_and(|alts| {
+            !alts.is_empty()
+                && alts.iter().all(|a| {
+                    a.get("const").is_some_and(Value::is_string)
+                        && a.get("title").is_some_and(Value::is_string)
+                })
+        });
     plain_enum || labelled
 }
 

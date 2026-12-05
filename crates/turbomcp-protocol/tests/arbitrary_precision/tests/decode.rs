@@ -84,3 +84,34 @@ fn a_float_spelled_cache_hint() {
     let result = r#"{"tools":[],"ttlMs":5000.0,"cacheScope":"public","resultType":"complete"}"#;
     assert_eq!(decode::<v0728::ListToolsResult>(result).ttl_ms, 5000);
 }
+
+#[test]
+fn integer_request_ids_progress_tokens_and_large_elicit_ints_decode() {
+    // Core RequestId (directly and buffered) with integer id
+    let id = decode::<turbomcp_core::RequestId>("42");
+    assert_eq!(id, turbomcp_core::RequestId::Number(42));
+    let msg =
+        decode::<turbomcp_core::JsonRpcMessage>(r#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#);
+    assert!(matches!(
+        msg,
+        turbomcp_core::JsonRpcMessage::Request(r) if r.id == turbomcp_core::RequestId::Number(42)
+    ));
+
+    // Generated RequestId and ProgressToken with integer arms
+    decode::<v0618::RequestId>("7");
+    decode::<v1125::RequestId>("7");
+    decode::<v0728::RequestId>("7");
+
+    let int_progress = r#"{"progressToken":99,"progress":1,"total":2}"#;
+    decode::<v0618::ProgressNotificationParams>(int_progress);
+    decode::<v1125::ProgressNotificationParams>(int_progress);
+    decode::<v0728::ProgressNotificationParams>(int_progress);
+
+    // Exact integer > 2^53 stays Integer(i64) rather than losing precision as f64
+    let big = r#"{"action":"accept","content":{"big":9007199254740993}}"#;
+    let elicit = decode::<v0728::ElicitResult>(big);
+    assert_eq!(
+        serde_json::to_string(&elicit.content).unwrap(),
+        r#"{"big":9007199254740993}"#
+    );
+}

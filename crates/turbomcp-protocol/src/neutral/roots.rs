@@ -29,10 +29,17 @@ impl Root {
     pub fn new(uri: impl Into<String>) -> Option<Self> {
         let uri = uri.into();
         // Schemes are case-insensitive (RFC 3986 §3.1): `FILE:///x` is a file URI.
-        let file = uri
+        let rest = uri
             .get(..7)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
-        file.then_some(Self {
+            .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+            .map(|_| &uri[7..])?;
+        if rest.is_empty()
+            || uri.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || rest.split('/').any(|seg| seg == "..")
+        {
+            return None;
+        }
+        Some(Self {
             uri,
             name: None,
             meta: Map::new(),

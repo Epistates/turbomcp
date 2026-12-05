@@ -24,6 +24,89 @@ use crate::v2025_06_18::types as v06;
 use crate::v2025_11_25::types as legacy;
 use crate::v2026_07_28::types as v0728;
 
+/// SemVer-stable wire serialization for version-neutral MCP types.
+///
+/// Standalone consumers of `turbomcp-protocol` convert any neutral type to or
+/// from its JSON wire representation for a chosen [`ProtocolVersion`] without
+/// importing the internal per-revision wire modules.
+pub trait WireType: Sized {
+    /// Render this neutral value to its JSON wire form for `version`.
+    ///
+    /// # Errors
+    /// Returns [`McpError::Internal`] if serialization fails.
+    fn to_wire_value(&self, version: &ProtocolVersion) -> Result<Value, McpError>;
+
+    /// Parse a neutral value from its JSON wire form for `version`.
+    ///
+    /// # Errors
+    /// Returns [`McpError::InvalidParams`] if `value` does not match `version`'s schema.
+    fn from_wire_value(version: &ProtocolVersion, value: Value) -> Result<Self, McpError>;
+}
+
+macro_rules! impl_wire_type {
+    ($neutral:ty, $wire:ident) => {
+        impl WireType for $neutral {
+            fn to_wire_value(&self, version: &ProtocolVersion) -> Result<Value, McpError> {
+                match version {
+                    ProtocolVersion::V2025_06_18 => {
+                        serde_json::to_value(v06::$wire::from(self.clone())).map_err(Into::into)
+                    }
+                    ProtocolVersion::V2025_11_25 => {
+                        serde_json::to_value(legacy::$wire::from(self.clone())).map_err(Into::into)
+                    }
+                    _ => serde_json::to_value(v0728::$wire::from(self.clone())).map_err(Into::into),
+                }
+            }
+
+            fn from_wire_value(version: &ProtocolVersion, value: Value) -> Result<Self, McpError> {
+                match version {
+                    ProtocolVersion::V2025_06_18 => {
+                        let wire: v06::$wire = serde_json::from_value(value)
+                            .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                        Ok(Self::from(wire))
+                    }
+                    ProtocolVersion::V2025_11_25 => {
+                        let wire: legacy::$wire = serde_json::from_value(value)
+                            .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                        Ok(Self::from(wire))
+                    }
+                    _ => {
+                        let wire: v0728::$wire = serde_json::from_value(value)
+                            .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                        Ok(Self::from(wire))
+                    }
+                }
+            }
+        }
+    };
+}
+
+impl_wire_type!(Tool, Tool);
+impl_wire_type!(ListToolsResult, ListToolsResult);
+impl_wire_type!(CallToolResult, CallToolResult);
+impl_wire_type!(Resource, Resource);
+impl_wire_type!(ResourceTemplate, ResourceTemplate);
+impl_wire_type!(ListResourcesResult, ListResourcesResult);
+impl_wire_type!(ListResourceTemplatesResult, ListResourceTemplatesResult);
+impl_wire_type!(ReadResourceResult, ReadResourceResult);
+impl_wire_type!(Prompt, Prompt);
+impl_wire_type!(ListPromptsResult, ListPromptsResult);
+impl_wire_type!(GetPromptResult, GetPromptResult);
+impl_wire_type!(CompleteResult, CompleteResult);
+impl From<Content> for v06::ContentBlock {
+    fn from(c: Content) -> Self {
+        legacy::ContentBlock::from(c).into()
+    }
+}
+
+impl From<v06::ContentBlock> for Content {
+    fn from(c: v06::ContentBlock) -> Self {
+        legacy::ContentBlock::from(c).into()
+    }
+}
+
+impl_wire_type!(Content, ContentBlock);
+
 /// The keys each revision declares for the generated type `$ty`: one
 /// revision's list (`declared!(Root, version)`) or all three
 /// (`declared!(Root)`, for reading a value whose revision isn't known).

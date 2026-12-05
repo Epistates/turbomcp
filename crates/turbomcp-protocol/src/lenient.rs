@@ -33,9 +33,17 @@ pub(crate) mod float {
     }
 
     /// # Errors
-    /// The serializer's own.
+    /// Rejects non-finite floats (`NaN`, `±Infinity`), which JSON cannot
+    /// represent (`serde_json` would silently emit `null` while `sonic-rs`
+    /// errors).
     #[allow(clippy::trivially_copy_pass_by_ref)] // the `serialize_with` signature
     pub(crate) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        if !value.is_finite() {
+            return Err(S::Error::custom(format_args!(
+                "non-finite float cannot be serialized to JSON: {value}"
+            )));
+        }
         match super::whole(*value) {
             Some(n) => serializer.serialize_i64(n),
             None => serializer.serialize_f64(*value),
@@ -99,6 +107,19 @@ pub(crate) fn whole_i64(value: f64) -> Option<i64> {
     let n = value as i64;
     #[allow(clippy::cast_precision_loss)] // within 2^53, exact
     (n as f64 == value).then_some(n)
+}
+
+/// An exact JSON integer (no float coercion like `1.0`), read through
+/// [`serde_json::Number`] so untagged union arms (`RequestId`, `ProgressToken`,
+/// `ElicitResult`) still decode when `serde_json/arbitrary_precision` is on.
+///
+/// # Errors
+/// A value that is not an exact `i64` JSON integer.
+pub(crate) fn exact_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    let number = Number::deserialize(deserializer)?;
+    number
+        .as_i64()
+        .ok_or_else(|| D::Error::custom(format_args!("not an exact integer: {number}")))
 }
 
 /// A JSON integer, spelled however: JSON Schema counts a number with a zero
@@ -173,10 +194,23 @@ pub(crate) fn ttl_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, 
             "ttlMs out of range: {number}"
         )));
     };
-    if ms.is_nan() || ms <= 0.0 {
+    if ms.is_nan() {
+        return Err(D::Error::custom("ttlMs cannot be NaN"));
+    }
+    if ms <= 0.0 {
         return Ok(0);
     }
-    // Saturating: a float past `u64::MAX` is "forever" either way.
+    if let Some(whole) = whole_i64(ms) {
+        return u64::try_from(whole).map_err(|_| D::Error::custom("ttlMs out of range"));
+    }
+    // Reject positive fractional values (e.g. `1.9`), consistent with `integer`.
+    // Huge positive floats above 2^53 are already whole in IEEE 754; saturate.
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if ms < EXACT {
+        return Err(D::Error::custom(format_args!(
+            "ttlMs must be an integer, got {number}"
+        )));
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Ok(ms as u64)
 }
