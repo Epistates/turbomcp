@@ -38,11 +38,16 @@ fn write_part(text: &str) -> Result<()> {
 }
 
 /// `text` from a server, safe to print: control characters (a terminal
-/// escape among them) are escaped, line breaks and tabs kept.
+/// escape among them) and Unicode BiDi override/isolate controls are escaped,
+/// line breaks and tabs kept.
 pub fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() && c != '\n' && c != '\t' {
+        let is_bidi = matches!(
+            c,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        );
+        if (c.is_control() && c != '\n' && c != '\t') || is_bidi {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -139,7 +144,16 @@ pub async fn resources(target: &Target, json: bool) -> Result<()> {
             return Ok((Vec::new(), Vec::new()));
         }
         let resources = client.list_all_resources().await?;
-        let templates = client.list_all_resource_templates().await?;
+        let templates = match client.list_all_resource_templates().await {
+            Ok(t) => t,
+            Err(e)
+                if e.as_rpc()
+                    .is_some_and(|r| r.code == turbomcp::codes::METHOD_NOT_FOUND) =>
+            {
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         Ok::<_, turbomcp::client::ClientError>((resources, templates))
     }
     .await;
@@ -236,14 +250,14 @@ pub fn arguments(
     for pair in pairs {
         let (key, value) = pair
             .split_once('=')
-            .with_context(|| format!("argument `{pair}` is not `key=value`"))?;
+            .context("invalid `--arg`: expected `key=value`")?;
         let value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.into()));
         args.insert(key.to_owned(), value);
     }
     for pair in str_pairs {
         let (key, value) = pair
             .split_once('=')
-            .with_context(|| format!("argument `{pair}` is not `key=value`"))?;
+            .context("invalid `--arg-str`: expected `key=value`")?;
         args.insert(key.to_owned(), Value::String(value.to_owned()));
     }
     Ok(args)
@@ -347,6 +361,20 @@ pub async fn prompt(
     Ok(())
 }
 
+/// Send an MCP `ping` and report round-trip latency.
+pub async fn ping(target: &Target, json: bool) -> Result<()> {
+    let connected = target.connect().await?;
+    let start = std::time::Instant::now();
+    let res = connected.client.ping().await;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    connected.close().await;
+    res.map_err(failed("pinging server"))?;
+    if json {
+        return print_json(&json!({ "ok": true, "latencyMs": elapsed_ms }));
+    }
+    write_line(&format!("pong ({elapsed_ms:.1} ms)"))
+}
+
 /// What a server speaks: which revisions it negotiates, who it says it is,
 /// what it declares, and how much it offers.
 pub async fn probe(target: &Target, json: bool) -> Result<()> {
@@ -380,10 +408,20 @@ pub async fn probe(target: &Target, json: bool) -> Result<()> {
             None => None,
         };
         let resources = match caps.resources {
-            Some(_) => Some((
-                client.list_all_resources().await?.len(),
-                client.list_all_resource_templates().await?.len(),
-            )),
+            Some(_) => {
+                let res_len = client.list_all_resources().await?.len();
+                let tmpl_len = match client.list_all_resource_templates().await {
+                    Ok(t) => t.len(),
+                    Err(e)
+                        if e.as_rpc()
+                            .is_some_and(|r| r.code == turbomcp::codes::METHOD_NOT_FOUND) =>
+                    {
+                        0
+                    }
+                    Err(e) => return Err(e),
+                };
+                Some((res_len, tmpl_len))
+            }
             None => None,
         };
         let prompts = match caps.prompts {

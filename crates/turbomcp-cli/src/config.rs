@@ -137,9 +137,20 @@ pub struct Loaded {
     pub skipped: Vec<(String, anyhow::Error)>,
 }
 
+/// Maximum configuration file size accepted by [`load`] (4 MiB).
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The enabled servers in the file at `path`, in name order: all of them,
 /// or just those named in `only`.
 pub fn load(path: &Path, only: &[String]) -> Result<Loaded> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if meta.len() > MAX_CONFIG_BYTES {
+        bail!(
+            "{} exceeds the {} byte configuration file limit",
+            path.display(),
+            MAX_CONFIG_BYTES
+        );
+    }
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     parse(&text, only).with_context(|| format!("in {}", path.display()))
@@ -311,35 +322,81 @@ impl Entry {
 }
 
 /// `text` with its `${…}` variables replaced (see the module docs). Write
-/// `$${…}` for a literal `${…}`. A variable that isn't set, with no fallback,
-/// is an error naming it, not an empty string. Errors never quote `text`: it
-/// may hold a secret around the variable.
+/// `$${…}` for a literal `${…}` (and `$$${VAR}` for a literal `$` followed by
+/// `${VAR}`), and `${FOO:-${BAR}}` for nested fallbacks. A variable that isn't
+/// set, with no fallback, is an error naming it, not an empty string. Errors
+/// never quote `text`: it may hold a secret around the variable.
 pub fn interpolate(text: &str) -> Result<String> {
+    interpolate_depth(text, 0)
+}
+
+const MAX_INTERPOLATION_DEPTH: usize = 16;
+
+fn interpolate_depth(text: &str, depth: usize) -> Result<String> {
+    if depth > MAX_INTERPOLATION_DEPTH {
+        bail!("variable interpolation nesting exceeds {MAX_INTERPOLATION_DEPTH} levels");
+    }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("${") {
-        // `$${...}` escapes a literal `${...}`.
-        if start > 0 && rest.as_bytes()[start - 1] == b'$' {
-            out.push_str(&rest[..start - 1]);
-            out.push_str("${");
-            rest = &rest[start + 2..];
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            // Count consecutive `$` signs before checking for `{`.
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'$' {
+                i += 1;
+            }
+            let dollars = i - run_start;
+            if i < bytes.len() && bytes[i] == b'{' {
+                // Every pair `$$` yields one literal `$`.
+                for _ in 0..(dollars / 2) {
+                    out.push('$');
+                }
+                if dollars % 2 == 0 {
+                    // Even number of `$` before `{`: escaped literal `{`.
+                    out.push('{');
+                    i += 1;
+                    continue;
+                }
+                // Odd number of `$`: parse matching `{ ... }` with brace depth.
+                let body_start = i + 1;
+                let mut brace_depth = 1usize;
+                let mut j = body_start;
+                while j < bytes.len() && brace_depth > 0 {
+                    if bytes[j] == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'{' {
+                        brace_depth += 1;
+                        j += 2;
+                    } else if bytes[j] == b'}' {
+                        brace_depth -= 1;
+                        if brace_depth == 0 {
+                            break;
+                        }
+                        j += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if brace_depth != 0 {
+                    bail!("a `${{` is never closed");
+                }
+                let body = &text[body_start..j];
+                out.push_str(&variable(body, depth + 1)?);
+                i = j + 1;
+                continue;
+            }
+            out.push_str(&text[run_start..i]);
             continue;
         }
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else {
-            bail!("a `${{` is never closed");
-        };
-        out.push_str(&variable(&after[..end])?);
-        rest = &after[end + 1..];
+        let next = text[i..].find('$').map_or(bytes.len(), |off| i + off);
+        out.push_str(&text[i..next]);
+        i = next;
     }
-    out.push_str(rest);
     Ok(out)
 }
 
 /// The value of one `${…}` variable, `body` being what is between the
 /// braces.
-fn variable(body: &str) -> Result<String> {
+fn variable(body: &str, depth: usize) -> Result<String> {
     let (name, fallback) = match body.split_once(":-") {
         Some((name, fallback)) => (name, Some(fallback)),
         None => (body, None),
@@ -362,9 +419,9 @@ fn variable(body: &str) -> Result<String> {
     };
     match (found, fallback) {
         // POSIX `${VAR:-fallback}` falls back when unset OR empty.
-        (Some(value), Some(fallback)) if value.is_empty() => Ok(fallback.to_owned()),
+        (Some(value), Some(fallback)) if value.is_empty() => interpolate_depth(fallback, depth),
         (Some(value), _) => Ok(value),
-        (None, Some(fallback)) => Ok(fallback.to_owned()),
+        (None, Some(fallback)) => interpolate_depth(fallback, depth),
         (None, None) => bail!(
             "environment variable `{}` is not set",
             name.strip_prefix("env:").unwrap_or(name)

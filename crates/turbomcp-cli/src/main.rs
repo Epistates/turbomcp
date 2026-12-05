@@ -150,6 +150,14 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
+    /// Send a `ping` request to check server liveness and round-trip latency.
+    Ping {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: Target,
+    },
 }
 
 fn prompt_arguments(pairs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -158,7 +166,7 @@ fn prompt_arguments(pairs: &[String]) -> Result<BTreeMap<String, String>> {
         .map(|pair| {
             let (key, value) = pair
                 .split_once('=')
-                .with_context(|| format!("argument `{pair}` is not `key=value`"))
+                .context("invalid `--arg`: expected `key=value`")
                 .context(Failure::Usage)?;
             Ok((key.to_owned(), value.to_owned()))
         })
@@ -191,6 +199,7 @@ async fn run(cli: Cli) -> Result<()> {
             target,
         } => ops::prompt(&target, &name, prompt_arguments(&args)?, json).await,
         Command::Probe { json, target } => ops::probe(&target, json).await,
+        Command::Ping { json, target } => ops::ping(&target, json).await,
     }
 }
 

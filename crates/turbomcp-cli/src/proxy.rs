@@ -272,7 +272,26 @@ async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Conne
         if let Some(key) = settings.key {
             remote = remote.with_key(key);
         }
-        let outcome = remote.connect().await;
+        let outcome = if retry_for.is_zero() {
+            remote.connect().await
+        } else {
+            match tokio::time::timeout_at(deadline, remote.connect()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    let upstream = server.name.clone();
+                    return (
+                        server.name,
+                        Err(ProxyError::Dial {
+                            upstream,
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("timed out connecting after {retry_for:?}"),
+                            ),
+                        }),
+                    );
+                }
+            }
+        };
         let retryable = matches!(
             outcome,
             Err(ProxyError::Connect { .. } | ProxyError::Dial { .. })

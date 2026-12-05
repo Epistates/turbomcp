@@ -25,8 +25,25 @@ pub struct Target {
     pub mode: Mode,
 
     /// A bearer token for an HTTP or WebSocket server.
-    #[arg(long, env = "TURBOMCP_BEARER", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "TURBOMCP_BEARER",
+        hide_env_values = true,
+        conflicts_with_all = ["bearer_stdin", "bearer_file"]
+    )]
     pub bearer: Option<String>,
+
+    /// Read the bearer token from stdin (trimmed of trailing newline).
+    #[arg(long, conflicts_with_all = ["bearer", "bearer_file"])]
+    pub bearer_stdin: bool,
+
+    /// Read the bearer token from a file (trimmed of trailing whitespace).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["bearer", "bearer_stdin"])]
+    pub bearer_file: Option<PathBuf>,
+
+    /// Outbound network policy for HTTP/WebSocket targets: `default` or `public-only`.
+    #[arg(long, value_enum)]
+    pub network_policy: Option<TargetNetworkPolicy>,
 
     /// A header for an HTTP or WebSocket server, as `Name: value`
     /// (repeatable).
@@ -51,6 +68,15 @@ pub struct Target {
         value_name = "SERVER"
     )]
     pub words: Vec<String>,
+}
+
+/// Outbound network policy for HTTP/WebSocket targets.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetNetworkPolicy {
+    /// Allow private/loopback endpoints (operator-configured targets).
+    Default,
+    /// Restrict to public HTTPS/WSS addresses (SSRF defense).
+    PublicOnly,
 }
 
 /// How to connect: which protocol model to speak.
@@ -166,20 +192,41 @@ impl Target {
             ),
         };
         let stdio = matches!(upstream, Upstream::Stdio { .. });
-        if stdio && (self.bearer.is_some() || !self.headers.is_empty()) {
+        let has_bearer = self.bearer.is_some() || self.bearer_stdin || self.bearer_file.is_some();
+        if stdio && (has_bearer || !self.headers.is_empty()) {
             bail!(
-                "`--bearer` and `--header` are for HTTP and WebSocket servers; a command \
-                 gets credentials from its environment"
+                "`--bearer`, `--bearer-stdin`, `--bearer-file`, and `--header` are for HTTP \
+                 and WebSocket servers; a command gets credentials from its environment"
             );
         }
         for header in &self.headers {
             let (name, value) = header
                 .split_once(':')
-                .with_context(|| format!("header `{header}` is not `Name: value`"))?;
+                .with_context(|| "invalid `--header`: expected `Name: value`")?;
             upstream = upstream.with_header(name.trim(), value.trim());
         }
         if let Some(token) = &self.bearer {
             auth = OutboundAuth::bearer(token.clone());
+        } else if self.bearer_stdin {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            std::io::stdin()
+                .take(16 * 1024)
+                .read_to_string(&mut buf)
+                .context("reading bearer token from stdin")?;
+            let token = buf.trim().to_owned();
+            if token.is_empty() {
+                bail!("`--bearer-stdin` received an empty token");
+            }
+            auth = OutboundAuth::bearer(token);
+        } else if let Some(path) = &self.bearer_file {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading bearer token from {}", path.display()))?;
+            let token = text.trim().to_owned();
+            if token.is_empty() {
+                bail!("`--bearer-file` {} is empty", path.display());
+            }
+            auth = OutboundAuth::bearer(token);
         }
         Ok((upstream, auth))
     }
@@ -201,8 +248,36 @@ impl Target {
     /// same handling, as under `turbomcp proxy`.
     pub async fn connect_as(&self, mode: ConnectMode) -> Result<Connected> {
         let (upstream, auth) = self.upstream().context(crate::Failure::Usage)?;
-        let (client, child) = turbomcp::proxy::connect(&upstream, self.client(mode), &auth)
+        let timeout = Duration::from_secs(self.timeout);
+        let connect_fut = async {
+            match self.network_policy {
+                Some(TargetNetworkPolicy::PublicOnly) => {
+                    turbomcp::proxy::connect_with_policy(
+                        &upstream,
+                        self.client(mode),
+                        &auth,
+                        turbomcp::proxy::NetworkPolicy::public_only(),
+                    )
+                    .await
+                }
+                Some(TargetNetworkPolicy::Default) => {
+                    turbomcp::proxy::connect_with_policy(
+                        &upstream,
+                        self.client(mode),
+                        &auth,
+                        turbomcp::proxy::NetworkPolicy::default(),
+                    )
+                    .await
+                }
+                None => turbomcp::proxy::connect(&upstream, self.client(mode), &auth).await,
+            }
+        };
+        let (client, child) = tokio::time::timeout(timeout, connect_fut)
             .await
+            .map_err(|_| {
+                anyhow::anyhow!("timed out connecting after {timeout:?}")
+                    .context(crate::Failure::Connect)
+            })?
             .map_err(|e| anyhow::Error::new(e).context(crate::Failure::Connect))?;
         Ok(Connected { client, child })
     }
