@@ -23,7 +23,7 @@
 //! ids: an id is a promise of replay, and a promise the endpoint can't keep
 //! turns a visible disconnect into a silent gap.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -156,6 +156,9 @@ impl StreamLog {
 #[derive(Default)]
 struct Logs {
     sessions: HashMap<String, HashMap<String, StreamLog>>,
+    /// Order in which streams were created, for O(1) FIFO eviction when all
+    /// streams are still live.
+    order: VecDeque<(String, String)>,
     /// The number of streams across every session.
     streams: usize,
     /// Finished streams by the order they finished. Completion times are
@@ -218,6 +221,7 @@ pub struct InMemoryEventStore {
     logs: Mutex<Logs>,
     events_per_stream: usize,
     max_streams: usize,
+    max_streams_per_session: usize,
     max_bytes: usize,
     retention: Duration,
 }
@@ -227,6 +231,7 @@ impl core::fmt::Debug for InMemoryEventStore {
         f.debug_struct("InMemoryEventStore")
             .field("events_per_stream", &self.events_per_stream)
             .field("max_streams", &self.max_streams)
+            .field("max_streams_per_session", &self.max_streams_per_session)
             .field("max_bytes", &self.max_bytes)
             .field("retention", &self.retention)
             .finish_non_exhaustive()
@@ -239,6 +244,7 @@ impl Default for InMemoryEventStore {
             logs: Mutex::default(),
             events_per_stream: 1024,
             max_streams: 10_000,
+            max_streams_per_session: 256,
             max_bytes: 64 * 1024 * 1024,
             retention: Duration::from_secs(5 * 60),
         }
@@ -264,6 +270,14 @@ impl InMemoryEventStore {
     #[must_use]
     pub fn with_max_streams(mut self, n: usize) -> Self {
         self.max_streams = n.max(1);
+        self
+    }
+
+    /// Keep at most `n` streams per session (default 256) so one session
+    /// cannot evict every other session's replay history.
+    #[must_use]
+    pub fn with_max_streams_per_session(mut self, n: usize) -> Self {
+        self.max_streams_per_session = n.max(1);
         self
     }
 
@@ -302,16 +316,18 @@ impl InMemoryEventStore {
             if logs.remove_oldest_finished() {
                 continue;
             }
-            // Every stream is still running: one of them gives way.
-            let Some((session, stream)) = logs.sessions.iter().find_map(|(session, streams)| {
-                streams
-                    .keys()
-                    .next()
-                    .map(|stream| (session.clone(), stream.clone()))
-            }) else {
+            // Every stream is still running: evict the oldest in O(1) amortized.
+            let mut evicted = false;
+            while let Some((session, stream)) = logs.order.pop_front() {
+                if logs.get(&session, &stream).is_some() {
+                    logs.remove(&session, &stream);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
                 break;
-            };
-            logs.remove(&session, &stream);
+            }
         }
     }
 
@@ -376,6 +392,18 @@ impl EventStore for InMemoryEventStore {
             let mut logs = self.lock();
             let logs = &mut *logs;
             if logs.get(session, stream).is_none() {
+                // Enforce per-session stream cap before global eviction.
+                if let Some(session_streams) = logs.sessions.get(session)
+                    && session_streams.len() >= self.max_streams_per_session
+                {
+                    let victim = session_streams
+                        .iter()
+                        .min_by_key(|(_, log)| log.finished.map_or(u64::MAX, |(_, ord)| ord))
+                        .map(|(s, _)| s.clone());
+                    if let Some(victim) = victim {
+                        logs.remove(session, &victim);
+                    }
+                }
                 self.make_room_for_a_stream(logs);
                 // The session's key is allocated once, not with every stream.
                 match logs.sessions.get_mut(session) {
@@ -387,6 +415,8 @@ impl EventStore for InMemoryEventStore {
                         logs.sessions.insert(session.to_owned(), streams);
                     }
                 }
+                logs.order
+                    .push_back((session.to_owned(), stream.to_owned()));
                 logs.streams += 1;
             }
             let Some(log) = logs.get_mut(session, stream) else {
@@ -526,10 +556,41 @@ type LiveStream = Arc<tokio::sync::Mutex<Live>>;
 /// receiver for the rest.
 type Resumed = (Vec<StoredEvent>, Option<mpsc::Receiver<Numbered>>);
 
-/// The streams whose calls are still running, by `(session, stream)`.
+/// Bounded set of recently deleted session IDs so post-DELETE tasks cannot
+/// write stale events into the [`EventStore`] after `forget_session`.
+#[derive(Default)]
+struct DeletedSessions {
+    set: HashSet<String>,
+    ring: VecDeque<String>,
+}
+
+const MAX_DELETED_SESSIONS: usize = 4096;
+
+impl DeletedSessions {
+    fn mark(&mut self, session: &str) {
+        if self.set.insert(session.to_owned()) {
+            self.ring.push_back(session.to_owned());
+            if self.ring.len() > MAX_DELETED_SESSIONS
+                && let Some(old) = self.ring.pop_front()
+            {
+                self.set.remove(&old);
+            }
+        }
+    }
+
+    fn contains(&self, session: &str) -> bool {
+        self.set.contains(session)
+    }
+}
+
+/// The streams whose calls are still running, by `(session, stream)`, plus
+/// per-session cancellation tokens and a tombstoned-session set so `DELETE`
+/// stops in-flight work and blocks post-delete replay writes.
 #[derive(Clone, Default)]
 pub(super) struct ResumableStreams {
     live: Arc<Mutex<HashMap<(String, String), LiveStream>>>,
+    session_tokens: Arc<Mutex<HashMap<String, turbomcp_service::CancellationToken>>>,
+    deleted: Arc<Mutex<DeletedSessions>>,
 }
 
 /// One stream: what its task records and forwards through.
@@ -549,6 +610,42 @@ struct Handle {
 }
 
 impl ResumableStreams {
+    /// Return (or create) the cancellation token for `session`, parented to
+    /// `shutdown`. Cancelled on `DELETE /mcp` or server shutdown.
+    pub(super) fn session_token(
+        &self,
+        session: &str,
+        shutdown: &turbomcp_service::CancellationToken,
+    ) -> turbomcp_service::CancellationToken {
+        let mut tokens = self.session_tokens.lock();
+        if let Some(tok) = tokens.get(session) {
+            return tok.clone();
+        }
+        // Bound the map against unbounded session growth by pruning cancelled
+        // entries if it grows large.
+        if tokens.len() >= MAX_DELETED_SESSIONS {
+            tokens.retain(|_, t| !t.is_cancelled());
+        }
+        let tok = shutdown.child_token();
+        tokens.insert(session.to_owned(), tok.clone());
+        tok
+    }
+
+    /// Terminate `session`: cancel its token (stopping in-flight POSTs and GET
+    /// tasks), tombstone it against post-delete `EventStore` writes, and drop
+    /// its live streams.
+    pub(super) fn terminate_session(&self, session: &str) {
+        self.deleted.lock().mark(session);
+        if let Some(tok) = self.session_tokens.lock().remove(session) {
+            tok.cancel();
+        }
+        self.live.lock().retain(|(s, _), _| s != session);
+    }
+
+    pub(super) fn is_deleted(&self, session: &str) -> bool {
+        self.deleted.lock().contains(session)
+    }
+
     /// Open a stream that a response carries from the start (a session's
     /// `GET` stream), with `attached` receiving its events: every event is
     /// recorded as it is sent.
@@ -678,6 +775,9 @@ impl Publisher {
         let Some(held) = live.held.take() else {
             return;
         };
+        if streams.is_deleted(&session) {
+            return;
+        }
         for (seq, message) in &held {
             if let Err(e) = store.append(&session, &stream, *seq, message).await {
                 tracing::warn!(error = %e, "could not record an event; it can't be replayed");
@@ -735,6 +835,8 @@ impl Recorder {
             live.next_seq += 1;
             if let Some(held) = &mut live.held {
                 held.push((seq, message.clone()));
+            } else if self.0.streams.is_deleted(session) {
+                return;
             } else if let Err(e) = store.append(session, stream, seq, &message).await {
                 tracing::warn!(error = %e, "could not record an event; it can't be replayed");
             }
@@ -797,9 +899,22 @@ fn event_id(stream: &str, seq: u64) -> String {
     format!("{stream}:{seq}")
 }
 
-/// Split a `Last-Event-ID` back into `(stream, seq)`.
+/// Maximum accepted `Last-Event-ID` length in bytes.
+const MAX_EVENT_ID_LEN: usize = 256;
+
+/// Split a `Last-Event-ID` back into `(stream, seq)`. Rejects empty,
+/// oversized, or non-visible-ASCII IDs.
 pub(super) fn parse_event_id(id: &str) -> Option<(&str, u64)> {
+    if id.is_empty()
+        || id.len() > MAX_EVENT_ID_LEN
+        || !id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return None;
+    }
     let (stream, seq) = id.rsplit_once(':')?;
+    if stream.is_empty() {
+        return None;
+    }
     Some((stream, seq.parse().ok()?))
 }
 
@@ -824,11 +939,9 @@ pub(super) fn resumable_stream(
     (keepalive, polling): (Duration, Option<super::SsePolling>),
     hold: Option<Box<dyn Send + Sync>>,
 ) -> Response {
-    // Polling is `2025-11-25`'s, as the priming event is: a `2025-06-18`
-    // server "SHOULD NOT close the SSE stream before sending the JSON-RPC
-    // response", and a cut before any event would leave its client nothing
-    // to resume from.
-    let polling = polling.filter(|_| prime);
+    // Callers pass `polling = None` for `2025-06-18` (which has no polling);
+    // resumed `2025-11-25` GET streams pass `prime = false` with `polling = Some(...)`
+    // so SEP-1699 polling continues across reconnects.
     let ended = events
         .iter()
         .any(|(_, m)| matches!(m, JsonRpcMessage::Response(_)));

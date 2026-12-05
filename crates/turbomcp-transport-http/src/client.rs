@@ -46,21 +46,14 @@ use turbomcp_core::{
     RequestId,
 };
 use turbomcp_protocol::methods::{notification, request};
-use turbomcp_service::__private::mcp_headers;
+use turbomcp_service::spi::mcp_headers;
 use turbomcp_service::{HttpFailure, ParamHeaders, Transport, TransportFailure, WireVersion};
-pub use zeroize::Zeroizing;
 
-use turbomcp_client::{Client, ClientBuilder, ClientError, ClientResult};
-
+use crate::bearer::{BearerSource, Zeroizing, cleartext_remote};
 use crate::headers;
-
-#[cfg(any(feature = "websocket", feature = "websocket-client"))]
-mod websocket;
 
 mod server_card;
 pub use server_card::{FetchedCard, fetch_server_card, fetch_server_card_with};
-#[cfg(any(feature = "websocket", feature = "websocket-client"))]
-pub use websocket::{WebSocketClientTransport, connect_websocket};
 
 /// Failures specific to the HTTP client transport.
 #[derive(Debug, thiserror::Error)]
@@ -141,54 +134,6 @@ const MAX_SSE_RETRY: Duration = Duration::from_secs(30);
 /// trip, and only ever paid once per connection.
 const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Supplies the bearer token for each outbound request.
-///
-/// Consulted per request rather than captured once, because that is what OAuth
-/// needs: access tokens are short-lived by design, and a token refreshed out of
-/// band has to take effect on the next request without rebuilding the transport
-/// and re-running the handshake.
-///
-/// The token travels as [`Zeroizing`], wiped once the request has used it.
-/// (The HTTP stack's own copy, in a header it marks sensitive, is beyond its
-/// reach.)
-#[async_trait::async_trait]
-pub trait BearerSource: Send + Sync + 'static {
-    /// The token to present, or `None` to send this request unauthenticated.
-    async fn bearer(&self) -> Option<Zeroizing<String>>;
-
-    /// Handle an HTTP authorization rejection. Return true to retry with the
-    /// updated credential. At most three challenge retries occur per POST.
-    /// `rejected` is the exact token used on that attempt; never log it.
-    async fn on_challenge(
-        &self,
-        _status: u16,
-        _header: Option<&str>,
-        _rejected: Option<&str>,
-    ) -> Result<bool, String> {
-        Ok(false)
-    }
-}
-
-/// A token that never changes.
-#[async_trait::async_trait]
-impl BearerSource for Zeroizing<String> {
-    async fn bearer(&self) -> Option<Zeroizing<String>> {
-        Some(self.clone())
-    }
-}
-
-/// A token that can be replaced in place — the shape a refresh loop wants.
-#[async_trait::async_trait]
-impl BearerSource for std::sync::Mutex<Option<Zeroizing<String>>> {
-    async fn bearer(&self) -> Option<Zeroizing<String>> {
-        // The caller's own lock: a panic in the refresh loop that holds it
-        // must not also take every request down.
-        self.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
 /// A frame for the client and the request whose stream carried it.
 type Inbound = (JsonRpcMessage, Option<RequestId>);
 
@@ -203,6 +148,13 @@ pub struct HttpClientLimits {
     /// Deadline for a non-streaming response body, and for the whole POST of
     /// a notification or a response, which nobody waits on.
     pub body_timeout: Duration,
+    /// Deadline for receiving HTTP response headers on GET/resume/restore and
+    /// Server Card fetches (default 30 s).
+    pub header_timeout: Duration,
+    /// Optional idle timeout between SSE events on streaming responses and the
+    /// standalone GET stream (`None` by default so silent long-running calls
+    /// are not aborted unless configured).
+    pub sse_idle_timeout: Option<Duration>,
 }
 impl Default for HttpClientLimits {
     fn default() -> Self {
@@ -213,6 +165,8 @@ impl Default for HttpClientLimits {
             // the other.
             max_response_bytes: 64 * 1024 * 1024,
             body_timeout: Duration::from_secs(30),
+            header_timeout: Duration::from_secs(30),
+            sse_idle_timeout: None,
         }
     }
 }
@@ -273,6 +227,9 @@ struct Shared {
     /// waits on it so a caller never holds a client whose server has nowhere to
     /// push (see [`await_stream_ready`]).
     stream_ready: watch::Sender<bool>,
+    /// Incremented whenever `session` rotates during session recovery so the
+    /// standalone `GET` stream immediately reconnects on the new session.
+    session_changed: watch::Sender<u64>,
 }
 
 /// How many of the server's unanswered requests [`Shared::asked`] tracks. The
@@ -422,6 +379,7 @@ impl HttpClientTransport {
                 tasks: tokio_util::task::TaskTracker::new(),
                 permits: Arc::new(tokio::sync::Semaphore::new(1024)),
                 stream_ready: watch::channel(false).0,
+                session_changed: watch::channel(0).0,
             }),
             inbound_rx,
         })
@@ -458,10 +416,9 @@ impl HttpClientTransport {
         self,
         headers: reqwest::header::HeaderMap,
     ) -> Result<Self, HttpClientError> {
-        if let Some(reserved) = headers
-            .keys()
-            .find(|name| name.as_str().starts_with("mcp-"))
-        {
+        if let Some(reserved) = headers.keys().find(|name| {
+            name.as_str().starts_with("mcp-") || *name == reqwest::header::AUTHORIZATION
+        }) {
             return Err(HttpClientError::ReservedHeader(reserved.to_string()));
         }
         let http = default_http_client(headers)?;
@@ -540,25 +497,6 @@ fn www_authenticate(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .filter_map(|v| v.to_str().ok())
         .collect();
     (!lines.is_empty()).then(|| lines.join(", "))
-}
-
-/// The host of `url` when it does not use `https` and targets a host other
-/// than this machine.
-fn cleartext_remote(url: &str) -> Option<String> {
-    let url = reqwest::Url::parse(url).ok()?;
-    if url.scheme() == "https" {
-        return None;
-    }
-    let host = url.host_str()?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let local = match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => {
-            let name = bare.to_ascii_lowercase();
-            name == "localhost" || name.ends_with(".localhost")
-        }
-    };
-    (!local).then(|| host.to_owned())
 }
 
 /// The client [`HttpClientTransport::new`] uses: no redirects (a bearer token
@@ -717,10 +655,19 @@ impl Transport for HttpClientTransport {
                             data: None,
                         },
                     );
-                    let _ = shared
-                        .inbound_tx
-                        .send((JsonRpcMessage::Response(refused), None))
-                        .await;
+                    // Never await `inbound_tx.send` inside `send_with`: the
+                    // client `Connection::actor` is the sole consumer of
+                    // `inbound_rx` and calls `send_with` inline, so blocking
+                    // here would self-deadlock when `inbound_tx` is full.
+                    let msg = (JsonRpcMessage::Response(refused), None);
+                    if let Err(mpsc::error::TrySendError::Full(msg)) =
+                        shared.inbound_tx.try_send(msg)
+                    {
+                        let tx = shared.inbound_tx.clone();
+                        self.shared.tasks.spawn(async move {
+                            let _ = tx.send(msg).await;
+                        });
+                    }
                     return Ok(());
                 }
             },
@@ -800,18 +747,6 @@ impl Transport for HttpClientTransport {
     }
 }
 
-/// Connect a [`Client`] to an MCP server over Streamable HTTP at `url`, running
-/// the handshake.
-///
-/// # Errors
-/// Propagates handshake failures; a transport that can't be built is
-/// [`ClientError::Protocol`].
-pub async fn connect_http(builder: ClientBuilder, url: impl Into<String>) -> ClientResult<Client> {
-    let transport =
-        HttpClientTransport::new(url).map_err(|e| ClientError::Protocol(e.to_string()))?;
-    builder.connect(transport).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +793,7 @@ mod tests {
             cleartext_bearer: false,
             posts: Mutex::new(HashMap::new()),
             stream_ready: watch::channel(false).0,
+            session_changed: watch::channel(0).0,
             failures: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
             tasks: tokio_util::task::TaskTracker::new(),

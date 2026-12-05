@@ -75,7 +75,13 @@ impl OriginPolicy {
 /// `Host` (the `Origin` guard only covers browsers).
 #[derive(Clone, Debug)]
 pub(super) enum HostPolicy {
-    /// Accept any `Host` (the default — suited to deployments behind a proxy or
+    /// No explicit policy configured: when [`Http`](crate::Http) binds to a
+    /// loopback address (`127.0.0.1` / `::1`), this automatically upgrades to a
+    /// loopback allowlist (`localhost`, `127.0.0.1`, `[::1]`) against DNS
+    /// rebinding; when mounted via [`service`](crate::service) or bound to a
+    /// non-loopback address, any `Host` is accepted unless pinned.
+    Default,
+    /// Explicitly accept any `Host` (suited to deployments behind a proxy or
     /// load balancer that rewrites `Host`).
     Any,
     /// Reject any request whose `Host` isn't in this list. Lets a server that
@@ -91,10 +97,12 @@ pub(super) const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-re
 #[derive(Clone)]
 pub struct HttpConfig {
     pub(super) max_connections: usize,
+    pub(super) max_connections_per_ip: usize,
     pub(super) header_read_timeout: Duration,
     pub(super) max_concurrent_requests: usize,
     pub(super) max_streams: usize,
     pub(super) max_streams_per_client: usize,
+    pub(super) max_detached_streams: usize,
     pub(super) request_timeout: Duration,
     pub(super) shutdown_timeout: Duration,
     pub(super) path: String,
@@ -172,16 +180,18 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             max_connections: 4096,
+            max_connections_per_ip: 128,
             header_read_timeout: Duration::from_secs(30),
             max_concurrent_requests: 1024,
             max_streams: 1024,
             max_streams_per_client: 64,
+            max_detached_streams: 256,
             request_timeout: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(30),
             path: "/mcp".to_owned(),
             max_body_bytes: 1 << 20, // 1 MiB
             origins: OriginPolicy::Allowlist(Vec::new()),
-            hosts: HostPolicy::Any,
+            hosts: HostPolicy::Default,
             shutdown: CancellationToken::new(),
             sse_keepalive: DEFAULT_SSE_KEEPALIVE,
             sse_upgrade_after: DEFAULT_SSE_UPGRADE_AFTER,
@@ -300,6 +310,24 @@ impl HttpConfig {
         self
     }
 
+    /// The most concurrent TCP connections accepted from any single peer IP
+    /// (default 128). Over it, new connections from that IP are immediately
+    /// closed so a single host cannot starve the listener's connection slots.
+    #[must_use]
+    pub fn with_max_connections_per_ip(mut self, limit: usize) -> Self {
+        self.max_connections_per_ip = limit.max(1);
+        self
+    }
+
+    /// Bound detached resumable `GET` background tasks waiting for a client to
+    /// reconnect (default 256). Over it, opening a new resumable `GET` stream
+    /// answers `503 Service Unavailable`.
+    #[must_use]
+    pub fn with_max_detached_streams(mut self, limit: usize) -> Self {
+        self.max_detached_streams = limit.max(1);
+        self
+    }
+
     /// How long a connection may take to send a request's headers, counted
     /// from when it is ready for one, so it also bounds an idle keep-alive
     /// connection (default 30 s). A peer sending a byte every few seconds is
@@ -382,8 +410,20 @@ impl HttpConfig {
     pub fn with_allowed_host(mut self, host: impl Into<String>) -> Self {
         match &mut self.hosts {
             HostPolicy::Allowlist(list) => list.push(host.into()),
-            HostPolicy::Any => self.hosts = HostPolicy::Allowlist(vec![host.into()]),
+            HostPolicy::Default | HostPolicy::Any => {
+                self.hosts = HostPolicy::Allowlist(vec![host.into()])
+            }
         }
+        self
+    }
+
+    /// Explicitly accept any `Host` header, including on loopback bindings
+    /// (which otherwise default to a loopback `Host` allowlist against DNS
+    /// rebinding). Use this behind a trusted reverse proxy or load balancer
+    /// that forwards an external `Host` to a loopback listener.
+    #[must_use]
+    pub fn with_any_host_allowed(mut self) -> Self {
+        self.hosts = HostPolicy::Any;
         self
     }
 

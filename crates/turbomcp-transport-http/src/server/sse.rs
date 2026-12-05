@@ -8,7 +8,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use turbomcp_core::codec::{Codec, DefaultCodec};
 use turbomcp_core::{ConnectionId, JsonRpcMessage, McpRequest, RequestId};
-use turbomcp_service::__private::StreamGuard;
+use turbomcp_service::spi::StreamGuard;
 use turbomcp_service::{CancellationToken, Peer, ProtocolError};
 
 use super::streams::StreamSlot;
@@ -89,7 +89,11 @@ pub(super) fn request_stream(
         // The channel closed: the call is over.
         let last = match outcome.await {
             Ok(Ok(Some(reply))) => reply,
-            Ok(Err(e)) => e.into_response(id).into(),
+            Ok(Err(e)) => turbomcp_core::JsonRpcResponse::error(
+                id,
+                super::reject::redacted_protocol_error(&e),
+            )
+            .into(),
             Ok(Ok(None)) | Err(_) => return None,
         };
         drop(abort);
@@ -223,7 +227,7 @@ mod tests {
         });
         let close = CancellationToken::new();
         let response = sse_response(
-            DefaultCodec::default(),
+            DefaultCodec,
             rx,
             outlet,
             Duration::from_secs(30),

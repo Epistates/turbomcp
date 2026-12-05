@@ -60,9 +60,16 @@ pub async fn fetch_server_card_with(
     }
     let at = where_it_looked(url);
     let fail = |why: String| HttpClientError::ServerCard(format!("{at}: {why}"));
-    let response = request
-        .send()
+    let parsed = reqwest::Url::parse(url).map_err(|e| fail(format!("invalid URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(fail("URL must use http or https".to_owned()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(fail("URL must not contain userinfo credentials".to_owned()));
+    }
+    let response = tokio::time::timeout(limits.header_timeout, request.send())
         .await
+        .map_err(|_| fail(format!("timed out after {:?}", limits.header_timeout)))?
         .map_err(|e| fail(e.without_url().to_string()))?;
     match response.status() {
         reqwest::StatusCode::NOT_MODIFIED => return Ok(FetchedCard::NotModified),

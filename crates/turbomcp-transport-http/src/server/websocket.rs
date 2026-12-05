@@ -68,10 +68,28 @@ impl WebSocketConfig {
     /// Accept WebSocket upgrades on `path` (e.g. `/ws`), pinging after 30s
     /// without inbound traffic, closing after 2 unanswered pings, and holding
     /// at most 1024 connections.
+    ///
+    /// # Panics
+    /// If `path` does not start with `/`, contains whitespace or query/fragment
+    /// characters (`?`, `#`), or contains axum route-capture syntax (`{`, `}`,
+    /// `:`, `*`).
     #[must_use]
     pub fn new(path: impl Into<String>) -> Self {
+        let path = path.into();
+        assert!(
+            path.starts_with('/'),
+            "WebSocketConfig::new: `{path}` must start with `/`"
+        );
+        assert!(
+            !path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                && !path.contains(['?', '#', '{', '}'])
+                && !path
+                    .split('/')
+                    .any(|segment| segment.starts_with([':', '*'])),
+            "WebSocketConfig::new: `{path}` must be a literal path without whitespace, query, fragment, or route captures"
+        );
         Self {
-            path: path.into(),
+            path,
             ping_interval: Some(Duration::from_secs(30)),
             max_idle_pings: Some(2),
             max_connections: 1024,

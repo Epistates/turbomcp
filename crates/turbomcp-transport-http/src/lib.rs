@@ -6,7 +6,7 @@
 //!   ([`Http`], [`HttpConfig`], and [`service`] to mount it in an app).
 //! - **`client`**: [`HttpClientTransport`], a
 //!   [`Transport`](turbomcp_service::Transport) for `turbomcp-client`'s
-//!   `Client`, and [`connect_http`]. **`oauth`** adds the challenge-driven
+//!   `Client` (paired with `turbomcp::client::connect_http` in the facade). **`oauth`** adds the challenge-driven
 //!   OAuth 2.1 bearer source ([`oauth::OAuthSession`]).
 //!
 //! The two halves share the protocol's header names ([`headers`]), so they
@@ -18,7 +18,7 @@
 //! [`serve`](turbomcp_service::serve) loop), HTTP is request/response — axum
 //! owns the accept loop and concurrency. So this crate is *not* a
 //! [`Transport`](turbomcp_service::Transport) impl; it is a runner that drives
-//! an [`McpService`](turbomcp_service::McpService) directly: each `POST` body is decoded to a
+//! an [`McpService`] directly: each `POST` body is decoded to a
 //! [`JsonRpcMessage`](turbomcp_core::JsonRpcMessage), handed to a per-request clone of the service, and the
 //! reply encoded back.
 //!
@@ -52,10 +52,10 @@
 //!   it.
 //! - **`GET {path}`** — with an `Mcp-Session-Id` header: the legacy
 //!   (`2025-11-25`) server→client SSE stream for that session (list_changed,
-//!   resources/updated). Without one, or on an endpoint that serves only
-//!   `2026-07-28`: `405` — that revision replaced the GET stream with
-//!   `subscriptions/listen`.
-//! - **`DELETE {path}`** — with a [`SessionTerminator`](turbomcp_service::SessionTerminator) configured
+//!   resources/updated). Without `Mcp-Session-Id` on a dual-stack/stateful
+//!   endpoint: `400`. On an endpoint that serves only `2026-07-28`: `405` —
+//!   that revision replaced the GET stream with `subscriptions/listen`.
+//! - **`DELETE {path}`** — with a [`SessionTerminator`] configured
 //!   ([`HttpConfig::with_session_terminator`]): ends the `Mcp-Session-Id`
 //!   session (`204`, or `404` if unknown). Without one: `405` — the
 //!   `2025-11-25` spec lets a server refuse termination (sessions then expire
@@ -108,6 +108,37 @@
 
 pub mod headers;
 
+// Standalone re-exports for types that appear in this crate's public signatures.
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub use ipnet::IpNet;
+pub use turbomcp_core::{Identity, ProtocolVersion};
+pub use turbomcp_service::{
+    AsyncRateLimiter, CancellationToken, HttpAuthenticator, McpService, ServerHandle,
+    SessionTerminator,
+};
+
+#[cfg(any(
+    feature = "client",
+    feature = "websocket-client",
+    all(feature = "client", feature = "websocket")
+))]
+mod bearer;
+#[cfg(any(
+    feature = "client",
+    feature = "websocket-client",
+    all(feature = "client", feature = "websocket")
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "client",
+        feature = "websocket-client",
+        all(feature = "client", feature = "websocket")
+    )))
+)]
+pub use bearer::{BearerSource, Zeroizing};
+
 #[cfg(any(
     feature = "websocket-server",
     feature = "websocket-client",
@@ -128,6 +159,24 @@ mod ws_link;
     )))
 )]
 pub use ws_link::WsError;
+
+#[cfg(any(
+    feature = "websocket-client",
+    all(feature = "client", feature = "websocket")
+))]
+mod ws_client;
+#[cfg(any(
+    feature = "websocket-client",
+    all(feature = "client", feature = "websocket")
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "websocket-client",
+        all(feature = "client", feature = "websocket")
+    )))
+)]
+pub use ws_client::{WebSocketClientConfig, WebSocketClientTransport, connect_websocket};
 
 #[cfg(feature = "server")]
 mod server;
@@ -173,21 +222,9 @@ pub mod fuzzing {
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub use client::{
-    BearerSource, FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, Zeroizing,
-    connect_http, fetch_server_card, fetch_server_card_with,
+    FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, fetch_server_card,
+    fetch_server_card_with,
 };
-#[cfg(any(
-    feature = "websocket-client",
-    all(feature = "client", feature = "websocket")
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "websocket-client",
-        all(feature = "client", feature = "websocket")
-    )))
-)]
-pub use client::{WebSocketClientTransport, connect_websocket};
 
 #[cfg(feature = "oauth")]
 #[cfg_attr(docsrs, doc(cfg(feature = "oauth")))]

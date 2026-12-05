@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use turbomcp_core::{Implementation, McpResult};
+use turbomcp_core::{Implementation, McpResult, ProtocolVersion};
 use turbomcp_protocol::neutral;
 use turbomcp_server::{
     CallToolContext, ListToolsContext, McpServerCore, MethodRouter, ServerNotifier,
@@ -478,13 +478,20 @@ async fn concurrent_legacy_sessions_get_only_their_own_events() {
 
 #[tokio::test]
 async fn get_without_session_header_stays_405() {
-    let (app, _notifier) = app(HttpConfig::new());
-    let req = Request::builder()
-        .method("GET")
-        .uri("/mcp")
-        .header(header::ACCEPT, "text/event-stream")
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let req = || {
+        Request::builder()
+            .method("GET")
+            .uri("/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (app_dual, _notifier) = app(HttpConfig::new());
+    let resp = app_dual.oneshot(req()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let (app_stateless, _notifier) =
+        app(HttpConfig::new().with_supported_versions(vec![ProtocolVersion::V2026_07_28]));
+    let resp = app_stateless.oneshot(req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }

@@ -544,7 +544,20 @@ pub(super) async fn pump_sse(
     loop {
         let mut events = bounded_sse(response, shared.limits.max_response_bytes).eventsource();
         let mut stream_err: Option<String> = None;
-        while let Some(event) = events.next().await {
+        loop {
+            let next_ev = match shared.limits.sse_idle_timeout {
+                Some(idle) => match tokio::time::timeout(idle, events.next()).await {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        stream_err = Some(format!("sse stream idle for {idle:?}"));
+                        break;
+                    }
+                },
+                None => events.next().await,
+            };
+            let Some(event) = next_ev else {
+                break;
+            };
             let event = match event {
                 Ok(event) => event,
                 Err(e) => {
@@ -563,7 +576,7 @@ pub(super) async fn pump_sse(
             if let Some(delay) = event.retry {
                 retry = delay.max(MIN_SSE_RETRY);
             }
-            if event.data.is_empty() {
+            if event.data.is_empty() || (!event.event.is_empty() && event.event != "message") {
                 continue;
             }
             // A message got through: the stream works again. (The priming
@@ -645,10 +658,22 @@ pub(super) async fn pump_sse(
             if let Some(token) = &token {
                 get = get.bearer_auth(token.as_str());
             }
-            let resp = match get.send().await {
-                Ok(resp) => resp,
-                Err(e) => {
+            let resp = match tokio::time::timeout(shared.limits.header_timeout, get.send()).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
                     let failure = format!("SSE resume failed: {}", e.without_url());
+                    resume_failures = resume_failures.saturating_add(1);
+                    if resume_failures > MAX_RESUME_FAILURES {
+                        return Err(failure.into());
+                    }
+                    tokio::time::sleep(backoff(resume_failures)).await;
+                    continue;
+                }
+                Err(_) => {
+                    let failure = format!(
+                        "SSE resume timed out after {:?}",
+                        shared.limits.header_timeout
+                    );
                     resume_failures = resume_failures.saturating_add(1);
                     if resume_failures > MAX_RESUME_FAILURES {
                         return Err(failure.into());
@@ -661,6 +686,9 @@ pub(super) async fn pump_sse(
             if status.is_success() {
                 break resp;
             }
+            if status == reqwest::StatusCode::NOT_FOUND && stateful {
+                return Err(PumpFailure::StreamLost);
+            }
             // A server or proxy that's restarting or busy answers the resume
             // like this for a while; anything else won't change on a retry.
             if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
@@ -668,7 +696,17 @@ pub(super) async fn pump_sse(
                 if resume_failures > MAX_RESUME_FAILURES {
                     return Err(format!("SSE resume refused: {status}").into());
                 }
-                tokio::time::sleep(backoff(resume_failures)).await;
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| Duration::from_secs(secs.min(120)));
+                let wait = retry_after.map_or_else(
+                    || backoff(resume_failures),
+                    |ra| ra.max(backoff(resume_failures)),
+                );
+                tokio::time::sleep(wait).await;
                 continue;
             }
             if matches!(status.as_u16(), 401 | 403)
@@ -726,12 +764,15 @@ pub(super) async fn listen(shared: Arc<Shared>) {
     // Consecutive refusals, for backoff: a GET the server keeps rejecting used
     // to be re-sent every second for the life of the client.
     let mut refusals = 0u32;
+    let mut session_watch = shared.session_changed.subscribe();
 
     loop {
         // The connection actor has gone; nobody is left to receive.
         if shared.inbound_tx.is_closed() {
             return;
         }
+        // Mark current session generation seen before dialing.
+        let _ = session_watch.borrow_and_update();
 
         let mut req = shared
             .http
@@ -756,7 +797,21 @@ pub(super) async fn listen(shared: Arc<Shared>) {
         if let Some(token) = &token {
             req = req.bearer_auth(token.as_str());
         }
-        let outcome = req.send().await;
+        let outcome = match tokio::time::timeout(shared.limits.header_timeout, req.send()).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = shared.stream_ready.send(true);
+                refusals = refusals.saturating_add(1);
+                tracing::debug!("standalone stream GET timed out waiting for headers; retrying");
+                tokio::time::sleep(
+                    retry
+                        .saturating_mul(1 << refusals.min(5))
+                        .min(MAX_SSE_RETRY.max(retry)),
+                )
+                .await;
+                continue;
+            }
+        };
         // The server has answered the GET, one way or another: the stream is
         // up, or it has said it offers none. Either resolves what
         // [`connect_http`] is waiting on. Setting it repeatedly on reconnects
@@ -773,8 +828,31 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                 // The backoff resets once the stream delivers something: one
                 // that opens and ends at once is as good as a refusal.
                 let mut delivered = false;
+                let mut rotated = false;
                 let mut events = bounded_sse(resp, shared.limits.max_response_bytes).eventsource();
-                while let Some(event) = events.next().await {
+                loop {
+                    let next_ev = tokio::select! {
+                        biased;
+                        changed = session_watch.changed() => {
+                            if changed.is_ok() {
+                                // Session rotated via POST recovery: reconnect
+                                // immediately on the new session without stale
+                                // `Last-Event-ID`.
+                                last_event_id = None;
+                                rotated = true;
+                            }
+                            break;
+                        }
+                        ev = async {
+                            match shared.limits.sse_idle_timeout {
+                                Some(idle) => tokio::time::timeout(idle, events.next()).await.ok().flatten(),
+                                None => events.next().await,
+                            }
+                        } => ev,
+                    };
+                    let Some(event) = next_ev else {
+                        break;
+                    };
                     let event = match event {
                         Ok(event) => event,
                         Err(e) => {
@@ -802,8 +880,10 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                     if let Some(server_retry) = event.retry {
                         retry = server_retry.max(MIN_SSE_RETRY);
                     }
-                    if event.data.is_empty() {
-                        continue; // keep-alive / priming event
+                    if event.data.is_empty()
+                        || (!event.event.is_empty() && event.event != "message")
+                    {
+                        continue; // keep-alive / priming / non-message event
                     }
                     match serde_json::from_str::<JsonRpcMessage>(&event.data) {
                         // Closed receiver: the connection is gone for good.
@@ -818,6 +898,9 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                             tracing::debug!(error = %e, "standalone sse frame decode failed");
                         }
                     }
+                }
+                if rotated {
+                    continue;
                 }
                 if !delivered {
                     refusals = refusals.saturating_add(1);

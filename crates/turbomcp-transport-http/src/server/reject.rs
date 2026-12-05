@@ -100,10 +100,16 @@ pub(super) fn forbidden(detail: &str) -> Response {
     )
 }
 
-/// `405` + `Allow: POST` + a JSON-RPC error. A 2026-07-28 client reads a
+/// `405` + `Allow` header + a JSON-RPC error. A 2026-07-28 client reads a
 /// `405` whose body is a recognized JSON-RPC error as a modern server; a
 /// plain-text one as a legacy HTTP+SSE server.
 pub(super) fn method_not_allowed(detail: &str) -> Response {
+    method_not_allowed_with_allow(detail, "POST")
+}
+
+/// `405` with an explicit `Allow` header value (e.g. `"GET, POST"` when
+/// `DELETE` is unsupported on a stateful endpoint).
+pub(super) fn method_not_allowed_with_allow(detail: &str, allow: &'static str) -> Response {
     let mut response = transport_error(
         StatusCode::METHOD_NOT_ALLOWED,
         None,
@@ -113,7 +119,7 @@ pub(super) fn method_not_allowed(detail: &str) -> Response {
     );
     response
         .headers_mut()
-        .insert(header::ALLOW, HeaderValue::from_static("POST"));
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
     response
 }
 
@@ -409,6 +415,24 @@ pub(super) fn invalid_frame_response(bad: &InvalidFrame) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
+/// Render a [`ProtocolError`] as a client-safe [`JsonRpcError`], redacting
+/// internal transport/backend details (hostnames, connection strings) while
+/// logging the full error for operators. Shared by plain-JSON and SSE paths.
+pub(super) fn redacted_protocol_error(err: &ProtocolError) -> turbomcp_core::JsonRpcError {
+    let mut error = err.to_jsonrpc_error();
+    let generic = match err {
+        ProtocolError::Transport(_) => Some("transport error"),
+        ProtocolError::Unavailable(_) => Some("service temporarily unavailable"),
+        ProtocolError::Internal(_) => Some("internal error"),
+        _ => None,
+    };
+    if let Some(generic) = generic {
+        tracing::warn!(error = %err, "answered with a transport-level error");
+        error.message = generic.to_owned();
+    }
+    error
+}
+
 /// Map a service/transport [`ProtocolError`] to an HTTP status + JSON-RPC error
 /// body. User `McpError`s never reach here — the dispatcher renders
 /// them as `Ok` error *responses*; this is for parse/version/shutdown conditions.
@@ -426,19 +450,7 @@ pub(super) fn protocol_error_response(err: &ProtocolError, id: Option<RequestId>
         ProtocolError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    let mut error = err.to_jsonrpc_error();
-    // What failed inside (a session backend's own error, with its host names
-    // and connection strings) is the operator's to read, not the client's.
-    let generic = match err {
-        ProtocolError::Transport(_) => Some("transport error"),
-        ProtocolError::Unavailable(_) => Some("service temporarily unavailable"),
-        ProtocolError::Internal(_) => Some("internal error"),
-        _ => None,
-    };
-    if let Some(generic) = generic {
-        tracing::warn!(error = %err, "answered with a transport-level error");
-        error.message = generic.to_owned();
-    }
+    let error = redacted_protocol_error(err);
     let body = match id {
         Some(id) => JsonRpcResponse::error(id, error),
         None => JsonRpcResponse::error_without_id(error),

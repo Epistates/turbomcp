@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use turbomcp_core::{Implementation, McpResult};
+use turbomcp_core::{Implementation, McpResult, ProtocolVersion};
 use turbomcp_protocol::neutral;
 use turbomcp_server::{
     CallToolContext, ListToolsContext, McpServerCore, MethodRouter, VersionDispatcher, WithTools,
@@ -246,13 +246,23 @@ async fn draft_unknown_method_is_http_404_with_32601_body() {
 
 #[tokio::test]
 async fn get_is_405_until_subscriptions() {
-    let req = Request::builder()
-        .method("GET")
-        .header("accept", "text/event-stream")
-        .uri("/mcp")
-        .body(Body::empty())
+    let req = || {
+        Request::builder()
+            .method("GET")
+            .header("accept", "text/event-stream")
+            .uri("/mcp")
+            .body(Body::empty())
+            .unwrap()
+    };
+    // Dual-stack endpoint requires `Mcp-Session-Id` on GET (400 without it).
+    let resp = app(HttpConfig::new()).oneshot(req()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // A 2026-07-28-only endpoint has no GET stream and answers 405 (`Allow: POST`).
+    let resp = app(HttpConfig::new().with_supported_versions(vec![ProtocolVersion::V2026_07_28]))
+        .oneshot(req())
+        .await
         .unwrap();
-    let resp = app(HttpConfig::new()).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(resp.headers().get(header::ALLOW).unwrap(), "POST");
 }

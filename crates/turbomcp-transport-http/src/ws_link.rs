@@ -173,7 +173,7 @@ where
             frames,
             out,
             writer: Some(tokio::spawn(write(sink, queue))),
-            codec: DefaultCodec::default(),
+            codec: DefaultCodec,
             keepalive,
             last_inbound: Instant::now(),
             idle_pings: 0,
@@ -255,25 +255,51 @@ impl<M, R> Link<M, R> {
     feature = "websocket-server",
     all(feature = "server", feature = "websocket")
 ))]
-async fn over_budget(
+enum RateCheck {
+    Allow,
+    Refuse(Box<JsonRpcMessage>),
+    Drop,
+}
+
+#[cfg(any(
+    feature = "websocket-server",
+    all(feature = "server", feature = "websocket")
+))]
+async fn check_budget(
     rate: Option<&(
         Arc<dyn turbomcp_service::AsyncRateLimiter>,
         turbomcp_service::RateKey,
     )>,
     msg: &JsonRpcMessage,
-) -> Option<JsonRpcMessage> {
-    let (JsonRpcMessage::Request(req), Some((limiter, key))) = (msg, rate) else {
-        return None;
+) -> RateCheck {
+    let Some((limiter, key)) = rate else {
+        return RateCheck::Allow;
     };
-    let retry_after = limiter.charge(key).await.err()?;
-    let error = turbomcp_core::JsonRpcError {
-        code: turbomcp_core::codes::SERVER_ERROR,
-        message: "rate limit exceeded".into(),
-        data: Some(serde_json::json!({
-            "retryAfterMs": u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
-        })),
-    };
-    Some(turbomcp_core::JsonRpcResponse::error(req.id.clone(), error).into())
+    match msg {
+        JsonRpcMessage::Request(req) => {
+            let Err(retry_after) = limiter.charge(key).await else {
+                return RateCheck::Allow;
+            };
+            let error = turbomcp_core::JsonRpcError {
+                code: turbomcp_core::codes::SERVER_ERROR,
+                message: "rate limit exceeded".into(),
+                data: Some(serde_json::json!({
+                    "retryAfterMs": u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+                })),
+            };
+            RateCheck::Refuse(Box::new(
+                turbomcp_core::JsonRpcResponse::error(req.id.clone(), error).into(),
+            ))
+        }
+        JsonRpcMessage::Notification(_) => {
+            if limiter.charge(key).await.is_err() {
+                RateCheck::Drop
+            } else {
+                RateCheck::Allow
+            }
+        }
+        JsonRpcMessage::Response(_) => RateCheck::Allow,
+    }
 }
 
 async fn write<M, K>(mut sink: K, mut queue: mpsc::Receiver<M>) -> Result<(), BoxError>
@@ -386,12 +412,18 @@ where
                 all(feature = "server", feature = "websocket")
             ))]
             if let Some(msg) = self.pending_inbound.as_ref() {
-                if let Some(refusal) = over_budget(self.rate.as_ref(), msg).await {
-                    self.pending_inbound = None;
-                    let _ = self.out.try_send(M::text(self.codec.encode(&refusal)?)?);
-                    continue;
+                match check_budget(self.rate.as_ref(), msg).await {
+                    RateCheck::Allow => return Ok(self.pending_inbound.take()),
+                    RateCheck::Refuse(refusal) => {
+                        self.pending_inbound = None;
+                        let _ = self.out.try_send(M::text(self.codec.encode(&*refusal)?)?);
+                        continue;
+                    }
+                    RateCheck::Drop => {
+                        self.pending_inbound = None;
+                        continue;
+                    }
                 }
-                return Ok(self.pending_inbound.take());
             }
             let Some(frame) = self.next_frame().await? else {
                 return Ok(None);
@@ -436,15 +468,22 @@ where
                 (close::NORMAL, "")
             }
         });
-        let _ = self.out.send(M::close(code, reason)).await;
+        const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.out.send(M::close(code, reason))).await;
         // Take the writer handle before dropping `self` so `Drop` won't abort
         // it while we wait for the Close frame to flush cleanly.
         let writer = self.writer.take();
         drop(self);
-        if let Some(writer) = writer
-            && let Ok(Err(e)) = writer.await
-        {
-            tracing::debug!(error = %e, "websocket close did not complete cleanly");
+        if let Some(writer) = writer {
+            match tokio::time::timeout(CLOSE_TIMEOUT, writer).await {
+                Ok(Ok(Err(e))) => {
+                    tracing::debug!(error = %e, "websocket close did not complete cleanly");
+                }
+                Err(_) => {
+                    tracing::debug!("websocket close writer flush timed out");
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

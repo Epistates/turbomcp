@@ -42,7 +42,7 @@ use turbomcp_core::codec::{Codec, DefaultCodec};
 use turbomcp_core::{
     Extensions, JsonRpcMessage, McpRequest, ObservedHeaders, ProtocolVersion, SessionId, meta,
 };
-use turbomcp_service::__private::{
+use turbomcp_service::spi::{
     SessionStreams, call_catching_panics, close_then_shut_down, ready_catching_panics,
 };
 use turbomcp_service::{
@@ -57,15 +57,15 @@ use guards::{
 };
 use reject::{
     body_read_rejection, deadline_passed, envelope_rejection, insufficient_scope,
-    invalid_frame_response, lapsed_token_rejection, method_not_allowed, not_acceptable_rejection,
-    protocol_error_response, response_on_stateless_wire_rejection, service_unavailable,
-    session_header_rejection, session_not_found, session_required_rejection,
-    sessions_need_an_owner, too_many_requests, unknown_event_rejection,
-    unsupported_media_type_rejection, version_header_rejection,
+    invalid_frame_response, lapsed_token_rejection, method_not_allowed,
+    method_not_allowed_with_allow, not_acceptable_rejection, protocol_error_response,
+    response_on_stateless_wire_rejection, service_unavailable, session_header_rejection,
+    session_not_found, session_required_rejection, sessions_need_an_owner, too_many_requests,
+    unknown_event_rejection, unsupported_media_type_rejection, version_header_rejection,
 };
 use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, empty_stream, request_stream, sse_response};
 use streams::{StreamBudget, StreamSlot};
-use turbomcp_service::__private::Admission;
+use turbomcp_service::spi::Admission;
 use validate::{
     declared_version, message_has_version, request_id, validate_request_headers, version_header,
 };
@@ -134,6 +134,8 @@ struct HttpShared<S> {
     sse_polling: Option<SsePolling>,
     /// How long a detached resumable `GET` stream waits to be resumed.
     detached_stream_ttl: Duration,
+    /// Bounded task budget for detached resumable `GET` background tasks.
+    detached_budget: Arc<tokio::sync::Semaphore>,
     /// Maximum POST request body bytes, enforced *after* auth and rate limits.
     max_body_bytes: usize,
 }
@@ -211,7 +213,7 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
     let gate_proxies: Arc<[IpNet]> = config.trusted_proxies.clone().into();
     let state = HttpState(Arc::new(HttpShared {
         service: server.service(),
-        codec: DefaultCodec::default(),
+        codec: DefaultCodec,
         origins: config.origins.clone(),
         hosts: config.hosts.clone(),
         sse_keepalive: config.sse_keepalive,
@@ -229,6 +231,7 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
         resumable: resume::ResumableStreams::default(),
         sse_polling: config.sse_polling,
         detached_stream_ttl: config.detached_stream_ttl,
+        detached_budget: Arc::new(tokio::sync::Semaphore::new(config.max_detached_streams)),
         max_body_bytes: config.max_body_bytes,
     }));
     let mut app = Router::new().route(
@@ -288,11 +291,14 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
             async move {
                 // The per-IP gate runs first, before the body is read or a
                 // token verified: it is what makes a flood cheap to refuse.
-                // The liveness/readiness health endpoint bypasses per-IP rate
-                // limiting so orchestrator probes from a shared node IP never
-                // get throttled into unnecessary pod restarts.
+                // The liveness/readiness health endpoint bypasses both per-IP
+                // rate limiting and the admission concurrency semaphore so
+                // orchestrator liveness probes still succeed under load.
                 let is_health = health_path.as_deref() == Some(request.uri().path());
-                if !is_health && let Some(limiter) = &ip_rate_limiter {
+                if is_health {
+                    return next.run(request).await;
+                }
+                if let Some(limiter) = &ip_rate_limiter {
                     let (parts, body) = request.into_parts();
                     let key = PeerIp::from_parts(&parts)
                         .client_ip(&gate_proxies)
@@ -319,7 +325,7 @@ fn card_routes(
     config: &HttpConfig,
 ) -> Option<Router> {
     let card = config.server_card.clone()?;
-    match card::Card::build(card, info, versions) {
+    match card::Card::build(card, info, versions, config.hosts.clone()) {
         Ok(card) => Some(card::routes(card, &config.path)),
         Err(e) => {
             tracing::error!(error = %e, "not serving the Server Card");
@@ -429,12 +435,23 @@ async fn serve_listener<H: ServerHandle>(
     let websocket = config.websocket.clone();
     let limits = Limits {
         connections: config.max_connections,
+        connections_per_ip: config.max_connections_per_ip,
         header_read_timeout: config.header_read_timeout,
     };
-    let app = router(server, config);
     if let Ok(addr) = listener.local_addr() {
+        // Loopback listeners default to a loopback Host allowlist against
+        // DNS-rebinding attacks unless the operator explicitly pinned hosts or
+        // opted out via `with_any_host_allowed()`.
+        if addr.ip().is_loopback() && matches!(config.hosts, HostPolicy::Default) {
+            config.hosts = HostPolicy::Allowlist(vec![
+                "localhost".to_owned(),
+                "127.0.0.1".to_owned(),
+                "[::1]".to_owned(),
+            ]);
+        }
         tracing::info!(%addr, "turbomcp http transport listening");
     }
+    let app = router(server, config);
     let accepting = accept(listener, app, limits, shutdown, shutdown_timeout);
     tokio::pin!(accepting);
     tokio::pin!(closing);
@@ -466,7 +483,101 @@ async fn serve_listener<H: ServerHandle>(
 /// What the accept loop enforces before a request exists.
 struct Limits {
     connections: usize,
+    connections_per_ip: usize,
     header_read_timeout: std::time::Duration,
+}
+
+/// Per-IP concurrent connection tracker with RAII release on connection close.
+#[derive(Clone, Default)]
+struct PerIpConnections {
+    counts: Arc<parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+}
+
+struct IpConnGuard {
+    counts: Arc<parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock();
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl PerIpConnections {
+    fn try_acquire(&self, ip: std::net::IpAddr, limit: usize) -> Option<IpConnGuard> {
+        let ip = ip.to_canonical();
+        let mut map = self.counts.lock();
+        let count = map.entry(ip).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(IpConnGuard {
+            counts: Arc::clone(&self.counts),
+            ip,
+        })
+    }
+}
+
+/// HTTP/2 cleartext connection preface sniffed by `auto::Builder` before
+/// delegating to `http1` or `http2`.
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// A stream wrapper that yields a small sniffed prefix before delegating to the
+/// underlying `AsyncRead` / `AsyncWrite` stream (zero heap allocation, safe).
+struct PrefixedStream<S> {
+    prefix: [u8; 24],
+    pos: usize,
+    len: usize,
+    inner: S,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.len {
+            let n = (self.len - self.pos).min(buf.remaining());
+            let end = self.pos + n;
+            buf.put_slice(&self.prefix[self.pos..end]);
+            self.pos = end;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// Serve `app` on `listener` until `shutdown`, then let open connections
@@ -486,15 +597,20 @@ async fn accept(
     shutdown: CancellationToken,
     drain: std::time::Duration,
 ) -> std::io::Result<()> {
-    use hyper_util::rt::{TokioIo, TokioTimer};
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use tower::ServiceExt as _;
 
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
+    let per_ip = PerIpConnections::default();
     let connections = TaskTracker::new();
-    let mut http1 = hyper::server::conn::http1::Builder::new();
-    http1
+    // Auto HTTP/1.1 + HTTP/2: browsers and HTTP/2 clients multiplex SSE,
+    // `subscriptions/listen`, and POSTs over one connection without hitting
+    // HTTP/1.1's 6-connection per-origin cap.
+    let mut http = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    http.http1()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout);
+    http.http2().timer(TokioTimer::new());
     loop {
         let slot = tokio::select! {
             slot = Arc::clone(&slots).acquire_owned() => {
@@ -523,6 +639,12 @@ async fn accept(
             },
             () = shutdown.cancelled() => break,
         };
+        let Some(ip_guard) = per_ip.try_acquire(peer.ip(), limits.connections_per_ip) else {
+            tracing::debug!(%peer, limit = limits.connections_per_ip, "per-IP connection cap reached; closing");
+            drop(tcp);
+            drop(slot);
+            continue;
+        };
         // Small SSE events shouldn't wait on Nagle's algorithm.
         if let Err(e) = tcp.set_nodelay(true) {
             tracing::debug!(error = %e, "could not set TCP_NODELAY");
@@ -537,14 +659,48 @@ async fn accept(
                 request
             },
         );
-        let connection = http1
-            .serve_connection(
-                TokioIo::new(tcp),
-                hyper_util::service::TowerToHyperService::new(service),
-            )
-            .with_upgrades();
+        let http = http.clone();
         let shutdown = shutdown.clone();
+        let header_read_timeout = limits.header_read_timeout;
         connections.spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+
+            let _ip_guard = ip_guard;
+            let _slot = slot;
+            // `auto::Builder` buffers/reads the 24-byte HTTP/2 cleartext preface
+            // before handing off to `http1` (where `header_read_timeout` lives).
+            // Bound the protocol-detection phase here so a 0-byte or
+            // partial-preface peer cannot hang the socket indefinitely.
+            let mut tcp = tcp;
+            let mut prefix = [0u8; H2_PREFACE.len()];
+            let mut filled = 0usize;
+            let deadline = tokio::time::Instant::now() + header_read_timeout;
+            while filled < prefix.len() {
+                let read = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    res = tokio::time::timeout_at(deadline, tcp.read(&mut prefix[filled..])) => res,
+                };
+                match read {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => {
+                        filled += n;
+                        if !H2_PREFACE.starts_with(&prefix[..filled]) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let stream = PrefixedStream {
+                prefix,
+                pos: 0,
+                len: filled,
+                inner: tcp,
+            };
+            let connection = http.serve_connection_with_upgrades(
+                TokioIo::new(stream),
+                hyper_util::service::TowerToHyperService::new(service),
+            );
             tokio::pin!(connection);
             let served = tokio::select! {
                 served = connection.as_mut() => served,
@@ -556,7 +712,6 @@ async fn accept(
             if let Err(e) = served {
                 tracing::debug!(error = %e, "connection ended with an error");
             }
-            drop(slot);
         });
     }
     drop(listener);

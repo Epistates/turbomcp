@@ -18,10 +18,12 @@ use turbomcp_protocol::server_card::{self, ServerCard, ServerCardError};
 
 const CACHE_CONTROL: &str = "public, max-age=3600";
 
-/// The card as served: the bytes and their validator.
+/// The card as served: the bytes, their validator, and the endpoint's `Host`
+/// policy.
 pub(super) struct Card {
     body: Bytes,
     etag: HeaderValue,
+    hosts: super::config::HostPolicy,
 }
 
 impl Card {
@@ -31,6 +33,7 @@ impl Card {
         card: ServerCard,
         info: Option<&Implementation>,
         versions: &[ProtocolVersion],
+        hosts: super::config::HostPolicy,
     ) -> Result<Self, ServerCardError> {
         let card = derive(card, info, versions);
         card.validate()?;
@@ -39,6 +42,7 @@ impl Card {
         Ok(Self {
             body: body.into(),
             etag,
+            hosts,
         })
     }
 }
@@ -136,7 +140,14 @@ pub(super) fn routes(card: Card, endpoint: &str) -> Router {
         .with_state(Arc::new(card))
 }
 
-async fn serve(State(card): State<Arc<Card>>, headers: HeaderMap) -> Response {
+async fn serve(
+    State(card): State<Arc<Card>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(rejection) = super::guards::check_host(&card.hosts, &headers, &uri) {
+        return rejection;
+    }
     let mut response = if not_modified(&headers, &card.etag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {

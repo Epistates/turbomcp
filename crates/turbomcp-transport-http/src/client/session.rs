@@ -178,7 +178,15 @@ pub(super) async fn reinitialize(
     // processed, except for one thing: a server that negotiates a different
     // revision this time has changed the wire under the client, which was
     // told the first answer. Refuse it rather than speak the wrong shape.
-    let body = bounded_body(resp, &shared.limits).await.unwrap_or_default();
+    let body = bounded_body(resp, &shared.limits)
+        .await
+        .map_err(|e| format!("re-initialize body failed: {e}"))?;
+    if !is_sse
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
+        && val.get("error").is_some()
+    {
+        return Err("re-initialize returned a JSON-RPC error".into());
+    }
     let negotiated = handshake_version(&body, is_sse);
     let expected = shared.version.lock().clone();
     if let (Some(negotiated), Some(expected)) = (&negotiated, &expected)
@@ -223,6 +231,9 @@ pub(super) async fn reinitialize(
         ));
     }
     *shared.session.lock() = Some(sid.clone());
+    shared
+        .session_changed
+        .send_modify(|seq| *seq = seq.wrapping_add(1));
     // The session's own state, set up again, before the call that found the
     // session expired goes on. On a task of its own: that call can be given
     // up on (its timeout, a notification's cap) partway through a long
@@ -261,11 +272,16 @@ async fn restore(shared: &Shared, sid: &str, replay: Vec<JsonRpcMessage>) {
             req = req.header(headers::PROTOCOL_VERSION, version);
         }
         let req = shared.authorize(req).await;
-        match req.send().await {
-            Ok(resp) => {
+        match tokio::time::timeout(shared.limits.header_timeout, req.send()).await {
+            Ok(Ok(resp)) => {
                 let _ = bounded_body(resp, &shared.limits).await;
             }
-            Err(e) => tracing::debug!(error = %e.without_url(), "could not restore session state"),
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e.without_url(), "could not restore session state");
+            }
+            Err(_) => {
+                tracing::debug!("timed out restoring session state");
+            }
         }
     }
 }

@@ -1,12 +1,18 @@
-//! The WebSocket client transport (features `client` + `websocket`).
+//! The WebSocket client transport (feature `websocket-client`, or
+//! `client` + `websocket`).
+//!
+//! Standalone from `reqwest` and `turbomcp-client`: enabling `websocket-client`
+//! alone compiles only `tokio-tungstenite` and this module.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::stream::SplitStream;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::{
-    CONNECTION, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+    AUTHORIZATION, CONNECTION, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
+    SEC_WEBSOCKET_VERSION, UPGRADE,
 };
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
@@ -14,6 +20,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use turbomcp_core::{InvalidFrame, JsonRpcMessage};
 use turbomcp_service::Transport;
 
+use crate::bearer::{BearerSource, cleartext_remote_uri};
 use crate::ws_link::{Frame, Keepalive, Link, Read, WsError};
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -46,6 +53,111 @@ impl Frame for Message {
     }
 }
 
+/// Configuration for [`WebSocketClientTransport`].
+#[derive(Clone)]
+pub struct WebSocketClientConfig {
+    connect_timeout: Duration,
+    max_message_size: usize,
+    max_frame_size: usize,
+    keepalive: Option<Keepalive>,
+    allow_cleartext_bearer: bool,
+    bearer: Option<Arc<dyn BearerSource>>,
+}
+
+impl core::fmt::Debug for WebSocketClientConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WebSocketClientConfig")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("max_message_size", &self.max_message_size)
+            .field("max_frame_size", &self.max_frame_size)
+            .field("keepalive", &self.keepalive.is_some())
+            .field("allow_cleartext_bearer", &self.allow_cleartext_bearer)
+            .field("bearer", &self.bearer.is_some())
+            .finish()
+    }
+}
+
+impl Default for WebSocketClientConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: CONNECT_TIMEOUT,
+            max_message_size: 64 * 1024 * 1024,
+            max_frame_size: 16 * 1024 * 1024,
+            keepalive: Some(DEFAULT_KEEPALIVE),
+            allow_cleartext_bearer: false,
+            bearer: None,
+        }
+    }
+}
+
+impl WebSocketClientConfig {
+    /// Default configuration: 30 s connect timeout, 64 MiB max message, 16 MiB
+    /// max frame, 30 s keepalive ping (2 missed pings close), and cleartext
+    /// bearer tokens refused to non-loopback `ws://` hosts.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the connect + TLS + upgrade deadline (default 30 s).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Set the maximum WebSocket message size in bytes (default 64 MiB).
+    #[must_use]
+    pub fn with_max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes.max(1024);
+        self
+    }
+
+    /// Set the maximum single WebSocket frame size in bytes (default 16 MiB).
+    #[must_use]
+    pub fn with_max_frame_size(mut self, bytes: usize) -> Self {
+        self.max_frame_size = bytes.max(1024);
+        self
+    }
+
+    /// Attach a [`BearerSource`] whose token is placed on the upgrade request's
+    /// `Authorization: Bearer` header.
+    #[must_use]
+    pub fn with_bearer_source(mut self, source: Arc<dyn BearerSource>) -> Self {
+        self.bearer = Some(source);
+        self
+    }
+
+    /// Permit sending an `Authorization` header over cleartext `ws://` to a
+    /// non-loopback host (disabled by default).
+    #[must_use]
+    pub fn with_cleartext_bearer_allowed(mut self) -> Self {
+        self.allow_cleartext_bearer = true;
+        self
+    }
+
+    /// Configure keepalive pings (`None` disables keepalive).
+    #[must_use]
+    pub fn with_keepalive(
+        mut self,
+        interval: Option<Duration>,
+        max_idle_pings: Option<u32>,
+    ) -> Self {
+        self.keepalive = interval.map(|interval| Keepalive {
+            interval,
+            max_idle_pings,
+        });
+        self
+    }
+
+    fn tungstenite_config(&self) -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        cfg.max_message_size = Some(self.max_message_size);
+        cfg.max_frame_size = Some(self.max_frame_size);
+        cfg
+    }
+}
+
 /// A WebSocket connection to an MCP server, for `turbomcp-client`'s `Client`.
 ///
 /// Asks for the `mcp` subprotocol, which the official SDKs' servers (and this
@@ -72,25 +184,34 @@ const DEFAULT_KEEPALIVE: Keepalive = Keepalive {
     max_idle_pings: Some(2),
 };
 
-/// `connecting` within [`CONNECT_TIMEOUT`].
+/// `connecting` within `timeout`.
 async fn within_deadline<T>(
+    timeout: Duration,
     connecting: impl Future<Output = Result<T, tokio_tungstenite::tungstenite::Error>>,
 ) -> Result<T, WsError> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+    match tokio::time::timeout(timeout, connecting).await {
         Ok(connected) => connected.map_err(|e| WsError::Socket(Box::new(e))),
         Err(_) => Err(WsError::Socket(
-            format!("connecting took longer than {CONNECT_TIMEOUT:?}").into(),
+            format!("connecting took longer than {timeout:?}").into(),
         )),
     }
 }
 
-/// Bounded WebSocket message/frame configuration matching the HTTP client's
-/// 64 MiB message budget instead of relying on library defaults.
-fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-    cfg.max_message_size = Some(64 * 1024 * 1024);
-    cfg.max_frame_size = Some(16 * 1024 * 1024);
-    cfg
+/// Inspect the server's HTTP 101 upgrade response: if it explicitly selected a
+/// `Sec-WebSocket-Protocol` other than `mcp`, refuse the mismatch rather than
+/// silently speaking the wrong wire format.
+fn inspect_upgrade_response(
+    response: &tokio_tungstenite::tungstenite::handshake::client::Response,
+) -> Result<(), WsError> {
+    if let Some(proto) = response.headers().get(SEC_WEBSOCKET_PROTOCOL) {
+        let selected = proto.to_str().unwrap_or("");
+        if !selected.eq_ignore_ascii_case("mcp") {
+            return Err(WsError::Socket(
+                format!("server selected unexpected WebSocket subprotocol `{selected}`").into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl WebSocketClientTransport {
@@ -100,18 +221,35 @@ impl WebSocketClientTransport {
     /// URL alone, [`connect_websocket`] is shorter. Gives up after 30 s.
     ///
     /// # Errors
-    /// [`WsError::Socket`] if the connection or the handshake fails or times
-    /// out.
+    /// [`WsError::Socket`] if the connection or the handshake fails, times out,
+    /// or attempts to send an `Authorization` header over cleartext `ws://` to
+    /// a non-loopback host.
     pub async fn connect(request: http::Request<()>) -> Result<Self, WsError> {
-        let (request, network) = prepare(request)?;
-        let (socket, _response) = within_deadline(tokio_tungstenite::connect_async_with_config(
-            request,
-            Some(ws_config()),
-            false,
-        ))
+        Self::connect_with_config(request, WebSocketClientConfig::default()).await
+    }
+
+    /// Connect with `request` and explicit [`WebSocketClientConfig`].
+    ///
+    /// # Errors
+    /// [`WsError::Socket`] if the connection or upgrade fails.
+    pub async fn connect_with_config(
+        mut request: http::Request<()>,
+        config: WebSocketClientConfig,
+    ) -> Result<Self, WsError> {
+        attach_bearer(&mut request, config.bearer.as_deref()).await?;
+        let (request, network) = prepare(request, config.allow_cleartext_bearer)?;
+        let (socket, response) = within_deadline(
+            config.connect_timeout,
+            tokio_tungstenite::connect_async_with_config(
+                request,
+                Some(config.tungstenite_config()),
+                false,
+            ),
+        )
         .await?;
+        inspect_upgrade_response(&response)?;
         Ok(Self {
-            link: Link::new(socket, Some(DEFAULT_KEEPALIVE)).with_network(network),
+            link: Link::new(socket, config.keepalive).with_network(network),
         })
     }
 
@@ -127,16 +265,33 @@ impl WebSocketClientTransport {
         request: http::Request<()>,
         stream: tokio::net::TcpStream,
     ) -> Result<Self, WsError> {
-        let (request, network) = prepare(request)?;
-        let (socket, _response) = within_deadline(tokio_tungstenite::client_async_tls_with_config(
-            request,
-            stream,
-            Some(ws_config()),
-            None,
-        ))
+        Self::connect_over_with_config(request, stream, WebSocketClientConfig::default()).await
+    }
+
+    /// Connect with `request` over `stream` using explicit [`WebSocketClientConfig`].
+    ///
+    /// # Errors
+    /// [`WsError::Socket`] if the handshake fails or times out.
+    pub async fn connect_over_with_config(
+        mut request: http::Request<()>,
+        stream: tokio::net::TcpStream,
+        config: WebSocketClientConfig,
+    ) -> Result<Self, WsError> {
+        attach_bearer(&mut request, config.bearer.as_deref()).await?;
+        let (request, network) = prepare(request, config.allow_cleartext_bearer)?;
+        let (socket, response) = within_deadline(
+            config.connect_timeout,
+            tokio_tungstenite::client_async_tls_with_config(
+                request,
+                stream,
+                Some(config.tungstenite_config()),
+                None,
+            ),
+        )
         .await?;
+        inspect_upgrade_response(&response)?;
         Ok(Self {
-            link: Link::new(socket, Some(DEFAULT_KEEPALIVE)).with_network(network),
+            link: Link::new(socket, config.keepalive).with_network(network),
         })
     }
 
@@ -160,10 +315,27 @@ impl WebSocketClientTransport {
     }
 }
 
+async fn attach_bearer(
+    request: &mut http::Request<()>,
+    source: Option<&dyn BearerSource>,
+) -> Result<(), WsError> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    if let Some(token) = source.bearer().await {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+            .map_err(|e| WsError::Socket(Box::new(e)))?;
+        value.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, value);
+    }
+    Ok(())
+}
+
 /// The request with the `mcp` subprotocol asked for, and what it says about
 /// the peer.
 fn prepare(
     mut request: http::Request<()>,
+    allow_cleartext_bearer: bool,
 ) -> Result<
     (
         tokio_tungstenite::tungstenite::handshake::client::Request,
@@ -186,6 +358,18 @@ fn prepare(
         );
         *request.uri_mut() =
             http::Uri::from_parts(parts).map_err(|e| WsError::Socket(Box::new(e)))?;
+    }
+    if !allow_cleartext_bearer
+        && request.headers().contains_key(AUTHORIZATION)
+        && let Some(host) = cleartext_remote_uri(request.uri())
+    {
+        return Err(WsError::Socket(
+            format!(
+                "refusing to send Authorization header over cleartext ws:// to {host}: \
+                 use wss://, or WebSocketClientConfig::with_cleartext_bearer_allowed()"
+            )
+            .into(),
+        ));
     }
     // The caller's request carries what it needs to say; fill in the
     // handshake headers it lacks rather than fail the upgrade.
@@ -279,15 +463,13 @@ mod tests {
 
     use crate::ws_link::{Keepalive, Link};
 
-    /// A URL's scheme is case-insensitive (RFC 3986 §3.1), but the socket
-    /// library speaks only `ws` and `wss`, and the default port is read from
-    /// the scheme too: `WSS://host` couldn't connect at all.
     #[test]
     fn an_uppercase_scheme_connects_as_its_lowercase() {
         let (request, network) = super::prepare(
             http::Request::get("WSS://mcp.example.com/ws")
                 .body(())
                 .unwrap(),
+            false,
         )
         .expect("prepared");
         assert_eq!(request.uri().scheme_str(), Some("wss"));
@@ -295,20 +477,38 @@ mod tests {
         assert_eq!(request.uri().path(), "/ws");
         assert_eq!(network.peer_address.as_deref(), Some("mcp.example.com"));
         assert_eq!(network.peer_port, Some(443));
-        let (request, _) =
-            super::prepare(http::Request::get("Ws://127.0.0.1:9/ws").body(()).unwrap())
-                .expect("prepared");
+        let (request, _) = super::prepare(
+            http::Request::get("Ws://127.0.0.1:9/ws").body(()).unwrap(),
+            false,
+        )
+        .expect("prepared");
         assert_eq!(request.uri().scheme_str(), Some("ws"));
     }
 
-    /// Steady outbound traffic must not keep a dead peer alive. The drivers
-    /// drop `recv` every time a write wins the race, and the keepalive used to
-    /// keep its count in that future, so writing every 20ms to a peer that
-    /// never answered meant it was never probed, let alone reaped.
+    #[test]
+    fn cleartext_bearer_on_remote_ws_is_refused() {
+        let req = http::Request::get("ws://mcp.example.com/ws")
+            .header(http::header::AUTHORIZATION, "Bearer secret")
+            .body(())
+            .unwrap();
+        assert!(super::prepare(req, false).is_err());
+
+        let req = http::Request::get("ws://mcp.example.com/ws")
+            .header(http::header::AUTHORIZATION, "Bearer secret")
+            .body(())
+            .unwrap();
+        assert!(super::prepare(req, true).is_ok());
+
+        let req = http::Request::get("ws://127.0.0.1:8080/ws")
+            .header(http::header::AUTHORIZATION, "Bearer secret")
+            .body(())
+            .unwrap();
+        assert!(super::prepare(req, false).is_ok());
+    }
+
     #[tokio::test]
     async fn outbound_traffic_does_not_reset_the_keepalive() {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
-        // The peer is never read, so it never answers a ping.
         let _peer = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
         let socket = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
         let mut link = Link::new(

@@ -208,29 +208,48 @@ pub(super) async fn enforce_rate_limit<S>(
 }
 
 /// Whether the request's `Accept` header lists `required` as supported.
-/// Media ranges are matched per RFC 9110 §12.5.1 — `*/*` and `type/*`
-/// wildcards count, and parameters (`;q=…`) are ignored for the "listed as
-/// supported" check the MCP transports spec makes. A missing `Accept` header
-/// fails: the spec says the client MUST include one. Every `Accept` line
-/// counts, since RFC 9110 lets a client list the two types on two lines.
+/// Media ranges are matched per RFC 9110 §12.5.1 with specificity precedence:
+/// an exact `type/subtype` match overrides `type/*`, which overrides `*/*`,
+/// so `Accept: */*, text/event-stream;q=0` properly rejects `text/event-stream`.
+/// A missing `Accept` header fails: the spec says the client MUST include one.
 pub(super) fn accepts(headers: &HeaderMap, required: &mime::Mime) -> bool {
-    headers
+    let mut best: Option<(u8, f32)> = None;
+    for range in headers
         .get_all(header::ACCEPT)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|accept| accept.split(','))
         .filter_map(|part| part.trim().parse::<mime::Mime>().ok())
-        // "A weight of 0 means not acceptable" (RFC 9110 §12.4.2).
-        .filter(|range| {
-            range
-                .get_param("q")
-                .and_then(|q| q.as_str().parse::<f32>().ok())
-                .is_none_or(|q| q > 0.0)
-        })
-        .any(|range| {
-            (range.type_() == mime::STAR || range.type_() == required.type_())
-                && (range.subtype() == mime::STAR || range.subtype() == required.subtype())
-        })
+    {
+        let specificity =
+            if range.type_() == required.type_() && range.subtype() == required.subtype() {
+                3
+            } else if range.type_() == required.type_() && range.subtype() == mime::STAR {
+                2
+            } else if range.type_() == mime::STAR && range.subtype() == mime::STAR {
+                1
+            } else {
+                continue;
+            };
+        let q = range
+            .get_param("q")
+            .and_then(|q| q.as_str().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        if !q.is_finite() || q < 0.0 {
+            continue;
+        }
+        match best {
+            None => best = Some((specificity, q)),
+            Some((best_spec, _)) if specificity > best_spec => {
+                best = Some((specificity, q));
+            }
+            Some((best_spec, best_q)) if specificity == best_spec && q > best_q => {
+                best = Some((specificity, q));
+            }
+            _ => {}
+        }
+    }
+    best.is_some_and(|(_, q)| q > 0.0)
 }
 
 /// When a bearer token's `exp` claim (seconds since the epoch) passes: the
@@ -256,12 +275,20 @@ pub(super) fn token_lapsed(identity: &turbomcp_core::Identity) -> bool {
         .is_ok_and(|now| exp <= now.as_secs())
 }
 
-/// Whether the request's `Content-Type` is `application/json` (parameters
-/// such as `charset` allowed).
+/// Whether the request carries a single `Content-Type: application/json`
+/// header (parameters such as `charset` allowed). Duplicate `Content-Type`
+/// headers are rejected to prevent content-type smuggling.
 pub(super) fn is_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
+    let mut iter = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    first
+        .to_str()
+        .ok()
         .and_then(|v| v.parse::<mime::Mime>().ok())
         .is_some_and(|m| m.type_() == mime::APPLICATION && m.subtype() == mime::JSON)
 }
@@ -297,6 +324,10 @@ pub(super) fn normalized_origin(origin: &str) -> Option<String> {
 /// `localhost:8080`; `localhost:8080` admits only that port). Case-insensitive,
 /// as host names are.
 fn host_matches(allowed: &str, host: &str) -> bool {
+    // RFC 9110 §7.2: `Host` is `uri-host [ ":" port ]` — never `userinfo@host`.
+    if host.contains('@') || host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
     let (Ok(allowed), Ok(host)) = (
         allowed.parse::<axum::http::uri::Authority>(),
         host.parse::<axum::http::uri::Authority>(),
@@ -326,7 +357,7 @@ pub(super) fn check_host(
         return Some(repeated_host_rejection());
     }
     match policy {
-        HostPolicy::Any => None,
+        HostPolicy::Default | HostPolicy::Any => None,
         HostPolicy::Allowlist(list) => {
             let header_host = match headers.get(header::HOST) {
                 Some(h) => {

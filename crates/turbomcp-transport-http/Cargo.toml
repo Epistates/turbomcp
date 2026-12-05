@@ -16,11 +16,10 @@ categories = ["network-programming", "web-programming::http-server", "web-progra
 default = ["server"]
 # The axum endpoint: `router`, `serve_http`, `HttpConfig`.
 server = ["dep:axum", "dep:http-body", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:url", "dep:mime", "dep:tower", "dep:tower-http", "dep:uuid", "tokio/net", "turbomcp-service/governor", "dep:tokio-util", "dep:turbomcp-protocol", "dep:sha2"]
-# `HttpClientTransport` for turbomcp-client, and `connect_http`.
+# `HttpClientTransport` for `turbomcp-client`'s `Client`.
 client = [
     "dep:reqwest",
     "dep:eventsource-stream",
-    "dep:turbomcp-client",
     "dep:turbomcp-protocol",
     "dep:tokio-util",
     "dep:async-trait",
@@ -36,13 +35,17 @@ oauth = ["client", "dep:turbomcp-auth", "turbomcp-auth/oauth-client", "dep:sha2"
 # WebSocket (not an MCP-spec transport), one half at a time:
 # `websocket-server` is a route on the HTTP endpoint
 # (`HttpConfig::with_websocket`), and needs nothing axum's `ws` doesn't already
-# compile; `websocket-client` is `WebSocketClientTransport` (`wss://` included).
+# compile; `websocket-client` is `WebSocketClientTransport` (`wss://` included)
+# without pulling in `reqwest` or `eventsource-stream`.
 websocket-server = ["server", "axum/ws"]
 websocket-client = [
-    "client",
     "dep:tokio-tungstenite",
     "tokio-tungstenite/connect",
     "tokio-tungstenite/rustls-tls-native-roots",
+    "dep:async-trait",
+    "dep:zeroize",
+    "tokio/time",
+    "tokio/macros",
 ]
 # Both halves, for whichever of `server` and `client` is on. Cargo can't make
 # a dependency depend on two features, so with `server` alone this still
@@ -62,8 +65,8 @@ bytes = { workspace = true }
 # CIDR ranges for trusted proxies.
 ipnet = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
-hyper = { workspace = true, features = ["server", "http1"], optional = true }
-hyper-util = { workspace = true, features = ["tokio", "server", "service"], optional = true }
+hyper = { workspace = true, features = ["server", "http1", "http2"], optional = true }
+hyper-util = { workspace = true, features = ["tokio", "server", "server-auto", "service"], optional = true }
 mime = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
@@ -71,7 +74,6 @@ uuid = { workspace = true, features = ["v4"], optional = true }
 # Origin comparison (RFC 6454 tuples).
 url = { workspace = true, optional = true }
 # client
-turbomcp-client = { workspace = true, optional = true }
 turbomcp-protocol = { workspace = true, optional = true }
 # The Server Card's `ETag`.
 sha2 = { workspace = true, optional = true }
@@ -91,7 +93,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 turbomcp-protocol = { workspace = true }
 turbomcp-server = { workspace = true }
-turbomcp-auth = { workspace = true, features = ["jwt"] }
+turbomcp-auth = { workspace = true, features = ["resource-server", "jwt"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "macros", "time", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 http-body-util = "0.1"

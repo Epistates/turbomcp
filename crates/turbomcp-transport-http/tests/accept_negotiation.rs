@@ -128,7 +128,7 @@ async fn post_with_covering_media_ranges_is_served() {
 
 /// GET must list `text/event-stream`; `application/json` alone (or nothing)
 /// is `406`. A covering range passes the accept gate and reaches the next
-/// guard (405: no session, so no GET stream to open).
+/// guard (400: sessionless GET on a stateful/dual-stack endpoint).
 #[tokio::test]
 async fn get_requires_text_event_stream() {
     for accept in [None, Some("application/json")] {
@@ -143,7 +143,7 @@ async fn get_requires_text_event_stream() {
         let resp = app().oneshot(get(Some(accept))).await.unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::BAD_REQUEST,
             "accept gate passed, next guard answers: {accept}"
         );
     }

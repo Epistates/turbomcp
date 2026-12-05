@@ -230,7 +230,8 @@ where
     // Dual-stack routing (module docs): legacy traffic carries its session;
     // modern stateless bodies pass through untouched.
     let is_initialize = msg.method() == Some("initialize");
-    if state.authenticator.is_some()
+    if state.serves_sessions()
+        && state.authenticator.is_some()
         && state.session_terminator.is_none()
         && (is_initialize || session_header.is_some())
     {
@@ -455,6 +456,7 @@ where
     if let Err(e) = ready_catching_panics(&mut svc).await {
         return protocol_error_response(&e, id);
     }
+    let has_session = request.extensions.contains::<SessionId>();
     match call_catching_panics(&mut svc, id.clone(), request).await {
         // Accepted: no JSON-RPC response; the ack notification is already in
         // the channel as the stream's first event.
@@ -464,7 +466,12 @@ where
         // is `400`, not `200`), as any other request's.
         Ok(Some(reply)) => {
             let mut resp = encode_json_response(&state.codec, &reply);
-            apply_stateless_error_status(&mut resp, &reply, true);
+            // Only upgrade `-32601` to HTTP 404 on the stateless `2026-07-28`
+            // wire; a stateful `2025-11-25` client treats HTTP 404 with
+            // `Mcp-Session-Id` as session expiry and resets its session.
+            if !has_session {
+                apply_stateless_error_status(&mut resp, &reply, true);
+            }
             return resp;
         }
         Err(e) => return protocol_error_response(&e, id),
@@ -553,8 +560,8 @@ where
         .flatten()
         .map(|s| s.as_str().to_owned());
     let detach = session.is_some();
-    if let (Some(session), Some(store)) = (session, state.event_store.clone()) {
-        return resumable_post(state, store, session, request, prime, admission).await;
+    if let (Some(session), Some(store)) = (session.as_deref(), state.event_store.clone()) {
+        return resumable_post(state, store, session.to_owned(), request, prime, admission).await;
     }
     // No event `id` on this stream, because this endpoint does not replay.
     //
@@ -585,9 +592,20 @@ where
     // outlet holds its only strong sender), after the outcome is sent: drain
     // the channel, then read the outcome, and nothing is out of order.
     let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
+    let session_cancel = session
+        .as_deref()
+        .map(|sid| state.resumable.session_token(sid, &state.shutdown));
     let task = state.calls.spawn(async move {
         let _slot = slot;
-        let _ = outcome_tx.send(call.await);
+        let res = match session_cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                () = tok.cancelled() => Ok(None),
+                res = call => res,
+            },
+            None => call.await,
+        };
+        let _ = outcome_tx.send(res);
         drop(outlet);
     });
     let abort = (!detach).then(|| AbortOnDrop(task.abort_handle()));
@@ -665,10 +683,15 @@ where
     let stream = publisher.id().to_owned();
     let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
     let id = request_id.clone();
+    let session_cancel = state.resumable.session_token(&session, &state.shutdown);
     state.calls.spawn(async move {
         let _slot = slot;
         let run = async {
-            let outcome = call.await;
+            let outcome = tokio::select! {
+                biased;
+                () = session_cancel.cancelled() => Ok(None),
+                res = call => res,
+            };
             drop(outlet);
             outcome
         };
@@ -680,7 +703,13 @@ where
         let (result, ()) = tokio::join!(run, forward);
         let last: Option<JsonRpcMessage> = match &result {
             Ok(reply) => reply.clone(),
-            Err(e) => Some(turbomcp_core::JsonRpcResponse::error(id, e.to_jsonrpc_error()).into()),
+            Err(e) => Some(
+                turbomcp_core::JsonRpcResponse::error(
+                    id,
+                    super::reject::redacted_protocol_error(e),
+                )
+                .into(),
+            ),
         };
         if let Some(last) = last {
             recorder.emit(last).await;
@@ -709,7 +738,7 @@ where
                     prime,
                     vec![first],
                     Some(events),
-                    (state.sse_keepalive, state.sse_polling),
+                    (state.sse_keepalive, state.sse_polling.filter(|_| prime)),
                     None,
                 )
             }
@@ -730,7 +759,7 @@ where
                 prime,
                 Vec::new(),
                 Some(events),
-                (state.sse_keepalive, state.sse_polling),
+                (state.sse_keepalive, state.sse_polling.filter(|_| prime)),
                 None,
             )
         }
@@ -775,8 +804,10 @@ pub(super) async fn resume_stream<S>(
 /// spec forbids broadcasting one message across streams). With an event
 /// store the stream is resumable (see [`resumable_get`]).
 ///
-/// The draft never GETs — it subscribes via `subscriptions/listen` over POST —
-/// so a session-less GET answers `405`, which the spec permits.
+/// A 2026-07-28-only endpoint never GETs — it subscribes via
+/// `subscriptions/listen` over POST — so GET answers `405` before Accept/session
+/// checks. A stateful/dual-stack endpoint requires `Mcp-Session-Id` on GET and
+/// answers `400` when it is absent.
 pub(super) async fn mcp_get<S>(
     State(state): State<HttpState<S>>,
     Extension(admission): Extension<Admission>,
@@ -826,11 +857,7 @@ where
     }
     let sid = match session_id_header(&headers) {
         Ok(Some(sid)) => sid,
-        Ok(None) => {
-            return method_not_allowed(
-                "no GET stream without Mcp-Session-Id: 2026-07-28 subscribes via subscriptions/listen",
-            );
-        }
+        Ok(None) => return session_required_rejection(None),
         Err(rejection) => return *rejection,
     };
 
@@ -861,13 +888,17 @@ where
     // its `exp`, as a WebSocket connection does, and the client reconnects
     // (resuming, with an event store) on a fresh one.
     if let Some(store) = state.event_store.clone() {
+        let last_event = match headers.get(&headers::LAST_EVENT_ID) {
+            Some(v) => match v.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return unknown_event_rejection("<non-ascii>"),
+            },
+            None => None,
+        };
         admission.release();
         return until(
             expiry,
-            match headers
-                .get(&headers::LAST_EVENT_ID)
-                .and_then(|v| v.to_str().ok())
-            {
+            match last_event {
                 Some(last) => resume_stream(&state, sid, last, slot).await,
                 None => {
                     // Primed on `2025-11-25` only, as a POST's stream is.
@@ -886,7 +917,10 @@ where
     // One stream per session: a newer GET replaces this one in the registry
     // the dispatcher publishes through, and ends it.
     let peer = Peer::new(format!("http-get-{}", uuid::Uuid::new_v4()), &tx);
-    let close = state.shutdown.child_token();
+    let close = state
+        .resumable
+        .session_token(sid, &state.shutdown)
+        .child_token();
     let guard = state.streams.register(sid, peer, close.clone());
     let outlet = Outlet {
         _tx: tx,
@@ -948,18 +982,24 @@ pub(super) fn resumable_get<S>(
     prime: bool,
     slot: StreamSlot,
 ) -> Response {
+    let Ok(detached_permit) = Arc::clone(&state.detached_budget).try_acquire_owned() else {
+        return service_unavailable("too many detached resumable streams on this endpoint");
+    };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<JsonRpcMessage>(SSE_CHANNEL_CAPACITY);
     let peer = Peer::new(format!("http-get-{}", uuid::Uuid::new_v4()), &tx);
-    let close = state.shutdown.child_token();
+    let close = state
+        .resumable
+        .session_token(session, &state.shutdown)
+        .child_token();
     let guard = state.streams.register(session, peer, close.clone());
     let (attached, events) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
     let recorder = state.resumable.open(store, session, attached);
     let stream = recorder.id().to_owned();
     let ttl = state.detached_stream_ttl;
     state.calls.spawn(async move {
-        // The registry entry and the queue's only sender: while this task
-        // runs, the dispatcher reaches the stream, connection or not.
-        let (_tx, _guard) = (tx, guard);
+        // The registry entry, the queue's only sender, and the detached-stream
+        // permit live until this task exits.
+        let (_tx, _guard, _detached_permit) = (tx, guard, detached_permit);
         let check = (ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(5));
         let mut tick = tokio::time::interval(check);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1041,8 +1081,9 @@ where
         return rejection;
     }
     let Some(terminator) = &state.session_terminator else {
-        return method_not_allowed(
+        return method_not_allowed_with_allow(
             "client-initiated session termination is not supported; sessions expire by eviction",
+            "GET, POST",
         );
     };
     let sid = match session_id_header(&headers) {
@@ -1055,6 +1096,7 @@ where
         .await
     {
         Ok(true) => {
+            state.resumable.terminate_session(sid);
             state.streams.close(sid);
             if let Some(store) = &state.event_store
                 && let Err(e) = store.forget_session(sid).await
@@ -1090,11 +1132,18 @@ where
 
 /// Serve the RFC 9728 Protected Resource Metadata document (public, no auth).
 /// Only routed when an authenticator is configured.
-pub(super) async fn resource_metadata<S>(State(state): State<HttpState<S>>) -> Response
+pub(super) async fn resource_metadata<S>(
+    State(state): State<HttpState<S>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response
 where
     S: McpService + Clone + Sync,
     S::Future: Send + 'static,
 {
+    if let Some(rejection) = check_host(&state.hosts, &headers, &uri) {
+        return rejection;
+    }
     match &state.authenticator {
         Some(authenticator) => Json(authenticator.resource_metadata()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),

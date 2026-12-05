@@ -569,7 +569,17 @@ impl Grant for MachineGrant {
         let challenged = challenge.map(BearerChallenge::scopes).unwrap_or_default();
         let selected = match (&self.scopes, challenged.is_empty()) {
             (Some(configured), true) => configured.clone(),
-            _ => OAuthClient::select_scopes(challenge, &discovered),
+            (Some(configured), false) => {
+                // Never allow an upstream's `insufficient_scope` challenge to
+                // widen scopes beyond the operator-configured allowlist.
+                if let Some(unallowed) = challenged.iter().find(|s| !configured.contains(s)) {
+                    return Err(format!(
+                        "upstream requested scope `{unallowed}` outside configured scopes"
+                    ));
+                }
+                challenged
+            }
+            (None, _) => OAuthClient::select_scopes(challenge, &discovered),
         };
         let scopes = match previous {
             Some(previous) => OAuthClient::step_up_scopes(&previous.scopes, &selected),
