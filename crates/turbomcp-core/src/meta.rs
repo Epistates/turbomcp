@@ -172,7 +172,27 @@ pub(crate) fn extract_protocol_version(meta: &Map<String, Value>) -> Option<Prot
         .map(ProtocolVersion::from_wire)
 }
 
-#[doc(hidden)]
+/// Whether `key` uses an MCP-reserved prefix under the `_meta` naming rules:
+/// `(label.)*(modelcontextprotocol|mcp).label/` (e.g. `io.modelcontextprotocol/`,
+/// `modelcontextprotocol.io/`, `api.mcp.org/`).
+#[must_use]
+pub fn is_reserved_mcp_prefix(key: &str) -> bool {
+    let Some((prefix, _)) = key.split_once('/') else {
+        return false;
+    };
+    let labels: alloc::vec::Vec<&str> = prefix.split('.').collect();
+    // Reverse-DNS form: `io.modelcontextprotocol/...`, `org.mcp/...`,
+    // `com.modelcontextprotocol.sub/...` (second label is `modelcontextprotocol`
+    // or `mcp`), OR domain form: `modelcontextprotocol.io/...`,
+    // `sub.mcp.io/...` (penultimate label is `modelcontextprotocol` or `mcp`).
+    let is_mcp_label =
+        |s: &str| s.eq_ignore_ascii_case("modelcontextprotocol") || s.eq_ignore_ascii_case("mcp");
+    if labels.len() < 2 {
+        return false;
+    }
+    is_mcp_label(labels[1]) || is_mcp_label(labels[labels.len() - 2])
+}
+
 /// Partition a `_meta` map into (framework-consumed, propagated) halves.
 ///
 /// The propagated half is what the framework preserves on the request context
@@ -266,7 +286,6 @@ fn is_header_value(value: &str, max: usize) -> bool {
     value.len() <= max && !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
-#[doc(hidden)]
 /// Extract the W3C Trace Context (`traceparent`/`tracestate`/`baggage`) from a
 /// `_meta` map, if it carries a well-formed `traceparent` (SEP-414
 /// propagation over `_meta`).

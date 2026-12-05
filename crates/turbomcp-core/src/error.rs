@@ -279,6 +279,25 @@ impl McpError {
         }
     }
 
+    /// Whether this error is the internal MRTR suspension sentinel.
+    #[must_use]
+    pub const fn is_input_required(&self) -> bool {
+        matches!(self, Self::InputRequired)
+    }
+
+    /// The raw internal error detail, if this is [`McpError::Internal`].
+    ///
+    /// [`to_jsonrpc_error`](Self::to_jsonrpc_error) redacts internal details
+    /// to `"Internal error"` on the wire; inspect this method (or `Display`)
+    /// for operator logs.
+    #[must_use]
+    pub fn internal_detail(&self) -> Option<&str> {
+        match self {
+            Self::Internal(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
     /// Attach `data`. An [`McpError::Rpc`] takes it as is. Any other variant
     /// carries the `data` the spec defines for its code, so attaching your
     /// own makes it an `Rpc` with the code it has on the current revision and
@@ -344,12 +363,22 @@ impl McpError {
         version: &crate::ProtocolVersion,
     ) -> Option<Self> {
         let data = error.data.as_ref()?;
-        let uri = || data.get("uri")?.as_str().map(String::from);
         let not_found = Self::ResourceNotFound(String::new()).jsonrpc_code(version);
         match error.code {
-            // Two revisions, two numbers; `data.uri` is what marks it on the
-            // one where the number alone is Invalid Params.
-            code if code == not_found => uri().map(Self::ResourceNotFound),
+            // Two revisions, two numbers; on `2026-07-28` where the code is
+            // shared with Invalid Params, require `data` to be solely
+            // `{"uri": "..."}` so param-validation errors that happen to carry
+            // a `"uri"` field alongside other diagnostics are not reclassified.
+            code if code == not_found => {
+                let obj = data.as_object()?;
+                if code == codes::INVALID_PARAMS && obj.len() != 1 {
+                    return None;
+                }
+                obj.get("uri")?
+                    .as_str()
+                    .map(String::from)
+                    .map(Self::ResourceNotFound)
+            }
             codes::MISSING_REQUIRED_CLIENT_CAPABILITY => {
                 capability_path(data.get("requiredCapabilities")?)
                     .map(Self::MissingRequiredCapability)
@@ -400,19 +429,18 @@ impl McpError {
     /// only as a fallback.
     #[must_use]
     pub fn jsonrpc_code(&self, version: &crate::ProtocolVersion) -> i32 {
-        use crate::ProtocolVersion as V;
         // The revisions before `2026-07-28` renumbered. An unknown version
         // gets the current codes.
-        let earlier = matches!(
-            version,
-            V::V2024_11_05 | V::V2025_03_26 | V::V2025_06_18 | V::V2025_11_25
-        );
+        let earlier = version.is_stateful();
         match self {
             Self::Internal(_) | Self::ToolExecutionFailed { .. } | Self::InputRequired => {
                 codes::INTERNAL_ERROR
             }
             Self::ResourceNotFound(_) if earlier => codes::LEGACY_RESOURCE_NOT_FOUND,
-            Self::MissingRequiredCapability(_) if earlier => codes::INVALID_PARAMS,
+            Self::MissingRequiredCapability(_) | Self::HeaderMismatch(_) if earlier => {
+                codes::INVALID_PARAMS
+            }
+            Self::UnsupportedProtocolVersion { .. } if earlier => codes::INVALID_REQUEST,
             Self::InvalidParams(_) | Self::ResourceNotFound(_) | Self::ToolNotFound(_) => {
                 codes::INVALID_PARAMS
             }
@@ -454,12 +482,33 @@ impl McpError {
     /// ([`jsonrpc_code`](Self::jsonrpc_code)), its message, and the `data` the
     /// spec requires for the codes that carry one.
     ///
-    /// The one place an `McpError` becomes a wire error. Middleware that
-    /// refuses a request itself should answer with this, reading the version
-    /// from `McpRequest::protocol_version`, so its refusal matches what the
-    /// dispatcher would have said.
+    /// **Safe by default:** [`McpError::Internal`] is redacted to
+    /// `"Internal error"` on the wire so raw cause chains, paths, and SQL
+    /// errors are never leaked unintentionally. Use
+    /// [`to_jsonrpc_error_verbose`](Self::to_jsonrpc_error_verbose) for local
+    /// development diagnostics.
     #[must_use]
     pub fn to_jsonrpc_error(&self, version: &crate::ProtocolVersion) -> crate::JsonRpcError {
+        let message = match self {
+            Self::Internal(_) => alloc::string::String::from("Internal error"),
+            other => other.to_string(),
+        };
+        crate::JsonRpcError {
+            code: self.jsonrpc_code(version),
+            message,
+            data: self.data(),
+        }
+    }
+
+    /// Like [`to_jsonrpc_error`](Self::to_jsonrpc_error), but includes the full
+    /// [`Display`](core::fmt::Display) text of [`McpError::Internal`] on the
+    /// wire. Intended for local development and testing, not untrusted
+    /// production traffic.
+    #[must_use]
+    pub fn to_jsonrpc_error_verbose(
+        &self,
+        version: &crate::ProtocolVersion,
+    ) -> crate::JsonRpcError {
         crate::JsonRpcError {
             code: self.jsonrpc_code(version),
             message: self.to_string(),
@@ -474,17 +523,22 @@ impl McpError {
             Self::ResourceNotFound(uri) => Some(json!({ "uri": uri })),
             // `MissingRequiredClientCapabilityError` names what the client
             // failed to declare as a `ClientCapabilities` object it can merge
-            // into its own declaration and retry. The carried string may be a
-            // dotted sub-capability path (`elicitation.url`); emitted flat, the
-            // client would re-declare a bogus top-level key, fail the same
-            // check, and retry forever. Fold the path into the nesting the type
-            // actually has.
+            // into its own declaration and retry. Dotted sub-capabilities
+            // (`elicitation.url`) fold into nested objects, while reverse-DNS
+            // extension identifiers (`extensions.io.modelcontextprotocol/ui`)
+            // keep the extension id intact as a single key under `extensions`.
             Self::MissingRequiredCapability(capability) => {
-                let required = capability
-                    .split('.')
-                    .filter(|segment| !segment.is_empty())
-                    .rev()
-                    .fold(json!({}), |acc, segment| json!({ segment: acc }));
+                let required = if let Some(ext) = capability.strip_prefix("extensions.")
+                    && !ext.is_empty()
+                {
+                    json!({ "extensions": { ext: {} } })
+                } else {
+                    capability
+                        .split('.')
+                        .filter(|segment| !segment.is_empty())
+                        .rev()
+                        .fold(json!({}), |acc, segment| json!({ segment: acc }))
+                };
                 Some(json!({ "requiredCapabilities": required }))
             }
             // `data: { supported, requested }`, both required by the schema.
@@ -595,7 +649,8 @@ fn capability_path(required: &serde_json::Value) -> Option<String> {
     loop {
         let mut keys = node.iter();
         let (key, child) = keys.next()?;
-        if keys.next().is_some() || key.is_empty() || key.contains('.') {
+        let in_extensions = path == "extensions";
+        if keys.next().is_some() || key.is_empty() || (!in_extensions && key.contains('.')) {
             return None;
         }
         if !path.is_empty() {
@@ -604,8 +659,8 @@ fn capability_path(required: &serde_json::Value) -> Option<String> {
         path.push_str(key);
         match child.as_object() {
             Some(next) if next.is_empty() => return Some(path),
-            Some(next) => node = next,
-            None => return None,
+            Some(next) if !in_extensions => node = next,
+            _ => return None,
         }
     }
 }
@@ -645,6 +700,7 @@ impl McpError {
 /// [`McpError::Timeout`], anything else [`McpError::Internal`] with its
 /// causes.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl From<std::io::Error> for McpError {
     fn from(e: std::io::Error) -> Self {
         match e.kind() {
@@ -773,12 +829,31 @@ mod tests {
         ] {
             assert_eq!(err.jsonrpc_code(&legacy), -32002, "{legacy:?}");
         }
+        // `HeaderMismatch` and `UnsupportedProtocolVersion` step down on earlier
+        // revisions that predate `-32020` / `-32022`.
+        assert_eq!(
+            McpError::HeaderMismatch("x".into()).jsonrpc_code(&V::V2026_07_28),
+            codes::HEADER_MISMATCH
+        );
+        assert_eq!(
+            McpError::HeaderMismatch("x".into()).jsonrpc_code(&V::V2025_11_25),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            McpError::unsupported_protocol_version(Some("x"), vec!["2025-11-25".into()])
+                .jsonrpc_code(&V::V2026_07_28),
+            codes::UNSUPPORTED_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            McpError::unsupported_protocol_version(Some("x"), vec!["2025-11-25".into()])
+                .jsonrpc_code(&V::V2025_11_25),
+            codes::INVALID_REQUEST
+        );
         // Every other variant is version-stable.
         for e in [
             McpError::internal("x"),
             McpError::invalid_params("x"),
             McpError::tool_not_found("x"),
-            McpError::HeaderMismatch("x".into()),
         ] {
             assert_eq!(
                 e.jsonrpc_code(&V::V2025_11_25),
@@ -786,6 +861,25 @@ mod tests {
                 "{e}"
             );
         }
+        // Safe-by-default internal error redaction + extension capability path.
+        let masked = McpError::internal("postgres://secret").to_jsonrpc_error(&V::V2026_07_28);
+        assert_eq!(masked.message, "Internal error");
+        let verbose =
+            McpError::internal("postgres://secret").to_jsonrpc_error_verbose(&V::V2026_07_28);
+        assert!(verbose.message.contains("postgres://secret"));
+        let ext_err =
+            McpError::MissingRequiredCapability("extensions.io.modelcontextprotocol/ui".into())
+                .to_jsonrpc_error(&V::V2026_07_28);
+        assert_eq!(
+            ext_err.data,
+            Some(serde_json::json!({
+                "requiredCapabilities": { "extensions": { "io.modelcontextprotocol/ui": {} } }
+            }))
+        );
+        assert_eq!(
+            McpError::from_jsonrpc(&ext_err, &V::V2026_07_28),
+            McpError::MissingRequiredCapability("extensions.io.modelcontextprotocol/ui".into())
+        );
     }
 
     #[test]

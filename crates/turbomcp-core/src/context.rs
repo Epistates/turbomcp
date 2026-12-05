@@ -15,7 +15,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 use core::fmt;
-use hashbrown::HashMap;
 use serde_json::{Map, Value};
 
 /// Server/client implementation identity (`Implementation` in the spec).
@@ -183,6 +182,8 @@ impl TraceContext {
     }
 }
 
+type ExtensionEntry = (TypeId, Arc<dyn Any + Send + Sync>);
+
 /// A type-map for typed facts that travel beside a message: what the transport
 /// knows about a request (who sent it, which connection and session it rode,
 /// where replies go) and anything middleware adds.
@@ -196,20 +197,27 @@ impl TraceContext {
 /// behind `Arc`, so `T` itself need not be `Clone`.
 #[derive(Clone, Default)]
 pub struct Extensions {
-    map: Option<Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
+    entries: Option<Arc<Vec<ExtensionEntry>>>,
 }
 
 impl Extensions {
     /// Create an empty type-map (zero heap allocation).
     #[must_use]
     pub const fn new() -> Self {
-        Self { map: None }
+        Self { entries: None }
     }
 
     /// Insert a value, replacing any previous value of the same type.
     pub fn insert<T: Any + Send + Sync>(&mut self, val: T) {
-        let map = self.map.get_or_insert_with(|| Arc::new(HashMap::new()));
-        Arc::make_mut(map).insert(TypeId::of::<T>(), Arc::new(val));
+        let id = TypeId::of::<T>();
+        let entries = self.entries.get_or_insert_with(|| Arc::new(Vec::new()));
+        let entries = Arc::make_mut(entries);
+        let boxed: Arc<dyn Any + Send + Sync> = Arc::new(val);
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == id) {
+            *slot = boxed;
+        } else {
+            entries.push((id, boxed));
+        }
     }
 
     /// Builder form of [`insert`](Self::insert).
@@ -222,53 +230,62 @@ impl Extensions {
     /// Get a shared reference to a value of type `T`, if present.
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.map
+        let id = TypeId::of::<T>();
+        self.entries
             .as_ref()?
-            .get(&TypeId::of::<T>())
-            .and_then(|b| b.downcast_ref::<T>())
+            .iter()
+            .find(|(k, _)| *k == id)
+            .and_then(|(_, b)| b.downcast_ref::<T>())
     }
 
     /// Remove the value of type `T`, returning whether there was one.
     pub fn remove<T: Any + Send + Sync>(&mut self) -> bool {
-        let Some(map) = &mut self.map else {
+        let id = TypeId::of::<T>();
+        let Some(entries) = &mut self.entries else {
             return false;
         };
-        if !map.contains_key(&TypeId::of::<T>()) {
+        let Some(pos) = entries.iter().position(|(k, _)| *k == id) else {
             return false;
-        }
-        Arc::make_mut(map).remove(&TypeId::of::<T>()).is_some()
+        };
+        Arc::make_mut(entries).swap_remove(pos);
+        true
     }
 
     /// Whether a value of type `T` is present.
     #[must_use]
     pub fn contains<T: Any + Send + Sync>(&self) -> bool {
-        self.map
+        let id = TypeId::of::<T>();
+        self.entries
             .as_ref()
-            .is_some_and(|m| m.contains_key(&TypeId::of::<T>()))
+            .is_some_and(|m| m.iter().any(|(k, _)| *k == id))
     }
 
     /// Copy every value from `other` in, replacing values of the same type.
     pub fn extend(&mut self, other: &Self) {
-        let Some(other_map) = &other.map else {
+        let Some(other_entries) = &other.entries else {
             return;
         };
-        if other_map.is_empty() {
+        if other_entries.is_empty() {
             return;
         }
-        if self.map.is_none() {
-            self.map = Some(Arc::clone(other_map));
+        if self.entries.is_none() {
+            self.entries = Some(Arc::clone(other_entries));
             return;
         }
-        let map = Arc::make_mut(self.map.get_or_insert_with(|| Arc::new(HashMap::new())));
-        for (key, value) in other_map.iter() {
-            map.insert(*key, Arc::clone(value));
+        let entries = Arc::make_mut(self.entries.get_or_insert_with(|| Arc::new(Vec::new())));
+        for (key, value) in other_entries.iter() {
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+                *slot = Arc::clone(value);
+            } else {
+                entries.push((*key, Arc::clone(value)));
+            }
         }
     }
 
     /// Number of stored values.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.map.as_ref().map_or(0, |m| m.len())
+        self.entries.as_ref().map_or(0, |m| m.len())
     }
 
     /// Whether the map is empty.
@@ -289,16 +306,7 @@ impl fmt::Debug for Extensions {
 /// Read-only metadata about a single request.
 ///
 /// `#[non_exhaustive]`: construct via [`RequestContext::new`] + the `with_*`
-/// builders (the framework) or
-#[cfg_attr(
-    any(feature = "test-util", test),
-    doc = "[`RequestContext::test_default`]"
-)]
-#[cfg_attr(
-    not(any(feature = "test-util", test)),
-    doc = "`RequestContext::test_default`"
-)]
-/// (downstream tests, behind the `test-util` feature).
+/// builders, [`RequestContext::default`], or [`RequestContext::test_default`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RequestContext {
@@ -428,14 +436,13 @@ impl RequestContext {
             .as_ref()
             .and_then(|caps| caps.get("extensions"))
             .and_then(Value::as_object)
-            .is_some_and(|extensions| extensions.contains_key(id))
+            .and_then(|extensions| extensions.get(id))
+            .is_some_and(Value::is_object)
     }
 
     /// A default context for downstream handler unit tests.
     ///
-    /// Available behind the `test-util` feature so that `#[non_exhaustive]`
-    /// doesn't make `RequestContext` impossible to construct in tests.
-    #[cfg(any(feature = "test-util", test))]
+    /// Equivalent to [`RequestContext::default`].
     #[must_use]
     pub fn test_default() -> Self {
         Self::new(ProtocolVersion::LATEST)

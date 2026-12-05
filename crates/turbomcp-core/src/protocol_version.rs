@@ -83,10 +83,13 @@ impl ProtocolVersion {
     pub const STATEFUL: &'static [Self] = &[Self::V2025_06_18, Self::V2025_11_25];
 
     /// Whether this version uses the `initialize` handshake and per-session
-    /// state (see [`STATEFUL`](Self::STATEFUL)).
+    /// state (all published revisions prior to `2026-07-28`).
     #[must_use]
     pub const fn is_stateful(&self) -> bool {
-        matches!(self, Self::V2025_06_18 | Self::V2025_11_25)
+        matches!(
+            self,
+            Self::V2024_11_05 | Self::V2025_03_26 | Self::V2025_06_18 | Self::V2025_11_25
+        )
     }
 
     /// The stateless revisions: version and client state ride every request's
@@ -109,6 +112,49 @@ impl ProtocolVersion {
     #[must_use]
     pub const fn has_core_tasks(&self) -> bool {
         matches!(self, Self::V2025_11_25)
+    }
+
+    /// Whether this revision includes `icons` metadata (`2025-11-25` onwards).
+    #[must_use]
+    pub const fn supports_icons(&self) -> bool {
+        matches!(self, Self::V2025_11_25 | Self::V2026_07_28)
+    }
+
+    /// Whether this revision includes URL-mode elicitation (`2025-11-25` onwards).
+    #[must_use]
+    pub const fn supports_url_elicitation(&self) -> bool {
+        matches!(self, Self::V2025_11_25 | Self::V2026_07_28)
+    }
+
+    /// Whether this revision includes agentic sampling (multi-block messages,
+    /// tool use/results, `SamplingMessage._meta`, `2025-11-25` onwards).
+    #[must_use]
+    pub const fn supports_agentic_sampling(&self) -> bool {
+        matches!(self, Self::V2025_11_25 | Self::V2026_07_28)
+    }
+
+    /// Whether this revision includes the `capabilities.extensions` negotiation
+    /// mechanism (`2026-07-28` onwards).
+    #[must_use]
+    pub const fn supports_extensions(&self) -> bool {
+        matches!(self, Self::V2026_07_28)
+    }
+
+    /// Whether this revision spells `ResourceNotFound` as `-32002` (stateful
+    /// revisions) rather than `-32602` (`2026-07-28` onwards).
+    #[must_use]
+    pub const fn uses_legacy_resource_not_found_code(&self) -> bool {
+        self.is_stateful()
+    }
+
+    /// Whether this revision requires `"id"` on JSON-RPC error responses
+    /// (`2025-06-18` and earlier).
+    #[must_use]
+    pub const fn requires_error_id_field(&self) -> bool {
+        matches!(
+            self,
+            Self::V2024_11_05 | Self::V2025_03_26 | Self::V2025_06_18
+        )
     }
 
     /// The wire string for this version.
@@ -163,6 +209,14 @@ impl ProtocolVersion {
 impl core::fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for ProtocolVersion {
+    type Err = core::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from_wire(s))
     }
 }
 

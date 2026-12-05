@@ -15,13 +15,70 @@ use serde_json::Value;
 /// A JSON-RPC request/response correlation id: a string or an integer.
 ///
 /// MCP forbids fractional and null ids; this models the two legal shapes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// Implements a custom [`serde::Deserialize`] so integer ids decode identically
+/// even when a downstream crate enables `serde_json/arbitrary_precision`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(untagged)]
 pub enum RequestId {
     /// Integer id.
     Number(i64),
     /// String id.
     String(String),
+}
+
+impl<'de> serde::Deserialize<'de> for RequestId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        struct RequestIdVisitor;
+
+        impl<'de> Visitor<'de> for RequestIdVisitor {
+            type Value = RequestId;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a string or integer request id")
+            }
+
+            fn visit_i64<E: Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(RequestId::Number(v))
+            }
+
+            fn visit_u64<E: Error>(self, v: u64) -> Result<Self::Value, E> {
+                i64::try_from(v)
+                    .map(RequestId::Number)
+                    .map_err(|_| E::custom("integer request id out of i64 range"))
+            }
+
+            fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RequestId::String(v.into()))
+            }
+
+            fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RequestId::String(v))
+            }
+
+            // When `serde_json/arbitrary_precision` is unified into the build,
+            // buffered deserialization emits JSON numbers as a single-key map
+            // `{"$serde_json::private::Number": "<digits>"}`.
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(A::Error::custom("expected a string or integer request id"));
+                };
+                if key != "$serde_json::private::Number" {
+                    return Err(A::Error::custom("expected a string or integer request id"));
+                }
+                let raw = map.next_value::<String>()?;
+                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom("expected a string or integer request id"));
+                }
+                raw.parse::<i64>()
+                    .map(RequestId::Number)
+                    .map_err(|_| A::Error::custom("request id must be a string or integer"))
+            }
+        }
+
+        deserializer.deserialize_any(RequestIdVisitor)
+    }
 }
 
 impl core::fmt::Display for RequestId {
@@ -285,28 +342,29 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
                             has_error = true;
                             error = map.next_value()?;
                         }
-                        // Parsed, then dropped: skipping it (`IgnoredAny`)
-                        // would let through what the frame isn't allowed to
-                        // hold anywhere, a lone surrogate, a byte that isn't
-                        // UTF-8, nesting past the depth limit.
+                        // Validate unknown top-level keys without allocating a
+                        // `serde_json::Value` DOM: unlike `IgnoredAny` (which
+                        // skips lone surrogates in `serde_json`), `ValidatedIgnored`
+                        // visits every string, number, array, and object so bad
+                        // UTF-8, lone surrogates, and excess nesting still fail.
                         _ => {
-                            let _ = map.next_value::<Value>()?;
+                            let _ = map.next_value::<ValidatedIgnored>()?;
                         }
                     }
                 }
 
                 let jsonrpc =
                     jsonrpc.ok_or_else(|| A::Error::custom("JSON-RPC version is required"))?;
+                if !is_jsonrpc_version(&jsonrpc) {
+                    return Err(A::Error::custom("jsonrpc version must be \"2.0\""));
+                }
 
                 if let Some(method) = method {
                     if has_result || has_error {
                         return Err(A::Error::custom("request cannot contain response fields"));
                     }
-                    if params
-                        .as_ref()
-                        .is_some_and(|p| !p.is_object() && !p.is_array())
-                    {
-                        return Err(A::Error::custom("params must be an object or array"));
+                    if params.as_ref().is_some_and(|p| !p.is_object()) {
+                        return Err(A::Error::custom("params must be an object"));
                     }
                     if has_id {
                         let id = id.ok_or_else(|| {
@@ -326,6 +384,9 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
                         }))
                     }
                 } else {
+                    if params.is_some() {
+                        return Err(A::Error::custom("response cannot contain params"));
+                    }
                     if has_result == has_error {
                         return Err(A::Error::custom(
                             "response requires exactly one of result or error",
@@ -359,6 +420,57 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
     }
 }
 
+/// Zero-allocation validating visitor for unknown JSON values: forces the
+/// deserializer to validate every string (catching lone surrogates and invalid
+/// UTF-8), number, and nested container depth without building a `Value` DOM.
+struct ValidatedIgnored;
+
+impl<'de> serde::Deserialize<'de> for ValidatedIgnored {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ValidatedIgnored;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnored)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnored)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnored)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnored)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnored)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnored)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnored)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatedIgnored>()?.is_some() {}
+                Ok(ValidatedIgnored)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while let Some(ValidatedIgnored) = map.next_key::<ValidatedIgnored>()? {
+                    let _ = map.next_value::<ValidatedIgnored>()?;
+                }
+                Ok(ValidatedIgnored)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 impl JsonRpcMessage {
     /// Decode a message from an already-parsed JSON value, or say why it isn't
     /// one in a form that can be answered: the salvaged id and an Invalid
@@ -376,6 +488,9 @@ impl JsonRpcMessage {
         let Some(Value::String(jsonrpc)) = map.remove("jsonrpc") else {
             return Err(salvaged.into_frame("JSON-RPC version is required"));
         };
+        if !is_jsonrpc_version(&jsonrpc) {
+            return Err(salvaged.into_frame("jsonrpc version must be \"2.0\""));
+        }
         if let Some(method_val) = map.remove("method") {
             let Value::String(method) = method_val else {
                 return Err(salvaged.into_frame("method must be a string"));
@@ -384,11 +499,8 @@ impl JsonRpcMessage {
                 return Err(salvaged.into_frame("request cannot contain response fields"));
             }
             let params = map.remove("params");
-            if params
-                .as_ref()
-                .is_some_and(|p| !p.is_object() && !p.is_array())
-            {
-                return Err(salvaged.into_frame("params must be an object or array"));
+            if params.as_ref().is_some_and(|p| !p.is_object()) {
+                return Err(salvaged.into_frame("params must be an object"));
             }
             if let Some(id_val) = map.remove("id") {
                 let id = match id_val {
@@ -419,6 +531,9 @@ impl JsonRpcMessage {
                 }))
             }
         } else {
+            if map.contains_key("params") {
+                return Err(salvaged.into_frame("response cannot contain params"));
+            }
             let result = map.remove("result");
             let error_val = map.remove("error");
             if result.is_some() == error_val.is_some() {
@@ -700,10 +815,13 @@ mod tests {
     fn version_field_validation() {
         let m: JsonRpcMessage = JsonRpcRequest::new(1, "ping", None).into();
         assert!(m.has_valid_version());
-        // A wrong version string parses (tolerant reader) but is detectable.
+        // A wrong version string is rejected at decode time.
         let raw = json!({"jsonrpc":"1.0","id":1,"method":"ping"}).to_string();
-        let bad: JsonRpcMessage = serde_json::from_str(&raw).unwrap();
-        assert!(!bad.has_valid_version());
+        assert!(serde_json::from_str::<JsonRpcMessage>(&raw).is_err());
+        let frame = crate::codec::decode_message(&crate::codec::SerdeJsonCodec, raw.as_bytes())
+            .unwrap_err();
+        assert_eq!(frame.code, crate::codes::INVALID_REQUEST);
+        assert_eq!(frame.id, Some(RequestId::Number(1)));
         // A missing version is not silently upgraded.
         let raw = json!({"id":1,"method":"ping"}).to_string();
         assert!(serde_json::from_str::<JsonRpcMessage>(&raw).is_err());

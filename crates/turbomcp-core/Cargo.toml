@@ -17,7 +17,6 @@ serde = { version = "1.0.229", default-features = false, features = ["derive", "
 # `float_roundtrip`: correctly rounded float parsing, so the codec does not
 # gain an ulp on values like 2.5e-308 (the workspace build enables it anyway).
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc", "float_roundtrip"] }
-hashbrown = { version = "0.17" }
 bytes = { version = "1.12.2", default-features = false }
 # std-only: CancellationToken integration lives behind the `std` feature.
 tokio-util = { workspace = true, optional = true }
@@ -35,8 +34,6 @@ std = ["serde/std", "serde_json/std", "bytes/std", "dep:tokio-util"]
 # sonic-rs as the codec's `DefaultCodec` on native x86_64/aarch64 (serde_json
 # stays the portable baseline, and the only codec on wasm32).
 simd = ["std", "dep:sonic-rs"]
-# Construct RequestContext in downstream unit tests.
-test-util = []
 
 [package.metadata.docs.rs]
 all-features = true

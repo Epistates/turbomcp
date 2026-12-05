@@ -190,11 +190,17 @@ pub struct ConnectionClosed(pub crate::CancellationToken);
 pub struct ObservedHeaders(pub BTreeMap<String, Option<String>>);
 
 impl ObservedHeaders {
-    /// The raw value of `Mcp-Param-{name}` (`name` lowercased), if it arrived.
-    /// `Some(None)` is a header whose value wasn't visible ASCII.
+    /// The raw value of `Mcp-Param-{name}` (case-insensitive on `name`), if it
+    /// arrived. `Some(None)` is a header whose value wasn't visible ASCII.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Option<&str>> {
-        self.0.get(name).map(Option::as_deref)
+        if let Some(v) = self.0.get(name) {
+            return Some(v.as_deref());
+        }
+        self.0
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_deref())
     }
 }
 

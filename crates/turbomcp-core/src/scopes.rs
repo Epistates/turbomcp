@@ -101,12 +101,12 @@ impl ScopeHierarchy for ImpliedScopes {
         // Depth-first over the implication graph; `seen` makes a cycle in the
         // table terminate rather than recurse forever.
         let mut stack: Vec<&str> = first.iter().map(String::as_str).collect();
-        let mut seen: Vec<&str> = alloc::vec![granted];
+        let mut seen: alloc::collections::BTreeSet<&str> = alloc::collections::BTreeSet::new();
+        seen.insert(granted);
         while let Some(scope) = stack.pop() {
-            if seen.contains(&scope) {
+            if !seen.insert(scope) {
                 continue;
             }
-            seen.push(scope);
             for next in self.implied.get(scope).into_iter().flatten() {
                 if next == required {
                     return true;
@@ -135,7 +135,8 @@ pub fn granted_by<'a>(claim: impl Fn(&str) -> Option<&'a serde_json::Value>) -> 
     for name in ["scope", "scp"] {
         match claim(name) {
             Some(serde_json::Value::String(s)) => {
-                out.extend(s.split_whitespace().map(String::from))
+                // RFC 6749 §3.3: scope tokens are delimited by ASCII SP (0x20).
+                out.extend(s.split(' ').filter(|t| !t.is_empty()).map(String::from))
             }
             Some(serde_json::Value::Array(arr)) => {
                 out.extend(
@@ -197,7 +198,7 @@ pub fn satisfies_claims<'a>(
             .into_iter()
             .flatten()
             .any(|val| match val {
-                serde_json::Value::String(s) => s.split_whitespace().any(covers),
+                serde_json::Value::String(s) => s.split(' ').filter(|t| !t.is_empty()).any(covers),
                 serde_json::Value::Array(arr) => {
                     arr.iter().filter_map(serde_json::Value::as_str).any(covers)
                 }

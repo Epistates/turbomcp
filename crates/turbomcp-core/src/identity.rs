@@ -169,18 +169,19 @@ impl Identity {
 }
 
 impl fmt::Debug for Identity {
-    /// Redaction-aware: prints subject + claim *keys*, never claim values.
+    /// Redaction-aware: prints only subject presence/length and claim *keys*,
+    /// never raw subject values (often emails/PII) or claim values.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Anonymous => f.write_str("Identity::Anonymous"),
             Self::Bearer { sub, claims } => f
                 .debug_struct("Identity::Bearer")
-                .field("sub", sub)
+                .field("sub_len", &sub.len())
                 .field("claim_keys", &Self::claim_keys_of(claims))
                 .finish(),
             Self::Custom(c) => f
                 .debug_struct("Identity::Custom")
-                .field("sub", &c.subject())
+                .field("has_sub", &c.subject().is_some())
                 .finish(),
         }
     }
@@ -196,9 +197,10 @@ mod tests {
     fn debug_does_not_leak_claim_values() {
         let mut claims = serde_json::Map::new();
         claims.insert("email".into(), json!("secret@example.com"));
-        let id = Identity::bearer("user-1", claims);
+        let id = Identity::bearer("alice@example.com", claims);
         let dbg = format!("{id:?}");
-        assert!(dbg.contains("user-1"));
+        assert!(dbg.contains("sub_len"));
+        assert!(!dbg.contains("alice@example.com")); // subject hidden
         assert!(dbg.contains("email")); // key shown
         assert!(!dbg.contains("secret@example.com")); // value hidden
     }
@@ -228,7 +230,8 @@ mod tests {
         assert!(id.has_scopes(&["read"]));
         assert!(!id.has_scopes(&["write"]));
         let dbg = format!("{id:?}");
-        assert!(dbg.contains("custom-sub"));
+        assert!(dbg.contains("has_sub: true"));
+        assert!(!dbg.contains("custom-sub"));
         assert!(!dbg.contains("read")); // Custom Debug never shows values
     }
 

@@ -68,6 +68,10 @@ pub const MAX_PATTERN_DFA_BYTES: usize = 1024 * 1024;
 /// runs.
 pub const MAX_PATTERN_BACKTRACK: usize = 1_000_000;
 
+/// The most total string bytes (keys + string values, including regex patterns
+/// and enum strings) a compiled schema may contain.
+pub const MAX_SCHEMA_STRING_BYTES: usize = 256 * 1024;
+
 /// The schema budget, as messages quote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SchemaBudget;
@@ -91,10 +95,11 @@ pub fn schema_within_budget(schema: &Value) -> bool {
     within_structure(schema) && expansion(schema) <= MAX_SCHEMA_EXPANSION
 }
 
-/// The depth, size and pattern count of the document itself.
+/// The depth, size, string bytes and pattern count of the document itself.
 fn within_structure(schema: &Value) -> bool {
     let mut nodes = 0usize;
     let mut patterns = 0usize;
+    let mut string_bytes = 0usize;
     let mut stack = vec![(schema, 1usize)];
     while let Some((value, depth)) = stack.pop() {
         nodes += 1;
@@ -102,6 +107,12 @@ fn within_structure(schema: &Value) -> bool {
             return false;
         }
         match value {
+            Value::String(s) => {
+                string_bytes = string_bytes.saturating_add(s.len());
+                if string_bytes > MAX_SCHEMA_STRING_BYTES {
+                    return false;
+                }
+            }
             Value::Array(items) => {
                 if nodes
                     .saturating_add(stack.len())
@@ -122,6 +133,12 @@ fn within_structure(schema: &Value) -> bool {
                 if patterns > MAX_SCHEMA_PATTERNS {
                     return false;
                 }
+                for key in map.keys() {
+                    string_bytes = string_bytes.saturating_add(key.len());
+                    if string_bytes > MAX_SCHEMA_STRING_BYTES {
+                        return false;
+                    }
+                }
                 if nodes.saturating_add(stack.len()).saturating_add(map.len()) > MAX_SCHEMA_NODES {
                     return false;
                 }
@@ -133,55 +150,104 @@ fn within_structure(schema: &Value) -> bool {
     true
 }
 
-/// How many values validating one instance value could visit, each `$ref`
-/// counted as the size of what it names. A target's size is worked out once
-/// and reused, unless it leans on a definition still being sized, and the
-/// count stops as soon as it passes the budget, so the work is bounded by the
-/// budget whatever the document's shape. A `$ref` back into a
-/// definition still being sized (a recursive schema, a tree say) counts one:
-/// validation follows it only as deep as the instance goes. A `$ref` this
-/// can't resolve locally (a JSON pointer from the root, an `$anchor`, or an
-/// `$id` spelled exactly as the `$ref`) counts one too; the validator
-/// resolves only local references.
+/// Resolve a possibly-relative `$id` against `base` (RFC 3986-lite, `no_std`).
+fn resolve_id<'a>(base: &str, id: &'a str) -> Cow<'a, str> {
+    let id = id.split('#').next().unwrap_or(id);
+    if id.is_empty() {
+        return Cow::Owned(alloc::string::String::from(base));
+    }
+    if id.contains("://") || base.is_empty() {
+        return Cow::Borrowed(id);
+    }
+    if id.starts_with('/') {
+        if let Some(scheme_end) = base.find("://") {
+            let after_scheme = &base[scheme_end + 3..];
+            let auth_end = after_scheme
+                .find('/')
+                .map_or(base.len(), |i| scheme_end + 3 + i);
+            return Cow::Owned(format!("{}{}", &base[..auth_end], id));
+        }
+        return Cow::Borrowed(id);
+    }
+    let dir_end = base.rfind('/').map_or(0, |i| i + 1);
+    Cow::Owned(format!("{}{}", &base[..dir_end], id))
+}
+
+/// How many values validating one instance value could visit, each `$ref` /
+/// `$dynamicRef` / `$recursiveRef` counted as the size of what it names.
+/// Fully iterative so deep reference chains never risk call-stack overflow on
+/// WASM or small worker stacks.
 fn expansion(schema: &Value) -> u64 {
-    let mut named = BTreeMap::new();
-    let mut stack = vec![schema];
-    while let Some(value) = stack.pop() {
+    expansion_impl(schema)
+}
+
+type AnchorKey = (alloc::string::String, alloc::string::String);
+
+fn expansion_impl(schema: &Value) -> u64 {
+    let mut ids: BTreeMap<alloc::string::String, &Value> = BTreeMap::new();
+    let mut anchors: BTreeMap<AnchorKey, &Value> = BTreeMap::new();
+    let mut any_anchors: BTreeMap<alloc::string::String, Vec<&Value>> = BTreeMap::new();
+    let mut recursive_anchors: Vec<&Value> = Vec::new();
+
+    let mut stack: Vec<(&Value, alloc::string::String)> =
+        vec![(schema, alloc::string::String::new())];
+    while let Some((value, base)) = stack.pop() {
         match value {
             Value::Object(map) => {
-                for key in ["$anchor", "$dynamicAnchor", "$id"] {
+                let current_base = if let Some(Value::String(raw_id)) = map.get("$id") {
+                    let resolved = resolve_id(&base, raw_id).into_owned();
+                    ids.entry(resolved.clone()).or_insert(value);
+                    ids.entry(raw_id.clone()).or_insert(value);
+                    resolved
+                } else {
+                    base
+                };
+                for key in ["$anchor", "$dynamicAnchor"] {
                     if let Some(Value::String(name)) = map.get(key) {
-                        named.insert(name.as_str(), value);
+                        // Keep the first definition per (resource, anchor) so a
+                        // later decoy cannot shadow an earlier anchor.
+                        anchors
+                            .entry((current_base.clone(), name.clone()))
+                            .or_insert(value);
+                        any_anchors.entry(name.clone()).or_default().push(value);
                     }
                 }
-                stack.extend(map.values());
+                if map.get("$recursiveAnchor").and_then(Value::as_bool) == Some(true) {
+                    recursive_anchors.push(value);
+                }
+                for child in map.values() {
+                    stack.push((child, current_base.clone()));
+                }
             }
-            Value::Array(items) => stack.extend(items),
+            Value::Array(items) => {
+                for child in items {
+                    stack.push((child, base.clone()));
+                }
+            }
             _ => {}
         }
     }
+
     let mut sizer = Sizer {
         root: schema,
-        named,
+        ids,
+        anchors,
+        any_anchors,
+        recursive_anchors,
         sized: BTreeMap::new(),
-        sizing: Vec::new(),
         over: false,
     };
-    sizer.size(schema, 0).0
+    sizer.size_iterative(schema)
 }
 
-/// Works out [`expansion`], remembering each target's size by address.
+/// Works out [`expansion`] iteratively, remembering each target's size by address.
 struct Sizer<'a> {
     root: &'a Value,
-    named: BTreeMap<&'a str, &'a Value>,
+    ids: BTreeMap<alloc::string::String, &'a Value>,
+    anchors: BTreeMap<AnchorKey, &'a Value>,
+    any_anchors: BTreeMap<alloc::string::String, Vec<&'a Value>>,
+    recursive_anchors: Vec<&'a Value>,
     sized: BTreeMap<usize, u64>,
-    sizing: Vec<usize>,
-    /// Set once any count passes [`MAX_SCHEMA_EXPANSION`]. Every count adds
-    /// into the root's, so the schema is then over budget, and every call
-    /// after it returns at once. That is what bounds the work: a size that
-    /// leans on an ancestor still being sized isn't remembered, so without
-    /// the stop a diamond ending in `{"$ref": "#"}` is sized afresh along
-    /// every path, exponentially many.
     over: bool,
 }
 
@@ -190,92 +256,221 @@ impl<'a> Sizer<'a> {
     /// references; past it the schema is over budget.
     const MAX_NESTING: usize = 4 * MAX_SCHEMA_DEPTH;
 
-    /// Returns `(expanded_size, min_active_cycle_index)`. When the second
-    /// component is `Some(idx)` with `idx < self.sizing.len()`, a back-edge to
-    /// an active ancestor contributed to `total`, so the truncated size must
-    /// not be memoized for later non-cyclic visits.
-    fn size(&mut self, value: &'a Value, nesting: usize) -> (u64, Option<usize>) {
-        if self.over || nesting > Self::MAX_NESTING {
-            self.over = true;
-            return (u64::MAX, None);
+    fn size_iterative(&mut self, root: &'a Value) -> u64 {
+        struct Frame<'a> {
+            address: usize,
+            children: Vec<(&'a Value, alloc::string::String)>,
+            next_child: usize,
+            total: u64,
+            min_cycle: Option<usize>,
         }
-        let address = core::ptr::from_ref(value) as usize;
-        if let Some(&known) = self.sized.get(&address) {
-            return (known, None);
-        }
-        if let Some(cycle_idx) = self.sizing.iter().position(|&a| a == address) {
-            return (1, Some(cycle_idx));
-        }
-        let my_idx = self.sizing.len();
-        self.sizing.push(address);
-        let mut total: u64 = 1;
-        let mut min_cycle: Option<usize> = None;
-        let mut merge = |res: (u64, Option<usize>), total: &mut u64, over: &mut bool| {
-            *total = total.saturating_add(res.0);
-            *over |= *total > MAX_SCHEMA_EXPANSION;
-            if let Some(idx) = res.1 {
-                min_cycle = Some(min_cycle.map_or(idx, |m| m.min(idx)));
+
+        let mut frames: Vec<Frame<'a>> = Vec::new();
+        let mut active: Vec<usize> = Vec::new();
+
+        let push_node = |sizer: &mut Self,
+                         frames: &mut Vec<Frame<'a>>,
+                         active: &mut Vec<usize>,
+                         value: &'a Value,
+                         base: alloc::string::String|
+         -> Option<(u64, Option<usize>)> {
+            if sizer.over || frames.len() > Self::MAX_NESTING {
+                sizer.over = true;
+                return Some((u64::MAX, None));
             }
-        };
-        match value {
-            Value::Object(map) => {
-                for (key, child) in map {
-                    let res = self.size(child, nesting + 1);
-                    merge(res, &mut total, &mut self.over);
-                    if (key == "$ref" || key == "$dynamicRef")
-                        && let Value::String(reference) = child
-                        && let Some(target) = self.resolve(reference)
-                    {
-                        let res = self.size(target, nesting + 1);
-                        merge(res, &mut total, &mut self.over);
+            let address = core::ptr::from_ref(value) as usize;
+            if let Some(&known) = sizer.sized.get(&address) {
+                return Some((known, None));
+            }
+            if let Some(cycle_idx) = active.iter().position(|&a| a == address) {
+                return Some((1, Some(cycle_idx)));
+            }
+            let mut children = Vec::new();
+            match value {
+                Value::Object(map) => {
+                    let current_base = if let Some(Value::String(raw_id)) = map.get("$id") {
+                        resolve_id(&base, raw_id).into_owned()
+                    } else {
+                        base
+                    };
+                    for (key, child) in map {
+                        children.push((child, current_base.clone()));
+                        if matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef")
+                            && let Value::String(reference) = child
+                        {
+                            for target in sizer.resolve_all(&current_base, key, reference) {
+                                children.push((target, current_base.clone()));
+                            }
+                        }
                     }
                 }
+                Value::Array(items) => {
+                    for child in items {
+                        children.push((child, base.clone()));
+                    }
+                }
+                _ => {}
             }
-            Value::Array(items) => {
-                for child in items {
-                    let res = self.size(child, nesting + 1);
-                    merge(res, &mut total, &mut self.over);
+            active.push(address);
+            frames.push(Frame {
+                address,
+                children,
+                next_child: 0,
+                total: 1,
+                min_cycle: None,
+            });
+            None
+        };
+
+        if let Some((total, _)) = push_node(
+            self,
+            &mut frames,
+            &mut active,
+            root,
+            alloc::string::String::new(),
+        ) {
+            return total;
+        }
+
+        let mut last_result = (0u64, None);
+        while let Some(top) = frames.last_mut() {
+            if self.over {
+                return u64::MAX;
+            }
+            if top.next_child < top.children.len() {
+                let (child, child_base) = top.children[top.next_child].clone();
+                top.next_child += 1;
+                if let Some((child_total, child_cycle)) =
+                    push_node(self, &mut frames, &mut active, child, child_base)
+                {
+                    let top = frames.last_mut().expect("frame exists");
+                    top.total = top.total.saturating_add(child_total);
+                    if top.total > MAX_SCHEMA_EXPANSION {
+                        self.over = true;
+                        return u64::MAX;
+                    }
+                    if let Some(idx) = child_cycle {
+                        top.min_cycle = Some(top.min_cycle.map_or(idx, |m| m.min(idx)));
+                    }
+                }
+            } else {
+                let done = frames.pop().expect("frame exists");
+                let my_idx = active.len() - 1;
+                active.pop();
+                let depends_on_ancestor = done.min_cycle.is_some_and(|idx| idx < my_idx);
+                if !depends_on_ancestor {
+                    self.sized.insert(done.address, done.total);
+                }
+                let propagated = done.min_cycle.filter(|&idx| idx < my_idx);
+                if let Some(parent) = frames.last_mut() {
+                    parent.total = parent.total.saturating_add(done.total);
+                    if parent.total > MAX_SCHEMA_EXPANSION {
+                        self.over = true;
+                        return u64::MAX;
+                    }
+                    if let Some(idx) = propagated {
+                        parent.min_cycle = Some(parent.min_cycle.map_or(idx, |m| m.min(idx)));
+                    }
+                } else {
+                    last_result = (done.total, propagated);
                 }
             }
-            _ => {}
         }
-        self.sizing.pop();
-        let depends_on_ancestor = min_cycle.is_some_and(|idx| idx < my_idx);
-        if !depends_on_ancestor {
-            self.sized.insert(address, total);
-        }
-        let propagated = min_cycle.filter(|&idx| idx < my_idx);
-        (total, propagated)
+        last_result.0
     }
 
-    /// The value `reference` names in this document, if it names one.
-    fn resolve(&self, reference: &str) -> Option<&'a Value> {
-        let (base, fragment) = match reference.split_once('#') {
-            Some((base, fragment)) => {
-                let start = if base.is_empty() {
-                    self.root
-                } else {
-                    *self.named.get(base)?
-                };
-                (start, fragment)
+    /// Resolve every local target a `$ref`, `$dynamicRef`, or `$recursiveRef`
+    /// could resolve to, including scoped `$anchor`s and relative `$id`s.
+    fn resolve_all(&self, current_base: &str, keyword: &str, reference: &str) -> Vec<&'a Value> {
+        if keyword == "$recursiveRef" && reference == "#" {
+            let mut out = self.recursive_anchors.clone();
+            if out.is_empty() {
+                out.push(self.root);
             }
-            None => return self.named.get(reference).copied(),
+            return out;
+        }
+        let (base_uri, base_node, fragment) = match reference.split_once('#') {
+            Some((base, fragment)) => {
+                if base.is_empty() {
+                    let node = self.ids.get(current_base).copied().unwrap_or(self.root);
+                    (Cow::Borrowed(current_base), node, fragment)
+                } else {
+                    let resolved = resolve_id(current_base, base);
+                    let Some(&node) = self
+                        .ids
+                        .get(resolved.as_ref())
+                        .or_else(|| self.ids.get(base))
+                    else {
+                        return Vec::new();
+                    };
+                    (resolved, node, fragment)
+                }
+            }
+            None => {
+                let resolved = resolve_id(current_base, reference);
+                return self
+                    .ids
+                    .get(resolved.as_ref())
+                    .or_else(|| self.ids.get(reference))
+                    .copied()
+                    .into_iter()
+                    .collect();
+            }
         };
         if !fragment.is_empty() && !fragment.starts_with('/') {
-            return self.named.get(fragment).copied();
+            // Dynamic refs may resolve to any matching dynamicAnchor in scope;
+            // static anchors prefer the current resource's scoped definition.
+            if keyword == "$dynamicRef" {
+                return self.any_anchors.get(fragment).cloned().unwrap_or_default();
+            }
+            if let Some(&target) = self
+                .anchors
+                .get(&(base_uri.into_owned(), alloc::string::String::from(fragment)))
+            {
+                return vec![target];
+            }
+            return self
+                .any_anchors
+                .get(fragment)
+                .and_then(|v| v.first().copied())
+                .into_iter()
+                .collect();
         }
-        let mut at = base;
+        let mut at = base_node;
         for segment in fragment.split('/').skip(1) {
             let decoded = percent_decode(segment);
             let segment = decoded.replace("~1", "/").replace("~0", "~");
             at = match at {
-                Value::Object(map) => map.get(&segment)?,
-                Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
-                _ => return None,
+                Value::Object(map) => match map.get(&segment) {
+                    Some(next) => next,
+                    None => return Vec::new(),
+                },
+                Value::Array(items) => {
+                    match parse_rfc6901_index(&segment).and_then(|i| items.get(i)) {
+                        Some(next) => next,
+                        None => return Vec::new(),
+                    }
+                }
+                _ => return Vec::new(),
             };
         }
-        Some(at)
+        vec![at]
     }
+}
+
+/// RFC 6901 §4 array index: `"0"` or `[1-9][0-9]*` (rejects `"01"`, `"+1"`).
+fn parse_rfc6901_index(segment: &str) -> Option<usize> {
+    let bytes = segment.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes == b"0" {
+        return Some(0);
+    }
+    if !matches!(bytes[0], b'1'..=b'9') || !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    segment.parse::<usize>().ok()
 }
 
 /// Percent-decode an RFC 6901 §6 URI fragment segment (no_std).

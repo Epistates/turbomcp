@@ -94,54 +94,248 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     match codec.decode::<JsonRpcMessage>(bytes) {
         Ok(msg) => Ok(msg),
-        Err(first) => match codec.decode::<serde_json::Value>(bytes) {
-            // Only to say which error is owed: the decoder above is the
-            // authority. A `Value` keeps the last of a key given twice, so
-            // it can make a message of a frame refused for repeating one.
-            Ok(value) => {
-                let refused = InvalidFrame::invalid(&value, &first);
-                let mut refused = JsonRpcMessage::from_value(value).err().unwrap_or(refused);
-                // "If there was an error in detecting the id … it MUST be
-                // Null": a frame that gives `id` twice has no one id, and the
-                // value above kept the last, which whoever read the first
-                // couldn't route.
-                if codec.decode::<IdRepeated>(bytes).is_ok_and(|r| r.0) {
-                    refused.id = None;
-                }
-                Err(refused)
-            }
+        Err(first) => match codec.decode::<ClassifiedFrame>(bytes) {
+            // Single streaming pass over the rejected frame: zero DOM
+            // allocation, classifies valid-JSON-but-invalid-message (`-32600`)
+            // vs unparseable JSON (`-32700`), extracts a unique string/int `id`
+            // (dropping `id` if repeated), and detects response-shaped frames.
+            Ok(classified) => Err(InvalidFrame {
+                id: classified.id,
+                is_response: classified.is_response,
+                code: crate::codes::INVALID_REQUEST,
+                message: alloc::format!("Invalid Request: {first}"),
+            }),
             Err(_) => Err(InvalidFrame::unparseable(first)),
         },
     }
 }
 
-/// Whether a frame's top-level object gives `id` more than once. Read only
-/// for a frame already refused, skipping every value.
-struct IdRepeated(bool);
+/// Lightweight single-pass classifier for a frame that failed
+/// [`JsonRpcMessage`] decoding. Skips all nested values with `ValidatedSkip` so
+/// malformed frames never allocate a `serde_json::Value` DOM.
+struct ClassifiedFrame {
+    id: Option<crate::RequestId>,
+    is_response: bool,
+}
 
-impl<'de> serde::Deserialize<'de> for IdRepeated {
+impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Keys;
-        impl<'de> serde::de::Visitor<'de> for Keys {
-            type Value = IdRepeated;
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<IdRepeated, A::Error> {
-                let mut ids = 0u8;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "id" {
-                        ids = ids.saturating_add(1);
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+
+        /// Reads an `id` only if it is a valid `RequestId`; any other JSON
+        /// value (null, float, bool, array, object) is validated without
+        /// allocating a DOM.
+        struct MaybeRequestId(Option<crate::RequestId>);
+
+        struct ValidatedSkip;
+        impl<'de> serde::Deserialize<'de> for ValidatedSkip {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = ValidatedSkip;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("any valid JSON value")
                     }
-                    map.next_value::<serde::de::IgnoredAny>()?;
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<ValidatedSkip>()?.is_some() {}
+                        Ok(ValidatedSkip)
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while let Some(ValidatedSkip) = map.next_key::<ValidatedSkip>()? {
+                            let _ = map.next_value::<ValidatedSkip>()?;
+                        }
+                        Ok(ValidatedSkip)
+                    }
                 }
-                Ok(IdRepeated(ids > 1))
+                deserializer.deserialize_any(V)
             }
         }
-        deserializer.deserialize_map(Keys)
+
+        impl<'de> serde::Deserialize<'de> for MaybeRequestId {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct IdVisitor;
+                impl<'de> Visitor<'de> for IdVisitor {
+                    type Value = MaybeRequestId;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(Some(crate::RequestId::Number(v))))
+                    }
+                    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(
+                            i64::try_from(v).ok().map(crate::RequestId::Number),
+                        ))
+                    }
+                    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(None))
+                    }
+                    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(None))
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(None))
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(None))
+                    }
+                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(Some(crate::RequestId::String(v.into()))))
+                    }
+                    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(Some(crate::RequestId::String(v))))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<ValidatedSkip>()?.is_some() {}
+                        Ok(MaybeRequestId(None))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut arb_num: Option<String> = None;
+                        let mut count = 0usize;
+                        while let Some(k) = map.next_key::<String>()? {
+                            count += 1;
+                            if count == 1 && k == "$serde_json::private::Number" {
+                                arb_num = Some(map.next_value::<String>()?);
+                            } else {
+                                arb_num = None;
+                                map.next_value::<ValidatedSkip>()?;
+                            }
+                        }
+                        let id = arb_num
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .map(crate::RequestId::Number);
+                        Ok(MaybeRequestId(id))
+                    }
+                }
+                deserializer.deserialize_any(IdVisitor)
+            }
+        }
+
+        struct FrameVisitor;
+        impl<'de> Visitor<'de> for FrameVisitor {
+            type Value = ClassifiedFrame;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatedSkip>()?.is_some() {}
+                Ok(ClassifiedFrame {
+                    id: None,
+                    is_response: false,
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id: Option<crate::RequestId> = None;
+                let mut id_count = 0u8;
+                let mut has_method = false;
+                let mut has_result_or_error = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" => {
+                            id_count = id_count.saturating_add(1);
+                            let parsed = map.next_value::<MaybeRequestId>()?.0;
+                            if id_count == 1 {
+                                id = parsed;
+                            } else {
+                                id = None;
+                            }
+                        }
+                        "method" => {
+                            has_method = true;
+                            map.next_value::<ValidatedSkip>()?;
+                        }
+                        "result" | "error" => {
+                            has_result_or_error = true;
+                            map.next_value::<ValidatedSkip>()?;
+                        }
+                        _ => {
+                            map.next_value::<ValidatedSkip>()?;
+                        }
+                    }
+                }
+                Ok(ClassifiedFrame {
+                    id: if id_count == 1 { id } else { None },
+                    is_response: !has_method && has_result_or_error,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(FrameVisitor)
     }
 }
 
@@ -182,16 +376,36 @@ impl Codec for SonicRsCodec {
     }
 }
 
-/// The codec selected by default for the current build: [`SonicRsCodec`] where
-/// SIMD is available, otherwise [`SerdeJsonCodec`]. Both encode byte-compatible
-/// JSON, so this choice is transparent to peers.
-#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub type DefaultCodec = SonicRsCodec;
+/// The codec selected by default for the current build: delegates to
+/// [`SonicRsCodec`] when `simd` is enabled on `x86_64`/`aarch64`, otherwise
+/// [`SerdeJsonCodec`]. Wrapped as a concrete newtype so enabling `simd` is
+/// strictly additive under Cargo feature unification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DefaultCodec;
 
-/// The codec selected by default for the current build. See the SIMD variant
-/// for the rationale; this is the portable fallback.
-#[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-pub type DefaultCodec = SerdeJsonCodec;
+impl Codec for DefaultCodec {
+    fn encode<T: Serialize>(&self, value: &T) -> Result<Bytes, CodecError> {
+        #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            SonicRsCodec.encode(value)
+        }
+        #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        {
+            SerdeJsonCodec.encode(value)
+        }
+    }
+
+    fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T, CodecError> {
+        #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            SonicRsCodec.decode(bytes)
+        }
+        #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        {
+            SerdeJsonCodec.decode(bytes)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -242,7 +456,7 @@ mod tests {
     #[test]
     fn decode_message_says_which_error_a_bad_frame_is_owed() {
         use crate::{RequestId, codes};
-        let codec = DefaultCodec::default();
+        let codec = DefaultCodec;
 
         let garbage = decode_message(&codec, b"Server starting...").unwrap_err();
         assert_eq!(garbage.code, codes::PARSE_ERROR);
@@ -403,7 +617,7 @@ mod tests {
     #[test]
     fn default_codec_round_trips() {
         // Whatever DefaultCodec resolves to on this build, it round-trips.
-        roundtrip(DefaultCodec::default());
+        roundtrip(DefaultCodec);
     }
 
     /// Payloads that historically shake out JSON-backend divergence: non-BMP
@@ -512,6 +726,6 @@ mod tests {
             assert!(!accepts(&SonicRsCodec, 255));
         }
         // Far past either limit, both refuse without exhausting the stack.
-        assert!(!accepts(&DefaultCodec::default(), 100_000));
+        assert!(!accepts(&DefaultCodec, 100_000));
     }
 }

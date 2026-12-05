@@ -48,12 +48,14 @@ mod std_impl {
         }
 
         /// Resolve once the token is cancelled. Use in `tokio::select!`.
+        #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
         pub async fn cancelled(&self) {
             self.0.cancelled().await;
         }
 
         /// Run `fut` until it finishes (`Some` of its output) or this token is
         /// cancelled (`None`, and `fut` is dropped).
+        #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
         pub async fn run_until_cancelled<F: core::future::Future>(
             &self,
             fut: F,
@@ -91,6 +93,17 @@ mod no_std_impl {
     struct Node {
         cancelled: AtomicBool,
         parent: Option<Arc<Node>>,
+    }
+
+    impl Drop for Node {
+        fn drop(&mut self) {
+            // Iteratively unlink parent pointers when this node is the last
+            // owner so deep child chains cannot overflow the call stack.
+            let mut next = self.parent.take();
+            while let Some(arc) = next {
+                next = Arc::into_inner(arc).and_then(|mut node| node.parent.take());
+            }
+        }
     }
 
     /// Hierarchical atomic-flag cancellation for `no_std`/`wasm32`. Pollable,
