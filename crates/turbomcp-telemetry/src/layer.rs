@@ -126,6 +126,7 @@ where
             span,
             is_tool,
             expects_response,
+            record_error_descriptions: self.policy.record_error_descriptions,
             finished: false,
         }
     }
@@ -140,6 +141,7 @@ pin_project! {
         span: tracing::Span,
         is_tool: bool,
         expects_response: bool,
+        record_error_descriptions: bool,
         finished: bool,
     }
 
@@ -172,9 +174,9 @@ where
         if let Some(error_type) = &outcome.error_type {
             this.span.record(semconv::ERROR_TYPE, error_type.as_ref());
             this.span.record("otel.status_code", "ERROR");
-            // "If the span status is set to `ERROR`, the status description
-            // SHOULD match the `JSONRPCError.message`."
-            if let Some(message) = &outcome.message {
+            if *this.record_error_descriptions
+                && let Some(message) = &outcome.message
+            {
                 this.span
                     .record("otel.status_description", message.as_str());
             }
@@ -290,14 +292,24 @@ impl<S> TraceContextService<S> {
         // and SHOULD link current ambient context, if it's present."
         // `set_parent` errors only when no `tracing-opentelemetry` layer is
         // installed, which leaves nothing to parent.
-        if let Some(meta) = request_meta(msg) {
+        if self.policy.parent_policy != crate::ParentPolicy::Ignore
+            && let Some(meta) = request_meta(msg)
+        {
             let parent = propagation::extract_with_options(meta, self.policy.extract_baggage);
             if parent.span().span_context().is_valid() {
-                let ambient = tracing::Span::current().context();
-                let ambient = ambient.span().span_context().clone();
-                let _ = span.set_parent(parent);
-                if ambient.is_valid() {
-                    span.add_link(ambient);
+                match self.policy.parent_policy {
+                    crate::ParentPolicy::Trust => {
+                        let ambient = tracing::Span::current().context();
+                        let ambient = ambient.span().span_context().clone();
+                        let _ = span.set_parent(parent);
+                        if ambient.is_valid() {
+                            span.add_link(ambient);
+                        }
+                    }
+                    crate::ParentPolicy::LinkOnly => {
+                        span.add_link(parent.span().span_context().clone());
+                    }
+                    crate::ParentPolicy::Ignore => {}
                 }
             }
         }
@@ -315,7 +327,16 @@ impl<S> TraceContextService<S> {
                 }
             }
             if self.policy.record_claim_keys {
-                let keys = identity.claim_keys().join(",");
+                let mut keys = String::new();
+                for (idx, k) in identity.claim_keys().into_iter().take(32).enumerate() {
+                    if idx > 0 {
+                        keys.push(',');
+                    }
+                    if keys.len().saturating_add(k.len()) > 512 {
+                        break;
+                    }
+                    keys.push_str(k);
+                }
                 if !keys.is_empty() {
                     span.record("mcp.identity.claims", keys.as_str());
                 }

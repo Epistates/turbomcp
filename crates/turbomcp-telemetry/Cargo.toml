@@ -37,23 +37,33 @@ zeroize = { workspace = true }
 # any `tracing` subscriber and pull no network/runtime deps.
 opentelemetry-otlp = { workspace = true, optional = true, features = ["metrics"] }
 tracing-subscriber = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
 
 [features]
 default = []
 # `ClientTelemetry`: client spans, `mcp.client.operation.duration`, and trace
 # context injected into each request's `_meta`.
 client = ["dep:turbomcp-client"]
-otlp = [
+# OTLP over gRPC (tonic).
+otlp-grpc = [
     "dep:opentelemetry-otlp",
+    "dep:tokio",
     "opentelemetry_sdk/rt-tokio",
     "opentelemetry-otlp/grpc-tonic",
-    # OTLP/HTTP (protobuf): the async reqwest client the rest of the stack
-    # already links, with rustls for an https collector.
+    "dep:tracing-subscriber",
+]
+# OTLP over HTTP/protobuf (reqwest + rustls).
+otlp-http = [
+    "dep:opentelemetry-otlp",
+    "dep:tokio",
+    "opentelemetry_sdk/rt-tokio",
     "opentelemetry-otlp/http-proto",
     "opentelemetry-otlp/reqwest-client",
     "opentelemetry-otlp/reqwest-rustls",
     "dep:tracing-subscriber",
 ]
+# Both OTLP transports (gRPC and HTTP/protobuf).
+otlp = ["otlp-grpc", "otlp-http"]
 
 [dev-dependencies]
 futures = { workspace = true }

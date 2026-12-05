@@ -72,14 +72,19 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
+mod combined;
 mod layer;
 mod metrics;
 mod propagation;
 mod semconv;
 
+pub use combined::{TelemetryLayer, TelemetryService};
 pub use layer::{TraceContextLayer, TraceContextService};
 pub use metrics::{Metrics, MetricsLayer};
-pub use propagation::{extract as extract_context, inject as inject_context, w3c_propagator};
+pub use propagation::{
+    extract as extract_context, extract_with_baggage as extract_context_with_baggage,
+    inject as inject_context, w3c_propagator,
+};
 pub use semconv::RedactionKey;
 
 #[cfg(feature = "client")]
@@ -89,12 +94,29 @@ mod client;
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub use client::ClientTelemetry;
 
-#[cfg(feature = "otlp")]
-#[cfg_attr(docsrs, doc(cfg(feature = "otlp")))]
+#[cfg(any(feature = "otlp-grpc", feature = "otlp-http"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "otlp-grpc", feature = "otlp-http"))))]
 mod otlp;
-#[cfg(feature = "otlp")]
-#[cfg_attr(docsrs, doc(cfg(feature = "otlp")))]
+#[cfg(any(feature = "otlp-grpc", feature = "otlp-http"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "otlp-grpc", feature = "otlp-http"))))]
 pub use otlp::{OtlpConfig, OtlpProtocol, TelemetryGuard, init_otlp, init_otlp_providers};
+
+/// How [`TraceContextLayer`] handles an inbound `traceparent` from a caller's
+/// `_meta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ParentPolicy {
+    /// Adopt the caller's `traceparent` as the server span's parent and link
+    /// any ambient span (default; follows the OTel MCP semantic conventions).
+    #[default]
+    Trust,
+    /// Start a new root trace (or stay under the ambient span) and record the
+    /// caller's `traceparent` as a span link only — recommended for
+    /// public-facing servers exposed to untrusted clients.
+    LinkOnly,
+    /// Ignore inbound `traceparent` completely.
+    Ignore,
+}
 
 /// How [`TraceContextLayer`] records `mcp.resource.uri` on a span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,6 +157,13 @@ pub struct SpanPolicy {
     /// `false`, preventing untrusted peers from injecting arbitrary baggage
     /// entries into downstream spans/requests).
     pub extract_baggage: bool,
+    /// Whether to record `otel.status_description` from JSON-RPC error messages
+    /// on spans (default `false` to avoid leaking sensitive payloads or
+    /// internal error strings to trace backends).
+    pub record_error_descriptions: bool,
+    /// How inbound `traceparent` in `_meta` is attached to server spans
+    /// (default: [`ParentPolicy::Trust`]).
+    pub parent_policy: ParentPolicy,
     /// The key subjects and session ids are hashed under (default: random per
     /// process).
     pub key: RedactionKey,
@@ -148,6 +177,8 @@ impl Default for SpanPolicy {
             redact_client_address: true,
             resource_uri: ResourceUriPolicy::Sanitized,
             extract_baggage: false,
+            record_error_descriptions: false,
+            parent_policy: ParentPolicy::Trust,
             key: RedactionKey::per_process(),
         }
     }
@@ -188,6 +219,20 @@ impl SpanPolicy {
         self.extract_baggage = allow;
         self
     }
+
+    /// Enable or disable recording error messages in `otel.status_description`.
+    #[must_use]
+    pub fn with_error_descriptions(mut self, record: bool) -> Self {
+        self.record_error_descriptions = record;
+        self
+    }
+
+    /// Control how inbound `traceparent` contexts are attached to server spans.
+    #[must_use]
+    pub fn with_parent_policy(mut self, policy: ParentPolicy) -> Self {
+        self.parent_policy = policy;
+        self
+    }
 }
 
 /// Fuzzing entry points for untrusted telemetry inputs (`_meta` propagation,
@@ -220,9 +265,9 @@ pub mod fuzzing {
     }
 }
 
-/// Errors from installing the OTLP pipeline (feature `otlp`).
-#[cfg(feature = "otlp")]
-#[cfg_attr(docsrs, doc(cfg(feature = "otlp")))]
+/// Errors from installing the OTLP pipeline (features `otlp` / `otlp-grpc` / `otlp-http`).
+#[cfg(any(feature = "otlp-grpc", feature = "otlp-http"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "otlp-grpc", feature = "otlp-http"))))]
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TelemetryError {

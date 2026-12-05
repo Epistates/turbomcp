@@ -95,9 +95,16 @@ impl OtlpConfig {
     }
 
     fn resolved_protocol(&self) -> OtlpProtocol {
-        self.protocol
-            .or_else(OtlpProtocol::from_env)
-            .unwrap_or(OtlpProtocol::Grpc)
+        self.protocol.or_else(OtlpProtocol::from_env).unwrap_or({
+            #[cfg(feature = "otlp-grpc")]
+            {
+                OtlpProtocol::Grpc
+            }
+            #[cfg(all(not(feature = "otlp-grpc"), feature = "otlp-http"))]
+            {
+                OtlpProtocol::HttpProtobuf
+            }
+        })
     }
 }
 
@@ -107,35 +114,56 @@ fn exporters(config: &OtlpConfig) -> Result<(SpanExporter, MetricExporter), Tele
         |e: opentelemetry_otlp::ExporterBuildError| TelemetryError::Exporter(e.to_string());
     Ok(match config.resolved_protocol() {
         OtlpProtocol::Grpc => {
-            let mut spans = SpanExporter::builder().with_tonic();
-            let mut metrics = MetricExporter::builder().with_tonic();
-            if let Some(endpoint) = &config.endpoint {
-                spans = spans.with_endpoint(endpoint.clone());
-                metrics = metrics.with_endpoint(endpoint.clone());
+            #[cfg(feature = "otlp-grpc")]
+            {
+                let mut spans = SpanExporter::builder().with_tonic();
+                let mut metrics = MetricExporter::builder().with_tonic();
+                if let Some(endpoint) = &config.endpoint {
+                    spans = spans.with_endpoint(endpoint.clone());
+                    metrics = metrics.with_endpoint(endpoint.clone());
+                }
+                (
+                    spans.build().map_err(failed)?,
+                    metrics.build().map_err(failed)?,
+                )
             }
-            (
-                spans.build().map_err(failed)?,
-                metrics.build().map_err(failed)?,
-            )
+            #[cfg(not(feature = "otlp-grpc"))]
+            {
+                let _ = failed;
+                return Err(TelemetryError::Exporter(
+                    "OTLP gRPC requested, but the `otlp-grpc` feature is not enabled".into(),
+                ));
+            }
         }
         OtlpProtocol::HttpProtobuf => {
-            let mut spans = SpanExporter::builder()
-                .with_http()
-                .with_protocol(opentelemetry_otlp::Protocol::HttpBinary);
-            let mut metrics = MetricExporter::builder()
-                .with_http()
-                .with_protocol(opentelemetry_otlp::Protocol::HttpBinary);
-            // The HTTP exporters take each signal's full URL; the
-            // conventional base gets the signal paths the spec defines.
-            if let Some(endpoint) = &config.endpoint {
-                let base = endpoint.trim_end_matches('/');
-                spans = spans.with_endpoint(format!("{base}/v1/traces"));
-                metrics = metrics.with_endpoint(format!("{base}/v1/metrics"));
+            #[cfg(feature = "otlp-http")]
+            {
+                let mut spans = SpanExporter::builder()
+                    .with_http()
+                    .with_protocol(opentelemetry_otlp::Protocol::HttpBinary);
+                let mut metrics = MetricExporter::builder()
+                    .with_http()
+                    .with_protocol(opentelemetry_otlp::Protocol::HttpBinary);
+                // The HTTP exporters take each signal's full URL; the
+                // conventional base gets the signal paths the spec defines.
+                if let Some(endpoint) = &config.endpoint {
+                    let base = endpoint.trim_end_matches('/');
+                    spans = spans.with_endpoint(format!("{base}/v1/traces"));
+                    metrics = metrics.with_endpoint(format!("{base}/v1/metrics"));
+                }
+                (
+                    spans.build().map_err(failed)?,
+                    metrics.build().map_err(failed)?,
+                )
             }
-            (
-                spans.build().map_err(failed)?,
-                metrics.build().map_err(failed)?,
-            )
+            #[cfg(not(feature = "otlp-http"))]
+            {
+                let _ = failed;
+                return Err(TelemetryError::Exporter(
+                    "OTLP HTTP/protobuf requested, but the `otlp-http` feature is not enabled"
+                        .into(),
+                ));
+            }
         }
     })
 }
@@ -179,10 +207,35 @@ impl TelemetryGuard {
     {
         tracing_opentelemetry::layer().with_tracer(self.provider.tracer("turbomcp"))
     }
+    /// Flush pending spans and metrics immediately.
+    pub fn force_flush(&self) {
+        let _ = self.provider.force_flush();
+        let _ = self.meter_provider.force_flush();
+    }
+
+    /// Explicitly shut down the trace and metric providers cleanly.
+    pub fn shutdown(self) {
+        let _ = self.provider.shutdown();
+        let _ = self.meter_provider.shutdown();
+        core::mem::forget(self);
+    }
 }
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
+        // Avoid deadlocking single-threaded Tokio runtimes where blocking
+        // `shutdown()` waits on background exporter tasks scheduled on the
+        // very thread currently inside `Drop`.
+        #[cfg(any(feature = "otlp-grpc", feature = "otlp-http"))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        {
+            tracing::warn!(
+                "TelemetryGuard dropped on a current_thread Tokio runtime; \
+                 call TelemetryGuard::shutdown() outside the runtime to flush cleanly"
+            );
+            return;
+        }
         // Best-effort flush; nothing actionable if the collector is already gone.
         let _ = self.provider.shutdown();
         let _ = self.meter_provider.shutdown();
@@ -210,6 +263,19 @@ fn build_providers(
     Ok((provider, meter_provider))
 }
 
+/// Install W3C propagators only when no global propagator has been configured
+/// yet, preserving any host-configured B3/Jaeger/X-Ray propagator.
+fn install_propagator_if_unset() {
+    let is_unset = global::get_text_map_propagator(|p| p.fields().next().is_none());
+    if is_unset {
+        global::set_text_map_propagator(crate::propagation::w3c_propagator());
+    }
+}
+
+/// Serializes `init_otlp` so concurrent callers cannot race `has_been_set()`
+/// against `try_init()`.
+static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Build and register the global OTLP tracer provider, meter provider, and W3C
 /// propagators **without** installing a global `tracing` subscriber.
 ///
@@ -224,7 +290,7 @@ pub fn init_otlp_providers(config: OtlpConfig) -> Result<TelemetryGuard, Telemet
     let (provider, meter_provider) = build_providers(config)?;
     global::set_meter_provider(meter_provider.clone());
     global::set_tracer_provider(provider.clone());
-    global::set_text_map_propagator(crate::propagation::w3c_propagator());
+    install_propagator_if_unset();
     Ok(TelemetryGuard {
         provider,
         meter_provider,
@@ -236,9 +302,9 @@ pub fn init_otlp_providers(config: OtlpConfig) -> Result<TelemetryGuard, Telemet
 ///
 /// Registers a global tracer provider, a global meter provider (so
 /// [`MetricsLayer`](crate::MetricsLayer)'s instruments export), the W3C
-/// propagators (trace context and baggage), and a global subscriber (env-filter + fmt + the
-/// OpenTelemetry layer). Returns the [`TelemetryGuard`] to hold for the process
-/// lifetime.
+/// propagators (trace context and baggage) if none are installed, and a global
+/// subscriber (env-filter + fmt + the OpenTelemetry layer). Returns the
+/// [`TelemetryGuard`] to hold for the process lifetime.
 ///
 /// For applications that already installed a `tracing` subscriber, use
 /// [`init_otlp_providers`] and compose [`TelemetryGuard::tracing_layer`] instead.
@@ -247,6 +313,9 @@ pub fn init_otlp_providers(config: OtlpConfig) -> Result<TelemetryGuard, Telemet
 /// - [`TelemetryError::Exporter`] if either OTLP exporter can't be built.
 /// - [`TelemetryError::Subscriber`] if a global subscriber is already installed.
 pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
+    let _init_guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (provider, meter_provider) = build_providers(config)?;
 
     let tracer = provider.tracer("turbomcp");
@@ -279,7 +348,7 @@ pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
 
     global::set_meter_provider(meter_provider.clone());
     global::set_tracer_provider(provider.clone());
-    global::set_text_map_propagator(crate::propagation::w3c_propagator());
+    install_propagator_if_unset();
 
     Ok(TelemetryGuard {
         provider,

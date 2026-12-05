@@ -116,10 +116,18 @@ fn with_propagator<T>(f: impl FnOnce(&dyn TextMapPropagator) -> T) -> T {
 }
 
 /// Extract a parent [`Context`] from an MCP `_meta` object: the trace context
-/// and baggage the caller propagated. An empty or trace-context-less `_meta`
-/// yields the default (root) context, so the server starts a fresh trace.
+/// the caller propagated, skipping untrusted `baggage` by default. Use
+/// [`extract_with_baggage`] when calling from a trusted internal boundary.
+/// An empty or trace-context-less `_meta` yields the default (root) context.
 #[must_use]
 pub fn extract(meta: &Map<String, Value>) -> Context {
+    extract_with_options(meta, false)
+}
+
+/// Extract a parent [`Context`] from an MCP `_meta` object, including W3C
+/// `baggage` entries. Use only across trusted boundaries.
+#[must_use]
+pub fn extract_with_baggage(meta: &Map<String, Value>) -> Context {
     extract_with_options(meta, true)
 }
 

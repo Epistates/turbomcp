@@ -228,8 +228,8 @@ async fn spans_continue_the_callers_trace() {
     );
 }
 
-/// `tracestate` and `baggage` survive an extract → inject roundtrip alongside
-/// `traceparent` (the propagation module runs BOTH standard propagators).
+/// `tracestate` survives `extract_context` → `inject_context`, while untrusted
+/// `baggage` is stripped unless opted into via `extract_context_with_baggage`.
 #[test]
 fn tracestate_and_baggage_survive_the_roundtrip() {
     let mut meta = Map::new();
@@ -249,8 +249,13 @@ fn tracestate_and_baggage_survive_the_roundtrip() {
         "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
     );
     assert_eq!(out["tracestate"], json!("vendor=x,other=y"));
+    assert_eq!(out.get("baggage"), None);
+
+    let cx_trusted = turbomcp_telemetry::extract_context_with_baggage(&meta);
+    let mut out_trusted = Map::new();
+    turbomcp_telemetry::inject_context(&cx_trusted, &mut out_trusted);
     assert_eq!(
-        out.get("baggage").and_then(Value::as_str),
+        out_trusted.get("baggage").and_then(Value::as_str),
         Some("tenant=t-42")
     );
 }

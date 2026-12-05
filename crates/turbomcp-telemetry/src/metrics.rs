@@ -191,7 +191,7 @@ struct Pending {
     expects_response: bool,
     /// Set by the server once it found the request's tool: a failed call
     /// names its tool on a label only then.
-    found: Option<turbomcp_service::__private::TargetFound>,
+    found: Option<turbomcp_service::spi::TargetFound>,
 }
 
 impl<S, E> Service<McpRequest> for Metrics<S>
@@ -222,7 +222,7 @@ where
                 }
                 let target = Target::of(&req.message);
                 let found = matches!(target, Some(Target::Tool(_)))
-                    .then(turbomcp_service::__private::TargetFound::default);
+                    .then(turbomcp_service::spi::TargetFound::default);
                 Some(Pending {
                     base,
                     target,
@@ -232,14 +232,17 @@ where
             }
             _ => None,
         };
+        if let Some(pending) = &pending
+            && let Some(found) = &pending.found
+        {
+            req.extensions.insert(found.clone());
+        }
+        let inner = self.inner.call(req);
         if let Some(pending) = &pending {
             self.instruments.in_flight.add(1, &pending.base);
-            if let Some(found) = &pending.found {
-                req.extensions.insert(found.clone());
-            }
         }
         MetricsFuture {
-            inner: self.inner.call(req),
+            inner,
             instruments: Arc::clone(&self.instruments),
             pending,
             start: Instant::now(),
@@ -786,7 +789,7 @@ mod tests {
         fn call(&mut self, request: McpRequest) -> Self::Future {
             if let Some(found) = request
                 .extensions
-                .get::<turbomcp_service::__private::TargetFound>()
+                .get::<turbomcp_service::spi::TargetFound>()
             {
                 found.set();
             }

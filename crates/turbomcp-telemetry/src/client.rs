@@ -42,6 +42,7 @@ pub struct ClientTelemetry {
     session_duration: Histogram<f64>,
     extra_methods: Arc<[String]>,
     include_server_address_metrics: bool,
+    policy: crate::SpanPolicy,
 }
 
 impl core::fmt::Debug for ClientTelemetry {
@@ -86,16 +87,25 @@ impl ClientTelemetry {
             duration,
             session_duration,
             extra_methods: Arc::from([]),
-            include_server_address_metrics: true,
+            include_server_address_metrics: false,
+            policy: crate::SpanPolicy::default(),
         }
     }
 
     /// Control whether `server.address` and `server.port` are attached as
-    /// metric labels (default `true` for fixed-server clients; disable on
-    /// dynamic multi-host proxies/gateways to bound metric cardinality).
+    /// metric labels (default `false` to keep metric cardinality bounded across
+    /// dynamic multi-host proxies/clients; opt in for fixed-server clients).
     #[must_use]
     pub fn with_server_address_metrics(mut self, include: bool) -> Self {
         self.include_server_address_metrics = include;
+        self
+    }
+
+    /// Configure the [`SpanPolicy`](crate::SpanPolicy) governing resource URI
+    /// redaction and error description recording on client spans.
+    #[must_use]
+    pub fn with_policy(mut self, policy: crate::SpanPolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -168,10 +178,21 @@ impl RequestObserver for ClientTelemetry {
             Some(Target::Prompt(name)) => {
                 span.record(semconv::GEN_AI_PROMPT_NAME, name.as_str());
             }
-            Some(Target::Resource(uri)) => {
-                let sanitized = semconv::sanitize_uri(uri);
-                span.record(semconv::MCP_RESOURCE_URI, sanitized.as_ref());
-            }
+            Some(Target::Resource(uri)) => match self.policy.resource_uri {
+                crate::ResourceUriPolicy::Sanitized => {
+                    let sanitized = semconv::sanitize_uri(uri);
+                    span.record(semconv::MCP_RESOURCE_URI, sanitized.as_ref());
+                }
+                crate::ResourceUriPolicy::Redacted => {
+                    span.record(
+                        semconv::MCP_RESOURCE_URI,
+                        self.policy.key.redact("uri", uri),
+                    );
+                }
+                crate::ResourceUriPolicy::Raw => {
+                    span.record(semconv::MCP_RESOURCE_URI, uri.as_str());
+                }
+            },
             None => {}
         }
         // "Instrumentations SHOULD propagate context ... by injecting it into
@@ -186,6 +207,7 @@ impl RequestObserver for ClientTelemetry {
             target,
             duration: self.duration.clone(),
             start: Instant::now(),
+            record_error_descriptions: self.policy.record_error_descriptions,
             finished: false,
         })
     }
@@ -225,6 +247,7 @@ struct ClientScope {
     target: Option<Target>,
     duration: Histogram<f64>,
     start: Instant,
+    record_error_descriptions: bool,
     finished: bool,
 }
 
@@ -238,7 +261,9 @@ impl ClientScope {
         if let Some(error_type) = &outcome.error_type {
             self.span.record(semconv::ERROR_TYPE, error_type.as_ref());
             self.span.record("otel.status_code", "ERROR");
-            if let Some(message) = &outcome.message {
+            if self.record_error_descriptions
+                && let Some(message) = &outcome.message
+            {
                 self.span
                     .record("otel.status_description", message.as_str());
             }
@@ -285,7 +310,7 @@ fn client_outcome(error: &ClientError) -> Outcome {
         ClientError::Closed | ClientError::StreamLost => "connection_lost",
         _ => "_OTHER",
     };
-    let mut outcome = Outcome::other(error_type);
+    let mut outcome = Outcome::unanswered(error_type);
     // Cut as the server's are: a client error can carry an authorization
     // server's `error_description`, or a whole body.
     outcome.message = Some(

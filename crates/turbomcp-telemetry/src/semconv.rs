@@ -60,6 +60,18 @@ pub(crate) fn sanitize_uri(uri: &str) -> Cow<'_, str> {
             out.push_str(&rest[at + 1..]);
             return Cow::Owned(out);
         }
+    } else if let Some(colon) = without_qf.find(':') {
+        // Non-hierarchical URIs with `scheme:user@host` (e.g. `mailto:`,
+        // `acct:`, `sip:`): strip the user part before `@`.
+        let rest = &without_qf[colon + 1..];
+        let seg_end = rest.find('/').unwrap_or(rest.len());
+        let head = &rest[..seg_end];
+        if let Some(at) = head.rfind('@') {
+            let mut out = String::with_capacity(without_qf.len() - (at + 1));
+            out.push_str(&without_qf[..=colon]);
+            out.push_str(&rest[at + 1..]);
+            return Cow::Owned(out);
+        }
     }
     Cow::Borrowed(without_qf)
 }
@@ -391,11 +403,13 @@ impl RedactionKey {
         mac.update(&[0]);
         mac.update(value.as_bytes());
         let digest = mac.finalize().into_bytes();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(prefix.len() + 17);
         out.push_str(prefix);
         out.push(':');
-        for byte in &digest[..8] {
-            out.push_str(&format!("{byte:02x}"));
+        for &byte in &digest[..8] {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
         out
     }

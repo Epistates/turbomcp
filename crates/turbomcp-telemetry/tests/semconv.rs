@@ -55,6 +55,10 @@ impl Service<McpRequest> for Answer {
 }
 
 async fn export(answer: Answer, req: McpRequest) -> SpanData {
+    export_with(TraceContextLayer::new(), answer, req).await
+}
+
+async fn export_with(layer: TraceContextLayer, answer: Answer, req: McpRequest) -> SpanData {
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
@@ -62,11 +66,7 @@ async fn export(answer: Answer, req: McpRequest) -> SpanData {
     let otel = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
     let subscriber = tracing_subscriber::registry().with(otel);
     let _guard = tracing::subscriber::set_default(subscriber);
-    TraceContextLayer::new()
-        .layer(answer)
-        .oneshot(req)
-        .await
-        .unwrap();
+    layer.layer(answer).oneshot(req).await.unwrap();
     provider.force_flush().unwrap();
     exporter
         .get_finished_spans()
@@ -120,8 +120,9 @@ async fn a_tool_call_span_is_named_and_attributed_by_the_conventions() {
     assert_eq!(span.status, Status::Unset);
 }
 
-/// "If the span status is set to `ERROR`, the status description SHOULD match
-/// the `JSONRPCError.message`."
+/// Server errors set `ERROR` status; descriptions are withheld by default and
+/// match `JSONRPCError.message` when `SpanPolicy::with_error_descriptions(true)`
+/// is opted into.
 #[tokio::test]
 async fn a_server_error_is_an_error_with_its_message() {
     let span = export(Answer::Fail(codes::INTERNAL_ERROR), call("add")).await;
@@ -130,6 +131,16 @@ async fn a_server_error_is_an_error_with_its_message() {
         attr_str(&span, "rpc.response.status_code").as_deref(),
         Some("-32603")
     );
+    assert_eq!(span.status, Status::error(""));
+
+    let span = export_with(
+        TraceContextLayer::with_policy(
+            turbomcp_telemetry::SpanPolicy::default().with_error_descriptions(true),
+        ),
+        Answer::Fail(codes::INTERNAL_ERROR),
+        call("add"),
+    )
+    .await;
     assert_eq!(span.status, Status::error("it broke"));
 }
 

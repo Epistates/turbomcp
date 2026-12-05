@@ -27,7 +27,7 @@ impl McpServerCore for Empty {
         Implementation::new("empty", "1.0.0")
     }
 
-    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
         router.with_tools()
     }
 }
@@ -91,21 +91,13 @@ async fn both_ends_measure_a_session() {
             .into_server()
             .with_session_observer(Arc::new(metrics.clone()))
             .layer(metrics)
-            .serve(LineTransport::new(
-                BufReader::new(s_rd),
-                s_wr,
-                DefaultCodec::default(),
-            )),
+            .serve(LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec)),
     );
     let (c_rd, c_wr) = split(client_io);
     let client = ClientBuilder::new("agent", "1.0.0")
         .with_connect_mode(ConnectMode::Stateful)
         .with_observer(Arc::new(ClientTelemetry::new()))
-        .connect(LineTransport::new(
-            BufReader::new(c_rd),
-            c_wr,
-            DefaultCodec::default(),
-        ))
+        .connect(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec))
         .await
         .expect("connect");
     client.list_tools(None).await.expect("list");
