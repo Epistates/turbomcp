@@ -56,12 +56,12 @@ pub fn pair() -> (MemoryTransport, MemoryTransport) {
         MemoryTransport {
             tx: a_tx,
             rx: a_rx,
-            codec: DefaultCodec::default(),
+            codec: DefaultCodec,
         },
         MemoryTransport {
             tx: b_tx,
             rx: b_rx,
-            codec: DefaultCodec::default(),
+            codec: DefaultCodec,
         },
     )
 }

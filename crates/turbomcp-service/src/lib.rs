@@ -30,6 +30,8 @@ mod admission;
 mod auth;
 mod error;
 mod host;
+#[cfg(feature = "stdio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "stdio")))]
 pub mod io;
 mod mcp_headers;
 pub mod memory;
@@ -49,7 +51,9 @@ pub use auth::{
 };
 pub use error::ProtocolError;
 pub use host::{Pipe, Serve, ServerHandle};
-pub use middleware::{Timeout, TimeoutLayer, Tracing, TracingLayer};
+pub use middleware::{
+    BoxError, MapBoxError, MapBoxErrorLayer, Timeout, TimeoutLayer, Tracing, TracingLayer,
+};
 pub use network::NetworkFacts;
 pub use peer::{Delivery, Peer, PeerClosed, Reserved};
 #[cfg(feature = "governor")]
@@ -66,13 +70,17 @@ pub use transport::{
 
 pub use turbomcp_core::CancellationToken;
 
-/// What the TurboMCP crates share with each other and nobody else. Not public
-/// API: it can change in any release, which is safe because the crates require
-/// each other at exactly the same version.
-#[doc(hidden)]
-pub mod __private {
+/// Service Provider Interface (SPI) for custom transports, extensions, and
+/// telemetry layers.
+///
+/// Built-in transports (`turbomcp-transport-http`, `LineTransport`) and
+/// middleware build on these primitives; third-party transports can use the
+/// exact same admission, panic-containment, stream-registry, and mirrored-header
+/// helpers.
+pub mod spi {
     pub use crate::admission::{Admission, ReleaseOnDrop};
     pub use crate::host::close_then_shut_down;
+    /// `Mcp-Param-*` / `x-mcp-header` mirror encoding and validation (SEP-2243).
     pub mod mcp_headers {
         pub use crate::mcp_headers::*;
     }

@@ -77,6 +77,7 @@ pub struct LineTransport<R, W, C = DefaultCodec> {
     codec: C,
     buf: Vec<u8>,
     max_line_bytes: usize,
+    write_timeout: Option<std::time::Duration>,
     /// Set after an overlong line: skip to its newline before reading on. A
     /// field, not a local, so a `recv` dropped mid-skip resumes it.
     discarding: bool,
@@ -94,13 +95,36 @@ impl<R, W, C> core::fmt::Debug for LineTransport<R, W, C> {
     }
 }
 
+/// Aborts its `JoinHandle` if dropped before being explicitly awaited via
+/// [`into_inner`](Self::into_inner), so dropping a `LineTransport` never leaks
+/// a detached writer task.
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn into_inner(mut self) -> JoinHandle<T> {
+        self.0.take().expect("handle not yet taken")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// The outbound half: the byte stream until the first `send`, then the queue
 /// in front of the task that owns it.
 enum Writer<W> {
     Idle(W),
     Running {
         queue: mpsc::Sender<Bytes>,
-        task: JoinHandle<std::io::Result<()>>,
+        task: AbortOnDrop<std::io::Result<()>>,
     },
     /// The task has ended and its error was reported.
     Stopped,
@@ -109,13 +133,16 @@ enum Writer<W> {
 impl<W: AsyncWrite + Unpin + Send + 'static> Writer<W> {
     /// The queue to the writer task, starting the task on first use. Started
     /// lazily so a transport can be built before a runtime exists.
-    fn queue(&mut self) -> Result<&mpsc::Sender<Bytes>, StdioError> {
+    fn queue(
+        &mut self,
+        write_timeout: Option<std::time::Duration>,
+    ) -> Result<&mpsc::Sender<Bytes>, StdioError> {
         if matches!(self, Self::Idle(_)) {
             let Self::Idle(writer) = std::mem::replace(self, Self::Stopped) else {
                 unreachable!()
             };
             let (queue, frames) = mpsc::channel(WRITE_QUEUE_FRAMES);
-            let task = tokio::spawn(write_frames(writer, frames));
+            let task = AbortOnDrop::new(tokio::spawn(write_frames(writer, frames, write_timeout)));
             *self = Self::Running { queue, task };
         }
         match self {
@@ -129,7 +156,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Writer<W> {
         match std::mem::replace(self, Self::Stopped) {
             Self::Running { queue, task } => {
                 drop(queue);
-                match task.await {
+                match task.into_inner().await {
                     Ok(Err(e)) => StdioError::Io(e),
                     Ok(Ok(())) => writer_stopped(),
                     Err(join) => StdioError::Io(std::io::Error::other(join)),
@@ -147,12 +174,28 @@ fn writer_stopped() -> StdioError {
     ))
 }
 
+async fn write_with_timeout<F>(timeout: Option<std::time::Duration>, fut: F) -> std::io::Result<()>
+where
+    F: core::future::Future<Output = std::io::Result<()>>,
+{
+    match timeout {
+        Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "line transport write timed out",
+            )
+        })?,
+        None => fut.await,
+    }
+}
+
 /// Write queued frames until the queue closes. Each frame and its trailing
 /// `\n` go out in a single `write_all` call, coalescing back-to-back queued
 /// frames up to 64 KiB before flushing whenever the queue runs dry.
 async fn write_frames<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut frames: mpsc::Receiver<Bytes>,
+    write_timeout: Option<std::time::Duration>,
 ) -> std::io::Result<()> {
     const BATCH_LIMIT: usize = 64 * 1024;
     let mut out = Vec::with_capacity(4096);
@@ -168,16 +211,16 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                 Err(_) => break,
             }
         }
-        writer.write_all(&out).await?;
+        write_with_timeout(write_timeout, writer.write_all(&out)).await?;
         out.clear();
         if out.capacity() > BATCH_LIMIT {
             out.shrink_to(BATCH_LIMIT);
         }
         if frames.is_empty() {
-            writer.flush().await?;
+            write_with_timeout(write_timeout, writer.flush()).await?;
         }
     }
-    writer.flush().await
+    write_with_timeout(write_timeout, writer.flush()).await
 }
 
 impl<R, W, C: Codec> LineTransport<R, W, C> {
@@ -190,6 +233,7 @@ impl<R, W, C: Codec> LineTransport<R, W, C> {
             codec,
             buf: Vec::new(),
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            write_timeout: None,
             discarding: false,
         }
     }
@@ -201,6 +245,15 @@ impl<R, W, C: Codec> LineTransport<R, W, C> {
     #[must_use]
     pub fn with_max_line_bytes(mut self, max: usize) -> Self {
         self.max_line_bytes = max.max(1);
+        self
+    }
+
+    /// Bound each outbound write/flush on the underlying writer task. When a
+    /// peer stops reading and the pipe stalls past `timeout`, the writer task
+    /// terminates with [`std::io::ErrorKind::TimedOut`] instead of hanging.
+    #[must_use]
+    pub fn with_write_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.write_timeout = timeout;
         self
     }
 }
@@ -261,15 +314,15 @@ where
                 LineRead::Line
             });
         }
-        let (take, done) = match available.iter().position(|&b| b == b'\n') {
-            Some(i) => (i + 1, true), // include the newline
-            None => (available.len(), false),
+        let (payload_take, consume_take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, i + 1, true), // exclude the trailing '\n' from payload length
+            None => (available.len(), available.len(), false),
         };
-        if buf.len() + take > max {
+        if buf.len() + payload_take > max {
             return Ok(LineRead::TooLong); // don't consume; the caller aborts
         }
-        buf.extend_from_slice(&available[..take]);
-        reader.consume(take);
+        buf.extend_from_slice(&available[..payload_take]);
+        reader.consume(consume_take);
         if done {
             return Ok(LineRead::Line);
         }
@@ -300,7 +353,13 @@ where
     /// full. A write error surfaces on the next `send` (or `close`).
     async fn send(&mut self, msg: JsonRpcMessage) -> Result<(), Self::Error> {
         let frame = self.codec.encode(&msg)?;
-        if self.writer.queue()?.send(frame).await.is_err() {
+        if self
+            .writer
+            .queue(self.write_timeout)?
+            .send(frame)
+            .await
+            .is_err()
+        {
             return Err(self.writer.failure().await);
         }
         Ok(())
@@ -363,7 +422,7 @@ where
             Writer::Idle(mut writer) => writer.flush().await?,
             Writer::Running { queue, task } => {
                 drop(queue);
-                task.await.map_err(std::io::Error::other)??;
+                task.into_inner().await.map_err(std::io::Error::other)??;
             }
             Writer::Stopped => {}
         }
@@ -380,7 +439,7 @@ pub fn stdio() -> StdioTransport {
     LineTransport::new(
         BufReader::new(StdinReader::new()),
         tokio::io::stdout(),
-        DefaultCodec::default(),
+        DefaultCodec,
     )
 }
 
@@ -403,16 +462,40 @@ impl core::fmt::Debug for StdinReader {
 
 impl StdinReader {
     /// Start reading the process's stdin, returning an I/O error if the OS
-    /// refuses to spawn the reader thread.
+    /// refuses to spawn the reader thread or if another [`StdinReader`] is
+    /// already active in this process.
     ///
     /// # Errors
-    /// Returns the OS error if spawning the dedicated stdin thread fails.
+    /// Returns [`std::io::ErrorKind::AlreadyExists`] if another `StdinReader`
+    /// is currently running, or the OS error if spawning the dedicated stdin
+    /// thread fails.
     pub fn try_new() -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STDIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                STDIN_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+
+        if STDIN_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a StdinReader is already active in this process",
+            ));
+        }
+
         let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
-        std::thread::Builder::new()
+        let spawn = std::thread::Builder::new()
             .name("turbomcp-stdin".into())
             .spawn(move || {
                 use std::io::Read as _;
+                let _guard = ActiveGuard;
                 let mut stdin = std::io::stdin().lock();
                 let mut buf = vec![0u8; 8192];
                 loop {
@@ -427,7 +510,11 @@ impl StdinReader {
                         break;
                     }
                 }
-            })?;
+            });
+        if let Err(e) = spawn {
+            STDIN_ACTIVE.store(false, Ordering::Release);
+            return Err(e);
+        }
         let chunks = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (chunk, rx))
         });
@@ -487,7 +574,8 @@ where
     S: McpService + Clone,
     S::Future: Send + 'static,
 {
-    crate::serve_with(stdio(), service, config).await
+    let transport = stdio().with_write_timeout(Some(config.write_timeout));
+    crate::serve_with(transport, service, config).await
 }
 
 #[cfg(test)]
@@ -499,7 +587,7 @@ mod tests {
     fn transport(
         input: &'static [u8],
     ) -> LineTransport<BufReader<&'static [u8]>, Vec<u8>, DefaultCodec> {
-        LineTransport::new(BufReader::new(input), Vec::new(), DefaultCodec::default())
+        LineTransport::new(BufReader::new(input), Vec::new(), DefaultCodec)
     }
 
     const PING: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
@@ -565,7 +653,7 @@ mod tests {
         input.push(b'\n');
         input.extend_from_slice(PING);
         let input: &'static [u8] = input.leak();
-        let mut t = LineTransport::new(BufReader::new(input), Vec::new(), DefaultCodec::default())
+        let mut t = LineTransport::new(BufReader::new(input), Vec::new(), DefaultCodec)
             .with_max_line_bytes(64);
         assert!(matches!(
             t.recv().await.unwrap_err(),
@@ -584,7 +672,7 @@ mod tests {
         // stop and error rather than growing the buffer to hold it all (the
         // memory-DoS guard for untrusted socket peers).
         let flood: &'static [u8] = vec![b'a'; 4096].leak();
-        let mut t = LineTransport::new(BufReader::new(flood), Vec::new(), DefaultCodec::default())
+        let mut t = LineTransport::new(BufReader::new(flood), Vec::new(), DefaultCodec)
             .with_max_line_bytes(8);
         assert!(matches!(
             t.recv().await.unwrap_err(),
@@ -611,8 +699,7 @@ mod tests {
         let (ours, theirs) = tokio::io::duplex(8 * 1024);
         let (our_read, our_write) = tokio::io::split(ours);
         let (their_read, mut their_write) = tokio::io::split(theirs);
-        let mut t =
-            LineTransport::new(BufReader::new(our_read), our_write, DefaultCodec::default());
+        let mut t = LineTransport::new(BufReader::new(our_read), our_write, DefaultCodec);
 
         let big = "x".repeat(1024 * 1024);
         let peer = tokio::spawn(async move {
@@ -650,11 +737,7 @@ mod tests {
     #[tokio::test]
     async fn close_flushes_the_queue() {
         let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
-        let mut t = LineTransport::new(
-            BufReader::new(tokio::io::empty()),
-            ours,
-            DefaultCodec::default(),
-        );
+        let mut t = LineTransport::new(BufReader::new(tokio::io::empty()), ours, DefaultCodec);
         for id in 0..10 {
             t.send(turbomcp_core::JsonRpcRequest::new(id, "ping", None).into())
                 .await
@@ -676,7 +759,7 @@ mod tests {
     #[tokio::test]
     async fn a_partly_read_line_survives_the_future_being_dropped() {
         let (mut peer, io) = tokio::io::duplex(64);
-        let mut t = LineTransport::new(BufReader::new(io), Vec::new(), DefaultCodec::default());
+        let mut t = LineTransport::new(BufReader::new(io), Vec::new(), DefaultCodec);
 
         // Half a frame, no newline: `recv` consumes it and then waits.
         peer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"me")

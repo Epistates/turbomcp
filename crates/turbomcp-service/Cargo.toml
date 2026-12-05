@@ -24,11 +24,15 @@ thiserror = { workspace = true }
 zeroize = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-std", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 # `StreamReader`, the stdin reader thread's channel as an `AsyncRead`.
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io"], optional = true }
 
 [features]
+default = ["stdio"]
+# Newline-delimited JSON-RPC over async byte streams and process stdin/stdout
+# (`io::LineTransport`, `io::StdioTransport`, `io::stdio`, `io::serve_stdio`).
+stdio = ["tokio/io-std", "tokio/io-util", "dep:tokio-util"]
 # `GovernorRateLimiter`, the in-process rate limiter the HTTP transport's
 # `server` feature turns on. Stdio is never rate limited, so a stdio-only
 # build doesn't link it.

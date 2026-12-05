@@ -123,19 +123,33 @@ impl Peer {
     /// hints, and a reader that far behind already has one queued, so a full
     /// queue drops the message for this connection instead.
     pub fn offer(&self, msg: JsonRpcMessage) -> Delivery {
+        match self.offer_or_return(msg) {
+            Ok(d) => d,
+            Err(_) => Delivery::Dropped,
+        }
+    }
+
+    /// Like [`offer`](Self::offer), but returns `Err(Box::new(msg))` when the
+    /// queue is full so callers that want to retry or fall back do not have to
+    /// clone large messages before offering them.
+    ///
+    /// # Errors
+    /// Returns the unsent message boxed when the connection's outbound queue
+    /// is at capacity.
+    pub fn offer_or_return(&self, msg: JsonRpcMessage) -> Result<Delivery, Box<JsonRpcMessage>> {
         let Some(tx) = self.tx.upgrade() else {
-            return Delivery::Closed;
+            return Ok(Delivery::Closed);
         };
         match tx.try_send(msg) {
-            Ok(()) => Delivery::Queued,
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Ok(()) => Ok(Delivery::Queued),
+            Err(mpsc::error::TrySendError::Full(unsent)) => {
                 tracing::warn!(
                     connection = %self.id,
                     "connection is not reading its stream; dropped a broadcast notification for it"
                 );
-                Delivery::Dropped
+                Err(Box::new(unsent))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Delivery::Closed,
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(Delivery::Closed),
         }
     }
 }

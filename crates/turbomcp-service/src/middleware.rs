@@ -171,3 +171,67 @@ where
         })
     }
 }
+
+/// Type-erased error used by standard `tower` middleware (`Timeout`,
+/// `LoadShed`, `Buffer`, `RateLimit`, …).
+pub type BoxError = Box<dyn core::error::Error + Send + Sync>;
+
+/// Adapts a `tower::Service<McpRequest, Response = Option<JsonRpcMessage>,
+/// Error = E>` where `E: Into<BoxError>` back onto the [`McpService`](crate::McpService)
+/// seam (`Error = ProtocolError`), so standard Tower layers compose onto any
+/// MCP server without hand-rolled wrappers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MapBoxErrorLayer;
+
+impl<S> Layer<S> for MapBoxErrorLayer {
+    type Service = MapBoxError<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        MapBoxError { inner }
+    }
+}
+
+/// The service produced by [`MapBoxErrorLayer`].
+#[derive(Debug, Clone)]
+pub struct MapBoxError<S> {
+    inner: S,
+}
+
+impl<S> MapBoxError<S> {
+    /// Wrap `inner`, mapping its `BoxError`-convertible errors into
+    /// [`ProtocolError`].
+    pub const fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+fn box_error_to_protocol(err: BoxError) -> ProtocolError {
+    match err.downcast::<ProtocolError>() {
+        Ok(pe) => *pe,
+        Err(other) => ProtocolError::Internal(other.to_string()),
+    }
+}
+
+impl<S, E> Service<McpRequest> for MapBoxError<S>
+where
+    S: Service<McpRequest, Response = Option<JsonRpcMessage>, Error = E>,
+    E: Into<BoxError>,
+    S::Future: Send + 'static,
+{
+    type Response = Option<JsonRpcMessage>;
+    type Error = ProtocolError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner
+            .poll_ready(cx)
+            .map_err(|e| box_error_to_protocol(e.into()))
+    }
+
+    fn call(&mut self, req: McpRequest) -> Self::Future {
+        let fut = self.inner.call(req);
+        Box::pin(async move { fut.await.map_err(|e| box_error_to_protocol(e.into())) })
+    }
+}

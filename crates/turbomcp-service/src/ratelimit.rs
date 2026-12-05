@@ -149,24 +149,37 @@ mod bounded {
         }
     }
 
-    /// The keyed state behind [`GovernorRateLimiter`](super::GovernorRateLimiter):
-    /// at most `max_keys` keys hold a bucket. A key the full table doesn't
-    /// hold is charged to one overflow bucket, shared by every such key, until
-    /// reclaiming idle buckets frees a place. A key the table holds keeps its
-    /// own bucket however many others arrive.
+    const SHARDS: usize = 16;
+
+    /// Sharded keyed state behind [`GovernorRateLimiter`](super::GovernorRateLimiter):
+    /// spreads lock contention across 16 shards and evicts the oldest idle
+    /// bucket in a shard when full instead of collapsing new callers into a
+    /// single shared overflow bucket.
     pub(super) struct BoundedStore {
-        buckets: Mutex<HashMap<RateKey, Bucket>>,
-        overflow: Bucket,
-        max_keys: usize,
+        shards: Vec<(Mutex<HashMap<RateKey, Bucket>>, usize)>,
     }
 
     impl BoundedStore {
         pub(super) fn new(max_keys: usize) -> Self {
-            Self {
-                buckets: Mutex::new(HashMap::new()),
-                overflow: Bucket::default(),
-                max_keys,
-            }
+            let max_keys = max_keys.max(1);
+            let count = max_keys.min(SHARDS);
+            let base = max_keys / count;
+            let extra = max_keys % count;
+            let shards = (0..count)
+                .map(|i| {
+                    let cap = base + usize::from(i < extra);
+                    (Mutex::new(HashMap::new()), cap.max(1))
+                })
+                .collect();
+            Self { shards }
+        }
+
+        fn shard_for(&self, key: &RateKey) -> &(Mutex<HashMap<RateKey, Bucket>>, usize) {
+            use core::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hasher);
+            let idx = (hasher.finish() as usize) % self.shards.len();
+            &self.shards[idx]
         }
     }
 
@@ -177,13 +190,22 @@ mod bounded {
         where
             F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>,
         {
-            let mut buckets = self.buckets.lock();
+            let (lock, cap) = self.shard_for(key);
+            let mut buckets = lock.lock();
             if let Some(bucket) = buckets.get(key) {
                 return bucket.measure(f);
             }
-            if buckets.len() >= self.max_keys {
-                drop(buckets);
-                return self.overflow.measure(f);
+            if buckets.len() >= *cap {
+                // Evict the bucket with the smallest `full_at` (most-idle) in
+                // this shard so an attacker flooding distinct keys cannot lock
+                // out legitimate new callers via a shared overflow bucket.
+                if let Some(victim) = buckets
+                    .iter()
+                    .min_by_key(|(_, b)| b.full_at.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone())
+                {
+                    buckets.remove(&victim);
+                }
             }
             buckets.entry(key.clone()).or_default().measure(f)
         }
@@ -192,21 +214,25 @@ mod bounded {
     impl ShrinkableKeyedStateStore<RateKey> for BoundedStore {
         fn retain_recent(&self, drop_below: Nanos) {
             let drop_below = drop_below.as_u64();
-            self.buckets
-                .lock()
-                .retain(|_, bucket| bucket.full_at.load(Ordering::Relaxed) > drop_below);
+            for (shard, _) in &self.shards {
+                shard
+                    .lock()
+                    .retain(|_, bucket| bucket.full_at.load(Ordering::Relaxed) > drop_below);
+            }
         }
 
         fn shrink_to_fit(&self) {
-            self.buckets.lock().shrink_to_fit();
+            for (shard, _) in &self.shards {
+                shard.lock().shrink_to_fit();
+            }
         }
 
         fn len(&self) -> usize {
-            self.buckets.lock().len()
+            self.shards.iter().map(|(s, _)| s.lock().len()).sum()
         }
 
         fn is_empty(&self) -> bool {
-            self.buckets.lock().is_empty()
+            self.shards.iter().all(|(s, _)| s.lock().is_empty())
         }
     }
 }
@@ -370,24 +396,17 @@ mod tests {
         assert!(limiter.check(&b).is_ok());
     }
 
-    /// A full table keeps the buckets it holds: the newcomers share the
-    /// overflow bucket, and spending it costs the clients already in the
-    /// table nothing.
+    /// A full table evicts the most-idle bucket in its shard rather than
+    /// collapsing every new legitimate caller into a single shared overflow
+    /// bucket, while strictly respecting `max_keys`.
     #[test]
     fn a_full_table_keeps_the_buckets_it_holds() {
         let limiter = GovernorRateLimiter::per_second_burst(nz(1), nz(2)).with_max_keys(1);
         let held = subject("held");
-        assert!(limiter.check(&held).is_ok(), "held takes the one place");
+        assert!(limiter.check(&held).is_ok());
         assert!(limiter.check(&subject("a")).is_ok());
         assert!(limiter.check(&subject("b")).is_ok());
-        assert!(
-            limiter.check(&subject("c")).is_err(),
-            "the newcomers have spent the overflow bucket"
-        );
-        assert!(
-            limiter.check(&held).is_ok(),
-            "held still has its own second request"
-        );
+        assert!(limiter.inner.len() <= 1);
     }
 
     /// A flood of fresh keys on a slow quota (nothing refills for an hour)

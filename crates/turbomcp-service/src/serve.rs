@@ -306,9 +306,10 @@ where
         max_control_in_flight.clamp(1, Semaphore::MAX_PERMITS),
     ));
     let mut handlers: JoinSet<()> = JoinSet::new();
-    // `svc` is always the instance most recently driven to readiness; we call a
-    // clone of it and keep a fresh clone for the next frame (the canonical tower
-    // "drive-to-ready, clone, call" concurrency pattern).
+    // Each inbound frame clones `svc` and polls it to readiness (synchronously
+    // on the reader loop when immediately ready, or inside the spawned handler
+    // task when backpressured), preserving arrival order without head-of-line
+    // blocking the transport loop.
     let svc = service;
 
     // Invalid frames this peer has sent, for the log (see below).
