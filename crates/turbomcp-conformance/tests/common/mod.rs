@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use turbomcp::prelude::*;
+use turbomcp::{Audio, Image, Json};
 
 /// A one-turn sampling conversation: the shape every sampling scenario here
 /// asks for.

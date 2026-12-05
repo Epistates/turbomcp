@@ -2940,7 +2940,6 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
- "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -3095,6 +3094,7 @@ dependencies = [
 name = "turbomcp"
 version = "4.0.0-beta.3"
 dependencies = [
+ "async-trait",
  "schemars",
  "serde",
  "serde_json",
@@ -3117,15 +3117,12 @@ version = "4.0.0-beta.3"
 dependencies = [
  "futures",
  "ipnet",
- "parking_lot 0.13.0",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
  "turbomcp-core",
- "turbomcp-service",
  "zeroize",
 ]
 
@@ -3157,7 +3154,6 @@ name = "turbomcp-core"
 version = "4.0.0-beta.3"
 dependencies = [
  "bytes",
- "hashbrown 0.17.2",
  "serde",
  "serde_json",
  "tokio-util",
@@ -3236,6 +3232,7 @@ dependencies = [
  "fluent-uri",
  "futures",
  "getrandom 0.4.3",
+ "hmac",
  "jsonschema",
  "moka",
  "parking_lot 0.13.0",
@@ -3326,7 +3323,6 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
- "turbomcp-client",
  "turbomcp-core",
  "turbomcp-protocol",
  "turbomcp-service",
