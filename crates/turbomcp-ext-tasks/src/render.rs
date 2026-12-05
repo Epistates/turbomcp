@@ -7,15 +7,13 @@ use turbomcp_server::{TaskSnapshot, TaskStatus};
 use crate::wire::{DetailedTask, Task};
 
 pub(crate) fn task(snapshot: &TaskSnapshot) -> Task {
-    Task {
-        task_id: snapshot.task_id.clone(),
-        status: snapshot.status,
-        status_message: snapshot.status_message.clone(),
-        created_at: snapshot.created_at.clone(),
-        last_updated_at: snapshot.last_updated_at.clone(),
-        ttl_ms: snapshot.ttl_ms,
-        poll_interval_ms: snapshot.poll_interval_ms,
-    }
+    let mut task = Task::working(snapshot.task_id.clone(), snapshot.created_at.clone());
+    task.status = snapshot.status;
+    task.status_message = snapshot.status_message.clone();
+    task.last_updated_at = snapshot.last_updated_at.clone();
+    task.ttl_ms = snapshot.ttl_ms;
+    task.poll_interval_ms = snapshot.poll_interval_ms;
+    task
 }
 
 /// The `tasks/get` result: the task, with what its status calls for inlined

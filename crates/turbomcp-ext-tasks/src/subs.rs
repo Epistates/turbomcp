@@ -31,7 +31,7 @@ pub const NOTIFICATIONS_TASKS: &str = "notifications/tasks";
 
 /// The reserved `_meta` key correlating a stream notification with its
 /// subscription.
-const SUBSCRIPTION_ID_KEY: &str = "io.modelcontextprotocol/subscriptionId";
+const SUBSCRIPTION_ID_KEY: &str = turbomcp_core::meta::keys::SUBSCRIPTION_ID;
 
 /// One listening endpoint: the connection to deliver on and the listen
 /// request's id (stamped into each notification's `_meta`).
@@ -122,19 +122,28 @@ impl TaskSubscriptions {
         }
     }
 
-    /// Forget the subscribers a final status reached; an emptied topic goes
-    /// too. One that subscribed after the push took its list stays: its own
-    /// catch-up push has yet to tell it the task is done.
-    fn retire(&self, task_id: &str, reached: &[Subscriber]) {
+    /// Atomically claim and remove the listed subscribers from `task_id` when
+    /// delivering a terminal status, returning only the subset still registered.
+    /// Prevents concurrent terminal pushes (e.g., `tasks/cancel` racing
+    /// `spawn_task_work`) from delivering duplicate terminal notifications.
+    fn claim_terminal(&self, task_id: &str, candidates: &[Subscriber]) -> Vec<Subscriber> {
         let mut map = self.lock();
-        if let Some(topic) = map.get_mut(task_id) {
-            topic
-                .subscribers
-                .retain(|s| !reached.iter().any(|r| r.same(s)));
-            if topic.subscribers.is_empty() {
-                map.remove(task_id);
+        let Some(topic) = map.get_mut(task_id) else {
+            return Vec::new();
+        };
+        let mut claimed = Vec::new();
+        topic.subscribers.retain(|s| {
+            if candidates.iter().any(|c| c.same(s)) {
+                claimed.push(s.clone());
+                false
+            } else {
+                true
             }
+        });
+        if topic.subscribers.is_empty() {
+            map.remove(task_id);
         }
+        claimed
     }
 
     /// Forget a single task topic (gone or terminal).
@@ -227,32 +236,46 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
         }
     };
     let terminal = snapshot.status.is_terminal();
+    // For terminal states, atomically claim subscribers before sending so two
+    // concurrent terminal notifications (e.g. `tasks/cancel` + `spawn_task_work`)
+    // never push duplicate terminal events to the same subscriber.
+    let subscribers = if terminal {
+        subs.claim_terminal(task_id, &subscribers)
+    } else {
+        subscribers
+    };
+    if subscribers.is_empty() {
+        return;
+    }
     let base = notification_params(&render::detailed(snapshot));
     for subscriber in &subscribers {
         let params = stamp_subscription_id(base.clone(), &subscriber.subscription_id);
         let note: JsonRpcMessage =
             JsonRpcNotification::new(NOTIFICATIONS_TASKS, Some(params)).into();
-        let last_word = terminal.then(|| note.clone());
-        // Never waits on one subscriber: see `Peer::offer`.
-        match subscriber.peer.offer(note) {
-            Delivery::Closed => subs.drop_connection(&subscriber.peer),
-            // A status change is a hint a reader that far behind already
-            // has; the final one is never followed by another, so it waits
-            // for room, a bounded while, off this task.
-            Delivery::Dropped => {
-                if let Some(note) = last_word {
-                    let peer = subscriber.peer.clone();
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(FINAL_STATUS_WAIT, peer.send(note)).await;
+        // Zero-clone happy path: only if the queue is full do we get `note` back.
+        match subscriber.peer.offer_or_return(note) {
+            Ok(Delivery::Closed) => subs.drop_connection(&subscriber.peer),
+            Ok(_) => {}
+            Err(unsent) => {
+                if terminal {
+                    // Bound concurrent final-status retry tasks so stalled
+                    // subscribers cannot pin unbounded heap in detached spawns.
+                    static FINAL_BUDGET: std::sync::LazyLock<
+                        std::sync::Arc<tokio::sync::Semaphore>,
+                    > = std::sync::LazyLock::new(|| {
+                        std::sync::Arc::new(tokio::sync::Semaphore::new(64))
                     });
+                    if let Ok(permit) = std::sync::Arc::clone(&*FINAL_BUDGET).try_acquire_owned() {
+                        let peer = subscriber.peer.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ =
+                                tokio::time::timeout(FINAL_STATUS_WAIT, peer.send(*unsent)).await;
+                        });
+                    }
                 }
             }
-            _ => {}
         }
-    }
-    if terminal {
-        // A terminal task never transitions again: those told are done.
-        subs.retire(task_id, &subscribers);
     }
 }
 
@@ -358,14 +381,14 @@ mod tests {
             &task_ids(1),
             &TaskOwner::Anonymous,
         );
-        subs.retire("task-0", &reached);
+        subs.claim_terminal("task-0", &reached);
 
         let (_, left) = subs
             .topic("task-0")
             .expect("the late listener is still subscribed");
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].peer.id().as_str(), "tasks-late");
-        subs.retire("task-0", &left);
+        subs.claim_terminal("task-0", &left);
         assert!(
             subs.topic("task-0").is_none(),
             "an empty topic is reclaimed"

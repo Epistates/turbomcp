@@ -88,13 +88,12 @@ pub const DEFAULT_TTL_MS: i64 = 300_000;
 /// Default suggested polling interval, in milliseconds.
 pub const DEFAULT_POLL_INTERVAL_MS: i64 = 500;
 
-/// The most distinct task ids one `subscriptions/listen` considers: what the
-/// default task store holds at once, so more can't all be the caller's.
-const MAX_LISTEN_TASK_IDS: usize = TaskStore::DEFAULT_CAPACITY;
-
 /// Decides whether a given `tools/call` should run as a task. Receives the tool
 /// name and the request context (identity, capabilities, …).
 type TaskDecider = Arc<dyn Fn(&str, &RequestContext) -> bool + Send + Sync>;
+
+/// Custom task id generator for the bundled [`TaskStore`].
+type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// The draft Tasks extension (`io.modelcontextprotocol/tasks`).
 ///
@@ -108,6 +107,9 @@ pub struct TasksExtension {
     poll_interval_ms: Option<i64>,
     capacity: usize,
     owner_limit: usize,
+    max_result_bytes: usize,
+    max_total_bytes: usize,
+    id_generator: Option<IdGenerator>,
     /// `store` is a caller's backend, with its own limits: the bundled
     /// store's knobs leave it alone.
     custom_backend: bool,
@@ -135,6 +137,9 @@ impl Default for TasksExtension {
             poll_interval_ms: Some(DEFAULT_POLL_INTERVAL_MS),
             capacity: TaskStore::DEFAULT_CAPACITY,
             owner_limit: TaskStore::DEFAULT_OWNER_LIMIT,
+            max_result_bytes: TaskStore::DEFAULT_MAX_RESULT_BYTES,
+            max_total_bytes: TaskStore::DEFAULT_MAX_TOTAL_BYTES,
+            id_generator: None,
             custom_backend: false,
         }
     }
@@ -234,6 +239,43 @@ impl TasksExtension {
         self
     }
 
+    /// Cap the serialized result size retained per task in the bundled store.
+    /// A [`with_backend`](Self::with_backend), set before or after, keeps its own limits.
+    #[must_use]
+    pub fn with_max_result_bytes(mut self, bytes: usize) -> Self {
+        self.max_result_bytes = bytes;
+        if !self.custom_backend {
+            self.store = Arc::new(self.bundled_store());
+        }
+        self
+    }
+
+    /// Cap the cumulative serialized result bytes retained across all tasks in
+    /// the bundled store. A [`with_backend`](Self::with_backend), set before or
+    /// after, keeps its own limits.
+    #[must_use]
+    pub fn with_max_total_bytes(mut self, bytes: usize) -> Self {
+        self.max_total_bytes = bytes;
+        if !self.custom_backend {
+            self.store = Arc::new(self.bundled_store());
+        }
+        self
+    }
+
+    /// Mint task ids with `ids` instead of random UUIDs in the bundled store.
+    /// A [`with_backend`](Self::with_backend), set before or after, keeps its own generator.
+    #[must_use]
+    pub fn with_id_generator<F>(mut self, ids: F) -> Self
+    where
+        F: Fn() -> String + Send + Sync + 'static,
+    {
+        self.id_generator = Some(Arc::new(ids));
+        if !self.custom_backend {
+            self.store = Arc::new(self.bundled_store());
+        }
+        self
+    }
+
     /// Keep tasks in `backend` instead of the bundled in-memory registry: a
     /// shared store, so any replica can answer for a task, or the same
     /// backend `2025-11-25` core Tasks use
@@ -247,9 +289,17 @@ impl TasksExtension {
     }
 
     fn bundled_store(&self) -> TaskStore {
-        TaskStore::default()
+        let store = TaskStore::default()
             .with_capacity(self.capacity)
             .with_owner_limit(self.owner_limit)
+            .with_max_result_bytes(self.max_result_bytes)
+            .with_max_total_bytes(self.max_total_bytes);
+        if let Some(ids) = &self.id_generator {
+            let ids = Arc::clone(ids);
+            store.with_id_generator(move || ids())
+        } else {
+            store
+        }
     }
 
     /// Whether `name` should run as a task under `ctx`.
@@ -370,24 +420,36 @@ impl Extension for TasksExtension {
         context: &RequestContext,
     ) -> SubscribeOutcome {
         // The Tasks extension owns the `taskIds` filter on `subscriptions/listen`.
-        let task_ids = notifications.get("taskIds").and_then(|v| v.as_array());
-        let Some(task_ids) = task_ids.filter(|ids| !ids.is_empty()) else {
+        let Some(raw_task_ids) = notifications.get("taskIds") else {
             return SubscribeOutcome::NotApplicable;
         };
+        let Some(task_ids) = raw_task_ids.as_array() else {
+            return SubscribeOutcome::InvalidParams(
+                "`notifications.taskIds` must be an array of task id strings".to_owned(),
+            );
+        };
+        if task_ids.is_empty() {
+            return SubscribeOutcome::NotApplicable;
+        }
+        // Reject non-string entries rather than silently dropping them.
+        if task_ids.iter().any(|v| !v.is_string()) {
+            return SubscribeOutcome::InvalidParams(
+                "`notifications.taskIds` elements must all be strings".to_owned(),
+            );
+        }
         // SEP-2663: a client requesting task notifications without declaring the
         // extension capability is `-32021`.
         if !client_declared {
             return SubscribeOutcome::MissingCapability;
         }
         // Only the caller's own tasks: another's answers as if it didn't
-        // exist. Each id is a store lookup, so a repeat is skipped and no
-        // more are considered than a default store holds at once; the
-        // acknowledgement echoes the ones kept.
+        // exist. Cap distinct lookups at the store's configured capacity.
+        let max_ids = self.capacity.max(1);
         let owner = owner(context);
         let mut seen = std::collections::HashSet::new();
         let mut ids = Vec::new();
         for id in task_ids.iter().filter_map(serde_json::Value::as_str) {
-            if seen.len() == MAX_LISTEN_TASK_IDS {
+            if seen.len() == max_ids {
                 break;
             }
             if seen.insert(id) && self.store.get(&owner, id).await.is_ok() {
@@ -446,7 +508,7 @@ impl Extension for TasksExtension {
         // per client address instead, so one can't spend everyone's.
         let new_task = NewTask::new(self.ttl_ms)
             .with_poll_interval_ms(self.poll_interval_ms)
-            .with_quota_key(turbomcp_server::__private::quota_key(&context));
+            .with_quota_key(turbomcp_server::quota_key(&context));
         let task = match self
             .store
             .create(&owner(&context), new_task, cancel.clone())
@@ -507,7 +569,7 @@ impl Extension for TasksExtension {
         let ttl = task.ttl_ms;
         // A tool-level `isError: true` is still a `completed` task here,
         // unlike on `2025-11-25`.
-        turbomcp_server::__private::spawn_task_work(
+        turbomcp_server::spawn_task_work(
             store,
             task_id,
             ttl,
