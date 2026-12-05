@@ -228,7 +228,11 @@ impl Linker {
             label: self.label.clone(),
             client,
         });
-        self.siblings.lock().push(Arc::downgrade(&link));
+        {
+            let mut siblings = self.siblings.lock();
+            siblings.retain(|w| w.strong_count() > 0);
+            siblings.push(Arc::downgrade(&link));
+        }
         link.relay_changes(
             tap.subscribe(),
             self.changes.clone(),

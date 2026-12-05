@@ -132,8 +132,9 @@ impl Upstream {
     }
 
     /// Send header `name: value` with every request to an HTTP upstream, or
-    /// with a WebSocket upstream's upgrade (ignored for stdio). For a bearer
-    /// token, prefer [`OutboundAuth`], which also handles refresh.
+    /// with a WebSocket upstream's upgrade (ignored for stdio). Protocol
+    /// headers (`Authorization`, `Mcp-*`) and hop-by-hop headers are refused at
+    /// connect time; pass bearer tokens via [`OutboundAuth`] instead.
     #[must_use]
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         let _ = (&name, &value);

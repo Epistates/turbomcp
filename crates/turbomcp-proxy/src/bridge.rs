@@ -258,6 +258,15 @@ impl Bridge {
         let key = self.key("elicit_url", &serde_json::Value::Null)?;
         let elicitation_id = request.elicitation_id.clone();
         if let Some(id) = &elicitation_id {
+            // Bind `elicitation_id` exclusively to this caller: refuse if an
+            // upstream attempts to collide with another caller's in-flight ID.
+            if self.inner.completions.contains_key(id) {
+                return Err(ClientError::Rpc(JsonRpcError {
+                    code: turbomcp_core::codes::INVALID_PARAMS,
+                    message: "duplicate in-flight elicitationId".into(),
+                    data: None,
+                }));
+            }
             self.inner
                 .completions
                 .insert(id.clone(), self.inner.handle.clone());

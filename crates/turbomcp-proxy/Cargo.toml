@@ -22,7 +22,7 @@ http = [
 # OAuth upstream credentials: `OutboundAuth::ClientCredentials`.
 oauth = ["http", "turbomcp-auth/oauth-client", "turbomcp-transport-http/oauth"]
 # Upstreams over WebSocket.
-websocket = ["http", "turbomcp-transport-http/websocket-client"]
+websocket = ["http", "turbomcp-transport-http/websocket-client", "tokio/net"]
 
 [dependencies]
 parking_lot = { workspace = true }
@@ -42,7 +42,7 @@ serde_json = { workspace = true }
 serde_json_canonicalizer = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 

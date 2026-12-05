@@ -102,18 +102,33 @@ impl Credential {
     }
 }
 
-/// `headers` as an HTTP header map, refusing the `Mcp-*` headers the
-/// protocol owns.
+/// `headers` as an HTTP header map, refusing the `Mcp-*` headers the protocol
+/// owns and hop-by-hop / framing headers that must not be forwarded.
 #[cfg(feature = "http")]
 fn header_map(
     headers: &std::collections::BTreeMap<String, String>,
 ) -> Result<http::HeaderMap, String> {
+    const BLOCKED: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+    ];
     let mut map = http::HeaderMap::new();
     for (name, value) in headers {
         let name = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| format!("header `{name}`: {e}"))?;
-        if name.as_str().starts_with("mcp-") {
+        if name.as_str().starts_with("mcp-") || name == http::header::AUTHORIZATION {
             return Err(format!("header `{name}` is the protocol's own"));
+        }
+        if BLOCKED.contains(&name.as_str()) {
+            return Err(format!("header `{name}` is a hop-by-hop or framing header"));
         }
         let mut value =
             http::HeaderValue::from_str(value).map_err(|e| format!("header `{name}`: {e}"))?;
@@ -149,6 +164,19 @@ pub(crate) fn check_auth(upstream: &Upstream, auth: &OutboundAuth) -> Result<(),
                 .into(),
         ));
     }
+    #[cfg(all(feature = "websocket", feature = "oauth"))]
+    if matches!(upstream, Upstream::WebSocket { .. })
+        && matches!(
+            auth,
+            OutboundAuth::ClientCredentials(_) | OutboundAuth::TokenExchange(_)
+        )
+    {
+        return Err(ProxyError::Config(
+            "OAuth dynamic token grants are not supported on WebSocket upstreams; \
+             use Streamable HTTP or a static bearer token"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -178,6 +206,28 @@ pub async fn connect(
         credential: Credential::of(upstream, auth, None)?,
         #[cfg(feature = "http")]
         network: None,
+    };
+    self::upstream(upstream, &options, client, None).await
+}
+
+/// [`connect`], enforcing an explicit [`NetworkPolicy`](turbomcp_auth::NetworkPolicy)
+/// (SSRF and DNS-rebinding defenses) on HTTP and WebSocket upstreams.
+///
+/// # Errors
+/// As [`connect`], plus network-policy rejections.
+#[cfg(feature = "http")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+pub async fn connect_with_policy(
+    upstream: &Upstream,
+    client: ClientBuilder,
+    auth: &OutboundAuth,
+    network: turbomcp_auth::NetworkPolicy,
+) -> Result<(Client, Option<ServerProcess>), ProxyError> {
+    check_auth(upstream, auth)?;
+    let options = ConnectOptions {
+        grace: Duration::from_secs(2),
+        credential: Credential::of(upstream, auth, Some(&network))?,
+        network: Some(network),
     };
     self::upstream(upstream, &options, client, None).await
 }
@@ -264,8 +314,7 @@ pub(crate) async fn upstream(
             let process = ServerProcess::new(child)
                 .with_grace(grace)
                 .with_stderr_log(label.clone());
-            let transport =
-                LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec::default());
+            let transport = LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec);
             // On failure `process` drops, which kills the group.
             let client = client.connect(transport).await.map_err(connect_error)?;
             Ok((client, Some(process)))

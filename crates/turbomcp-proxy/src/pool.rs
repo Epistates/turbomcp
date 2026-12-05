@@ -475,6 +475,7 @@ impl Pool {
     /// End every connection.
     pub(crate) async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.sweeper.abort();
         let links: Vec<Arc<Link>> = self
             .links
             .iter()

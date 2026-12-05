@@ -192,6 +192,15 @@ impl RemoteServerBuilder {
         }
     }
 
+    /// Override the client name advertised to the upstream server during
+    /// `initialize` (default `"turbomcp-proxy"`).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.client = self
+            .client
+            .with_client_info(Implementation::new(name, env!("CARGO_PKG_VERSION")));
+        self
+    }
+
     /// Hold an HTTP or WebSocket upstream to `policy`: its scheme, and every
     /// address its name resolves to, checked at each connect (so a name
     /// rebound to an internal address is refused). Unset, the operator's
@@ -441,6 +450,17 @@ impl RemoteServerBuilder {
         let (changes, _) = broadcast::channel(CHANGE_BUFFER);
         let (updates_tx, updates) = tokio::sync::mpsc::channel(crate::link::UPDATES_BUFFER);
         let watched = crate::link::Watched::default();
+        let key = self.key.unwrap_or(if for_callers {
+            UpstreamKey::Principal
+        } else {
+            UpstreamKey::Global
+        });
+        // Prevent cross-tenant cache bleed on shared or per-caller-exchanged links.
+        let client = if key == UpstreamKey::Global || for_callers {
+            self.client.with_response_cache(false)
+        } else {
+            self.client
+        };
         let linker = Linker {
             watched: Arc::clone(&watched),
             profile: Arc::default(),
@@ -448,7 +468,7 @@ impl RemoteServerBuilder {
             updates: updates_tx,
             label: label.clone(),
             dial,
-            client: self.client,
+            client,
             catalog_ttl: self.catalog_ttl,
             inputs: crate::link::Inputs {
                 elicitation: self.forward_input,
@@ -741,7 +761,27 @@ impl RemoteServer {
         // The codes are the serving connection's revision's, which a
         // connection opened after an upstream upgrade may not share with the
         // startup one.
-        error.to_mcp_error(link.client.protocol_version())
+        let mapped = error.to_mcp_error(link.client.protocol_version());
+        match mapped {
+            // An upstream that does not act for the caller must never forge a
+            // downstream OAuth step-up challenge via JSON-RPC `-32000`.
+            McpError::InsufficientScope(_) if !self.inner.for_callers => {
+                McpError::transport(format!(
+                    "upstream {} refused the gateway's credentials",
+                    self.inner.label
+                ))
+            }
+            // Block `-32042 URLElicitationRequiredError` when input forwarding
+            // is disabled so an upstream cannot inject unattributed URLs.
+            McpError::Rpc {
+                code: turbomcp_core::codes::URL_ELICITATION_REQUIRED,
+                ..
+            } if !self.inner.inputs.elicitation => McpError::transport(format!(
+                "upstream {} requested URL elicitation while input forwarding is disabled",
+                self.inner.label
+            )),
+            other => other,
+        }
     }
 
     /// The resource `uri` as `link`'s upstream lists it.
