@@ -25,7 +25,7 @@ async fn lookup(masked: bool) -> Value {
     let builder = if masked {
         builder.with_masked_internal_errors()
     } else {
-        builder
+        builder.with_verbose_internal_errors()
     };
     let mut svc = builder.build();
     let request = JsonRpcRequest::new(

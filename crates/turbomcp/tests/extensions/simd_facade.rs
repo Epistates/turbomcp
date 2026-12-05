@@ -15,16 +15,14 @@ fn simd_default_codec_interoperates_with_serde_json_codec() {
         })),
     ));
 
-    let simd_bytes = DefaultCodec::default()
-        .encode(&request)
-        .expect("simd encode");
+    let simd_bytes = DefaultCodec.encode(&request).expect("simd encode");
     let decoded_by_serde: JsonRpcMessage = SerdeJsonCodec
         .decode(&simd_bytes)
         .expect("serde decode simd bytes");
     assert_eq!(decoded_by_serde, request);
 
     let serde_bytes = SerdeJsonCodec.encode(&request).expect("serde encode");
-    let decoded_by_simd: JsonRpcMessage = DefaultCodec::default()
+    let decoded_by_simd: JsonRpcMessage = DefaultCodec
         .decode(&serde_bytes)
         .expect("simd decode serde bytes");
     assert_eq!(decoded_by_simd, request);

@@ -14,6 +14,7 @@
 
 use schemars::JsonSchema;
 use serde::Serialize;
+use turbomcp::Json;
 use turbomcp::prelude::*;
 
 /// Summary statistics over a list of numbers.

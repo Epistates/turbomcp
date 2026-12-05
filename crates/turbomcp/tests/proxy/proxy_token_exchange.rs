@@ -184,7 +184,7 @@ async fn gateway(
         .await
         .expect("the gateway learned what the upstream serves");
     let gateway = serve_protected(
-        remote.into_server(),
+        remote.into_server().with_verbose_internal_errors(),
         Table {
             tokens: &[
                 ("alice-token", "alice"),

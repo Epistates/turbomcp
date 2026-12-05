@@ -5,6 +5,7 @@
 use std::marker::PhantomData;
 
 use serde_json::Map;
+use turbomcp::Params;
 use turbomcp::client::ClientBuilder;
 use turbomcp::prelude::*;
 

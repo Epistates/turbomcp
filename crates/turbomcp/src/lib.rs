@@ -38,6 +38,7 @@
 //!
 //! ```
 //! use turbomcp::prelude::*;
+//! use turbomcp::{Image, Json};
 //!
 //! #[derive(serde::Serialize, turbomcp::schemars::JsonSchema)]
 //! struct Stats { count: u64, mean: f64 }
@@ -135,6 +136,8 @@ pub use turbomcp_protocol::server_card;
 
 /// Reading the component tags that `#[tool(tags(…))]` / `#[resource(tags(…))]`
 /// / `#[prompt(tags(…))]` write into a component's `_meta`.
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::tags;
 
 /// Progressive disclosure: which components a given caller may see — and
@@ -147,13 +150,23 @@ pub use turbomcp_server::tags;
 /// caller lacks the scopes for); implement [`VisibilityPolicy`] — a bare
 /// closure will do — for anything else, including per-session unlocking keyed
 /// on your own store.
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::visibility;
 
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::{ComponentKind, Visibility, VisibilityPolicy, VisibleComponent};
 
 // ---- service seam + codec ---------------------------------------------------
 
+pub use serde;
+pub use serde_json;
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "simd")))]
+pub use turbomcp_core::codec::SonicRsCodec;
 pub use turbomcp_core::codec::{Codec, CodecError, DefaultCodec, SerdeJsonCodec};
+pub use turbomcp_core::meta;
 pub use turbomcp_service::{
     CancellationToken, Delivery, EndedSession, McpService, NetworkFacts, Peer, PeerClosed, Pipe,
     ProtocolError, Serve, ServeConfig, ServerHandle, SessionEndReason, SessionObserver,
@@ -203,9 +216,9 @@ pub use turbomcp_service::{Timeout, TimeoutLayer};
 pub use tower;
 
 /// The attribute for implementing the framework's `dyn` seams
-/// ([`Interceptor`](intercept::Interceptor), `Extension`, `SessionBackend`,
-/// `TaskBackend`) and the client's handlers.
-pub use turbomcp_server::async_trait;
+/// (`Interceptor`, `Extension`, `SessionBackend`, `TaskBackend`) and the
+/// client's handlers.
+pub use async_trait::async_trait;
 
 // ---- server -----------------------------------------------------------------
 
@@ -232,34 +245,45 @@ pub use turbomcp_server::async_trait;
 ///     .build();
 /// # Ok(()) }
 /// ```
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::{Composite, CompositeServer};
 
 /// Carrying change notifications across replicas: see
 /// [`ServerBuilder::with_notification_bus`].
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::bus;
 
 /// Typed interceptors over each operation's neutral request and result: see
 /// [`ServerBuilder::with_interceptor`].
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::intercept;
 
 /// The server half of an extension (SEP-2133): its own methods, call
 /// augmentation and subscriptions. Register with
 /// [`ServerBuilder::with_extension`].
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::{
     CallAugmentRequest, CallRunner, Extension, ExtensionRequest, SubscribeOutcome,
 };
 
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::{
     Audio, CachePolicies, CallToolContext, Cancellation, CancelledContext, CapabilityFlags,
-    ClientHandle, CompleteContext, Elicited, ExpiredSession, GetPromptContext, Image,
-    InitializeContext, InputWaiter, IntoCallToolResult, IntoGetPromptResult,
-    IntoReadResourceResult, IntoServerBuilder, Json, LegacySessionAdapter, ListPromptsContext,
-    ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, LocalBus, LogSender,
-    McpServerCore, MethodRouter, NewTask, NotificationBus, Params, ProgressReporter,
-    ReadResourceContext, RootsChangedHandler, Server, ServerBuilder, ServerConfig, ServerNotifier,
-    SessionBackend, SessionError, SessionState, SessionStore, TaskBackend, TaskError, TaskHandle,
-    TaskLink, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate,
-    UriTemplateError, VersionDispatcher, WithCompletions, WithPrompts, WithResources, WithTools,
+    ClientHandle, CompleteContext, DispatcherSessionTerminator, Elicited, ExpiredSession,
+    GetPromptContext, Image, InitializeContext, InputWaiter, IntoCallToolResult,
+    IntoGetPromptResult, IntoReadResourceResult, IntoServerBuilder, Json, LegacySessionAdapter,
+    ListPromptsContext, ListResourceTemplatesContext, ListResourcesContext, ListToolsContext,
+    LocalBus, LogSender, McpServerCore, MethodRouter, NewTask, NotificationBus, Params,
+    ProgressReporter, ReadResourceContext, RootsChangedHandler, Server, ServerBuilder,
+    ServerConfig, ServerNotifier, SessionBackend, SessionError, SessionState, SessionStore,
+    TaskBackend, TaskError, TaskHandle, TaskLink, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,
+    TaskStore, TaskUpdate, UriTemplate, UriTemplateError, VersionDispatcher, WithCompletions,
+    WithPrompts, WithResources, WithTools,
 };
 
 /// Re-export of [`schemars`] for deriving `JsonSchema` on `#[tool]` argument
@@ -325,6 +349,8 @@ pub use turbomcp_service::memory;
 /// With the `client` feature enabled, `testing::connect` connects a real
 /// `Client` to the other end directly, handshake and version negotiation
 /// included.
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub mod testing {
     use turbomcp_service::{Serve as _, ServerHandle};
 
@@ -487,8 +513,8 @@ pub use turbomcp_auth as auth;
 
 /// The HTTP authentication seam (implemented by `auth::ResourceServer`, feature
 /// `auth`), plus [`ScopeChallenge`] and [`bearer_of`].
-#[cfg(feature = "http-server")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
+#[cfg(any(feature = "http-server", feature = "auth"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "http-server", feature = "auth"))))]
 pub use turbomcp_service::{
     AuthDecision, AuthFuture, HttpAuthenticator, ScopeChallenge, SubjectToken, bearer_of,
 };
@@ -523,32 +549,53 @@ pub use turbomcp_telemetry as telemetry;
 pub mod client {
     pub use turbomcp_client::*;
 
-    // `client` compiles the HTTP transport's client half whenever the
-    // transport is in the build at all, so it is exported whenever it is.
     #[cfg(any(
         feature = "http-client",
-        feature = "http-server",
-        feature = "websocket-client"
+        feature = "websocket-client",
+        feature = "websocket"
     ))]
     #[cfg_attr(
         docsrs,
         doc(cfg(any(
             feature = "http-client",
-            feature = "http-server",
-            feature = "websocket-client"
+            feature = "websocket-client",
+            feature = "websocket"
         )))
     )]
+    pub use turbomcp_transport_http::{BearerSource, Zeroizing};
+
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
     pub use turbomcp_transport_http::{
-        BearerSource, FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport,
-        Zeroizing, connect_http, fetch_server_card, fetch_server_card_with, reqwest,
+        FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, fetch_server_card,
+        fetch_server_card_with, reqwest,
     };
+
+    /// Connect a [`Client`] to an MCP server over Streamable HTTP at `url`,
+    /// running the handshake.
+    ///
+    /// # Errors
+    /// Propagates handshake failures; a transport that can't be built is
+    /// [`ClientError::Protocol`].
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
+    pub async fn connect_http(
+        builder: ClientBuilder,
+        url: impl Into<String>,
+    ) -> ClientResult<Client> {
+        let transport =
+            HttpClientTransport::new(url).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        builder.connect(transport).await
+    }
 
     #[cfg(any(feature = "websocket-client", feature = "websocket"))]
     #[cfg_attr(
         docsrs,
         doc(cfg(any(feature = "websocket-client", feature = "websocket")))
     )]
-    pub use turbomcp_transport_http::{WebSocketClientTransport, WsError, connect_websocket};
+    pub use turbomcp_transport_http::{
+        WebSocketClientConfig, WebSocketClientTransport, WsError, connect_websocket,
+    };
 
     /// Coordinated HTTP OAuth authorization and token refresh.
     #[cfg(feature = "client-oauth")]
@@ -574,6 +621,8 @@ pub use turbomcp_proxy as proxy;
 
 // ---- macros -----------------------------------------------------------------
 
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_macros::{
     completion, mcp_header, on_cancelled, on_initialize, prompt, resource, server, tool,
 };
@@ -581,6 +630,7 @@ pub use turbomcp_macros::{
 /// Support items referenced by `#[server]`-generated code. **Not** a stable API
 /// — do not depend on it directly; it exists only so generated code has a single
 /// rooted path (`::turbomcp::__macros::…`) for its dependencies.
+#[cfg(feature = "server")]
 #[doc(hidden)]
 pub mod __macros {
     pub use schemars;
@@ -599,26 +649,29 @@ pub mod __macros {
 }
 
 /// The common imports for building a server.
+///
+/// Collision-prone wrappers (`Json`, `Image`, `Audio`, `Params`) and
+/// feature-gated transports (`http::Http`, `http::HttpConfig`) live at the
+/// crate root / submodules rather than the prelude so `use turbomcp::prelude::*`
+/// stays additive and never shadows application or `axum` types.
 pub mod prelude {
     pub use crate::neutral;
     pub use turbomcp_core::{
         Implementation, LogLevel, McpError, McpResult, RequestContext, RequestId,
     };
+    #[cfg(feature = "server")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
     pub use turbomcp_server::{
-        Audio, CallToolContext, CancelledContext, CompleteContext, Elicited, GetPromptContext,
-        Image, InitializeContext, IntoServerBuilder, Json, ListPromptsContext,
-        ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, McpServerCore,
-        Params, ReadResourceContext, ServerBuilder, WithCompletions, WithPrompts, WithResources,
-        WithTools,
+        CallToolContext, CancelledContext, CompleteContext, Elicited, GetPromptContext,
+        InitializeContext, IntoServerBuilder, ListPromptsContext, ListResourceTemplatesContext,
+        ListResourcesContext, ListToolsContext, McpServerCore, ReadResourceContext, ServerBuilder,
+        WithCompletions, WithPrompts, WithResources, WithTools,
     };
     pub use turbomcp_service::ProtocolError;
     pub use turbomcp_service::io::stdio;
 
-    /// Streamable HTTP to [`serve`](ServerBuilder::serve) on (feature `http` / `http-server`).
-    #[cfg(feature = "http-server")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
-    pub use crate::http::{Http, HttpConfig};
-
+    #[cfg(feature = "server")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
     pub use turbomcp_macros::{
         completion, mcp_header, on_cancelled, on_initialize, prompt, resource, server, tool,
     };

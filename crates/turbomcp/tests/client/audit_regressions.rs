@@ -119,8 +119,8 @@ mod catalog_tests {
     use turbomcp_core::{Implementation, JsonRpcMessage, JsonRpcRequest, McpResult};
     use turbomcp_protocol::neutral;
     use turbomcp_server::{
-        CallToolContext, ListToolsContext, McpServerCore, ServerBuilder, Visibility,
-        VisibleComponent, WithTools,
+        CallToolContext, IntoServerBuilder, ListToolsContext, McpServerCore, ServerBuilder,
+        Visibility, VisibleComponent, WithTools,
     };
     #[derive(Clone)]
     struct Paged;

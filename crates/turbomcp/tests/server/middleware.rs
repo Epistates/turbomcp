@@ -318,7 +318,7 @@ async fn layer_state_survives_the_drivers_per_request_clone() {
     let transport = LineTransport::new(
         BufReader::new(std::io::Cursor::new(frames.into_bytes())),
         Vec::new(),
-        DefaultCodec::default(),
+        DefaultCodec,
     );
     serve(transport, svc).await.expect("driver failed");
 

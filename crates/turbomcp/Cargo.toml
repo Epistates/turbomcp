@@ -13,21 +13,27 @@ keywords = ["mcp", "model-context", "llm", "ai", "sdk"]
 categories = ["network-programming", "asynchronous", "api-bindings"]
 
 [features]
-# stdio is the default transport and is always linked; http is opt-in.
-default = []
-# Streamable HTTP server endpoint (axum 0.8). Without `client` it pulls in no
-# HTTP client; with `client`, the client's HTTP transport comes too, as with `http`.
-http-server = ["dep:turbomcp-transport-http", "turbomcp-transport-http/server"]
+# Server framework + stdio transport are enabled by default; disable default
+# features (`default-features = false, features = ["client"]`) for a pure
+# client build without `turbomcp-server` or `turbomcp-macros`.
+default = ["server"]
+# MCP server framework (`ServerBuilder`, `McpServerCore`, `#[server]` macros).
+server = ["dep:turbomcp-server", "dep:turbomcp-macros"]
+# Streamable HTTP server endpoint (axum 0.8). Never pulls in `reqwest`.
+http-server = ["server", "dep:turbomcp-transport-http", "turbomcp-transport-http/server"]
 # Streamable HTTP client transport (reqwest) without pulling in axum. Implies `client`.
 http-client = [
   "client", "dep:turbomcp-transport-http", "turbomcp-transport-http/client", "turbomcp-proxy?/http",
 ]
-# Streamable HTTP: enables `http-server`, and also lights up the client's
-# Streamable HTTP transport when `client` is on.
+# Streamable HTTP server endpoint (alias for `http-server` + proxy HTTP support).
 http = ["http-server", "turbomcp-proxy?/http"]
 # OAuth 2.1 resource-server auth (bearer validation, RFC 9728). Most useful
 # with `http`; the metadata endpoint + challenges are HTTP-level.
-auth = ["dep:turbomcp-auth", "turbomcp-auth/jwt"]
+auth = ["dep:turbomcp-auth", "turbomcp-auth/resource-server", "turbomcp-auth/jwt"]
+# Live HTTP JWKS fetching for OAuth 2.1 resource-server JWT validation (`auth::HttpJwks`).
+auth-jwks = ["auth", "turbomcp-auth/http-jwks"]
+# Opaque access token validation via RFC 7662 introspection (`auth::IntrospectionValidator`).
+auth-introspection = ["auth", "turbomcp-auth/introspection"]
 # The OAuth 2.1 *client* flow (authorization-code + PKCE, discovery,
 # registration, refresh) under `turbomcp::auth::client`. Implies `auth` and
 # `http-client` (does not pull in the Axum HTTP server stack).
@@ -54,16 +60,17 @@ websocket-client = [
 websocket = [
   "http", "websocket-server", "turbomcp-transport-http/websocket", "turbomcp-proxy?/websocket",
 ]
-# The MCP client (ClientBuilder, ConnectMode probe, typed neutral API). The
-# other half of the protocol; opt-in for server-only users.
-client = ["dep:turbomcp-client", "turbomcp-transport-http?/client", "turbomcp-telemetry?/client"]
+# The MCP client (ClientBuilder, ConnectMode probe, typed neutral API).
+# Opt-in for server-only users; usable without `server` via
+# `default-features = false, features = ["client"]`.
+client = ["dep:turbomcp-client", "turbomcp-telemetry?/client"]
 # The draft Tasks extension (io.modelcontextprotocol/tasks, SEP-2663):
 # resultType:"task" augmentation, tasks/get|update|cancel, notifications/tasks.
-ext-tasks = ["dep:turbomcp-ext-tasks"]
+ext-tasks = ["server", "dep:turbomcp-ext-tasks"]
 # The gateway: remote MCP servers as mountable, version-translating servers
 # (`turbomcp::proxy::RemoteServer`). Upstreams over stdio, plus HTTP and
 # WebSocket when `http` / `websocket` are on.
-proxy = ["client", "dep:turbomcp-proxy"]
+proxy = ["server", "client", "dep:turbomcp-proxy"]
 # SIMD-accelerated JSON (sonic-rs) as the DefaultCodec on native
 # x86_64/aarch64. Off by default: serde_json is the portable baseline.
 simd = ["turbomcp-core/simd"]
@@ -72,14 +79,15 @@ simd = ["turbomcp-core/simd"]
 turbomcp-core = { workspace = true }
 turbomcp-protocol = { workspace = true }
 turbomcp-service = { workspace = true }
-turbomcp-server = { workspace = true }
+turbomcp-server = { workspace = true, optional = true }
 turbomcp-transport-http = { workspace = true, optional = true }
 turbomcp-auth = { workspace = true, optional = true }
 turbomcp-telemetry = { workspace = true, optional = true }
 turbomcp-client = { workspace = true, optional = true }
 turbomcp-ext-tasks = { workspace = true, optional = true }
 turbomcp-proxy = { workspace = true, optional = true }
-turbomcp-macros = { workspace = true }
+turbomcp-macros = { workspace = true, optional = true }
+async-trait = { workspace = true }
 # Re-exported as `turbomcp::tower`: `McpService` *is* a `tower::Service`, so
 # users writing RPC middleware need the same tower, not a second copy.
 tower = { workspace = true }
@@ -94,6 +102,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+tower = { workspace = true, features = ["limit"] }
 tokio = { workspace = true, features = [
     "macros",
     "rt",

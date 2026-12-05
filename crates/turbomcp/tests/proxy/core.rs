@@ -577,12 +577,18 @@ async fn ada_and_bob(
     remote: &RemoteServer,
     downstream: ConnectMode,
 ) -> (Result<String, String>, Result<String, String>) {
-    let ada = turbomcp::testing::connect(remote.clone().into_server(), caller("ada", downstream))
-        .await
-        .unwrap();
-    let bob = turbomcp::testing::connect(remote.clone().into_server(), caller("bob", downstream))
-        .await
-        .unwrap();
+    let ada = turbomcp::testing::connect(
+        remote.clone().into_server().with_verbose_internal_errors(),
+        caller("ada", downstream),
+    )
+    .await
+    .unwrap();
+    let bob = turbomcp::testing::connect(
+        remote.clone().into_server().with_verbose_internal_errors(),
+        caller("bob", downstream),
+    )
+    .await
+    .unwrap();
     let (a, b) = tokio::join!(
         ada.call_tool("who", Map::new()),
         bob.call_tool("who", Map::new()),
@@ -614,7 +620,11 @@ async fn an_unattributable_question_is_refused_not_guessed() {
     // A `2025-11-25` upstream on a pipe says nothing about whose call an
     // `elicitation/create` is. With two in flight, neither caller is asked,
     // and the upstream hears an error, not a user who declined.
-    let remote = remote(Pair::new(true).into_server(), ConnectMode::Stateful).await;
+    let remote = remote(
+        Pair::new(true).into_server().with_verbose_internal_errors(),
+        ConnectMode::Stateful,
+    )
+    .await;
     let (a, b) = ada_and_bob(&remote, ConnectMode::Stateful).await;
     for answer in [a, b] {
         let refusal = answer.expect_err("nobody was asked, so nobody answered");

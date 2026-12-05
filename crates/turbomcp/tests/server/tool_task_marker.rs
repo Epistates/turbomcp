@@ -27,7 +27,7 @@ impl Jobs {
     }
 
     /// A quick call that should not be taskified.
-    #[tool(description = "Fast call")]
+    #[tool(description = "Fast call", task = "forbidden")]
     async fn fast(&self) -> String {
         "ok".into()
     }

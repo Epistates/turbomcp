@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 use tower::{Service, ServiceExt};
 use turbomcp::prelude::*;
-use turbomcp::{JsonRpcMessage, JsonRpcRequest};
+use turbomcp::{Json, JsonRpcMessage, JsonRpcRequest};
 
 #[derive(Serialize, JsonSchema)]
 struct Point {

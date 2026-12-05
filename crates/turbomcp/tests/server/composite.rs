@@ -83,7 +83,19 @@ fn gateway() -> Composite {
 }
 
 async fn connect(composite: Composite) -> LegacySessionAdapter<VersionDispatcher<CompositeServer>> {
-    let mut svc = LegacySessionAdapter::new(composite.into_server().build());
+    connect_builder(composite.into_server()).await
+}
+
+async fn connect_verbose(
+    composite: Composite,
+) -> LegacySessionAdapter<VersionDispatcher<CompositeServer>> {
+    connect_builder(composite.into_server().with_verbose_internal_errors()).await
+}
+
+async fn connect_builder(
+    builder: turbomcp::ServerBuilder<CompositeServer>,
+) -> LegacySessionAdapter<VersionDispatcher<CompositeServer>> {
+    let mut svc = LegacySessionAdapter::new(builder.build());
     let init = result(
         &mut svc,
         JsonRpcRequest::new(
@@ -400,7 +412,7 @@ async fn two_mounts_claiming_one_uri_is_reported() {
         .expect("mount weather")
         .mount("shadow", Shadow.into_server())
         .expect("mount shadow");
-    let mut svc = connect(clashing).await;
+    let mut svc = connect_verbose(clashing).await;
 
     let r = respond(
         &mut svc,
@@ -798,7 +810,7 @@ async fn a_flat_core_and_a_prefixed_plugin_coexist() {
 /// list fails loudly instead of silently dropping one.
 #[tokio::test]
 async fn two_flat_mounts_exposing_one_name_is_reported() {
-    let mut svc = connect(
+    let mut svc = connect_verbose(
         Composite::new(Implementation::new("vault", "1.0.0"))
             .mount_flat(Notes.into_server())
             .expect("mount notes")

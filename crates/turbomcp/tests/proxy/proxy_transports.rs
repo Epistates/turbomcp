@@ -223,14 +223,28 @@ async fn configured_headers_reach_http_and_websocket_upstreams() {
         Upstream::websocket(format!("ws://{addr}/ws")),
     ] {
         let refused = RemoteServer::connect(upstream.clone()).await;
-        assert!(refused.is_err(), "{upstream:?} let in without the header");
-        let remote = RemoteServer::connect(
+        assert!(refused.is_err(), "{upstream:?} let in without auth");
+
+        // Spoofing `Authorization` via `with_header` is refused; callers must
+        // pass bearer credentials through `OutboundAuth::Static`.
+        let blocked = RemoteServer::connect(
             upstream
                 .clone()
                 .with_header("Authorization", "Bearer let-me-in"),
         )
-        .await
-        .unwrap_or_else(|e| panic!("{upstream:?}: {e}"));
+        .await;
+        assert!(
+            matches!(blocked, Err(turbomcp::proxy::ProxyError::Config(_))),
+            "{upstream:?}: expected Config error for raw Authorization header, got {blocked:?}"
+        );
+
+        let remote = RemoteServer::builder(upstream.clone().with_header("X-Tenant", "acme"))
+            .with_auth(turbomcp::proxy::OutboundAuth::Static(
+                "let-me-in".to_owned().into(),
+            ))
+            .connect()
+            .await
+            .unwrap_or_else(|e| panic!("{upstream:?}: {e}"));
         assert_eq!(hello_through(remote).await, "Hello, Ada!", "{upstream:?}");
     }
 }

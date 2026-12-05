@@ -17,7 +17,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::json;
 use tower::{Service, ServiceExt};
 use turbomcp::prelude::*;
-use turbomcp::{Codec, JsonRpcMessage, JsonRpcRequest, SerdeJsonCodec};
+use turbomcp::{Codec, JsonRpcMessage, JsonRpcRequest, Params, SerdeJsonCodec};
 
 /// A tool input the size real servers' run to: thirty described fields.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
