@@ -152,17 +152,14 @@ async fn connect_real(tasks: Option<Arc<FastPoll>>) -> Client {
     let dispatcher =
         VersionDispatcher::with_config(Sleeper, MethodRouter::new().with_tools(), config);
     let service = LegacySessionAdapter::new(dispatcher);
-    let server_transport = LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec::default());
+    let server_transport = LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec);
     tokio::spawn(async move {
         let _ = turbomcp_service::serve(server_transport, Checked::new(service)).await;
     });
 
     let (c_rd, c_wr) = split(client_io);
-    let transport = CheckedTransport::new(LineTransport::new(
-        BufReader::new(c_rd),
-        c_wr,
-        DefaultCodec::default(),
-    ));
+    let transport =
+        CheckedTransport::new(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec));
     ClientBuilder::new("tasks-legacy", "1.0.0")
         .with_connect_mode(ConnectMode::Stateful)
         .connect(transport)
@@ -325,11 +322,7 @@ where
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     spawn_scripted(server_io, respond);
     let (rd, wr) = split(client_io);
-    let transport = CheckedTransport::new(LineTransport::new(
-        BufReader::new(rd),
-        wr,
-        DefaultCodec::default(),
-    ));
+    let transport = CheckedTransport::new(LineTransport::new(BufReader::new(rd), wr, DefaultCodec));
     ClientBuilder::new("tasks-scripted", "1.0.0")
         .with_connect_mode(ConnectMode::Stateful)
         .connect(transport)

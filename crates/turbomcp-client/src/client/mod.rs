@@ -31,7 +31,7 @@ use turbomcp_protocol::methods::{notification, request};
 use turbomcp_protocol::neutral;
 use turbomcp_protocol::v2025_11_25::types as legacy;
 use turbomcp_protocol::v2026_07_28::types as v0728;
-use turbomcp_service::__private::mcp_headers;
+use turbomcp_service::spi::mcp_headers;
 use turbomcp_service::{ParamHeaders, Transport, WireVersion};
 
 use crate::cache::ResponseCache;
@@ -85,10 +85,10 @@ fn until_next_poll(
 const MAX_LIST_ITEMS: usize = 100_000;
 
 /// `resultType: "task"` marks a `CreateTaskResult` (SEP-2663).
-pub(crate) const RESULT_TYPE_TASK: &str = "task";
+pub(crate) const RESULT_TYPE_TASK: &str = turbomcp_protocol::ext_tasks::RESULT_TYPE_TASK;
 
 /// The Tasks extension's identifier (SEP-2663).
-const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
+const TASKS_EXTENSION: &str = turbomcp_protocol::ext_tasks::EXTENSION_ID;
 
 /// The most `tasks/cancel` requests in flight for abandoned tasks.
 const MAX_ABANDONED_CANCELS: usize = 64;
@@ -581,16 +581,66 @@ impl Client {
     /// doesn't advance (see [`ClientError::Protocol`]).
     pub async fn list_all_tools(&self) -> ClientResult<Vec<neutral::Tool>> {
         let generation = self.conn.tools_generation();
-        let tools = self
-            .collect_pages(request::TOOLS_LIST, |cursor| async move {
-                let page = self.list_tools(cursor.as_deref()).await?;
-                Ok((page.tools, page.next_cursor))
+        let prev_snapshot: HashMap<String, ToolFacts> = self.tools.lock().facts.clone();
+        let mirrors_headers = self.version.is_stateless() && self.conn.carries_headers();
+        let pairs = self
+            .collect_pages(request::TOOLS_LIST, |cursor| {
+                let prev_snapshot = &prev_snapshot;
+                async move {
+                    let v = self
+                        .cached_request(
+                            request::TOOLS_LIST,
+                            list_params(cursor.as_deref()),
+                            cursor.as_deref(),
+                            None,
+                        )
+                        .await?;
+                    let page: neutral::ListToolsResult =
+                        self.decode_list::<v0728::ListToolsResult, legacy::ListToolsResult, v0728::Tool, legacy::Tool, _>(
+                            v,
+                            request::TOOLS_LIST,
+                            "tools",
+                        )?;
+                    let learned = page
+                        .tools
+                        .into_iter()
+                        .filter_map(|tool| {
+                            let headers = if mirrors_headers {
+                                match header_params_from_schema(&tool.input_schema) {
+                                    Ok(headers) => headers,
+                                    Err(reason) => {
+                                        tracing::warn!(
+                                            tool = %tool.name,
+                                            %reason,
+                                            "rejecting tool definition: invalid x-mcp-header annotation"
+                                        );
+                                        return None;
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            let facts =
+                                ToolFacts::learn(&tool, headers, prev_snapshot.get(&tool.name));
+                            Some((tool, facts))
+                        })
+                        .collect();
+                    Ok((learned, page.next_cursor))
+                }
             })
             .await?;
-        let mut catalog = self.tools.lock();
-        if catalog.generation == generation {
-            catalog.listed = Some(generation);
+        let mut staged = HashMap::with_capacity(pairs.len());
+        let mut tools = Vec::with_capacity(pairs.len());
+        for (tool, facts) in pairs {
+            staged.insert(tool.name.clone(), facts);
+            tools.push(tool);
         }
+        // Swap the complete catalog atomically under one lock acquisition
+        // so concurrent callers never observe a half-populated catalog.
+        let mut catalog = self.tools.lock();
+        catalog.previous = std::mem::replace(&mut catalog.facts, staged);
+        catalog.generation = generation;
+        catalog.listed = Some(generation);
         Ok(tools)
     }
 
@@ -900,22 +950,32 @@ impl Client {
     /// error (`isError`) carries no structured result and is left alone, as
     /// is a tool this client hasn't listed.
     fn check_output(&self, name: &str, result: &neutral::CallToolResult) -> ClientResult<()> {
-        if result.is_error {
-            return Ok(());
+        #[cfg(not(feature = "schema-validation"))]
+        {
+            let _ = (name, result);
+            Ok(())
         }
-        let Some(validator) = self.tool_facts(name).and_then(|facts| facts.output) else {
-            return Ok(());
-        };
-        let violation = |reason: String| ClientError::OutputSchema {
-            tool: name.to_owned(),
-            reason,
-        };
-        let structured = result.structured_content.as_ref().ok_or_else(|| {
-            violation("the tool declares an outputSchema but returned no structuredContent".into())
-        })?;
-        validator
-            .validate(structured)
-            .map_err(|e| violation(e.to_string()))
+        #[cfg(feature = "schema-validation")]
+        {
+            if result.is_error {
+                return Ok(());
+            }
+            let Some(validator) = self.tool_facts(name).and_then(|facts| facts.output) else {
+                return Ok(());
+            };
+            let violation = |reason: String| ClientError::OutputSchema {
+                tool: name.to_owned(),
+                reason,
+            };
+            let structured = result.structured_content.as_ref().ok_or_else(|| {
+                violation(
+                    "the tool declares an outputSchema but returned no structuredContent".into(),
+                )
+            })?;
+            validator
+                .validate(structured)
+                .map_err(|e| violation(e.to_string()))
+        }
     }
 
     /// Build `tools/call` params, and the `x-mcp-header` mirrors (header-name

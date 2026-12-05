@@ -361,15 +361,18 @@ impl Client {
                                 cancel,
                             )
                             .with_input_key(key.clone());
-                            let answer =
-                                dispatch_server_request(handler, &ctx, req_method, req_params)
-                                    .await
-                                    .map_err(|e| {
-                                        ClientError::Protocol(format!(
-                                            "input handler for `{key}` ({req_method}) failed: {}",
-                                            e.message
-                                        ))
-                                    })?;
+                            let answer = tokio::time::timeout(
+                                self.conn.input_timeout(),
+                                dispatch_server_request(handler, &ctx, req_method, req_params),
+                            )
+                            .await
+                            .map_err(|_| ClientError::Timeout)?
+                            .map_err(|e| {
+                                ClientError::Protocol(format!(
+                                    "input handler for `{key}` ({req_method}) failed: {}",
+                                    e.message
+                                ))
+                            })?;
                             answered.insert(key.clone());
                             responses.insert(key.clone(), answer);
                         }
@@ -580,6 +583,7 @@ impl Client {
                 }
                 // Answered concurrently: they are independent by construction,
                 // and one slow human should not serialize the rest.
+                let input_timeout = self.conn.input_timeout();
                 let answers = futures::future::try_join_all(requests.iter().map(|(key, req)| {
                     let handler = &handlers;
                     let version = &self.version;
@@ -594,15 +598,19 @@ impl Client {
                         let _cancel_on_drop = cancel.clone().drop_guard();
                         let ctx = HandlerContext::new(version.clone(), req_params.as_ref(), cancel)
                             .with_input_key(key.clone());
-                        dispatch_server_request(handler, &ctx, req_method, req_params)
-                            .await
-                            .map(|answer| (key.clone(), answer))
-                            .map_err(|e| {
-                                ClientError::Protocol(format!(
-                                    "input handler for `{key}` ({req_method}) failed: {}",
-                                    e.message
-                                ))
-                            })
+                        tokio::time::timeout(
+                            input_timeout,
+                            dispatch_server_request(handler, &ctx, req_method, req_params),
+                        )
+                        .await
+                        .map_err(|_| ClientError::Timeout)?
+                        .map(|answer| (key.clone(), answer))
+                        .map_err(|e| {
+                            ClientError::Protocol(format!(
+                                "input handler for `{key}` ({req_method}) failed: {}",
+                                e.message
+                            ))
+                        })
                     }
                 }))
                 .await?;

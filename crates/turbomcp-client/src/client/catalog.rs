@@ -54,8 +54,10 @@ pub(super) struct ToolFacts {
     /// `execution.taskSupport`; `None` is the spec's "not present".
     pub(super) task_support: Option<neutral::TaskSupport>,
     /// The compiled `outputSchema`, if the tool declares one that compiles.
+    #[cfg(feature = "schema-validation")]
     pub(super) output: Option<Arc<jsonschema::Validator>>,
     /// The schema `output` was compiled from.
+    #[cfg(feature = "schema-validation")]
     pub(super) output_schema: Option<Value>,
 }
 
@@ -68,6 +70,9 @@ impl ToolFacts {
         headers: Vec<HeaderParam>,
         previous: Option<&Self>,
     ) -> Self {
+        #[cfg(not(feature = "schema-validation"))]
+        let _ = previous;
+        #[cfg(feature = "schema-validation")]
         let unchanged = previous
             .filter(|p| p.output_schema.is_some() && p.output_schema == tool.output_schema)
             .and_then(|p| p.output.clone());
@@ -75,6 +80,7 @@ impl ToolFacts {
         // site shares, can't be checked. That's the server's bug, and dropping
         // the tool over it would punish the caller for it, so the tool stays
         // callable and its results go unvalidated.
+        #[cfg(feature = "schema-validation")]
         let output = unchanged.or_else(|| {
             let schema = tool.output_schema.as_ref()?;
             if !turbomcp_core::budget::schema_within_budget(schema) {
@@ -100,7 +106,9 @@ impl ToolFacts {
         Self {
             headers,
             task_support: tool.task_support,
+            #[cfg(feature = "schema-validation")]
             output_schema: output.as_ref().and(tool.output_schema.clone()),
+            #[cfg(feature = "schema-validation")]
             output,
         }
     }

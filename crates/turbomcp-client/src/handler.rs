@@ -487,6 +487,28 @@ pub(crate) async fn dispatch_server_request(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
+    use futures::FutureExt as _;
+    match std::panic::AssertUnwindSafe(dispatch_server_request_inner(handlers, ctx, method, params))
+        .catch_unwind()
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(
+                method,
+                "client handler panicked while answering server request"
+            );
+            Err(internal_error("client handler panicked"))
+        }
+    }
+}
+
+async fn dispatch_server_request_inner(
+    handlers: &ClientHandlers,
+    ctx: &HandlerContext,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
     let version = &ctx.protocol_version;
     match method {
         request::ELICITATION_CREATE => {
@@ -661,6 +683,22 @@ fn parse_elicit_url_params(
         )));
     }
     let url = field("url")?;
+    if url.len() > 2048 {
+        return Err(invalid_params(
+            "url-mode elicitation `url` exceeds 2048 bytes",
+        ));
+    }
+    if url.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    }) {
+        return Err(invalid_params(
+            "url-mode elicitation `url` must not contain control or BiDi override characters",
+        ));
+    }
     let parsed = url::Url::parse(url)
         .map_err(|e| invalid_params(&format!("url-mode elicitation `url` is not a URL: {e}")))?;
     if !matches!(parsed.scheme(), "https" | "http") {
@@ -668,6 +706,16 @@ fn parse_elicit_url_params(
             "url-mode elicitation `url` must be http or https, not `{}:`",
             parsed.scheme()
         )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(invalid_params(
+            "url-mode elicitation `url` must include a host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(invalid_params(
+            "url-mode elicitation `url` must not contain embedded userinfo credentials",
+        ));
     }
     let request = neutral::ElicitUrlParams::new(message, url);
     Ok(match id {
@@ -679,6 +727,7 @@ fn parse_elicit_url_params(
 /// Compile a schema a server sent: its regular expressions are held to the
 /// budget's size and backtracking limits, far below the engine's own
 /// defaults. The caller has checked the schema against the budget.
+#[cfg(feature = "schema-validation")]
 pub(crate) fn compile_peer_schema(
     schema: &Value,
 ) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
@@ -700,19 +749,27 @@ pub(crate) fn compile_peer_schema(
 /// within the budget; one that still doesn't compile can't be checked and
 /// isn't.
 fn check_form_answer(schema: &Value, outcome: &neutral::ElicitOutcome) -> Result<(), JsonRpcError> {
-    if outcome.action != neutral::ElicitAction::Accept {
-        return Ok(());
+    #[cfg(not(feature = "schema-validation"))]
+    {
+        let _ = (schema, outcome);
+        Ok(())
     }
-    let Ok(validator) = compile_peer_schema(schema) else {
-        return Ok(());
-    };
-    validator
-        .validate(&Value::Object(outcome.content.clone()))
-        .map_err(|e| {
-            internal_error(&format!(
-                "the elicitation answer does not match requestedSchema: {e}"
-            ))
-        })
+    #[cfg(feature = "schema-validation")]
+    {
+        if outcome.action != neutral::ElicitAction::Accept {
+            return Ok(());
+        }
+        let Ok(validator) = compile_peer_schema(schema) else {
+            return Ok(());
+        };
+        validator
+            .validate(&Value::Object(outcome.content.clone()))
+            .map_err(|e| {
+                internal_error(&format!(
+                    "the elicitation answer does not match requestedSchema: {e}"
+                ))
+            })
+    }
 }
 
 /// Parse a form-mode `elicitation/create` request's params into

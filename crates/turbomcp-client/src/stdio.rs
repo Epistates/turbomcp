@@ -48,7 +48,7 @@ pub async fn connect_child(
     // Owned from here, so a failed handshake (or a panic) kills it.
     let process = ServerProcess::new(child);
 
-    let transport = LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec::default());
+    let transport = LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec);
     let client = builder.connect(transport).await?;
     Ok((client, process))
 }

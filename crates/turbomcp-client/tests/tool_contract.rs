@@ -54,7 +54,7 @@ where
         .connect(CheckedTransport::new(LineTransport::new(
             BufReader::new(rd),
             wr,
-            DefaultCodec::default(),
+            DefaultCodec,
         )))
         .await
         .expect("handshake")

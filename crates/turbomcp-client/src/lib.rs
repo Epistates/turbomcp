@@ -1,8 +1,8 @@
 //! TurboMCP v4 client.
 //!
 //! The other half of the protocol: a [`Client`] drives an MCP server over any
-//! [`Transport`](turbomcp_service::Transport), speaking version-stable
-//! [`neutral`](turbomcp_protocol::neutral) types while handling version
+//! [`Transport`], speaking version-stable
+//! [`neutral`] types while handling version
 //! negotiation and wire decoding internally.
 //!
 //! - [`Connection`] is the raw transport + request/response correlation.
@@ -10,11 +10,12 @@
 //!   [`ConnectMode`], modern `_meta` stamping, and the typed MCP API.
 //! - [`connect_child`] spawns a server subprocess and connects over its stdio.
 //!
-//! The client speaks to any [`Transport`](turbomcp_service::Transport). The
+//! The client speaks to any [`Transport`]. The
 //! Streamable HTTP one is `turbomcp-transport-http`'s `HttpClientTransport`
 //! (feature `client`), next to the server half of the same protocol.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod cache;
 mod client;
@@ -25,11 +26,20 @@ mod handler;
 mod input;
 mod observe;
 mod options;
+#[cfg(feature = "stdio")]
 mod process;
 mod progress;
+#[cfg(feature = "stdio")]
 mod stdio;
 mod subscription;
 mod task;
+
+// Standalone re-exports for types that appear in this crate's public signatures.
+pub use turbomcp_core::{
+    CancellationToken, Extensions, Implementation, LogLevel, ProtocolVersion, RequestId,
+};
+pub use turbomcp_protocol::neutral;
+pub use turbomcp_service::Transport;
 
 pub use client::{Client, ClientBuilder, ConnectMode};
 pub use connection::{Connection, DEFAULT_REQUEST_TIMEOUT};
@@ -41,8 +51,12 @@ pub use handler::{
 };
 pub use observe::{ClosedSession, OutboundRequest, RequestObserver, RequestScope};
 pub use options::CallOptions;
+#[cfg(feature = "stdio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "stdio")))]
 pub use process::ServerProcess;
 pub use progress::ProgressCallback;
+#[cfg(feature = "stdio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "stdio")))]
 pub use stdio::connect_child;
 pub use subscription::{Subscription, SubscriptionEnd, SubscriptionEvent};
 pub use task::{Detached, TaskInfo, TaskPage, TaskStatus, ToolTask};

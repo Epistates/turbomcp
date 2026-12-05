@@ -283,6 +283,11 @@ impl Connection {
         self.inner.tools_generation.load(Ordering::Acquire)
     }
 
+    /// The configured timeout for answering server→client input requests.
+    pub(crate) fn input_timeout(&self) -> Duration {
+        self.inner.input_timeout
+    }
+
     /// Record the revision the handshake settled on, so replies to
     /// server→client requests are shaped for it.
     pub(crate) fn set_negotiated_version(&self, version: ProtocolVersion) {
@@ -759,9 +764,10 @@ async fn actor<T>(
                     dispatch.inflight.remove(&id);
                 }
             },
-            // Overflowed cancellations go out as soon as `outbound` is empty,
-            // even if no further regular outbound frames ever arrive.
-            Some((msg, facts)) = overflow.recv(), if outbound.is_empty() => {
+            // Overflowed cancellations take priority over regular outbound
+            // frames (this `select!` is biased) so cancellations never starve
+            // under steady traffic.
+            Some((msg, facts)) = overflow.recv() => {
                 // If an outbound request was cancelled, also abort any inbound
                 // server requests tied to it so orphaned handlers stop promptly.
                 abort_related_if_cancelled(&msg, &mut dispatch);
@@ -1082,7 +1088,7 @@ async fn deliver_notifications(
         // A handler that panics loses that one notification, not every one
         // after it: the task used to end, and later notifications were
         // dropped without a word.
-        let delivered = turbomcp_service::__private::catch_panic(async {
+        let delivered = turbomcp_service::spi::catch_panic(async {
             // `elicitation/complete` reaches the elicitation handler's
             // dedicated hook; everything reaches the notification observer.
             if let (Some(h), Some(id)) = (&handler.elicitation, completed_elicitation) {
@@ -1376,54 +1382,55 @@ fn route_inbound(
                     let ctx =
                         HandlerContext::new(version.clone(), req.params.as_ref(), cancel.clone())
                             .with_request_id(req.id.clone());
-                    let task = dispatch.requests.spawn(async move {
-                        let id = req.id.clone();
-                        // A user handler that panics used to take the reply down
-                        // with it: the task unwound before the send below, and the
-                        // server sat out its own 120s timeout with no way to tell a
-                        // buggy client from a slow human. Every request gets an
-                        // answer, even a `-32603` one.
-                        let outcome = turbomcp_service::__private::catch_panic(
-                            dispatch_server_request(&handlers, &ctx, &req.method, req.params),
-                        )
-                        .await
-                        .unwrap_or_else(|detail| {
-                            tracing::error!(
-                                panic = detail,
-                                method = %req.method,
-                                "client handler panicked; answering -32603"
-                            );
-                            Err(JsonRpcError {
-                                code: turbomcp_core::codes::INTERNAL_ERROR,
-                                message: "client handler panicked".to_owned(),
-                                data: None,
-                            })
-                        });
-                        let reply = match outcome {
-                            Ok(mut value) => {
-                                if let (Some(task), Some(result)) =
-                                    (related_task, value.as_object_mut())
-                                    && let Some(meta) = result
-                                        .entry("_meta")
-                                        .or_insert_with(|| serde_json::json!({}))
-                                        .as_object_mut()
-                                {
-                                    meta.insert(
-                                        turbomcp_core::meta::keys::RELATED_TASK.to_owned(),
-                                        task,
-                                    );
+                    let task =
+                        dispatch.requests.spawn(async move {
+                            let id = req.id.clone();
+                            // A user handler that panics used to take the reply down
+                            // with it: the task unwound before the send below, and the
+                            // server sat out its own 120s timeout with no way to tell a
+                            // buggy client from a slow human. Every request gets an
+                            // answer, even a `-32603` one.
+                            let outcome = turbomcp_service::spi::catch_panic(
+                                dispatch_server_request(&handlers, &ctx, &req.method, req.params),
+                            )
+                            .await
+                            .unwrap_or_else(|detail| {
+                                tracing::error!(
+                                    panic = detail,
+                                    method = %req.method,
+                                    "client handler panicked; answering -32603"
+                                );
+                                Err(JsonRpcError {
+                                    code: turbomcp_core::codes::INTERNAL_ERROR,
+                                    message: "client handler panicked".to_owned(),
+                                    data: None,
+                                })
+                            });
+                            let reply = match outcome {
+                                Ok(mut value) => {
+                                    if let (Some(task), Some(result)) =
+                                        (related_task, value.as_object_mut())
+                                        && let Some(meta) = result
+                                            .entry("_meta")
+                                            .or_insert_with(|| serde_json::json!({}))
+                                            .as_object_mut()
+                                    {
+                                        meta.insert(
+                                            turbomcp_core::meta::keys::RELATED_TASK.to_owned(),
+                                            task,
+                                        );
+                                    }
+                                    JsonRpcResponse::success(id.clone(), value)
                                 }
-                                JsonRpcResponse::success(id.clone(), value)
+                                Err(err) => JsonRpcResponse::error(id.clone(), err),
+                            };
+                            if let Some(tx) = weak_out.upgrade() {
+                                let _ = tx
+                                    .send((JsonRpcMessage::Response(reply), Extensions::new()))
+                                    .await;
                             }
-                            Err(err) => JsonRpcResponse::error(id.clone(), err),
-                        };
-                        if let Some(tx) = weak_out.upgrade() {
-                            let _ = tx
-                                .send((JsonRpcMessage::Response(reply), Extensions::new()))
-                                .await;
-                        }
-                        id
-                    });
+                            id
+                        });
                     dispatch.inflight.insert(
                         request_id,
                         Inflight {

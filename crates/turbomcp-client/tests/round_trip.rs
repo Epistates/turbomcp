@@ -80,16 +80,13 @@ fn connected_client() -> Connection {
     let (s_rd, s_wr) = split(server_io);
 
     let dispatcher = VersionDispatcher::new(Calculator, MethodRouter::new().with_tools());
-    let server_transport = LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec::default());
+    let server_transport = LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec);
     tokio::spawn(async move {
         let _ = turbomcp_service::serve(server_transport, Checked::new(dispatcher)).await;
     });
 
-    let client_transport = CheckedTransport::new(LineTransport::new(
-        BufReader::new(c_rd),
-        c_wr,
-        DefaultCodec::default(),
-    ));
+    let client_transport =
+        CheckedTransport::new(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec));
     Connection::new(client_transport)
 }
 

@@ -138,17 +138,14 @@ async fn connect(mode: ConnectMode) -> Client {
         .with_prompts()
         .with_completions();
     let service = LegacySessionAdapter::new(VersionDispatcher::new(Kitchen, router));
-    let server_transport = LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec::default());
+    let server_transport = LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec);
     tokio::spawn(async move {
         let _ = turbomcp_service::serve(server_transport, Checked::new(service)).await;
     });
 
     let (c_rd, c_wr) = split(client_io);
-    let transport = CheckedTransport::new(LineTransport::new(
-        BufReader::new(c_rd),
-        c_wr,
-        DefaultCodec::default(),
-    ));
+    let transport =
+        CheckedTransport::new(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec));
     ClientBuilder::new("typed-surface", "1.0.0")
         .with_connect_mode(mode)
         .connect(transport)
