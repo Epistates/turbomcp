@@ -253,20 +253,48 @@ fn a_configuration_the_proxy_cannot_serve_is_refused_with_a_reason() {
     let _ = std::fs::remove_file(path);
 }
 
+/// A gateway a test started. It is killed and reaped when it goes out of
+/// scope, so a failed assertion can't leave it running after the test, and
+/// its command servers exit with it when their input closes.
+struct Gateway(std::process::Child);
+
+impl std::ops::Deref for Gateway {
+    type Target = std::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Gateway {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Start the gateway `command` serving HTTP on a port the system picks, and
 /// the address it got, read back from its log. Finding a free port first and
 /// passing it in left a window in which any other process could take it,
 /// and then the gateway failed with "address already in use".
-fn listening(command: &mut Command) -> (std::process::Child, std::net::SocketAddr) {
+fn listening(command: &mut Command) -> (Gateway, std::net::SocketAddr) {
     use std::io::BufRead;
-    let mut gateway = command
-        .args(["--http", "127.0.0.1:0"])
-        .env("RUST_LOG", "warn,turbomcp_transport_http=info")
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut gateway = Gateway(
+        command
+            .args(["--http", "127.0.0.1:0"])
+            .env("RUST_LOG", "warn,turbomcp_transport_http=info")
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let stderr = gateway.stderr.take().unwrap();
     let (found, address) = std::sync::mpsc::channel();
     // Keeps reading after the address, so the gateway never blocks on a
@@ -334,7 +362,7 @@ fn the_http_gateway_can_require_bearer_tokens() {
         "auth",
         &format!(r#"{{"mcpServers": {{"hi": {{"command": {hello}}}}}}}"#),
     );
-    let (mut gateway, addr) = listening(
+    let (gateway, addr) = listening(
         Command::new(env!("CARGO_BIN_EXE_turbomcp"))
             .args(["proxy", "--config", &path.to_string_lossy()])
             .args(["--auth-issuer", "https://auth.example.com"])
@@ -366,8 +394,7 @@ fn the_http_gateway_can_require_bearer_tokens() {
     assert!(rest.contains("https://auth.example.com"), "{rest}");
     assert!(rest.contains(&format!("http://{addr}/mcp")), "{rest}");
 
-    let _ = gateway.kill();
-    let _ = gateway.wait();
+    drop(gateway);
     let _ = std::fs::remove_file(path);
 }
 
@@ -448,7 +475,6 @@ fn the_gateway_shuts_down_on_sigterm() {
             break status;
         }
         if std::time::Instant::now() > deadline {
-            let _ = gateway.kill();
             panic!("the gateway ignored SIGTERM");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
