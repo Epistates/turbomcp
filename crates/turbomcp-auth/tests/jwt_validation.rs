@@ -451,3 +451,153 @@ async fn malformed_and_foreign_authorization_headers() {
         other => panic!("{other:?}"),
     }
 }
+
+const OTHER_SECRET: &[u8] = b"another-hmac-secret-thirty-two!!";
+const OTHER_KID: &str = "other-1";
+const OTHER_ISSUER: &str = "https://login.example.org";
+const OTHER_RESOURCE: &str = "https://second.example.com";
+
+/// An HS256 validator for `issuer`, trusting one key.
+fn validator_for(secret: &[u8], kid: &str, issuer: &str) -> JwtValidator<StaticJwks> {
+    let k = URL_SAFE_NO_PAD.encode(secret);
+    let jwks = StaticJwks::from_json(
+        &json!({ "keys": [ { "kty": "oct", "k": k, "alg": "HS256", "kid": kid } ]}).to_string(),
+    )
+    .unwrap();
+    JwtValidator::new(jwks, RESOURCE, issuer).with_algorithms(vec![turbomcp_auth::Algorithm::HS256])
+}
+
+fn sign_with(secret: &[u8], kid: &str, claims: &Value) -> String {
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some(kid.to_owned());
+    encode(
+        &header,
+        claims,
+        &EncodingKey::from_secret(secret).expect("a non-empty HMAC key"),
+    )
+    .expect("sign")
+}
+
+fn claims_from(issuer: &str) -> Value {
+    let mut claims = good_claims();
+    claims["iss"] = json!(issuer);
+    claims
+}
+
+fn refusal(result: Result<turbomcp_auth::AuthPrincipal, turbomcp_auth::AuthError>) -> String {
+    match result {
+        Ok(principal) => panic!("accepted for {}", principal.subject),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Several issuers behind one resource: a token goes to the validator of
+/// the issuer it names, so only that issuer's keys can verify it.
+#[tokio::test]
+async fn each_issuer_verifies_only_its_own_tokens() {
+    use std::sync::Arc;
+    use turbomcp_auth::{BearerValidator, IssuerValidators};
+    let validators = IssuerValidators::default()
+        .with_issuer(ISSUER, Arc::new(validator_for(SECRET, KID, ISSUER)))
+        .with_issuer(
+            OTHER_ISSUER,
+            Arc::new(
+                validator_for(OTHER_SECRET, OTHER_KID, OTHER_ISSUER).with_audience(OTHER_RESOURCE),
+            ),
+        );
+
+    let first = validators.validate(&sign(good_claims())).await.unwrap();
+    assert_eq!(first.claims["iss"], ISSUER);
+    let second = validators
+        .validate(&sign_with(
+            OTHER_SECRET,
+            OTHER_KID,
+            &claims_from(OTHER_ISSUER),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.claims["iss"], OTHER_ISSUER);
+
+    // Naming the second issuer doesn't let the first's key sign for it.
+    let forged = sign_with(SECRET, OTHER_KID, &claims_from(OTHER_ISSUER));
+    assert!(refusal(validators.validate(&forged).await).contains("verification failed"));
+
+    let stranger = sign(claims_from("https://evil.example.net"));
+    assert!(
+        refusal(validators.validate(&stranger).await).contains("untrusted issuer"),
+        "untrusted issuer"
+    );
+    let no_issuer = sign(json!({ "sub": "user-42", "aud": RESOURCE, "exp": future_exp() }));
+    for junk in ["not-a-jwt", no_issuer.as_str()] {
+        assert!(
+            refusal(validators.validate(junk).await).contains("missing issuer"),
+            "{junk}"
+        );
+    }
+    let huge = "a".repeat(64 * 1024 + 1);
+    assert!(refusal(validators.validate(&huge).await).contains("byte limit"));
+
+    assert_eq!(validators.audiences(), [RESOURCE, OTHER_RESOURCE]);
+    let debug = format!("{validators:?}");
+    assert!(
+        debug.contains(ISSUER) && debug.contains(OTHER_ISSUER),
+        "{debug}"
+    );
+}
+
+/// The validator chosen by the token's (unverified) issuer must vouch for
+/// that same issuer once the token is verified.
+#[tokio::test]
+async fn a_validator_vouching_for_another_issuer_is_refused() {
+    use std::sync::Arc;
+    use turbomcp_auth::{AuthError, AuthPrincipal, BearerValidator, IssuerValidators};
+
+    struct Vouches(&'static str);
+    impl BearerValidator for Vouches {
+        fn validate<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<AuthPrincipal, AuthError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let mut claims = serde_json::Map::new();
+                claims.insert("iss".into(), json!(self.0));
+                Ok(AuthPrincipal::new("user-42", claims))
+            })
+        }
+    }
+
+    let validators = IssuerValidators::default()
+        .with_issuer(ISSUER, Arc::new(Vouches("https://elsewhere.example.com")));
+    assert!(refusal(validators.validate(&sign(good_claims())).await).contains("issuer mismatch"));
+}
+
+/// A validator takes more audiences and issuers, and its clock leeway is
+/// its own to set.
+#[tokio::test]
+async fn a_validator_accepts_what_it_is_configured_for() {
+    use turbomcp_auth::BearerValidator;
+    let validator = validator_for(SECRET, KID, ISSUER)
+        .with_audience(OTHER_RESOURCE)
+        .with_issuer(OTHER_ISSUER);
+    let mut claims = claims_from(OTHER_ISSUER);
+    claims["aud"] = json!(OTHER_RESOURCE);
+    validator.validate(&sign(claims)).await.unwrap();
+    assert_eq!(validator.audiences(), [RESOURCE, OTHER_RESOURCE]);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut lately_expired = good_claims();
+    lately_expired["exp"] = json!(now - 30);
+    let token = sign(lately_expired);
+    // The default leeway is a minute.
+    validator.validate(&token).await.unwrap();
+    let strict = validator_for(SECRET, KID, ISSUER).with_leeway(0);
+    assert!(refusal(strict.validate(&token).await).contains("verification failed"));
+
+    let huge = "a".repeat(64 * 1024 + 1);
+    assert!(refusal(validator.validate(&huge).await).contains("byte limit"));
+}

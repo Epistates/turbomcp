@@ -278,6 +278,51 @@ mod tests {
         ));
     }
 
+    /// Every way of making a key refuses what isn't one, as `InvalidKey`.
+    #[test]
+    fn what_is_not_a_key_is_refused_as_an_invalid_key() {
+        let not_pem = b"-----BEGIN PUBLIC KEY-----\nnot base64\n-----END PUBLIC KEY-----\n";
+        let verifying = [
+            (
+                "jwk text",
+                VerifyingKey::from_jwk_json("not json").map(drop),
+            ),
+            (
+                "jwk",
+                VerifyingKey::from_jwk_json(r#"{"kty":"oct"}"#).map(drop),
+            ),
+            ("rsa pem", VerifyingKey::from_rsa_pem(not_pem).map(drop)),
+            (
+                "rsa parts",
+                VerifyingKey::from_rsa_components("!!", "AQAB").map(drop),
+            ),
+            ("ec pem", VerifyingKey::from_ec_pem(not_pem).map(drop)),
+            ("ed pem", VerifyingKey::from_ed_pem(not_pem).map(drop)),
+        ];
+        for (what, made) in verifying {
+            assert!(
+                matches!(made, Err(AuthError::InvalidKey(_))),
+                "{what}: {made:?}"
+            );
+        }
+        #[cfg(feature = "oauth-client")]
+        for (what, made) in [
+            ("rsa pem", SigningKey::from_rsa_pem(not_pem).map(drop)),
+            ("ec pem", SigningKey::from_ec_pem(not_pem).map(drop)),
+            ("ed pem", SigningKey::from_ed_pem(not_pem).map(drop)),
+        ] {
+            assert!(
+                matches!(made, Err(AuthError::InvalidKey(_))),
+                "signing {what}: {made:?}"
+            );
+        }
+
+        let key = VerifyingKey::from_jwk_json(r#"{"kty":"oct","k":"c2VjcmV0LWtleS1ieXRlcw"}"#)
+            .expect("an oct JWK");
+        assert_eq!(format!("{key:?}"), "VerifyingKey { .. }");
+        assert_eq!(Algorithm::ES256.to_string(), "ES256");
+    }
+
     #[cfg(feature = "oauth-client")]
     #[test]
     fn debug_never_shows_a_key() {
