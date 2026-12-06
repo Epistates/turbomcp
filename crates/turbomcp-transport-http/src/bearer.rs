@@ -53,7 +53,11 @@ impl BearerSource for std::sync::Mutex<Option<Zeroizing<String>>> {
 
 /// Returns `Some(host)` if `uri` uses a cleartext scheme (`http` or `ws`) to a
 /// host that is NOT loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`).
-#[cfg(any(feature = "websocket-client", test))]
+#[cfg(any(
+    feature = "websocket-client",
+    all(feature = "client", feature = "websocket"),
+    test
+))]
 pub(crate) fn cleartext_remote_uri(uri: &http::Uri) -> Option<String> {
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "ws") {
