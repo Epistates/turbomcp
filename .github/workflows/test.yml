@@ -114,7 +114,7 @@ jobs:
       run: cargo test --workspace --all-features --doc
 
     - name: Doc tests (default features on facade)
-      run: cargo test -p turbomcp --doc --no-default-features
+      run: cargo test -p turbomcp --doc
 
     - name: Rustdoc warnings check
       env:

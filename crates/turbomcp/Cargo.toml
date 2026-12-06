@@ -25,7 +25,8 @@ http-server = ["server", "dep:turbomcp-transport-http", "turbomcp-transport-http
 http-client = [
   "client", "dep:turbomcp-transport-http", "turbomcp-transport-http/client", "turbomcp-proxy?/http",
 ]
-# Streamable HTTP server endpoint (alias for `http-server` + proxy HTTP support).
+# Streamable HTTP: enables `http-server`, and also lights up the client's
+# Streamable HTTP transport when `client` is on.
 http = ["http-server", "turbomcp-proxy?/http"]
 # OAuth 2.1 resource-server auth (bearer validation, RFC 9728). Most useful
 # with `http`; the metadata endpoint + challenges are HTTP-level.
@@ -62,8 +63,10 @@ websocket = [
 ]
 # The MCP client (ClientBuilder, ConnectMode probe, typed neutral API).
 # Opt-in for server-only users; usable without `server` via
-# `default-features = false, features = ["client"]`.
-client = ["dep:turbomcp-client", "turbomcp-telemetry?/client"]
+# `default-features = false, features = ["client"]`. With `http` or
+# `websocket` also on, it compiles their client halves too
+# (`client::connect_http`, `client::connect_websocket`).
+client = ["dep:turbomcp-client", "turbomcp-telemetry?/client", "turbomcp-transport-http?/client"]
 # The draft Tasks extension (io.modelcontextprotocol/tasks, SEP-2663):
 # resultType:"task" augmentation, tasks/get|update|cancel, notifications/tasks.
 ext-tasks = ["server", "dep:turbomcp-ext-tasks"]

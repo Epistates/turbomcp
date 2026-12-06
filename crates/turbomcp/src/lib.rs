@@ -549,23 +549,36 @@ pub use turbomcp_telemetry as telemetry;
 pub mod client {
     pub use turbomcp_client::*;
 
+    // `client` compiles the HTTP transport's client half whenever the
+    // transport is in the build at all, so it is exported whenever it is.
     #[cfg(any(
         feature = "http-client",
-        feature = "websocket-client",
-        feature = "websocket"
+        feature = "http-server",
+        feature = "websocket-client"
     ))]
     #[cfg_attr(
         docsrs,
         doc(cfg(any(
             feature = "http-client",
-            feature = "websocket-client",
-            feature = "websocket"
+            feature = "http-server",
+            feature = "websocket-client"
         )))
     )]
     pub use turbomcp_transport_http::{BearerSource, Zeroizing};
 
-    #[cfg(feature = "http-client")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
+    #[cfg(any(
+        feature = "http-client",
+        feature = "http-server",
+        feature = "websocket-client"
+    ))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(
+            feature = "http-client",
+            feature = "http-server",
+            feature = "websocket-client"
+        )))
+    )]
     pub use turbomcp_transport_http::{
         FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, fetch_server_card,
         fetch_server_card_with, reqwest,
@@ -577,8 +590,19 @@ pub mod client {
     /// # Errors
     /// Propagates handshake failures; a transport that can't be built is
     /// [`ClientError::Protocol`].
-    #[cfg(feature = "http-client")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
+    #[cfg(any(
+        feature = "http-client",
+        feature = "http-server",
+        feature = "websocket-client"
+    ))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(
+            feature = "http-client",
+            feature = "http-server",
+            feature = "websocket-client"
+        )))
+    )]
     pub async fn connect_http(
         builder: ClientBuilder,
         url: impl Into<String>,

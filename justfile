@@ -374,8 +374,9 @@ test:
   cargo test --workspace --all-features
   echo "Step 2/9: Running clippy on all crates, targets, and examples..."
   cargo clippy {{workspace_flags}} --all-targets --all-features -- -D warnings
-  echo "Step 3/9: Verifying the no-default-features facade still lints..."
+  echo "Step 3/9: Verifying the default-features facade lints and its doc examples compile..."
   cargo clippy -p turbomcp -- -D warnings
+  cargo test -p turbomcp --doc
   echo "Step 4/9: Testing non-default foundation configs (no_std core/protocol, serde_json codec)..."
   cargo test -p turbomcp-core -p turbomcp-protocol --no-default-features
   echo "Step 5/9: Checking formatting on all code (workspace + excluded crates)..."
@@ -433,7 +434,7 @@ test-integration-all:
 test-docs:
   @echo "Testing documentation examples..."
   cargo test {{workspace_flags}} --all-features --doc
-  cargo test -p turbomcp --doc --no-default-features
+  cargo test -p turbomcp --doc
 
 # Build and test all examples
 [group: 'test']
