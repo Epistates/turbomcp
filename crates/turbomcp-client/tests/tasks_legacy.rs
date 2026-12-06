@@ -645,13 +645,20 @@ async fn input_required_calls_tasks_result_early() {
 /// task to its TTL for nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_task_call_cancels_the_task() {
+    let (polled_tx, polled_rx) = tokio::sync::oneshot::channel::<()>();
+    let polled_tx = Mutex::new(Some(polled_tx));
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<Value>();
     let cancelled_tx = Mutex::new(Some(cancelled_tx));
     let client = connect_scripted(move |method, frame| match method {
         "initialize" => Some(initialize_ok()),
         "tools/list" => Some(tools_list(Some("optional"))),
         "tools/call" => Some(task_handle("working", 60000)),
-        "tasks/get" => Some(task_state("working")),
+        "tasks/get" => {
+            if let Some(tx) = polled_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Some(task_state("working"))
+        }
         "tasks/cancel" => {
             if let Some(tx) = cancelled_tx.lock().unwrap().take() {
                 let _ = tx.send(frame["params"]["taskId"].clone());
@@ -662,12 +669,14 @@ async fn dropping_a_task_call_cancels_the_task() {
     })
     .await;
 
-    let abandoned = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        client.call_tool_task("nap", Map::new(), None),
-    )
-    .await;
-    assert!(abandoned.is_err(), "still working when dropped");
+    // Dropped once the client holds the task (it's polling it), however
+    // long the handshake and the call took to get there.
+    tokio::select! {
+        _ = client.call_tool_task("nap", Map::new(), None) => {
+            panic!("the task is still working");
+        }
+        polled = polled_rx => polled.expect("the client polls the task"),
+    }
     let task_id = tokio::time::timeout(std::time::Duration::from_secs(5), cancelled_rx)
         .await
         .expect("tasks/cancel sent")
