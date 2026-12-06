@@ -16,7 +16,7 @@
 //! number of subschemas"). The server, the client and the gateway check every
 //! schema against this one budget before they compile it.
 
-use alloc::{borrow::Cow, collections::BTreeMap, format, vec, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, format, rc::Rc, vec, vec::Vec};
 use serde_json::Value;
 
 /// The longest id the SDK keeps or echoes for a peer: a URL elicitation's
@@ -71,6 +71,13 @@ pub const MAX_PATTERN_BACKTRACK: usize = 1_000_000;
 /// The most total string bytes (keys + string values, including regex patterns
 /// and enum strings) a compiled schema may contain.
 pub const MAX_SCHEMA_STRING_BYTES: usize = 256 * 1024;
+
+/// The most bytes of `$id` and `$ref` URIs the budget check itself may
+/// resolve. A relative `$id` resolves against its parent's, so one long
+/// `$id` above thousands of short ones would otherwise make thousands of
+/// long copies: a few hundred kilobytes of schema costing gigabytes before
+/// anything compiles it.
+const MAX_RESOLVED_ID_BYTES: usize = 8 * 1024 * 1024;
 
 /// The schema budget, as messages quote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -181,23 +188,41 @@ fn expansion(schema: &Value) -> u64 {
     expansion_impl(schema)
 }
 
-type AnchorKey = (alloc::string::String, alloc::string::String);
+/// A resolved base URI. Every value under a resource shares its resource's
+/// one copy, so the traversal holds a pointer per value, not a string.
+type Base = Rc<str>;
+
+/// A value's address, the key under which its resolved `$id` and its size
+/// are remembered.
+fn address(value: &Value) -> usize {
+    core::ptr::from_ref(value) as usize
+}
 
 fn expansion_impl(schema: &Value) -> u64 {
-    let mut ids: BTreeMap<alloc::string::String, &Value> = BTreeMap::new();
-    let mut anchors: BTreeMap<AnchorKey, &Value> = BTreeMap::new();
-    let mut any_anchors: BTreeMap<alloc::string::String, Vec<&Value>> = BTreeMap::new();
+    let mut ids: BTreeMap<Base, &Value> = BTreeMap::new();
+    // Anchors per resource, keyed by the resource's base and then the name.
+    let mut anchors: BTreeMap<Base, BTreeMap<&str, &Value>> = BTreeMap::new();
+    let mut any_anchors: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
     let mut recursive_anchors: Vec<&Value> = Vec::new();
+    // Each `$id`-bearing value's resolved base, worked out once, here, from
+    // its place in the document, which is where a schema's base comes from.
+    let mut bases: BTreeMap<usize, Base> = BTreeMap::new();
+    let mut resolved_bytes = 0usize;
 
-    let mut stack: Vec<(&Value, alloc::string::String)> =
-        vec![(schema, alloc::string::String::new())];
+    let mut stack: Vec<(&Value, Base)> = vec![(schema, Base::from(""))];
     while let Some((value, base)) = stack.pop() {
         match value {
             Value::Object(map) => {
                 let current_base = if let Some(Value::String(raw_id)) = map.get("$id") {
-                    let resolved = resolve_id(&base, raw_id).into_owned();
-                    ids.entry(resolved.clone()).or_insert(value);
-                    ids.entry(raw_id.clone()).or_insert(value);
+                    let resolved = resolve_id(&base, raw_id);
+                    resolved_bytes = resolved_bytes.saturating_add(resolved.len());
+                    if resolved_bytes > MAX_RESOLVED_ID_BYTES {
+                        return u64::MAX;
+                    }
+                    let resolved = Base::from(resolved.as_ref());
+                    ids.entry(Rc::clone(&resolved)).or_insert(value);
+                    ids.entry(Base::from(raw_id.as_str())).or_insert(value);
+                    bases.insert(address(value), Rc::clone(&resolved));
                     resolved
                 } else {
                     base
@@ -207,21 +232,23 @@ fn expansion_impl(schema: &Value) -> u64 {
                         // Keep the first definition per (resource, anchor) so a
                         // later decoy cannot shadow an earlier anchor.
                         anchors
-                            .entry((current_base.clone(), name.clone()))
+                            .entry(Rc::clone(&current_base))
+                            .or_default()
+                            .entry(name.as_str())
                             .or_insert(value);
-                        any_anchors.entry(name.clone()).or_default().push(value);
+                        any_anchors.entry(name.as_str()).or_default().push(value);
                     }
                 }
                 if map.get("$recursiveAnchor").and_then(Value::as_bool) == Some(true) {
                     recursive_anchors.push(value);
                 }
                 for child in map.values() {
-                    stack.push((child, current_base.clone()));
+                    stack.push((child, Rc::clone(&current_base)));
                 }
             }
             Value::Array(items) => {
                 for child in items {
-                    stack.push((child, base.clone()));
+                    stack.push((child, Rc::clone(&base)));
                 }
             }
             _ => {}
@@ -234,6 +261,8 @@ fn expansion_impl(schema: &Value) -> u64 {
         anchors,
         any_anchors,
         recursive_anchors,
+        bases,
+        resolved_bytes,
         sized: BTreeMap::new(),
         over: false,
     };
@@ -243,10 +272,13 @@ fn expansion_impl(schema: &Value) -> u64 {
 /// Works out [`expansion`] iteratively, remembering each target's size by address.
 struct Sizer<'a> {
     root: &'a Value,
-    ids: BTreeMap<alloc::string::String, &'a Value>,
-    anchors: BTreeMap<AnchorKey, &'a Value>,
-    any_anchors: BTreeMap<alloc::string::String, Vec<&'a Value>>,
+    ids: BTreeMap<Base, &'a Value>,
+    anchors: BTreeMap<Base, BTreeMap<&'a str, &'a Value>>,
+    any_anchors: BTreeMap<&'a str, Vec<&'a Value>>,
     recursive_anchors: Vec<&'a Value>,
+    bases: BTreeMap<usize, Base>,
+    /// Bytes of URIs resolved so far, both passes together.
+    resolved_bytes: usize,
     sized: BTreeMap<usize, u64>,
     over: bool,
 }
@@ -259,7 +291,7 @@ impl<'a> Sizer<'a> {
     fn size_iterative(&mut self, root: &'a Value) -> u64 {
         struct Frame<'a> {
             address: usize,
-            children: Vec<(&'a Value, alloc::string::String)>,
+            children: Vec<(&'a Value, Base)>,
             next_child: usize,
             total: u64,
             min_cycle: Option<usize>,
@@ -272,13 +304,13 @@ impl<'a> Sizer<'a> {
                          frames: &mut Vec<Frame<'a>>,
                          active: &mut Vec<usize>,
                          value: &'a Value,
-                         base: alloc::string::String|
+                         base: Base|
          -> Option<(u64, Option<usize>)> {
             if sizer.over || frames.len() > Self::MAX_NESTING {
                 sizer.over = true;
                 return Some((u64::MAX, None));
             }
-            let address = core::ptr::from_ref(value) as usize;
+            let address = address(value);
             if let Some(&known) = sizer.sized.get(&address) {
                 return Some((known, None));
             }
@@ -288,25 +320,21 @@ impl<'a> Sizer<'a> {
             let mut children = Vec::new();
             match value {
                 Value::Object(map) => {
-                    let current_base = if let Some(Value::String(raw_id)) = map.get("$id") {
-                        resolve_id(&base, raw_id).into_owned()
-                    } else {
-                        base
-                    };
+                    let current_base = sizer.bases.get(&address).cloned().unwrap_or(base);
                     for (key, child) in map {
-                        children.push((child, current_base.clone()));
+                        children.push((child, Rc::clone(&current_base)));
                         if matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef")
                             && let Value::String(reference) = child
                         {
                             for target in sizer.resolve_all(&current_base, key, reference) {
-                                children.push((target, current_base.clone()));
+                                children.push((target, Rc::clone(&current_base)));
                             }
                         }
                     }
                 }
                 Value::Array(items) => {
                     for child in items {
-                        children.push((child, base.clone()));
+                        children.push((child, Rc::clone(&base)));
                     }
                 }
                 _ => {}
@@ -322,13 +350,7 @@ impl<'a> Sizer<'a> {
             None
         };
 
-        if let Some((total, _)) = push_node(
-            self,
-            &mut frames,
-            &mut active,
-            root,
-            alloc::string::String::new(),
-        ) {
+        if let Some((total, _)) = push_node(self, &mut frames, &mut active, root, Base::from("")) {
             return total;
         }
 
@@ -379,9 +401,28 @@ impl<'a> Sizer<'a> {
         last_result.0
     }
 
+    /// `resolved`, once charged against [`MAX_RESOLVED_ID_BYTES`] if
+    /// resolving it built a new string; `None` (and over budget) past the
+    /// cap.
+    fn charged<'r>(&mut self, resolved: Cow<'r, str>) -> Option<Cow<'r, str>> {
+        if let Cow::Owned(uri) = &resolved {
+            self.resolved_bytes = self.resolved_bytes.saturating_add(uri.len());
+            if self.resolved_bytes > MAX_RESOLVED_ID_BYTES {
+                self.over = true;
+                return None;
+            }
+        }
+        Some(resolved)
+    }
+
     /// Resolve every local target a `$ref`, `$dynamicRef`, or `$recursiveRef`
     /// could resolve to, including scoped `$anchor`s and relative `$id`s.
-    fn resolve_all(&self, current_base: &str, keyword: &str, reference: &str) -> Vec<&'a Value> {
+    fn resolve_all(
+        &mut self,
+        current_base: &str,
+        keyword: &str,
+        reference: &str,
+    ) -> Vec<&'a Value> {
         if keyword == "$recursiveRef" && reference == "#" {
             let mut out = self.recursive_anchors.clone();
             if out.is_empty() {
@@ -395,7 +436,9 @@ impl<'a> Sizer<'a> {
                     let node = self.ids.get(current_base).copied().unwrap_or(self.root);
                     (Cow::Borrowed(current_base), node, fragment)
                 } else {
-                    let resolved = resolve_id(current_base, base);
+                    let Some(resolved) = self.charged(resolve_id(current_base, base)) else {
+                        return Vec::new();
+                    };
                     let Some(&node) = self
                         .ids
                         .get(resolved.as_ref())
@@ -407,7 +450,9 @@ impl<'a> Sizer<'a> {
                 }
             }
             None => {
-                let resolved = resolve_id(current_base, reference);
+                let Some(resolved) = self.charged(resolve_id(current_base, reference)) else {
+                    return Vec::new();
+                };
                 return self
                     .ids
                     .get(resolved.as_ref())
@@ -425,7 +470,8 @@ impl<'a> Sizer<'a> {
             }
             if let Some(&target) = self
                 .anchors
-                .get(&(base_uri.into_owned(), alloc::string::String::from(fragment)))
+                .get(base_uri.as_ref())
+                .and_then(|named| named.get(fragment))
             {
                 return vec![target];
             }
