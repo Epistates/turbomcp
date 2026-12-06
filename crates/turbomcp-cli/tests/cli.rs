@@ -155,6 +155,22 @@ fn options_after_a_url_are_refused_without_echoing_them() {
     assert!(!stderr.contains("url-secret"), "{stderr}");
 }
 
+/// A token passed as `--header "Authorization: …"` is a usage error that
+/// names the options for it, without repeating the token.
+#[test]
+fn an_authorization_header_points_at_the_bearer_options() {
+    let output = turbomcp(&[
+        "tools",
+        "--header",
+        "authorization: Bearer token-secret",
+        "https://mcp.example.invalid/mcp",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--bearer"), "{stderr}");
+    assert!(!stderr.contains("token-secret"), "{stderr}");
+}
+
 #[test]
 fn a_probe_reports_every_revision_the_server_speaks() {
     let json: Value =

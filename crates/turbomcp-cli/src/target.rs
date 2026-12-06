@@ -203,7 +203,14 @@ impl Target {
             let (name, value) = header
                 .split_once(':')
                 .with_context(|| "invalid `--header`: expected `Name: value`")?;
-            upstream = upstream.with_header(name.trim(), value.trim());
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("authorization") {
+                bail!(
+                    "give the token with `--bearer`, `--bearer-stdin` or `--bearer-file`, \
+                     not as an `Authorization` header"
+                );
+            }
+            upstream = upstream.with_header(name, value.trim());
         }
         if let Some(token) = &self.bearer {
             auth = OutboundAuth::bearer(token.clone());

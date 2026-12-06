@@ -430,6 +430,15 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
     for (_, (name, connected)) in results {
         match connected {
             Ok(remote) => remotes.push((name, remote)),
+            // A configuration error won't clear on a restart, so it isn't
+            // reported as a server that couldn't be reached.
+            Err(e @ ProxyError::Config(_)) if !args.strict => {
+                tracing::warn!(
+                    server = %name,
+                    error = format!("{:#}", anyhow::Error::new(e)),
+                    "misconfigured; serving the others (fix its entry and restart)"
+                );
+            }
             Err(e) if !args.strict => {
                 tracing::warn!(
                     server = %name,

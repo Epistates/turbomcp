@@ -38,6 +38,11 @@
 //! `auth` is one of `{"bearer": token}`, `{"clientCredentials": account}` or
 //! `{"tokenExchange": account}`, an account being `{"issuer", "clientId",
 //! "clientSecret", "scopes"?}`.
+//!
+//! The `"Authorization": "Bearer …"` header hosts write for a remote's token
+//! means the same as `"auth": {"bearer": …}`: the gateway presents it as the
+//! server's credential. Give one or the other, not both. Other schemes
+//! (`Basic`, say) aren't supported.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -230,11 +235,17 @@ impl Entry {
             }
             Ok(account)
         };
-        let auth = match &self.turbomcp.auth {
-            None => OutboundAuth::None,
-            Some(Auth::Bearer(token)) => OutboundAuth::bearer(interpolate(token)?),
-            Some(Auth::ClientCredentials(a)) => OutboundAuth::ClientCredentials(account(a)?),
-            Some(Auth::TokenExchange(a)) => OutboundAuth::TokenExchange(account(a)?),
+        let auth = match (&self.turbomcp.auth, self.authorization()?) {
+            (Some(_), Some(_)) => {
+                bail!("has both an `Authorization` header and `turbomcp.auth`; give one")
+            }
+            (None, None) => OutboundAuth::None,
+            (None, Some(header)) => OutboundAuth::bearer(bearer_token(&interpolate(header)?)?),
+            (Some(Auth::Bearer(token)), None) => OutboundAuth::bearer(interpolate(token)?),
+            (Some(Auth::ClientCredentials(a)), None) => {
+                OutboundAuth::ClientCredentials(account(a)?)
+            }
+            (Some(Auth::TokenExchange(a)), None) => OutboundAuth::TokenExchange(account(a)?),
         };
         Ok(Settings {
             auth,
@@ -244,6 +255,20 @@ impl Entry {
             forward_roots: self.turbomcp.forward_roots,
             tags: self.turbomcp.tags.clone(),
         })
+    }
+
+    /// The entry's `Authorization` header, if it has one. Header names are
+    /// case-insensitive, so two spellings of it are refused rather than one
+    /// dropped.
+    fn authorization(&self) -> Result<Option<&str>> {
+        let mut found = self
+            .headers
+            .iter()
+            .filter(|(name, _)| is_authorization(name));
+        match (found.next(), found.next()) {
+            (Some(_), Some(_)) => bail!("has more than one `Authorization` header"),
+            (first, _) => Ok(first.map(|(_, value)| value.as_str())),
+        }
     }
 
     fn into_upstream(self) -> Result<Upstream> {
@@ -312,13 +337,42 @@ impl Entry {
                     ),
                     Some(other) => bail!("has an unknown type `{other}`"),
                 };
+                // The `Authorization` header became the server's bearer
+                // credential in `settings`.
                 for (name, value) in &self.headers {
-                    upstream = upstream.with_header(name, interpolate(value)?);
+                    if !is_authorization(name) {
+                        upstream = upstream.with_header(name, interpolate(value)?);
+                    }
                 }
                 Ok(upstream)
             }
         }
     }
+}
+
+fn is_authorization(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+}
+
+/// The token in an `Authorization` header's `Bearer <token>` value. The
+/// scheme is case-insensitive (RFC 9110, section 11.1). Errors never quote
+/// the value: it is a secret, or holds one.
+fn bearer_token(value: &str) -> Result<String> {
+    let value = value.trim();
+    let (scheme, token) = value
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .unwrap_or((value, ""));
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        bail!(
+            "has an `Authorization` header that isn't `Bearer <token>`; the gateway presents \
+             only bearer tokens (`turbomcp.auth` also takes client credentials or token exchange)"
+        );
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("has an `Authorization` header with an empty bearer token");
+    }
+    Ok(token.to_owned())
 }
 
 /// `text` with its `${…}` variables replaced (see the module docs). Write
@@ -540,6 +594,86 @@ mod tests {
         // `timeout` on `a` is another host's (Gemini CLI's, in milliseconds)
         // and is not read.
         assert_eq!(skipped, ["c", "d", "e"]);
+    }
+
+    #[test]
+    fn an_authorization_header_is_the_servers_bearer_token() {
+        // The README's example, as Claude Code, Cursor and VS Code write it.
+        let loaded = parse(
+            r#"{"mcpServers": {
+                "issues": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "Bearer ${TURBOMCP_SURELY_UNSET_VAR:-tok}" }
+                },
+                "lower": {
+                    "url": "wss://mcp.example.com/ws",
+                    "headers": { "authorization": "bearer  tok2 ", "X-Tenant": "t" }
+                },
+                "both": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "Bearer tok" },
+                    "turbomcp": { "auth": { "bearer": "other" } }
+                },
+                "twice": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "Bearer a", "authorization": "Bearer b" }
+                },
+                "basic": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "Basic c2VjcmV0LXZhbHVl" }
+                },
+                "bare": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "secret-value" }
+                },
+                "empty": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "Bearer " }
+                },
+                "command": {
+                    "command": "x",
+                    "headers": { "Authorization": "Bearer tok" }
+                }
+            }}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(names(&loaded), ["issues", "lower"]);
+        for (server, token) in loaded.servers.iter().zip(["tok", "tok2"]) {
+            let OutboundAuth::Static(got) = &server.settings.auth else {
+                panic!("{} has no bearer token", server.name);
+            };
+            assert_eq!(got.as_str(), token, "{}", server.name);
+        }
+        // The credential is the gateway's to present: it never goes out as a
+        // plain header beside it.
+        let Upstream::Http { headers, .. } = &loaded.servers[0].upstream else {
+            panic!("issues is an HTTP server");
+        };
+        assert!(headers.is_empty(), "{:?}", headers.keys());
+        let Upstream::WebSocket { headers, .. } = &loaded.servers[1].upstream else {
+            panic!("lower is a WebSocket server");
+        };
+        assert_eq!(headers.keys().collect::<Vec<_>>(), ["X-Tenant"]);
+
+        let reasons: BTreeMap<&str, String> = loaded
+            .skipped
+            .iter()
+            .map(|(name, e)| (name.as_str(), format!("{e:#}")))
+            .collect();
+        assert!(reasons["both"].contains("give one"), "{reasons:?}");
+        assert!(reasons["twice"].contains("more than one"), "{reasons:?}");
+        assert!(reasons["basic"].contains("Bearer <token>"), "{reasons:?}");
+        assert!(reasons["bare"].contains("Bearer <token>"), "{reasons:?}");
+        assert!(reasons["empty"].contains("empty"), "{reasons:?}");
+        assert!(reasons["command"].contains("`headers`"), "{reasons:?}");
+        // No refusal quotes the credential it refused.
+        for reason in reasons.values() {
+            assert!(
+                !reason.contains("secret-value") && !reason.contains("c2VjcmV0"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

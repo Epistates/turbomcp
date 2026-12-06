@@ -115,7 +115,9 @@ the clock). `key` is `global` (one connection for every caller),
 `principal` (one per authenticated caller) or `session`. `auth` is
 `{"bearer": token}`, `{"clientCredentials": account}` (the gateway calls as
 itself), or `{"tokenExchange": account}`, which exchanges each caller's own
-token for one issued for the server and so needs `--auth-issuer`. For rate
+token for one issued for the server and so needs `--auth-issuer`. An
+`"Authorization": "Bearer …"` header, as hosts write it, is the same as
+`{"bearer": …}`; an entry gives one or the other. For rate
 limits, per-caller visibility or your own tools beside the remote ones,
 embed [`turbomcp-proxy`](../turbomcp-proxy) and compose it with the rest of
 TurboMCP.
