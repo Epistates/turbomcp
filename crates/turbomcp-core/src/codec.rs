@@ -481,6 +481,112 @@ mod tests {
         assert!(matches!(with_bom, Ok(JsonRpcMessage::Notification(_))));
     }
 
+    /// Every kind of JSON value, wherever a frame can hold one: as the frame
+    /// itself, as its `id`, and under a key the envelope doesn't define.
+    /// The fast path skips an unknown key's value whatever it is; a frame
+    /// that fails is classified without building a value, and keeps its id
+    /// only when the id is a string or an integer that fits an `i64`.
+    #[test]
+    fn every_json_value_is_classified_wherever_it_sits() {
+        use crate::codes;
+        const VALUES: [&str; 10] = [
+            "true",
+            "7",
+            "-7",
+            "1.5",
+            r#""text""#,
+            r#""esc\u0061ped""#,
+            "null",
+            "[1, -1, 2.5, false, null, \"s\", [], {}]",
+            r#"{"a": {"b": [true, -2, 0.5, null]}, "c": "d"}"#,
+            "18446744073709551615",
+        ];
+        for codec_name in ["serde_json", "default"] {
+            let decode = |frame: &str| match codec_name {
+                "serde_json" => decode_message(&SerdeJsonCodec, frame.as_bytes()),
+                _ => decode_message(&DefaultCodec, frame.as_bytes()),
+            };
+            for value in VALUES {
+                // A frame that isn't an object owes Invalid Request, no id.
+                let refused = decode(value).unwrap_err();
+                assert_eq!(
+                    refused.code,
+                    codes::INVALID_REQUEST,
+                    "{codec_name}: {value}"
+                );
+                assert_eq!(refused.id, None, "{codec_name}: {value}");
+                assert!(!refused.is_response, "{codec_name}: {value}");
+
+                // An unknown key's value never stops a good frame.
+                let extra = alloc::format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"ping","x-extra":{value}}}"#
+                );
+                assert!(
+                    matches!(decode(&extra), Ok(JsonRpcMessage::Request(_))),
+                    "{codec_name}: {extra}"
+                );
+
+                // Nor its classification once the frame is refused.
+                let refused_extra = alloc::format!(
+                    r#"{{"jsonrpc":"2.0","id":3,"method":"x","params":"s","x-extra":{value}}}"#
+                );
+                let refused = decode(&refused_extra).unwrap_err();
+                assert_eq!(
+                    refused.code,
+                    codes::INVALID_REQUEST,
+                    "{codec_name}: {refused_extra}"
+                );
+                assert_eq!(
+                    refused.id,
+                    Some(RequestId::Number(3)),
+                    "{codec_name}: {refused_extra}"
+                );
+
+                // A refused frame keeps a string or `i64` id, and only that.
+                let with_id =
+                    alloc::format!(r#"{{"jsonrpc":"2.0","id":{value},"method":"x","params":"s"}}"#);
+                let expected = match value {
+                    "7" => Some(RequestId::Number(7)),
+                    "-7" => Some(RequestId::Number(-7)),
+                    r#""text""# => Some(RequestId::String("text".into())),
+                    r#""esc\u0061ped""# => Some(RequestId::String("escaped".into())),
+                    _ => None,
+                };
+                let refused = decode(&with_id).unwrap_err();
+                assert_eq!(
+                    refused.code,
+                    codes::INVALID_REQUEST,
+                    "{codec_name}: {with_id}"
+                );
+                assert_eq!(refused.id, expected, "{codec_name}: {with_id}");
+            }
+
+            // A refused frame with a result or an error, and no method, is a
+            // response: nothing answers it.
+            for (frame, is_response) in [
+                (r#"{"jsonrpc":"1.0","id":4,"result":{}}"#, true),
+                (r#"{"jsonrpc":"2.0","id":4,"error":"bad"}"#, true),
+                (
+                    r#"{"jsonrpc":"2.0","id":4,"method":"x","result":{}}"#,
+                    false,
+                ),
+            ] {
+                let refused = decode(frame).unwrap_err();
+                assert_eq!(
+                    refused.code,
+                    codes::INVALID_REQUEST,
+                    "{codec_name}: {frame}"
+                );
+                assert_eq!(refused.is_response, is_response, "{codec_name}: {frame}");
+                assert_eq!(
+                    refused.id,
+                    Some(RequestId::Number(4)),
+                    "{codec_name}: {frame}"
+                );
+            }
+        }
+    }
+
     /// A key the envelope gives twice is refused however the frame is
     /// decoded: a peer reading the first copy and one reading the last would
     /// disagree about what was sent.

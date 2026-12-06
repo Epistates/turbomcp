@@ -295,6 +295,64 @@ mod tests {
         assert!(!ProtocolVersion::V2024_11_05.is_supported());
     }
 
+    /// A version read from a borrowed string, an owned one, `FromStr` or
+    /// JSON (escaped or not) is the same version, and it writes back as the
+    /// string it was read from.
+    #[test]
+    fn every_way_of_reading_a_version_agrees() {
+        use alloc::string::String;
+        for wire in [
+            "2024-11-05",
+            "2025-03-26",
+            "2025-06-18",
+            "2025-11-25",
+            "2026-07-28",
+            "2099-01-01",
+        ] {
+            let version = ProtocolVersion::from_wire(wire);
+            assert_eq!(
+                wire.parse::<ProtocolVersion>(),
+                Ok(version.clone()),
+                "{wire}"
+            );
+            assert_eq!(ProtocolVersion::from(String::from(wire)), version, "{wire}");
+            let owned: ProtocolVersion =
+                serde_json::from_value(serde_json::Value::String(wire.into())).unwrap();
+            assert_eq!(owned, version, "{wire}");
+            let escaped = alloc::format!("\"{}\\u002d{}\"", &wire[..4], &wire[5..]);
+            let escaped: ProtocolVersion = serde_json::from_str(&escaped).unwrap();
+            assert_eq!(escaped, version, "{wire}");
+            assert_eq!(String::from(version), wire);
+        }
+        assert!(serde_json::from_str::<ProtocolVersion>("20251125").is_err());
+    }
+
+    /// What each revision has, as the spec dates it.
+    #[test]
+    fn each_revision_has_what_the_spec_gives_it() {
+        // icons, URL elicitation, agentic sampling, extensions,
+        // `-32002` for a missing resource, `id` required on errors
+        let table = [
+            ("2024-11-05", [false, false, false, false, true, true]),
+            ("2025-03-26", [false, false, false, false, true, true]),
+            ("2025-06-18", [false, false, false, false, true, true]),
+            ("2025-11-25", [true, true, true, false, true, false]),
+            ("2026-07-28", [true, true, true, true, false, false]),
+        ];
+        for (wire, expected) in table {
+            let v = ProtocolVersion::from_wire(wire);
+            let has = [
+                v.supports_icons(),
+                v.supports_url_elicitation(),
+                v.supports_agentic_sampling(),
+                v.supports_extensions(),
+                v.uses_legacy_resource_not_found_code(),
+                v.requires_error_id_field(),
+            ];
+            assert_eq!(has, expected, "{wire}");
+        }
+    }
+
     #[test]
     fn recognized_is_broader_than_supported() {
         // Recognized but not a dispatch target (older revisions).

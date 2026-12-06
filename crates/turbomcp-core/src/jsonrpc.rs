@@ -881,6 +881,91 @@ mod tests {
         }
     }
 
+    /// The two decoders, one from bytes and one from a parsed value, are
+    /// the same rules written twice. They agree on every frame: which kind
+    /// of message it is, or that it is refused, with the same id and the
+    /// same verdict on whether it was a response.
+    #[test]
+    fn bytes_and_values_decode_every_frame_alike() {
+        use crate::codec::{SerdeJsonCodec, decode_message};
+        const ACCEPTED: [&str; 8] = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":"a","method":"tools/list","params":{"cursor":"c"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":-1,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":"x","error":{"code":-1,"message":"m","data":null}}"#,
+            r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"m"}}"#,
+        ];
+        const REFUSED: [&str; 20] = [
+            r#"{"id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":2,"id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":5}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":1,"message":"m"}}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"m"}}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"result":{}}"#,
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"error":null}"#,
+            r#"{"jsonrpc":"2.0","id":4,"error":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":"x","message":"m"}}"#,
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
+            r#""ping""#,
+        ];
+        for frame in ACCEPTED {
+            let from_bytes = decode_message(&SerdeJsonCodec, frame.as_bytes())
+                .unwrap_or_else(|e| panic!("bytes refused {frame}: {e}"));
+            let value: Value = serde_json::from_str(frame).unwrap();
+            let from_value = JsonRpcMessage::from_value(value)
+                .unwrap_or_else(|e| panic!("value refused {frame}: {e}"));
+            assert_eq!(from_bytes, from_value, "{frame}");
+        }
+        for frame in REFUSED {
+            let from_bytes = decode_message(&SerdeJsonCodec, frame.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("bytes accepted {frame}"));
+            let value: Value = serde_json::from_str(frame).unwrap();
+            let from_value = JsonRpcMessage::from_value(value.clone())
+                .err()
+                .unwrap_or_else(|| panic!("value accepted {frame}"));
+            assert_eq!(from_bytes.code, crate::codes::INVALID_REQUEST, "{frame}");
+            assert_eq!(from_value.code, crate::codes::INVALID_REQUEST, "{frame}");
+            assert_eq!(from_bytes.id, from_value.id, "{frame}");
+            assert_eq!(from_bytes.is_response, from_value.is_response, "{frame}");
+            let invalid = InvalidFrame::invalid(&value, "refused");
+            assert_eq!(invalid.id, from_value.id, "{frame}");
+            assert_eq!(invalid.is_response, from_value.is_response, "{frame}");
+        }
+    }
+
+    #[test]
+    fn a_frame_too_large_to_read_is_answered_without_an_id() {
+        let refused = InvalidFrame::too_large(1024);
+        assert_eq!(refused.code, crate::codes::INVALID_REQUEST);
+        assert!(refused.to_string().contains("1024 bytes"), "{refused}");
+        let response = refused.response().expect("a request is answered");
+        assert_eq!(response.id, None);
+        assert_eq!(
+            response.error.map(|e| e.code),
+            Some(crate::codes::INVALID_REQUEST)
+        );
+    }
+
+    #[test]
+    fn a_request_id_displays_as_its_value() {
+        assert_eq!(RequestId::from(-3).to_string(), "-3");
+        assert_eq!(RequestId::from("abc").to_string(), "abc");
+        assert_eq!(RequestId::from(String::from("x y")).to_string(), "x y");
+    }
+
     #[test]
     fn an_invalid_frame_keeps_what_it_can() {
         let bad = JsonRpcMessage::from_value(

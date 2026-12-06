@@ -650,6 +650,137 @@ mod tests {
         ));
     }
 
+    /// A diamond is caught however its references are spelled: through
+    /// array indexes, through names a pointer has to escape, through `$id`s
+    /// (relative, absolute-path and absolute) and through an anchor scoped
+    /// to one of them. A reference the check couldn't follow would be
+    /// expansion it didn't count, so each shape must be within budget when
+    /// shallow and over it when deep.
+    #[test]
+    fn a_diamond_is_over_budget_however_its_references_are_spelled() {
+        let indexed = |depth: usize| {
+            let mut list = Vec::new();
+            for i in 0..depth {
+                let next = format!("#/$defs/list/{}", i + 1);
+                list.push(json!({ "allOf": [ { "$ref": next }, { "$ref": next } ] }));
+            }
+            list.push(json!({ "type": "string" }));
+            json!({ "$defs": { "list": list }, "$ref": "#/$defs/list/0" })
+        };
+        let escaped = |depth: usize| {
+            let mut defs = Map::new();
+            for i in 0..depth {
+                let hex = if i % 2 == 0 { "%4a" } else { "%4A" };
+                let next = format!("#/$defs/d{}%20{hex}~1~0", i + 1);
+                defs.insert(
+                    format!("d{i} J/~"),
+                    json!({ "allOf": [ { "$ref": next }, { "$ref": next } ] }),
+                );
+            }
+            defs.insert(format!("d{depth} J/~"), json!({ "type": "string" }));
+            json!({ "$defs": defs, "$ref": "#/$defs/d0%20J~1~0" })
+        };
+        let identified = |depth: usize| {
+            let mut defs = Map::new();
+            for i in 0..depth {
+                let next = i + 1;
+                let next = match i % 4 {
+                    0 => [format!("d{next}.json"), format!("d{next}.json#")],
+                    1 => [
+                        format!("/schemas/d{next}.json"),
+                        format!("/schemas/d{next}.json"),
+                    ],
+                    2 => [format!("d{next}.json#start"), format!("d{next}.json#start")],
+                    _ => {
+                        let absolute = format!("https://example.com/schemas/d{next}.json");
+                        [absolute.clone(), absolute]
+                    }
+                };
+                defs.insert(
+                    format!("d{i}"),
+                    json!({
+                        "$id": format!("d{i}.json"),
+                        "$anchor": "start",
+                        "allOf": [ { "$ref": next[0] }, { "$ref": next[1] } ]
+                    }),
+                );
+            }
+            defs.insert(
+                format!("d{depth}"),
+                json!({ "$id": format!("d{depth}.json"), "$anchor": "start", "type": "string" }),
+            );
+            json!({
+                "$id": "https://example.com/schemas/root.json",
+                "$defs": defs,
+                "$ref": "d0.json"
+            })
+        };
+        for (shape, build) in [
+            ("indexed", &indexed as &dyn Fn(usize) -> Value),
+            ("escaped", &escaped),
+            ("identified", &identified),
+        ] {
+            assert!(schema_within_budget(&build(8)), "{shape} at depth 8");
+            assert!(!schema_within_budget(&build(30)), "{shape} at depth 30");
+        }
+
+        // `$recursiveRef: "#"` goes to the nearest `$recursiveAnchor`, or
+        // to the root: recursion, not expansion.
+        let mut recursive = json!({
+            "$recursiveAnchor": true,
+            "type": "object",
+            "properties": { "kids": { "type": "array", "items": { "$recursiveRef": "#" } } }
+        });
+        assert!(schema_within_budget(&recursive));
+        recursive
+            .as_object_mut()
+            .unwrap()
+            .remove("$recursiveAnchor");
+        assert!(schema_within_budget(&recursive));
+    }
+
+    #[test]
+    fn pointer_segments_decode_as_rfc_6901_says() {
+        assert_eq!(parse_rfc6901_index("0"), Some(0));
+        assert_eq!(parse_rfc6901_index("12"), Some(12));
+        for bad in ["", "01", "+1", "-1", "1a", "-"] {
+            assert_eq!(parse_rfc6901_index(bad), None, "{bad}");
+        }
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("%e2%82%AC"), "€");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        assert_eq!(percent_decode("%ff"), "\u{FFFD}");
+    }
+
+    /// Each limit on the document itself holds on its own.
+    #[test]
+    fn every_structural_limit_holds() {
+        let long = "x".repeat(MAX_SCHEMA_STRING_BYTES + 1);
+        assert!(!schema_within_budget(&json!({ "description": long })));
+
+        let mut long_keys = Map::new();
+        for i in 0..=MAX_SCHEMA_STRING_BYTES / 1000 {
+            long_keys.insert(format!("{i:01000}"), json!(true));
+        }
+        assert!(!schema_within_budget(&json!({ "properties": long_keys })));
+
+        assert!(!schema_within_budget(
+            &json!({ "enum": vec![0; MAX_SCHEMA_NODES] })
+        ));
+        assert!(schema_within_budget(
+            &json!({ "enum": vec![0; MAX_SCHEMA_NODES / 2] })
+        ));
+
+        let by_pattern = |n: usize| {
+            let patterns: Map<String, Value> =
+                (0..n).map(|i| (format!("^p{i}$"), json!({}))).collect();
+            json!({ "patternProperties": patterns })
+        };
+        assert!(schema_within_budget(&by_pattern(MAX_SCHEMA_PATTERNS)));
+        assert!(!schema_within_budget(&by_pattern(MAX_SCHEMA_PATTERNS + 1)));
+    }
+
     #[test]
     fn the_patterns_a_schema_holds_are_bounded() {
         let many = |n: usize| {
