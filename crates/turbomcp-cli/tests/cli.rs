@@ -138,6 +138,18 @@ fn a_bearer_for_a_command_is_refused() {
     assert!(stderr.contains("environment"), "{stderr}");
 }
 
+/// A token exported for HTTP servers doesn't stop a command server from
+/// running: `TURBOMCP_BEARER` only goes to a server given by URL.
+#[test]
+fn a_bearer_in_the_environment_leaves_a_command_alone() {
+    let output = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(["tools", &hello()])
+        .env("TURBOMCP_BEARER", "exported-for-another-server")
+        .output()
+        .expect("running turbomcp");
+    assert!(stdout(&output).contains("hello"));
+}
+
 /// Options after a URL are refused, and the refusal repeats neither them
 /// (a `--bearer` token, most often) nor the URL (which can carry a key).
 #[test]
@@ -446,6 +458,36 @@ fn a_path_that_reads_as_a_pattern_is_refused() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--path"), "{pattern}: {stderr}");
     }
+    let _ = std::fs::remove_file(path);
+}
+
+/// `probe` connects once per revision and once more for its report, all
+/// with the one token `--bearer-stdin` read.
+#[test]
+fn a_probe_reads_its_bearer_from_stdin_once() {
+    use std::io::Write as _;
+    let hello = serde_json::to_string(&hello()).unwrap();
+    let path = config(
+        "probe-stdin",
+        &format!(r#"{{"mcpServers": {{"hi": {{"command": {hello}}}}}}}"#),
+    );
+    let (_gateway, addr) = listening(Command::new(env!("CARGO_BIN_EXE_turbomcp")).args([
+        "proxy",
+        "--config",
+        &path.to_string_lossy(),
+    ]));
+    let mut probe = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(["probe", "--json", "--bearer-stdin"])
+        .arg(format!("http://{addr}/mcp"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    probe.stdin.take().unwrap().write_all(b"token\n").unwrap();
+    let json: Value =
+        serde_json::from_str(&stdout(&probe.wait_with_output().unwrap())).expect("JSON");
+    assert!(json["negotiated"].is_string(), "{json}");
     let _ = std::fs::remove_file(path);
 }
 

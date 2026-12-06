@@ -378,12 +378,14 @@ pub async fn ping(target: &Target, json: bool) -> Result<()> {
 /// What a server speaks: which revisions it negotiates, who it says it is,
 /// what it declares, and how much it offers.
 pub async fn probe(target: &Target, json: bool) -> Result<()> {
+    // Once for all three connections: `--bearer-stdin` can be read only once.
+    let (upstream, auth) = target.upstream().context(Failure::Usage)?;
     let mut revisions = Vec::new();
     for (label, mode) in [
         ("2026-07-28", ConnectMode::Stateless),
         ("2025-*", ConnectMode::Stateful),
     ] {
-        let outcome = match target.connect_as(mode).await {
+        let outcome = match target.connect_as(&upstream, &auth, mode).await {
             Ok(connected) => {
                 let version = connected.client.protocol_version().clone();
                 connected.close().await;
@@ -394,7 +396,7 @@ pub async fn probe(target: &Target, json: bool) -> Result<()> {
         revisions.push((label, outcome));
     }
     let connected = target
-        .connect_as(ConnectMode::Auto)
+        .connect_as(&upstream, &auth, ConnectMode::Auto)
         .await
         .context("connecting")?;
     let client = &connected.client;

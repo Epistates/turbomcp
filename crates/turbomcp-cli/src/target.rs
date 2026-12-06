@@ -24,13 +24,10 @@ pub struct Target {
     #[arg(long, value_enum, default_value_t = Mode::Auto)]
     pub mode: Mode,
 
-    /// A bearer token for an HTTP or WebSocket server.
-    #[arg(
-        long,
-        env = "TURBOMCP_BEARER",
-        hide_env_values = true,
-        conflicts_with_all = ["bearer_stdin", "bearer_file"]
-    )]
+    /// A bearer token for an HTTP or WebSocket server. Without any
+    /// `--bearer` option, a server given by URL gets `TURBOMCP_BEARER` from
+    /// the environment; a command or a configured server never does.
+    #[arg(long, conflicts_with_all = ["bearer_stdin", "bearer_file"])]
     pub bearer: Option<String>,
 
     /// Read the bearer token from stdin (trimmed of trailing newline).
@@ -152,9 +149,25 @@ fn is_ws_url(s: &str) -> bool {
         || s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("wss://"))
 }
 
+/// The environment variable a server given by URL takes its bearer token
+/// from when no `--bearer` option gives one.
+const BEARER_ENV: &str = "TURBOMCP_BEARER";
+
 impl Target {
     /// The upstream this target names, and what to authenticate there with.
+    /// Reads `--bearer-stdin` or `--bearer-file`, so call it once per
+    /// command and pass the result to [`connect_as`](Self::connect_as).
     pub fn upstream(&self) -> Result<(Upstream, OutboundAuth)> {
+        self.upstream_with(std::env::var(BEARER_ENV).ok())
+    }
+
+    /// [`upstream`](Self::upstream), with `TURBOMCP_BEARER`'s value given.
+    fn upstream_with(&self, env_bearer: Option<String>) -> Result<(Upstream, OutboundAuth)> {
+        let by_url = self.server.is_none()
+            && self
+                .words
+                .first()
+                .is_some_and(|word| is_http_url(word) || is_ws_url(word));
         let (mut upstream, mut auth) = match (&self.server, self.words.as_slice()) {
             (Some(_), [_, ..]) => bail!("give either `--server` or a SERVER, not both"),
             (None, []) => bail!("no server: give a URL, a command, or `--config` and `--server`"),
@@ -234,6 +247,11 @@ impl Target {
                 bail!("`--bearer-file` {} is empty", path.display());
             }
             auth = OutboundAuth::bearer(token);
+        } else if by_url
+            && let Some(token) = env_bearer.map(|t| t.trim().to_owned())
+            && !token.is_empty()
+        {
+            auth = OutboundAuth::bearer(token);
         }
         Ok((upstream, auth))
     }
@@ -247,36 +265,42 @@ impl Target {
 
     /// Connect, negotiating as `--mode` says.
     pub async fn connect(&self) -> Result<Connected> {
-        self.connect_as(self.mode.into()).await
+        let (upstream, auth) = self.upstream().context(crate::Failure::Usage)?;
+        self.connect_as(&upstream, &auth, self.mode.into()).await
     }
 
-    /// Connect, negotiating with `mode`: the gateway's own connect, so a
+    /// Connect to `upstream` with `auth` (what [`upstream`](Self::upstream)
+    /// resolved), negotiating with `mode`: the gateway's own connect, so a
     /// command starts with the same environment policy, and headers get the
     /// same handling, as under `turbomcp proxy`.
-    pub async fn connect_as(&self, mode: ConnectMode) -> Result<Connected> {
-        let (upstream, auth) = self.upstream().context(crate::Failure::Usage)?;
+    pub async fn connect_as(
+        &self,
+        upstream: &Upstream,
+        auth: &OutboundAuth,
+        mode: ConnectMode,
+    ) -> Result<Connected> {
         let timeout = Duration::from_secs(self.timeout);
         let connect_fut = async {
             match self.network_policy {
                 Some(TargetNetworkPolicy::PublicOnly) => {
                     turbomcp::proxy::connect_with_policy(
-                        &upstream,
+                        upstream,
                         self.client(mode),
-                        &auth,
+                        auth,
                         turbomcp::proxy::NetworkPolicy::public_only(),
                     )
                     .await
                 }
                 Some(TargetNetworkPolicy::Default) => {
                     turbomcp::proxy::connect_with_policy(
-                        &upstream,
+                        upstream,
                         self.client(mode),
-                        &auth,
+                        auth,
                         turbomcp::proxy::NetworkPolicy::default(),
                     )
                     .await
                 }
-                None => turbomcp::proxy::connect(&upstream, self.client(mode), &auth).await,
+                None => turbomcp::proxy::connect(upstream, self.client(mode), auth).await,
             }
         };
         let (client, child) = tokio::time::timeout(timeout, connect_fut)
@@ -287,5 +311,81 @@ impl Target {
             })?
             .map_err(|e| anyhow::Error::new(e).context(crate::Failure::Connect))?;
         Ok(Connected { client, child })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        target: Target,
+    }
+
+    fn target(args: &[&str]) -> Target {
+        Line::try_parse_from(std::iter::once("turbomcp").chain(args.iter().copied()))
+            .unwrap()
+            .target
+    }
+
+    fn token(auth: &OutboundAuth) -> Option<&str> {
+        match auth {
+            OutboundAuth::Static(token) => Some(token.as_str()),
+            _ => None,
+        }
+    }
+
+    /// `TURBOMCP_BEARER` goes to a server given by URL, unless an option
+    /// gives a token. A command can't take one, and a configured server
+    /// keeps its own `auth`, so neither gets it, and neither is refused for
+    /// it.
+    #[test]
+    fn the_bearer_from_the_environment_goes_only_to_a_url() {
+        let env = || Some("from-env".to_owned());
+        let url = "https://mcp.example.com/mcp";
+
+        let (_, auth) = target(&[url]).upstream_with(env()).unwrap();
+        assert_eq!(token(&auth), Some("from-env"));
+        let (_, auth) = target(&["wss://mcp.example.com/ws"])
+            .upstream_with(env())
+            .unwrap();
+        assert_eq!(token(&auth), Some("from-env"));
+        let (_, auth) = target(&["--bearer", "flag", url])
+            .upstream_with(env())
+            .unwrap();
+        assert_eq!(token(&auth), Some("flag"));
+        let (_, auth) = target(&[url]).upstream_with(Some("  ".to_owned())).unwrap();
+        assert_eq!(token(&auth), None);
+
+        let (upstream, auth) = target(&["./server", "--verbose"])
+            .upstream_with(env())
+            .unwrap();
+        assert!(matches!(upstream, Upstream::Stdio { .. }));
+        assert_eq!(token(&auth), None);
+
+        let path =
+            std::env::temp_dir().join(format!("turbomcp-cli-target-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"mcpServers": {
+                "own": {"url": "https://a.example.com/mcp", "turbomcp": {"auth": {"bearer": "configured"}}},
+                "none": {"url": "https://b.example.com/mcp"}
+            }}"#,
+        )
+        .unwrap();
+        let config = path.to_string_lossy();
+        let (_, auth) = target(&["--config", &config, "--server", "own"])
+            .upstream_with(env())
+            .unwrap();
+        assert_eq!(token(&auth), Some("configured"));
+        let (_, auth) = target(&["--config", &config, "--server", "none"])
+            .upstream_with(env())
+            .unwrap();
+        assert_eq!(token(&auth), None);
+        let _ = std::fs::remove_file(&path);
     }
 }

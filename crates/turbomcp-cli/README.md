@@ -152,7 +152,10 @@ is, what it declares, and how much it offers. A call's arguments are
 the protocol's own shapes for scripts. `--mode stateless|stateful` pins the
 protocol model; `--header 'Name: value'` and `--bearer` authenticate to an HTTP or
 WebSocket server (refused for a command, which takes credentials from its
-environment); `--inherit-env safe|all|none` says what a command inherits;
+environment), `--bearer-stdin` and `--bearer-file` read the token rather than
+take it on the command line, and without any of them a server given by URL
+gets `TURBOMCP_BEARER` from the environment (a configured server keeps its
+own `auth`); `--inherit-env safe|all|none` says what a command inherits;
 `--timeout` bounds each request. Text a server sent is printed with control
 characters escaped.
 
