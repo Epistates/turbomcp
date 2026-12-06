@@ -16,7 +16,8 @@
 //!
 //! The interactive step is the embedding application's: [`OAuthClient::begin`]
 //! returns the URL to open; the redirect callback goes to
-//! [`OAuthClient::complete`].
+//! [`OAuthClient::complete`]. A native or CLI client can receive that
+//! redirect with a [`LoopbackListener`] (RFC 8252 §7.3).
 
 pub mod challenge;
 pub mod discovery;

@@ -29,8 +29,9 @@ network = ["dep:reqwest", "dep:tokio", "dep:ipnet"]
 http-jwks = ["network", "jwt", "dep:parking_lot", "dep:tracing"]
 # The OAuth 2.1 *client* half: authorization-code + PKCE flows, RFC 9728/8414
 # discovery, client registration (CIMD / pre-registered / DCR), RFC 9207 iss
-# validation, issuer-keyed credential store.
-oauth-client = ["network", "tokio/io-util", "dep:url", "dep:subtle", "dep:sha2", "dep:base64", "dep:getrandom", "dep:parking_lot"]
+# validation, issuer-keyed credential store, and the RFC 8252 loopback
+# redirect listener (served with the hyper reqwest already builds on).
+oauth-client = ["network", "tokio/rt", "tokio/macros", "dep:url", "dep:subtle", "dep:sha2", "dep:base64", "dep:getrandom", "dep:parking_lot", "dep:hyper", "dep:hyper-util"]
 # Opaque access tokens validated by RFC 7662 introspection against the
 # authorization server, with a short SHA-256-keyed answer cache.
 introspection = [
@@ -51,6 +52,8 @@ tracing = { workspace = true, optional = true }
 futures = { workspace = true }
 
 reqwest = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["server", "http1"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
 tokio = { workspace = true, features = ["net", "sync", "time"], optional = true }
 url = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }

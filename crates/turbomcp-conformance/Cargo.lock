@@ -2757,6 +2757,8 @@ dependencies = [
  "base64",
  "futures",
  "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "jsonwebtoken",
  "parking_lot 0.13.0",

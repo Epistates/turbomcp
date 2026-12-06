@@ -767,7 +767,7 @@ impl OAuthClient {
 /// byte, so comparing a secret-ish token (here the CSRF `state`) leaks no
 /// timing signal about how much of it matched. Length still differs fast — the
 /// `state` length is fixed by `CsrfToken::new_random`, so that is not sensitive.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     bool::from(a.ct_eq(b))
 }

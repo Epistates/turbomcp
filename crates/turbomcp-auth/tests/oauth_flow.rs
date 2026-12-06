@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Form, Query, State};
 use axum::http::StatusCode;
@@ -19,7 +20,8 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 
 use turbomcp_auth::client::{
-    CallbackParams, DynamicRegistration, OAuthClient, RegistrationStrategy, parse_bearer_challenge,
+    CallbackParams, DynamicRegistration, LoopbackListener, OAuthClient, RegistrationStrategy,
+    parse_bearer_challenge,
 };
 
 /// What the mock AS observed + its per-test behavior switches.
@@ -238,16 +240,139 @@ async fn browser(authorize_url: &str) -> CallbackParams {
 }
 
 fn engine(base: &str) -> OAuthClient {
+    engine_redirecting_to(base, "http://127.0.0.1:19999/callback")
+}
+
+fn engine_redirecting_to(base: &str, redirect_uri: &str) -> OAuthClient {
     OAuthClient::new(
         format!("{base}/mcp"),
-        "http://127.0.0.1:19999/callback",
+        redirect_uri,
         RegistrationStrategy::Dynamic(DynamicRegistration::native(
             "turbomcp-test",
-            vec!["http://127.0.0.1:19999/callback".to_owned()],
+            vec![redirect_uri.to_owned()],
         )),
     )
     .with_network_policy(turbomcp_auth::NetworkPolicy::default())
     .expect("the mock authorization server is on loopback")
+}
+
+/// The listener's `host:port`, from its redirect URI.
+fn authority(redirect_uri: &str) -> String {
+    let rest = redirect_uri.strip_prefix("http://").unwrap();
+    rest[..rest.find('/').unwrap()].to_owned()
+}
+
+/// Whatever reaches the loopback listener first (an idle preconnect, a
+/// favicon fetch, a forged callback without the authorization's `state`, the
+/// right `state` with the wrong method) is answered and waited out. The
+/// browser's real redirect ends the wait, its parameters complete the
+/// authorization, and the port closes behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_loopback_listener_waits_for_its_own_redirect() {
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let listener = LoopbackListener::bind().await.unwrap();
+    let redirect_uri = listener.redirect_uri();
+    let authority = authority(&redirect_uri);
+    let engine = engine_redirecting_to(&base, &redirect_uri);
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+
+    let browser = async {
+        // Opened first and never used: served beside the rest, not before.
+        let _idle = tokio::net::TcpStream::connect(&authority).await.unwrap();
+        let http = reqwest::Client::new();
+        let status = |request: reqwest::RequestBuilder| async move {
+            request.send().await.unwrap().status().as_u16()
+        };
+        let favicon = format!("http://{authority}/favicon.ico");
+        assert_eq!(status(http.get(favicon)).await, 404);
+        assert_eq!(status(http.get(&redirect_uri)).await, 400);
+        let forged = format!("{redirect_uri}?code=forged&state=forged");
+        assert_eq!(status(http.get(forged)).await, 400);
+        let posted = format!("{redirect_uri}?code=x&state={}", urlencode(&pending.state));
+        assert_eq!(status(http.post(posted)).await, 405);
+        // The authorization server redirects the browser to the listener.
+        let page = http.get(&pending.authorize_url).send().await.unwrap();
+        assert_eq!(page.status().as_u16(), 200);
+        let cache = page.headers().get("cache-control").cloned();
+        assert_eq!(
+            cache.as_ref().and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let text = page.text().await.unwrap();
+        assert!(text.contains("Sign-in is complete"), "{text}");
+    };
+    let (callback, ()) = tokio::join!(
+        listener.wait_for_callback(&pending, Duration::from_secs(30)),
+        browser
+    );
+    let callback = callback.unwrap();
+    assert_eq!(callback.code.as_deref(), Some("code-1"));
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap();
+    assert_eq!(tokens.access_token.as_str(), "access-1");
+    assert!(tokio::net::TcpStream::connect(&authority).await.is_err());
+}
+
+/// A redirect with the authorization's `state` and the server's `error`
+/// ends the wait too. Its page says sign-in didn't complete without
+/// repeating the error, and `complete` reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_redirect_ends_the_wait_and_its_page_says_so() {
+    let state = Shared::default();
+    state.lock().unwrap().deny = Some((
+        "access_denied".into(),
+        Some("the user declined consent".into()),
+    ));
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let listener = LoopbackListener::bind().await.unwrap();
+    let engine = engine_redirecting_to(&base, &listener.redirect_uri());
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+
+    let browser = async {
+        let page = reqwest::get(&pending.authorize_url).await.unwrap();
+        assert_eq!(page.status().as_u16(), 200);
+        let text = page.text().await.unwrap();
+        assert!(text.contains("didn't complete"), "{text}");
+        assert!(!text.contains("declined"), "{text}");
+    };
+    let (callback, ()) = tokio::join!(
+        listener.wait_for_callback(&pending, Duration::from_secs(30)),
+        browser
+    );
+    let callback = callback.unwrap();
+    assert_eq!(callback.error.as_deref(), Some("access_denied"));
+    let err = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("access_denied"), "{err}");
+}
+
+/// With no redirect, the wait ends at its timeout, and a callback path that
+/// isn't a path is refused at bind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_for_a_redirect_times_out() {
+    let base = spawn_mock(Shared::default()).await;
+    let listener = LoopbackListener::bind_path("/cb").await.unwrap();
+    assert!(listener.redirect_uri().starts_with("http://127.0.0.1:"));
+    assert!(listener.redirect_uri().ends_with("/cb"));
+    let engine = engine_redirecting_to(&base, &listener.redirect_uri());
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let err = listener
+        .wait_for_callback(&pending, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(LoopbackListener::bind_path("cb").await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
