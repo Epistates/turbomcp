@@ -10,6 +10,7 @@ use std::io::Write as _;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use turbomcp::client::ConnectMode;
+use turbomcp::methods;
 use turbomcp::neutral;
 use turbomcp_protocol::v2026_07_28::types as wire;
 
@@ -361,18 +362,30 @@ pub async fn prompt(
     Ok(())
 }
 
-/// Send an MCP `ping` and report round-trip latency.
+/// Time one round trip to the server: a `ping`, or on `2026-07-28`, which
+/// removed `ping`, a `server/discover` (any request proves liveness there).
 pub async fn ping(target: &Target, json: bool) -> Result<()> {
     let connected = target.connect().await?;
+    let client = &connected.client;
+    let stateless = client.protocol_version().is_stateless();
+    let method = if stateless {
+        methods::request::DISCOVER
+    } else {
+        methods::request::PING
+    };
     let start = std::time::Instant::now();
-    let res = connected.client.ping().await;
+    let res = if stateless {
+        client.request(method, Map::new()).await.map(drop)
+    } else {
+        client.ping().await
+    };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     connected.close().await;
-    res.map_err(failed("pinging server"))?;
+    res.map_err(failed(format!("sending `{method}`")))?;
     if json {
-        return print_json(&json!({ "ok": true, "latencyMs": elapsed_ms }));
+        return print_json(&json!({ "ok": true, "method": method, "latencyMs": elapsed_ms }));
     }
-    write_line(&format!("pong ({elapsed_ms:.1} ms)"))
+    write_line(&format!("pong ({elapsed_ms:.1} ms, {method})"))
 }
 
 /// What a server speaks: which revisions it negotiates, who it says it is,

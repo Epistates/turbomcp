@@ -196,6 +196,28 @@ fn a_probe_reports_every_revision_the_server_speaks() {
     assert!(json["capabilities"]["tools"].is_object());
 }
 
+/// A ping times one round trip, for people and for scripts. 2026-07-28
+/// removed `ping`, so there it times `server/discover`.
+#[test]
+fn a_ping_reports_its_round_trip_on_every_revision() {
+    let out = stdout(&turbomcp(&["ping", &hello()]));
+    assert!(
+        out.starts_with("pong (") && out.trim_end().ends_with(" ms, server/discover)"),
+        "{out}"
+    );
+    let json: Value = serde_json::from_str(&stdout(&turbomcp(&[
+        "ping",
+        "--json",
+        "--mode",
+        "stateful",
+        &hello(),
+    ])))
+    .unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["method"], "ping");
+    assert!(json["latencyMs"].is_number(), "{json}");
+}
+
 /// A configuration file with `body`, unique to `test`.
 fn config(test: &str, body: &str) -> PathBuf {
     let path =

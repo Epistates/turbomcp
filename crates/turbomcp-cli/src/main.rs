@@ -150,7 +150,8 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
-    /// Send a `ping` request to check server liveness and round-trip latency.
+    /// Check a server is alive and time one round trip (`ping`, or
+    /// `server/discover` on 2026-07-28, which has no `ping`).
     Ping {
         /// Print JSON.
         #[arg(long)]
