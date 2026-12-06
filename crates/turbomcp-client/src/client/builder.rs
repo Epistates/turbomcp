@@ -480,8 +480,10 @@ impl ClientBuilder {
                 result,
             )));
         }
-        // Answered, but serving only revisions reached through `initialize`.
-        if listed.iter().any(ProtocolVersion::is_stateful) {
+        // Answered, but serving only revisions reached through `initialize`
+        // (one this client speaks: `is_stateful` is true of `2024-11-05` and
+        // `2025-03-26` too).
+        if listed.iter().any(|v| ProtocolVersion::STATEFUL.contains(v)) {
             return Ok(None);
         }
         Err(ClientError::Protocol(format!(
@@ -552,7 +554,7 @@ impl ClientBuilder {
             .get("protocolVersion")
             .and_then(Value::as_str)
             .map_or_else(|| requested.clone(), ProtocolVersion::from_wire);
-        if !negotiated.is_stateful() {
+        if !ProtocolVersion::STATEFUL.contains(&negotiated) {
             return Err(ClientError::Protocol(format!(
                 "server negotiated `{negotiated}`, which this client cannot speak \
                  over the `initialize` handshake (it serves {:?})",
@@ -605,7 +607,10 @@ pub(super) fn probe_error(error: ClientError) -> ClientResult<Option<Handshake>>
                         .collect()
                 })
                 .unwrap_or_default();
-            if supported.iter().any(ProtocolVersion::is_stateful) {
+            if supported
+                .iter()
+                .any(|v| ProtocolVersion::STATEFUL.contains(v))
+            {
                 return Ok(None);
             }
             return Err(ClientError::Protocol(format!(

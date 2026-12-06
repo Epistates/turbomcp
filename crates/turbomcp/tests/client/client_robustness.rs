@@ -386,3 +386,45 @@ async fn requests_during_transport_teardown_fail_closed_promptly() {
     );
     connection.close().await;
 }
+
+/// A server that answers `initialize` with a revision this client doesn't
+/// speak gets the handshake refused, as the lifecycle spec says ("SHOULD
+/// disconnect"). `2025-03-26` uses the same handshake, which is what once
+/// let it through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_negotiating_an_unsupported_stateful_revision_is_refused() {
+    for answered in ["2025-03-26", "2024-11-05"] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (rd, mut wr) = split(server_io);
+            let mut lines = BufReader::new(rd).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("initialize") {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": answered,
+                            "capabilities": {},
+                            "serverInfo": { "name": "old", "version": "0.1.0" },
+                        },
+                    });
+                    wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let (c_rd, c_wr) = split(client_io);
+        let transport = LineTransport::new(BufReader::new(c_rd), c_wr, SerdeJsonCodec);
+        let result = ClientBuilder::new("robustness", "1.0.0")
+            .with_connect_mode(ConnectMode::Stateful)
+            .with_timeout(Duration::from_secs(5))
+            .connect(transport)
+            .await;
+        assert!(
+            matches!(&result, Err(ClientError::Protocol(m)) if m.contains(answered)),
+            "{answered} must be refused, got {:?}",
+            result.map(|_| ())
+        );
+    }
+}

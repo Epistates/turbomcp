@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-proxy` prevents upstream `insufficient_scope` scope widening past configured scopes, binds URL `elicitationId` exclusively, disables per-link response caches on shared/exchanged links, blocks `Authorization` and hop-by-hop/framing headers in `Upstream::with_header` consistently across HTTP and WebSocket upstreams, fails closed on WebSocket + dynamic OAuth, adds `RemoteServerBuilder::with_name` and `connect_with_policy`.
   - `turbomcp-cli` adds `ping`, `--bearer-stdin`, `--bearer-file`, `--network-policy`, config size cap, nested `${FOO:-${BAR}}` / `$$${VAR}` interpolation, Unicode BiDi escaping, and `-32601` tolerance on `resources/templates/list`.
 
+### Fixed
+
+- **The client refuses a server that negotiates a stateful revision it doesn't speak** (`turbomcp-client`). A server answering `initialize` with `2025-03-26` or `2024-11-05` was accepted, and the client went on speaking a revision the server hadn't agreed to. It is now `ClientError::Protocol`, naming the revision. The probe that picks a handshake likewise counts only the stateful revisions this client supports.
+
 ## [4.0.0-beta.3] - 2026-11-30
 
 ### Upgrading from 4.0.0-beta.2
