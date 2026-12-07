@@ -1,6 +1,9 @@
 //! [`MetricsLayer`] — a [`tower::Layer`] recording the MCP semantic
-//! conventions' `mcp.server.operation.duration` histogram for each request,
-//! plus an in-flight counter.
+//! conventions' `mcp.server.operation.duration` histogram for each request
+//! and notification, plus an in-flight counter, and the
+//! `mcp.client.operation.duration` histogram for each request and
+//! notification the server sends its client (sampling, elicitation, roots,
+//! log messages, progress, list changes) through the request's connection.
 //!
 //! Like [`TraceContextLayer`](crate::TraceContextLayer) it is transport-
 //! agnostic (it sees `JsonRpcMessage`) and composes around a dispatcher as
@@ -14,7 +17,7 @@
 //! Each measurement carries `mcp.method.name`, `mcp.protocol.version`,
 //! `gen_ai.operation.name = execute_tool` on tool calls, the call's
 //! `gen_ai.tool.name` / `gen_ai.prompt.name`, and, when they apply,
-//! `error.type` and `rpc.response.status_code`. The method comes off the wire,
+//! `error.type` and `rpc.status_code`. The method comes off the wire,
 //! so it is one of the spec's names (or one registered with
 //! [`MetricsLayer::with_methods`]) or `_OTHER`; the version is a supported
 //! revision or `other`. A tool or prompt name is recorded only when the server
@@ -41,6 +44,8 @@ use crate::semconv::{self, DURATION_BOUNDARIES, Outcome, Target};
 #[derive(Clone)]
 struct Instruments {
     duration: Histogram<f64>,
+    /// What the server sends its client, as its sender sees it.
+    sent: Histogram<f64>,
     in_flight: UpDownCounter<i64>,
     session_duration: Histogram<f64>,
 }
@@ -57,11 +62,21 @@ impl Instruments {
                 .with_unit("s")
                 .with_boundaries(DURATION_BOUNDARIES.to_vec())
                 .build(),
+            sent: meter
+                .f64_histogram("mcp.client.operation.duration")
+                .with_description(
+                    "Duration of an MCP request as observed by the sender, from sending it \
+                     until its response is received.",
+                )
+                .with_unit("s")
+                .with_boundaries(DURATION_BOUNDARIES.to_vec())
+                .build(),
             // The conventions define no in-flight instrument, hence the vendor
             // prefix.
             in_flight: meter
                 .i64_up_down_counter("turbomcp.server.active_operations")
                 .with_description("MCP requests in flight.")
+                .with_unit("{operation}")
                 .build(),
             session_duration: meter
                 .f64_histogram("mcp.server.session.duration")
@@ -127,9 +142,11 @@ impl Default for MetricsLayer {
     }
 }
 
-/// `mcp.server.session.duration`, for each stateful session that ends:
-/// register the layer with `ServerBuilder::with_session_observer` as well as
-/// composing it.
+/// `mcp.server.session.duration`, for each stateful session that ends,
+/// labelled with `mcp.protocol.version`, the `network.protocol.name` of the
+/// connection that opened it, and `error.type = connection_lost` when its
+/// connection failed under it: register the layer with
+/// `ServerBuilder::with_session_observer` as well as composing it.
 ///
 /// ```ignore
 /// let metrics = MetricsLayer::new();
@@ -139,13 +156,25 @@ impl Default for MetricsLayer {
 /// ```
 impl turbomcp_service::SessionObserver for MetricsLayer {
     fn session_ended(&self, session: &turbomcp_service::EndedSession<'_>) {
-        self.instruments.session_duration.record(
-            session.duration.as_secs_f64(),
-            &[KeyValue::new(
-                semconv::MCP_PROTOCOL_VERSION,
-                semconv::version_label(session.protocol_version),
-            )],
-        );
+        let mut labels = vec![KeyValue::new(
+            semconv::MCP_PROTOCOL_VERSION,
+            semconv::version_label(session.protocol_version),
+        )];
+        if let Some(name) = session.network_protocol_name {
+            labels.push(KeyValue::new(
+                semconv::NETWORK_PROTOCOL_NAME,
+                name.to_owned(),
+            ));
+        }
+        // "If and only if session ends with an error": a client's `DELETE`,
+        // its closing the connection, and idling out are how sessions end;
+        // a connection that failed under it is the error.
+        if session.reason == turbomcp_service::SessionEndReason::Failed {
+            labels.push(KeyValue::new(semconv::ERROR_TYPE, "connection_lost"));
+        }
+        self.instruments
+            .session_duration
+            .record(session.duration.as_secs_f64(), &labels);
     }
 }
 
@@ -163,6 +192,10 @@ impl<S> Layer<S> for MetricsLayer {
             inner,
             instruments: Arc::clone(&self.instruments),
             extra_methods: Arc::clone(&self.extra_methods),
+            sender: crate::outbound::Sender::measured(
+                self.instruments.sent.clone(),
+                Arc::clone(&self.extra_methods),
+            ),
         }
     }
 }
@@ -173,6 +206,8 @@ pub struct Metrics<S> {
     inner: S,
     instruments: Arc<Instruments>,
     extra_methods: Arc<[String]>,
+    /// Measures what the server sends the client while it handles a request.
+    sender: Arc<crate::outbound::Sender>,
 }
 
 impl<S> core::fmt::Debug for Metrics<S> {
@@ -207,12 +242,14 @@ where
     }
 
     fn call(&mut self, mut req: McpRequest) -> Self::Future {
-        // Only requests are measured: they are the operations with a result.
-        let pending = match &req.message {
-            JsonRpcMessage::Request(r) => {
+        self.sender.watch(&mut req);
+        // Requests and notifications are operations ("MCP request or
+        // notification duration"); a response answers one of ours.
+        let pending = match req.message.method() {
+            Some(method) => {
                 let mut base = vec![KeyValue::new(
                     semconv::MCP_METHOD_NAME,
-                    semconv::method_label(&r.method, &self.extra_methods).into_owned(),
+                    semconv::method_label(method, &self.extra_methods).into_owned(),
                 )];
                 if let Some(version) = semconv::protocol_version(&req.message) {
                     base.push(KeyValue::new(semconv::MCP_PROTOCOL_VERSION, version));
@@ -222,7 +259,7 @@ where
                 }
                 let target = Target::of(&req.message);
                 let found = matches!(target, Some(Target::Tool(_)))
-                    .then(turbomcp_service::spi::TargetFound::default);
+                    .then(|| semconv::target_found(&mut req.extensions));
                 Some(Pending {
                     base,
                     target,
@@ -230,13 +267,8 @@ where
                     found,
                 })
             }
-            _ => None,
+            None => None,
         };
-        if let Some(pending) = &pending
-            && let Some(found) = &pending.found
-        {
-            req.extensions.insert(found.clone());
-        }
         let inner = self.inner.call(req);
         if let Some(pending) = &pending {
             self.instruments.in_flight.add(1, &pending.base);
@@ -280,32 +312,30 @@ fn record(instruments: &Instruments, pending: Pending, outcome: &Outcome, start:
     let elapsed = start.elapsed().as_secs_f64();
     instruments.in_flight.add(-1, &pending.base);
     let mut labels = pending.base;
-    // A failed call names its tool only if the server found it.
-    let unresolved =
-        outcome.error_type.is_some() && pending.found.as_ref().is_some_and(|found| !found.is_set());
-    match &pending.target {
-        Some(Target::Tool(name)) => {
-            labels.push(KeyValue::new(
-                semconv::GEN_AI_OPERATION_NAME,
-                "execute_tool",
-            ));
-            if !outcome.unknown_target && !unresolved {
-                labels.push(KeyValue::new(semconv::GEN_AI_TOOL_NAME, name.clone()));
+    if let Some(target) = &pending.target {
+        let named = outcome.names(target, pending.found.as_ref());
+        match target {
+            Target::Tool(name) => {
+                labels.push(KeyValue::new(
+                    semconv::GEN_AI_OPERATION_NAME,
+                    "execute_tool",
+                ));
+                if named {
+                    labels.push(KeyValue::new(semconv::GEN_AI_TOOL_NAME, name.clone()));
+                }
             }
+            Target::Prompt(name) if named => {
+                labels.push(KeyValue::new(semconv::GEN_AI_PROMPT_NAME, name.clone()));
+            }
+            _ => {}
         }
-        // Nothing looks a prompt up before its handler runs, so a failed
-        // `prompts/get` never proves its name was checked.
-        Some(Target::Prompt(name)) if !outcome.unknown_target && outcome.error_type.is_none() => {
-            labels.push(KeyValue::new(semconv::GEN_AI_PROMPT_NAME, name.clone()));
-        }
-        _ => {}
     }
     if let Some(error_type) = &outcome.error_type {
         labels.push(KeyValue::new(semconv::ERROR_TYPE, error_type.to_string()));
     }
     if let Some(code) = outcome.status_code {
         labels.push(KeyValue::new(
-            semconv::RPC_RESPONSE_STATUS_CODE,
+            semconv::RPC_STATUS_CODE,
             semconv::status_code_label(code).into_owned(),
         ));
     }
@@ -829,6 +859,37 @@ mod tests {
             ),
             1
         );
+    }
+
+    /// Every instrument says what it counts or measures: the durations in
+    /// seconds, the in-flight count in operations (UCUM's `{operation}`).
+    #[tokio::test]
+    async fn every_instrument_has_its_unit() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let mut svc =
+            MetricsLayer::with_meter(&provider.meter("test")).layer(Inner { fail: false });
+        let ping: JsonRpcMessage = JsonRpcRequest::new(1, "ping", None).into();
+        svc.ready().await.unwrap().call(ping.into()).await.unwrap();
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let units: std::collections::HashMap<String, String> = finished
+            .last()
+            .expect("a snapshot")
+            .scope_metrics()
+            .flat_map(|scope| scope.metrics())
+            .map(|m| (m.name().to_owned(), m.unit().to_owned()))
+            .collect();
+        assert_eq!(units["mcp.server.operation.duration"], "s");
+        assert_eq!(units["turbomcp.server.active_operations"], "{operation}");
     }
 
     #[test]

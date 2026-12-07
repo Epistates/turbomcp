@@ -2,12 +2,13 @@
 //! module at once compiles and each name means one thing: `everything`
 //! fails to compile on an ambiguous name (`ambiguous_glob_reexports`).
 //!
-//! Three names are each two items, on purpose, the way `std` has an
+//! Four names are each two items, on purpose, the way `std` has an
 //! `io::Result` and a `fmt::Result`, and are meant to be written qualified:
 //! `client` (the MCP client, `turbomcp::client`, and the OAuth client flow,
 //! `turbomcp::auth::client`), `serve` (the raw driver, `turbomcp::serve`, and
-//! `turbomcp::testing::serve`) and `connect` (`turbomcp::testing::connect`
-//! and `turbomcp::proxy::connect`). `everything` names which it means, as a
+//! `turbomcp::testing::serve`), `connect` (`turbomcp::testing::connect`
+//! and `turbomcp::proxy::connect`) and `ALL` (`methods::request::ALL` and
+//! `methods::notification::ALL`). `everything` names which it means, as a
 //! crate that glob-imports both would have to; any other shared name that
 //! isn't one item fails it.
 #![deny(ambiguous_glob_reexports)]
@@ -44,9 +45,10 @@ pub mod everything {
     #[cfg(feature = "telemetry")]
     pub use turbomcp::telemetry::*;
 
-    // The three names that are two items each.
+    // The four names that are two items each.
     #[cfg(feature = "client")]
     pub use turbomcp::client;
+    pub use turbomcp::methods::request::ALL;
     pub use turbomcp::serve;
     #[cfg(feature = "client")]
     pub use turbomcp::testing::connect;

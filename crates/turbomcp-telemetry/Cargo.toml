@@ -11,6 +11,9 @@ repository = "https://github.com/Epistates/turbomcp"
 homepage = "https://turbomcp.org"
 keywords = ["mcp", "opentelemetry", "tracing", "metrics"]
 categories = ["development-tools::debugging", "network-programming"]
+# The vendored OpenTelemetry convention models (Apache-2.0) the conformance
+# test reads: test input, not part of the library.
+exclude = ["tests/fixtures/"]
 
 [dependencies]
 turbomcp-core = { workspace = true }
@@ -32,33 +35,41 @@ sha2 = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 
-# The OTLP export pipeline (gRPC via tonic) + a turnkey subscriber installer.
+# The OTLP export pipeline (HTTP/protobuf and gRPC) + a turnkey subscriber installer.
 # Off by default: the TraceContextLayer + W3C propagation + redaction work with
 # any `tracing` subscriber and pull no network/runtime deps.
 opentelemetry-otlp = { workspace = true, optional = true, features = ["metrics"] }
 tracing-subscriber = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
+# Reads the scheme of the collector's endpoint, to give an `https` one TLS.
+http = { workspace = true, optional = true }
 
 [features]
 default = []
 # `ClientTelemetry`: client spans, `mcp.client.operation.duration`, and trace
 # context injected into each request's `_meta`.
 client = ["dep:turbomcp-client"]
-# OTLP over gRPC (tonic).
+# OTLP over gRPC (tonic), with TLS for an `https` collector: rustls on
+# aws-lc (the provider the rest of the stack uses) and the OS trust store.
 otlp-grpc = [
     "dep:opentelemetry-otlp",
     "dep:tokio",
+    "dep:http",
     "opentelemetry_sdk/rt-tokio",
     "opentelemetry-otlp/grpc-tonic",
+    "opentelemetry-otlp/tls-aws-lc",
+    "opentelemetry-otlp/tls-roots",
     "dep:tracing-subscriber",
 ]
-# OTLP over HTTP/protobuf (reqwest + rustls).
+# OTLP over HTTP/protobuf (reqwest + rustls). The blocking client: the
+# exporters run on the SDK's own threads, outside any Tokio runtime, where
+# the async client panics.
 otlp-http = [
     "dep:opentelemetry-otlp",
     "dep:tokio",
     "opentelemetry_sdk/rt-tokio",
     "opentelemetry-otlp/http-proto",
-    "opentelemetry-otlp/reqwest-client",
+    "opentelemetry-otlp/reqwest-blocking-client",
     "opentelemetry-otlp/reqwest-rustls",
     "dep:tracing-subscriber",
 ]
@@ -77,6 +88,10 @@ opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 # the subscriber's `try_init` then also bridges the `log` crate.
 tracing-subscriber = { workspace = true, features = ["tracing-log"] }
 log = { workspace = true }
+# The pinned OpenTelemetry MCP convention models, for the conformance test.
+serde-saphyr = { workspace = true }
+# A stand-in OTLP collector, for the export tests.
+axum = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true

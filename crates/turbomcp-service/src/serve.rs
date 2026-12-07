@@ -325,6 +325,8 @@ where
     let limiter = Arc::new(Semaphore::new(capacity));
     // Fired at EOF: see `ConnectionClosed`.
     let closed = turbomcp_core::CancellationToken::new();
+    // Set if the connection ends in failure: see `ConnectionFailed`.
+    let failed = crate::session_observer::ConnectionFailed::default();
     let mut eof = false;
     let controls = Arc::new(Semaphore::new(
         max_control_in_flight.clamp(1, Semaphore::MAX_PERMITS),
@@ -406,7 +408,8 @@ where
                 .with(admission.clone())
                 .with(connection_id.clone())
                 .with(peer.clone())
-                .with(turbomcp_core::ConnectionClosed(closed.clone()));
+                .with(turbomcp_core::ConnectionClosed(closed.clone()))
+                .with(failed.clone());
             if let Some(identity) = &identity {
                 request.extensions.insert(identity.clone());
             }
@@ -700,6 +703,11 @@ where
             Ok(()) => close,
         }
     };
+    // A session tied to the connection ends as failed rather than closed:
+    // said before the service, and the session with it, can be dropped.
+    if ended.is_err() {
+        failed.set();
+    }
     // The connection is over, however it ended: whatever still runs for it
     // hears so (at EOF it heard already, after `eof_grace`).
     closed.cancel();

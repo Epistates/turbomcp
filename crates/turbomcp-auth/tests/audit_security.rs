@@ -108,8 +108,10 @@ async fn an_outage_serves_the_last_good_key_set() {
             async move {
                 if serving.load(Ordering::SeqCst) {
                     Ok(Json(json!({ "keys": [
-                        { "kty": "oct", "k": "c2VjcmV0LXNpZ25pbmcta2V5LTMyLWJ5dGVzLWxvbmc", "kid": "sig" },
-                        { "kty": "oct", "k": "c2VjcmV0LXNpZ25pbmcta2V5LTMyLWJ5dGVzLWxvbmc", "kid": "enc", "use": "enc" },
+                        // Public keys, as an issuer publishes them (a fetched
+                        // set drops symmetric ones).
+                        { "kty": "OKP", "crv": "Ed25519", "x": "c2VjcmV0LXNpZ25pbmcta2V5LTMyLWJ5dGVzLWxvbmc", "kid": "sig" },
+                        { "kty": "OKP", "crv": "Ed25519", "x": "c2VjcmV0LXNpZ25pbmcta2V5LTMyLWJ5dGVzLWxvbmc", "kid": "enc", "use": "enc" },
                     ]})))
                 } else {
                     Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)

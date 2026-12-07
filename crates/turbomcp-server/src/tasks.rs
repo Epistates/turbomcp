@@ -343,7 +343,7 @@ impl TaskWork {
             max_run_ms,
             grace,
         } = self;
-        let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
+        let span = tracing::info_span!("turbomcp.task", "turbomcp.task.id" = %task_id);
         let fut = async move {
             store.work_started(&task_id).await;
             {

@@ -189,13 +189,15 @@ impl TaskInputRelay {
                 TaskOwner::Anonymous => crate::mrtr::PendingScope::Anonymous,
             };
             let (answer, guard) = self.pending.register(id.clone(), scope);
-            if stream
-                .send(related_request(id, &request, task_id))
-                .await
-                .is_err()
-            {
+            let (message, watched) = related_request(&stream, id, &request, task_id);
+            if stream.send(message).await.is_err() {
                 // Gone between the check and the send: the next stream
                 // carries it.
+                if let Some(watched) = watched {
+                    watched.finish(Err(&turbomcp_core::McpError::transport(
+                        "server→client channel closed",
+                    )));
+                }
                 self.release(task_id, &key);
                 continue;
             }
@@ -206,6 +208,7 @@ impl TaskInputRelay {
                     store: Arc::clone(&store),
                     owner: owner.clone(),
                     done: done.clone(),
+                    watched,
                 },
                 answer,
                 guard,
@@ -222,7 +225,7 @@ impl TaskInputRelay {
     /// Hand the client's answer to the task, which resumes the handler.
     async fn await_answer(
         self: Arc<Self>,
-        a: Answer,
+        mut a: Answer,
         answer: tokio::sync::oneshot::Receiver<turbomcp_core::JsonRpcResponse>,
         _guard: PendingGuard,
     ) {
@@ -231,6 +234,20 @@ impl TaskInputRelay {
             response = answer => response,
         };
         let Ok(response) = response else { return };
+        if let Some(watched) = a.watched.take() {
+            match (&response.result, &response.error) {
+                (Some(result), None) => watched.finish(Ok(result)),
+                (_, Some(e)) => {
+                    watched.finish(Err(&turbomcp_core::McpError::rpc(
+                        e.code,
+                        e.message.clone(),
+                    )));
+                }
+                _ => watched.finish(Err(&turbomcp_core::McpError::internal(
+                    "client answered task input request with an empty response",
+                ))),
+            }
+        }
         match (response.result, response.error) {
             (Some(result), None) => {
                 let answers = Map::from_iter([(a.key.clone(), result)]);
@@ -282,6 +299,8 @@ struct Answer {
     store: Arc<dyn TaskBackend>,
     owner: TaskOwner,
     done: CancellationToken,
+    /// The observers watching the request, until its answer arrives.
+    watched: Option<Box<dyn turbomcp_service::PeerScope>>,
 }
 
 /// Held by a task's work while it runs; dropping it ends the relay.
@@ -320,8 +339,14 @@ impl Drop for ResultStream {
 
 /// `request` (a `{ method, params }` object) as a JSON-RPC request with id
 /// `id`, its `_meta` naming the task ("The receiver MUST include the
-/// `io.modelcontextprotocol/related-task` metadata in the request").
-fn related_request(id: RequestId, request: &Value, task_id: &str) -> JsonRpcMessage {
+/// `io.modelcontextprotocol/related-task` metadata in the request"), and
+/// the scope of whoever watches what goes out on `stream`.
+fn related_request(
+    stream: &Peer,
+    id: RequestId,
+    request: &Value,
+    task_id: &str,
+) -> (JsonRpcMessage, Option<Box<dyn turbomcp_service::PeerScope>>) {
     let method = request
         .get("method")
         .and_then(Value::as_str)
@@ -331,5 +356,7 @@ fn related_request(id: RequestId, request: &Value, task_id: &str) -> JsonRpcMess
         .get("params")
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
-    JsonRpcRequest::new(id, method, Some(with_related_task(params, task_id))).into()
+    let mut params = Some(with_related_task(params, task_id));
+    let watched = stream.observe(Some(&id), &method, &mut params);
+    (JsonRpcRequest::new(id, method, params).into(), watched)
 }

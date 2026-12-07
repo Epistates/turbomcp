@@ -66,6 +66,10 @@ pub struct SessionState {
     /// resolution), when the transport has one. `None` over a pipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_address: Option<String>,
+    /// The `network.protocol.name` of the connection `initialize` arrived on
+    /// (`http`, `websocket`), when it had one. `None` over a pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_protocol: Option<String>,
     /// Whether the client has sent `notifications/initialized` to complete the
     /// stateful handshake.
     #[serde(default)]
@@ -89,6 +93,7 @@ impl SessionState {
             log_level: None,
             created_at: SystemTime::now(),
             peer_address: None,
+            network_protocol: None,
             initialized: false,
         }
     }
@@ -118,6 +123,13 @@ impl SessionState {
     #[must_use]
     pub fn with_peer_address(mut self, address: Option<String>) -> Self {
         self.peer_address = address;
+        self
+    }
+
+    /// Record the `network.protocol.name` of the connection that opened it.
+    #[must_use]
+    pub fn with_network_protocol(mut self, name: Option<String>) -> Self {
+        self.network_protocol = name;
         self
     }
 

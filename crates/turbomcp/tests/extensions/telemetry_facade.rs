@@ -67,3 +67,22 @@ async fn telemetry_layers_compose_on_server_and_client_via_facade() {
     assert_eq!(res.text_content().as_deref(), Some("hello"));
     client.close().await;
 }
+
+/// The OpenTelemetry crates the layers are built on are reachable through
+/// the facade, so an application builds its providers from exactly the
+/// versions the layers record to. A second copy of `opentelemetry` would
+/// have its own global providers, and the layers' spans and measurements
+/// would go to a no-op one without an error.
+#[test]
+fn the_opentelemetry_crates_are_reexported() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use turbomcp::telemetry::opentelemetry::metrics::MeterProvider as _;
+    use turbomcp::telemetry::opentelemetry::trace::TracerProvider as _;
+    use turbomcp::telemetry::{opentelemetry_sdk, tracing_opentelemetry};
+
+    let tracers = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    let otel = tracing_opentelemetry::layer().with_tracer(tracers.tracer("app"));
+    let _subscriber = tracing_subscriber::registry().with(otel);
+    let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder().build();
+    let _metrics = MetricsLayer::with_meter(&meters.meter("app"));
+}

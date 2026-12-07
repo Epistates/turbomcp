@@ -270,7 +270,8 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ =
-                                tokio::time::timeout(FINAL_STATUS_WAIT, peer.send(*unsent)).await;
+                                tokio::time::timeout(FINAL_STATUS_WAIT, peer.send_unsent(unsent))
+                                    .await;
                         });
                     }
                 }

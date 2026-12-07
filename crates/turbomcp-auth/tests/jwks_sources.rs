@@ -8,8 +8,9 @@
 //! — one forced refresh on a `kid` miss, then give up — is the whole design,
 //! so these count fetches rather than only asserting on outcomes.
 //!
-//! Symmetric (`oct`) JWKs throughout: key *resolution* is what's under test,
-//! and it is identical for RSA without needing keygen in-test.
+//! Key *resolution* is what's under test, so the keys needn't sign anything:
+//! symmetric (`oct`) JWKs for `StaticJwks`, and for `HttpJwks` the public
+//! keys an authorization server publishes (a fetched set drops `oct` keys).
 
 #![cfg(feature = "jwt")]
 
@@ -78,6 +79,37 @@ mod http {
     use std::time::Duration;
     use turbomcp_auth::{HttpJwks, JwkSource as _};
 
+    /// An Ed25519 public key (`OKP`): what an authorization server
+    /// publishes. A fetched set keeps only public keys (see below), and key
+    /// resolution is all these tests look at, so the bytes needn't be a
+    /// real key's.
+    fn published(kid: &str) -> Value {
+        let mut x = [0u8; 32];
+        for (byte, k) in x.iter_mut().zip(kid.bytes().cycle()) {
+            *byte = k;
+        }
+        json!({ "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(x), "kid": kid })
+    }
+
+    /// A symmetric key in a published set is public, so anyone could sign
+    /// with it: a fetched set drops it even where HS256 is allowed, and
+    /// keeps the asymmetric keys beside it. A set configured locally keeps
+    /// its symmetric keys (above).
+    #[tokio::test]
+    async fn a_fetched_set_drops_its_symmetric_keys() {
+        let (uri, _) = spawn(vec![jwk("shared"), published("public")]).await;
+        let source = HttpJwks::new(uri, Duration::from_secs(3600));
+        assert!(source.verifying_key(Some("public")).await.is_ok());
+        assert!(
+            source.verifying_key(Some("shared")).await.is_err(),
+            "a published oct key verified a token anyone could sign"
+        );
+        assert!(
+            source.verifying_key(None).await.is_ok(),
+            "only the public key is left, so no kid is unambiguous"
+        );
+    }
+
     /// A JWKS endpoint that counts requests and can swap its key set, so a test
     /// can tell a cache hit from a refetch and simulate a rotation.
     #[derive(Clone)]
@@ -111,7 +143,7 @@ mod http {
 
     #[tokio::test]
     async fn a_fresh_cache_is_served_without_refetching() {
-        let (uri, ep) = spawn(vec![jwk("k1")]).await;
+        let (uri, ep) = spawn(vec![published("k1")]).await;
         let source = HttpJwks::new(uri, Duration::from_secs(3600));
 
         assert!(source.verifying_key(Some("k1")).await.is_ok());
@@ -129,7 +161,7 @@ mod http {
 
     #[tokio::test]
     async fn an_expired_cache_refetches() {
-        let (uri, ep) = spawn(vec![jwk("k1")]).await;
+        let (uri, ep) = spawn(vec![published("k1")]).await;
         let source = HttpJwks::new(uri, Duration::from_millis(50));
 
         assert!(source.verifying_key(Some("k1")).await.is_ok());
@@ -143,7 +175,7 @@ mod http {
     /// stale keys.
     #[tokio::test]
     async fn an_issuer_that_withdraws_every_key_revokes_them_at_the_ttl() {
-        let (uri, ep) = spawn(vec![jwk("k1")]).await;
+        let (uri, ep) = spawn(vec![published("k1")]).await;
         let source = HttpJwks::new(uri, Duration::from_millis(50));
         assert!(source.verifying_key(Some("k1")).await.is_ok());
 
@@ -159,7 +191,7 @@ mod http {
     /// freshly rotated key is rejected until the TTL happens to lapse.
     #[tokio::test]
     async fn a_kid_miss_forces_one_refresh_and_picks_up_a_rotated_key() {
-        let (uri, ep) = spawn(vec![jwk("old")]).await;
+        let (uri, ep) = spawn(vec![published("old")]).await;
         // Zero cooldown: this test is about the rotation path, not the rate
         // limit on it — those are exercised separately below.
         let source =
@@ -168,7 +200,7 @@ mod http {
         assert!(source.verifying_key(Some("old")).await.is_ok());
         assert_eq!(ep.hits.load(Ordering::SeqCst), 1);
 
-        *ep.keys.lock().unwrap() = vec![jwk("new")];
+        *ep.keys.lock().unwrap() = vec![published("new")];
         assert!(
             source.verifying_key(Some("new")).await.is_ok(),
             "a kid absent from a still-fresh cache must trigger a refresh"
@@ -185,7 +217,7 @@ mod http {
     /// upstream requests.
     #[tokio::test]
     async fn an_unknown_kid_cannot_drive_unbounded_upstream_fetches() {
-        let (uri, ep) = spawn(vec![jwk("k1")]).await;
+        let (uri, ep) = spawn(vec![published("k1")]).await;
         let source = HttpJwks::new(uri, Duration::from_secs(3600));
 
         assert!(source.verifying_key(Some("nope")).await.is_err());
@@ -209,12 +241,12 @@ mod http {
     /// …and the cooldown expires, so a rotation is still picked up.
     #[tokio::test]
     async fn the_cooldown_expires_so_rotation_still_converges() {
-        let (uri, ep) = spawn(vec![jwk("old")]).await;
+        let (uri, ep) = spawn(vec![published("old")]).await;
         let source = HttpJwks::new(uri, Duration::from_secs(3600))
             .with_refresh_cooldown(Duration::from_millis(50));
 
         assert!(source.verifying_key(Some("old")).await.is_ok());
-        *ep.keys.lock().unwrap() = vec![jwk("new")];
+        *ep.keys.lock().unwrap() = vec![published("new")];
 
         assert!(
             source.verifying_key(Some("new")).await.is_err(),
@@ -229,11 +261,11 @@ mod http {
 
     #[tokio::test]
     async fn a_lone_fetched_key_resolves_without_a_kid() {
-        let (uri, _) = spawn(vec![jwk("solo")]).await;
+        let (uri, _) = spawn(vec![published("solo")]).await;
         let source = HttpJwks::new(uri, Duration::from_secs(3600));
         assert!(source.verifying_key(None).await.is_ok());
 
-        let (uri, _) = spawn(vec![jwk("a"), jwk("b")]).await;
+        let (uri, _) = spawn(vec![published("a"), published("b")]).await;
         let source = HttpJwks::new(uri, Duration::from_secs(3600));
         assert!(
             source.verifying_key(None).await.is_err(),

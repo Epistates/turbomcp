@@ -10,7 +10,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 use turbomcp_core::{JsonRpcMessage, ProtocolVersion, codes, meta};
-use turbomcp_protocol::methods::request;
+use turbomcp_protocol::methods::{notification, request};
+use turbomcp_service::spi::TargetFound;
 
 pub(crate) const MCP_METHOD_NAME: &str = "mcp.method.name";
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "mcp.protocol.version";
@@ -18,16 +19,17 @@ pub(crate) const MCP_SESSION_ID: &str = "mcp.session.id";
 pub(crate) const MCP_RESOURCE_URI: &str = "mcp.resource.uri";
 pub(crate) const JSONRPC_REQUEST_ID: &str = "jsonrpc.request.id";
 
-/// Bucket boundaries for MCP duration histograms, in seconds: the ones the
-/// MCP semantic conventions specify. The SDK's defaults are millisecond-scale.
+/// Bucket boundaries for MCP duration histograms, in seconds: the
+/// conventions' `explicit_bucket_boundaries`, the same for all four. The
+/// SDK's defaults are millisecond-scale.
 pub(crate) const DURATION_BOUNDARIES: [f64; 14] = [
-    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
 /// Maximum length of `otel.status_description` recorded on a span.
 pub(crate) const MAX_STATUS_DESCRIPTION: usize = 512;
 
-/// Metric-safe label for `rpc.response.status_code`: standard JSON-RPC and
+/// Metric-safe label for `rpc.status_code`: standard JSON-RPC and
 /// reserved server-error codes (`-32700`, `-32600..=-32603`, `-32099..=-32000`)
 /// keep their numeric code; arbitrary remote application codes are bucketed to
 /// `_OTHER` so a buggy or hostile peer cannot explode metric cardinality.
@@ -39,7 +41,7 @@ pub(crate) fn status_code_label(code: i32) -> Cow<'static, str> {
         | codes::INVALID_PARAMS
         | codes::INTERNAL_ERROR
         | -32099..=-32000 => Cow::Owned(code.to_string()),
-        _ => Cow::Borrowed(OTHER_METHOD),
+        _ => Cow::Borrowed(OTHER),
     }
 }
 
@@ -94,15 +96,23 @@ pub(crate) const GEN_AI_TOOL_NAME: &str = "gen_ai.tool.name";
 pub(crate) const GEN_AI_PROMPT_NAME: &str = "gen_ai.prompt.name";
 pub(crate) const GEN_AI_OPERATION_NAME: &str = "gen_ai.operation.name";
 pub(crate) const ERROR_TYPE: &str = "error.type";
-pub(crate) const RPC_RESPONSE_STATUS_CODE: &str = "rpc.response.status_code";
+pub(crate) const RPC_STATUS_CODE: &str = "rpc.status_code";
 pub(crate) const NETWORK_TRANSPORT: &str = "network.transport";
 pub(crate) const NETWORK_PROTOCOL_NAME: &str = "network.protocol.name";
 pub(crate) const NETWORK_PROTOCOL_VERSION: &str = "network.protocol.version";
 pub(crate) const CLIENT_ADDRESS: &str = "client.address";
 pub(crate) const CLIENT_PORT: &str = "client.port";
-#[cfg(feature = "client")]
+/// The client's address as a keyed hash, when the policy redacts it: in
+/// place of `client.address`, which holds addresses.
+pub(crate) const TURBOMCP_CLIENT_ADDRESS_HASH: &str = "turbomcp.client.address_hash";
+/// The caller's subject (`sub`), as a keyed hash unless the policy says
+/// otherwise. Not an MCP convention attribute, so in this crate's own
+/// namespace: `mcp.*` is the conventions', and an attribute they add later
+/// under the same name could mean something else.
+pub(crate) const TURBOMCP_IDENTITY_SUB: &str = "turbomcp.identity.sub";
+/// The caller's claim keys, comma-separated (never their values).
+pub(crate) const TURBOMCP_IDENTITY_CLAIMS: &str = "turbomcp.identity.claims";
 pub(crate) const SERVER_ADDRESS: &str = "server.address";
-#[cfg(feature = "client")]
 pub(crate) const SERVER_PORT: &str = "server.port";
 
 /// The low-cardinality network attributes, for metric labels and spans
@@ -121,38 +131,48 @@ pub(crate) fn network_labels(
     labels
 }
 
-/// The label for a method outside the known set, as the HTTP conventions
-/// bucket unknown methods: one series per made-up name would let any caller
-/// blow up a backend's cardinality with cheap `-32601`s.
-const OTHER_METHOD: &str = "_OTHER";
+/// The OpenTelemetry catch-all value: for a method outside the known set (as
+/// the HTTP conventions bucket unknown methods, since one series per made-up
+/// name would let any caller blow up a backend's cardinality with cheap
+/// `-32601`s), a status code outside the reserved ranges, and a tool error.
+pub(crate) const OTHER: &str = "_OTHER";
 
-/// `mcp.method.name` for `method`: its own name when it is a spec method or
-/// one in `extra`, `_OTHER` otherwise.
+/// `mcp.method.name` for `method`: its own name when it is a spec request or
+/// notification or one in `extra`, `_OTHER` otherwise.
 pub(crate) fn method_label(method: &str, extra: &[String]) -> Cow<'static, str> {
-    if let Some(known) = request::ALL.iter().find(|m| **m == method) {
+    if let Some(known) = request::ALL
+        .iter()
+        .chain(notification::ALL)
+        .find(|m| **m == method)
+    {
         return Cow::Borrowed(known);
     }
     if let Some(known) = extra.iter().find(|m| *m == method) {
         return Cow::Owned(known.clone());
     }
-    Cow::Borrowed(OTHER_METHOD)
+    Cow::Borrowed(OTHER)
 }
 
 /// `mcp.protocol.version`: a supported revision by name, `other` for any
 /// other declared version (never the raw string, which the client chose), or
-/// `None` when the request declares none (`initialize` carries it in the
+/// `None` when the message declares none (`initialize` carries it in the
 /// body instead).
 pub(crate) fn protocol_version(msg: &JsonRpcMessage) -> Option<&'static str> {
-    let JsonRpcMessage::Request(r) = msg else {
-        return None;
+    declared_version(msg).map(|version| version_label(&version))
+}
+
+/// The revision `msg` declares in its `_meta`, if it declares one.
+pub(crate) fn declared_version(msg: &JsonRpcMessage) -> Option<ProtocolVersion> {
+    let params = match msg {
+        JsonRpcMessage::Request(r) => r.params.as_ref(),
+        JsonRpcMessage::Notification(n) => n.params.as_ref(),
+        JsonRpcMessage::Response(_) => None,
     };
-    let declared = r
-        .params
-        .as_ref()?
+    let declared = params?
         .get("_meta")?
         .get(meta::keys::PROTOCOL_VERSION)?
         .as_str()?;
-    Some(version_label(&ProtocolVersion::from_wire(declared)))
+    Some(ProtocolVersion::from_wire(declared))
 }
 
 /// `mcp.protocol.version` for `version`: its name when supported, else
@@ -221,7 +241,7 @@ impl Target {
 pub(crate) struct Outcome {
     /// `error.type`, when the operation failed.
     pub error_type: Option<Cow<'static, str>>,
-    /// `rpc.response.status_code`, when the response carried an error code
+    /// `rpc.status_code`, when the response carried an error code
     /// (whether or not it counts as a failure).
     pub status_code: Option<i32>,
     /// The span status description for a failure.
@@ -245,6 +265,19 @@ fn counts_as_failure(code: i32) -> bool {
     )
 }
 
+/// The flag the server sets once it finds the request's tool, shared by
+/// every layer that reads it: the one a layer outside this one attached, or
+/// a new one. A layer that attached its own would hide the outer layer's
+/// from the server.
+pub(crate) fn target_found(extensions: &mut turbomcp_core::Extensions) -> TargetFound {
+    if let Some(found) = extensions.get::<TargetFound>() {
+        return found.clone();
+    }
+    let found = TargetFound::default();
+    extensions.insert(found.clone());
+    found
+}
+
 /// Whether `message` is a request the server answers with a JSON-RPC
 /// response: every request but `subscriptions/listen`, whose acknowledgement
 /// goes out through the connection's writer instead.
@@ -264,7 +297,7 @@ impl Outcome {
         expects_response: bool,
     ) -> Self {
         match result {
-            Err(_) => Self::unanswered("_OTHER"),
+            Err(_) => Self::unanswered(OTHER),
             Ok(Some(JsonRpcMessage::Response(r))) => match &r.error {
                 Some(error) => Self::rpc_error(error.code, &error.message),
                 None if is_tool => r.result.as_ref().map(Self::result).unwrap_or_default(),
@@ -281,9 +314,39 @@ impl Outcome {
         Self::of_for(result, true, true)
     }
 
-    /// A JSON-RPC error response with `code`.
+    /// A JSON-RPC error response with `code`, as the server that sent it
+    /// classifies it: the caller's mistakes are not its failures.
     pub(crate) fn rpc_error(code: i32, message: &str) -> Self {
-        let failed = counts_as_failure(code);
+        Self::error_response(code, message, counts_as_failure(code))
+    }
+
+    /// A JSON-RPC error response with `code`, as the client that received it
+    /// classifies it: "All JSON-RPC error codes SHOULD be considered errors."
+    /// A tool name the model made up is the caller's mistake to a server,
+    /// and a call that failed to the client.
+    pub(crate) fn client_rpc_error(code: i32, message: &str) -> Self {
+        Self::error_response(code, message, true)
+    }
+
+    /// An HTTP response that ended the request with no JSON-RPC error to
+    /// name it: "`error.type` SHOULD be set to the string representation of
+    /// the HTTP status code". A status outside HTTP's range is `_OTHER`, so
+    /// a server can't mint labels.
+    #[cfg(feature = "client")]
+    pub(crate) fn http_status(status: u16) -> Self {
+        let error_type = if (100..=599).contains(&status) {
+            Cow::Owned(status.to_string())
+        } else {
+            Cow::Borrowed(OTHER)
+        };
+        Self {
+            error_type: Some(error_type),
+            unknown_target: true,
+            ..Self::default()
+        }
+    }
+
+    fn error_response(code: i32, message: &str, failed: bool) -> Self {
         Self {
             error_type: failed.then(|| status_code_label(code)),
             status_code: Some(code),
@@ -298,21 +361,40 @@ impl Outcome {
         }
     }
 
-    /// A successful result: "When `CallToolResult` returns `isError: true`,
-    /// set `error.type` to `tool_error`."
+    /// A successful result: "When `CallToolResult` is returned with
+    /// `isError` set to `true`, this attribute SHOULD be set to `_OTHER`."
+    /// There is no JSON-RPC message to describe it, and the result's text is
+    /// the tool's output, so the status carries no description.
     pub(crate) fn result(value: &Value) -> Self {
         let tool_error = value
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if tool_error {
-            Self {
-                error_type: Some(Cow::Borrowed("tool_error")),
-                message: Some("tool_error".to_owned()),
-                ..Self::default()
-            }
+            Self::other(OTHER)
         } else {
             Self::default()
+        }
+    }
+
+    /// Whether a request for `target` that ended this way may name it where
+    /// cardinality counts: the span name and metric labels. The name is the
+    /// client's until the server is known to have the target, and a client
+    /// that makes names up must not mint a series or an operation per name.
+    ///
+    /// A tool is known once the call succeeded or the server reports it
+    /// found it (`found`, which it sets before anything else can fail;
+    /// without one, nothing proves it). Nothing looks a prompt up before its
+    /// handler runs, so only an answer proves its name. A URI is never
+    /// low-cardinality.
+    pub(crate) fn names(&self, target: &Target, found: Option<&TargetFound>) -> bool {
+        if self.unknown_target {
+            return false;
+        }
+        match target {
+            Target::Tool(_) => self.error_type.is_none() || found.is_some_and(TargetFound::is_set),
+            Target::Prompt(_) => self.error_type.is_none(),
+            Target::Resource(_) => false,
         }
     }
 
@@ -460,11 +542,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_error_result_is_a_tool_error() {
+    fn a_tool_error_result_is_other() {
         let r: Result<_, ()> = Ok(Some(
             JsonRpcResponse::success(1, json!({ "content": [], "isError": true })).into(),
         ));
-        assert_eq!(Outcome::of(&r).error_type.as_deref(), Some("tool_error"));
+        assert_eq!(Outcome::of(&r).error_type.as_deref(), Some("_OTHER"));
         let ok: Result<_, ()> = Ok(Some(
             JsonRpcResponse::success(1, json!({ "content": [] })).into(),
         ));

@@ -128,11 +128,26 @@ struct CompiledJwks {
 }
 
 impl CompiledJwks {
+    /// A set configured locally: every usable key, symmetric ones included.
     fn from_set(set: &JwkSet) -> Self {
+        Self::compile(set, |_| true)
+    }
+
+    /// A set fetched from where an authorization server publishes it. A
+    /// symmetric (`oct`) key there is public, so anyone could sign a token
+    /// with it: it is dropped, whatever algorithms the validator allows.
+    #[cfg(feature = "http-jwks")]
+    fn from_published_set(set: &JwkSet) -> Self {
+        Self::compile(set, |jwk| {
+            !matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_))
+        })
+    }
+
+    fn compile(set: &JwkSet, keep: impl Fn(&Jwk) -> bool) -> Self {
         let keys = set
             .keys
             .iter()
-            .filter(|jwk| usable_for_verify(jwk))
+            .filter(|jwk| usable_for_verify(jwk) && keep(jwk))
             .filter_map(|jwk| {
                 let key = DecodingKey::from_jwk(jwk).ok()?;
                 Some(CompiledJwk {
@@ -248,6 +263,10 @@ mod http {
     /// Fetches a JWKS document from an authorization server's `jwks_uri` and
     /// caches it for `ttl`. A `kid` miss forces one refresh (key rotation),
     /// rate-limited by a cooldown, before giving up.
+    ///
+    /// Only asymmetric keys are kept: a symmetric (`oct`) key in a published
+    /// set is readable by anyone, who could then sign tokens with it. Give a
+    /// shared secret to [`StaticJwks`](super::StaticJwks) instead.
     pub struct HttpJwks {
         jwks_uri: String,
         client: reqwest::Client,
@@ -408,7 +427,7 @@ mod http {
                     .map_err(AuthError::Unavailable)?,
             )
             .map_err(|e| AuthError::Unavailable(format!("JWKS decode failed: {e}")))?;
-            let compiled = CompiledJwks::from_set(&set);
+            let compiled = CompiledJwks::from_published_set(&set);
             if compiled.keys.is_empty() {
                 // The issuer answered: it has withdrawn every key, or publishes
                 // only keys this build can't verify with. Either way that set

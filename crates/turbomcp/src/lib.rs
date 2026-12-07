@@ -538,9 +538,10 @@ pub use turbomcp_service::{
 /// identity and session recorded as keyed hashes), the
 /// [`MetricsLayer`](telemetry::MetricsLayer) (`mcp.server.operation.duration`
 /// plus an in-flight counter), with `client` also `telemetry::ClientTelemetry`
-/// for the client's requests (`ClientBuilder::with_observer`), and an optional
-/// OTLP export pipeline (traces + metrics; feature `otlp-grpc` or
-/// `otlp-http`, or `otlp` for both). Enable with the `telemetry` feature.
+/// for what the client sends and receives (`ClientBuilder::with_observer`),
+/// and an optional OTLP export pipeline (traces + metrics; feature
+/// `otlp-grpc` or `otlp-http`, or `otlp` for both). Enable with the
+/// `telemetry` feature.
 #[cfg(feature = "telemetry")]
 #[cfg_attr(docsrs, doc(cfg(feature = "telemetry")))]
 pub use turbomcp_telemetry as telemetry;

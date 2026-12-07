@@ -28,7 +28,7 @@
 //! live sessions included.
 
 use std::future::poll_fn;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use std::task::{Context, Poll};
@@ -39,7 +39,8 @@ use tokio::sync::watch;
 use tower::Service;
 use turbomcp_core::{JsonRpcMessage, McpRequest, ProtocolVersion, SessionId, meta};
 use turbomcp_protocol::{methods, version};
-use turbomcp_service::ProtocolError;
+use turbomcp_service::spi::ConnectionFailed;
+use turbomcp_service::{ProtocolError, SessionEndReason};
 use uuid::Uuid;
 
 use crate::dispatcher::SessionEnd;
@@ -74,6 +75,9 @@ impl<S> core::fmt::Debug for LegacySessionAdapter<S> {
 struct ConnectionSession {
     session: Mutex<Option<Session>>,
     end: Option<SessionEnd>,
+    /// The driver's word on whether the connection failed, from the first
+    /// message that carries it.
+    failed: OnceLock<ConnectionFailed>,
 }
 
 impl ConnectionSession {
@@ -86,7 +90,16 @@ impl ConnectionSession {
     fn commit(&self, session: Session) {
         let replaced = self.lock().replace(session);
         if let (Some(end), Some(old)) = (&self.end, replaced) {
-            end.clone().end(old.id);
+            end.clone().end(old.id, SessionEndReason::Closed);
+        }
+    }
+
+    /// Remember the driver's flag for whether the connection failed.
+    fn watch_for_failure(&self, request: &McpRequest) {
+        if self.failed.get().is_none()
+            && let Some(failed) = request.extensions.get::<ConnectionFailed>()
+        {
+            let _ = self.failed.set(failed.clone());
         }
     }
 }
@@ -95,7 +108,12 @@ impl Drop for ConnectionSession {
     fn drop(&mut self) {
         let session = self.session.get_mut().take();
         if let (Some(end), Some(session)) = (self.end.take(), session) {
-            end.end(session.id);
+            let reason = if self.failed.get().is_some_and(ConnectionFailed::is_set) {
+                SessionEndReason::Failed
+            } else {
+                SessionEndReason::Closed
+            };
+            end.end(session.id, reason);
         }
     }
 }
@@ -116,7 +134,7 @@ impl TentativeSession {
 impl Drop for TentativeSession {
     fn drop(&mut self) {
         if let (Some(end), Some(id)) = (self.end.take(), self.id.take()) {
-            end.end(id);
+            end.end(id, SessionEndReason::Closed);
         }
     }
 }
@@ -148,6 +166,7 @@ impl<S> LegacySessionAdapter<S> {
             session: Arc::new(ConnectionSession {
                 session: Mutex::new(None),
                 end: Some(end),
+                failed: OnceLock::new(),
             }),
             handshake: Arc::new(Mutex::new(None)),
         }
@@ -234,6 +253,7 @@ where
     }
 
     fn call(&mut self, mut msg: McpRequest) -> Self::Future {
+        self.session.watch_for_failure(&msg);
         let is_initialize = matches!(
             &msg.message,
             JsonRpcMessage::Request(r) if r.method == methods::request::INITIALIZE

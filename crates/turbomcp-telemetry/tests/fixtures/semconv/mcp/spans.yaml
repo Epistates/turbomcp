@@ -1,0 +1,110 @@
+# model/mcp/spans.yaml from https://github.com/open-telemetry/semantic-conventions-genai
+# at commit f6929856c11c99f2c39fd66456cecc3251ac5f44, unmodified below this header.
+# Copyright The OpenTelemetry Authors. Licensed under the Apache License,
+# Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+# Refresh with `just semconv-sync` after bumping `semconv_ref` in the justfile.
+file_format: definition/2
+attribute_groups:
+  - id: trace.mcp.common.attributes
+    visibility: internal
+    attributes:
+      - ref: mcp.session.id
+        requirement_level:
+          recommended: When the MCP request or notification is part of a session.
+      - ref: mcp.resource.uri
+        requirement_level:
+          conditionally_required: When the client executes a request type that includes a resource URI parameter.
+      - ref: jsonrpc.request.id
+        requirement_level:
+          conditionally_required: When the client executes a request.
+      - ref: gen_ai.tool.call.arguments
+        requirement_level: opt_in
+      - ref: gen_ai.tool.call.result
+        requirement_level: opt_in
+      - ref: gen_ai.prompt.variables
+        brief: The variables supplied to the prompt template in the request.
+        requirement_level: opt_in
+        note: |
+          > [!WARNING]
+          > This attribute may contain sensitive information.
+
+          Prompt templates are parameterized with variables that are filled in
+          at runtime. This attribute records the map of variable names to their
+          values passed to the template.
+
+          In MCP, [prompt arguments](https://modelcontextprotocol.io/specification/2025-11-25/schema#prompt)
+          supplied in `prompts/get` requests SHOULD be recorded as the
+          `gen_ai.prompt.variables` attribute.
+
+spans:
+  - type: mcp.client
+    requirement_level: recommended
+    kind: client
+    name:
+      templates:
+        - "{mcp.method.name} {gen_ai.tool.name}"
+        - "{mcp.method.name} {gen_ai.prompt.name}"
+        - "{mcp.method.name}"
+      note: |
+        Instrumentation MAY allow users to opt into using `{mcp.method.name} {mcp.resource.uri}` as the span name when `mcp.resource.uri` is available but SHOULD NOT use it by default to avoid high cardinality span names.
+    brief: This span describes the MCP call from the client side.
+    note: |
+      It's reported by the MCP client when it initiates the request
+      or notification or by the MCP server when server initiates the operation.
+      It covers the time to receive the response or ack from the peer.
+
+      **Span status**: refer to the [Recording Errors](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/general/recording-errors.md)
+      document for details on how to record span status. See also `rpc.status_code` attribute
+      for the details on which values classify as errors.
+
+      If the span status is set to `ERROR`, the status description SHOULD match the `JSONRPCError.message` if the message is available.
+
+      MCP tool call execution spans are compatible with GenAI [execute_tool spans](/docs/gen-ai/execute-tool.md#span-gen_aiexecute_tool).
+
+      If the MCP instrumentation can reliably detect that outer GenAI instrumentation
+      is already tracing the tool execution, it SHOULD NOT create a separate span.
+      Instead, it SHOULD add MCP-specific attributes to the existing tool execution span.
+
+      Instrumentations that support this behavior MAY provide a configuration
+      option to enable it.
+    stability: development
+    attributes:
+      - ref_group: mcp.common.attributes
+      - ref_group: mcp.network.protocol.attributes
+      - ref_group: trace.mcp.common.attributes
+      - ref_group: mcp.client.address_and_port.attributes
+      - ref_group: mcp.client.status.attributes
+
+  - type: mcp.server
+    requirement_level: recommended
+    kind: server
+    name:
+      templates:
+        - "{mcp.method.name} {gen_ai.tool.name}"
+        - "{mcp.method.name} {gen_ai.prompt.name}"
+        - "{mcp.method.name}"
+      note: |
+        Instrumentation MAY allow users to opt into using `{mcp.method.name} {mcp.resource.uri}` as the span name when `mcp.resource.uri` is available but SHOULD NOT use it by default to avoid high cardinality span names.
+    brief: This span describes the processing of the MCP request or notification initiated by the peer.
+    note: |
+      It's reported by the MCP server when client initiates the request
+      (or notification) or by the MCP client when server initiates the operation.
+
+      **Span status**: refer to the [Recording Errors](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/general/recording-errors.md)
+      document for details on how to record span status. See also `rpc.status_code` attribute
+      for the details on which values classify as errors.
+
+      If the span status is set to `ERROR`, the status description SHOULD match the `JSONRPCError.message` if the message is available.
+    stability: development
+    attributes:
+      - ref_group: mcp.common.attributes
+      - ref_group: mcp.network.protocol.attributes
+      - ref_group: trace.mcp.common.attributes
+      - ref_group: mcp.server.status.attributes
+      - ref: client.address
+        requirement_level:
+          recommended: If applicable.
+
+      - ref: client.port
+        requirement_level:
+          recommended: When `client.address` is set.

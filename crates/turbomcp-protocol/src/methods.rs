@@ -145,4 +145,22 @@ pub mod notification {
     /// MAY); goes only to the client that initiated it and names that
     /// request's `elicitationId`.
     pub const ELICITATION_COMPLETE: &str = "notifications/elicitation/complete";
+
+    /// Every notification method above, in both directions: the closed set
+    /// telemetry labels notifications from, as [`request::ALL`](super::request::ALL)
+    /// is for requests.
+    pub const ALL: &[&str] = &[
+        INITIALIZED,
+        CANCELLED,
+        TASKS_STATUS,
+        SUBSCRIPTIONS_ACKNOWLEDGED,
+        TOOLS_LIST_CHANGED,
+        RESOURCES_LIST_CHANGED,
+        RESOURCES_UPDATED,
+        PROMPTS_LIST_CHANGED,
+        ROOTS_LIST_CHANGED,
+        PROGRESS,
+        MESSAGE,
+        ELICITATION_COMPLETE,
+    ];
 }

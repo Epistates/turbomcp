@@ -1,0 +1,122 @@
+# model/mcp/common.yaml from https://github.com/open-telemetry/semantic-conventions-genai
+# at commit f6929856c11c99f2c39fd66456cecc3251ac5f44, unmodified below this header.
+# Copyright The OpenTelemetry Authors. Licensed under the Apache License,
+# Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+# Refresh with `just semconv-sync` after bumping `semconv_ref` in the justfile.
+file_format: definition/2
+attribute_groups:
+  - id: mcp.common.attributes
+    visibility: internal
+    attributes:
+      - ref: gen_ai.tool.name
+        requirement_level:
+          conditionally_required: When operation is related to a specific tool.
+      - ref: gen_ai.operation.name
+        brief: The name of the GenAI operation being performed.
+        examples: ["execute_tool"]
+        requirement_level:
+          recommended: >
+            SHOULD be set to `execute_tool` when the operation describes a tool
+            call and SHOULD NOT be set otherwise.
+        note: >
+          Populating this attribute for tool calling along with `mcp.method.name`
+          allows consumers to treat MCP tool calls spans similarly with other tool
+          call types.
+      - ref: gen_ai.prompt.name
+        brief: The name of the prompt or prompt template provided in the request or response.
+        requirement_level:
+          conditionally_required: When operation is related to a specific prompt.
+      - ref: error.type
+        requirement_level:
+          conditionally_required: If and only if the operation fails.
+        note: |
+          When the response carries a JSON-RPC error code that classifies as an error,
+          `error.type` SHOULD be set to the string representation of that code. See
+          `rpc.status_code` for which codes classify as errors. When an HTTP
+          response ends the operation in error without a JSON-RPC error code,
+          `error.type` SHOULD be set to the string representation of the HTTP status
+          code. Otherwise (for example on timeouts or other transport errors), it SHOULD be
+          set to the canonical name of the exception or error that occurred.
+
+          When JSON-RPC call is successful, but an error is returned within the
+          result payload, this attribute SHOULD be set to the low-cardinality
+          string representation of the error. When
+          [CallToolResult](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/9c8a44e47e16b789a1f9d47c89ea23ed13a37cf9/schema/2025-06-18/schema.ts#L715)
+          is returned with `isError` set to `true`, this attribute SHOULD be set to
+          `_OTHER`.
+
+          `rpc.status_code` carries the same string representation of
+          the JSON-RPC error code. Unlike `rpc.status_code`,
+          `error.type` is also set when no JSON-RPC error response is available.
+      - ref: mcp.method.name
+        requirement_level: required
+      - ref: mcp.protocol.version
+
+  - id: mcp.client.status.attributes
+    visibility: internal
+    attributes:
+      - ref: rpc.status_code
+        brief: The error code from the JSON-RPC response.
+        requirement_level:
+          conditionally_required: If response contains an error code.
+        note: |
+          This attribute records the [JSON-RPC error code](https://www.jsonrpc.org/specification#error_object)
+          returned in the error response.
+
+          All JSON-RPC error codes SHOULD be considered errors.
+
+  - id: mcp.server.status.attributes
+    visibility: internal
+    attributes:
+      - ref: rpc.status_code
+        brief: The error code from the JSON-RPC response.
+        requirement_level:
+          conditionally_required: If response contains an error code.
+        note: |
+          This attribute records the [JSON-RPC error code](https://www.jsonrpc.org/specification#error_object)
+          returned in the error response.
+
+          The following error codes indicate that the caller sent a request the
+          receiver could not serve and SHOULD NOT be considered errors:
+
+          - `-32700` (`Parse error`)
+          - `-32600` (`Invalid Request`)
+          - `-32601` (`Method not found`)
+          - `-32602` (`Invalid params`) - also returned when the requested tool
+            does not exist
+          - `-32002` ([`Resource not found`](https://modelcontextprotocol.io/specification/2025-11-25/server/resources#error-handling))
+
+          Any other error code SHOULD be considered an error.
+
+  - id: mcp.network.protocol.attributes
+    visibility: internal
+    attributes:
+      - ref: network.transport
+        brief: The transport protocol used for the observed MCP operation.
+        note: |
+          This attribute SHOULD be set to `tcp` or `quic` if the transport protocol
+          is HTTP. It SHOULD be set to `pipe` if the transport is stdio.
+        examples: ["tcp", "quic", "pipe"]
+      - ref: network.protocol.name
+        requirement_level:
+          recommended: When applicable.
+        examples:
+          - "http"
+          - "websocket"
+      - ref: jsonrpc.protocol.version
+        requirement_level:
+          recommended: When it's not `2.0`.
+      - ref: network.protocol.version
+        note: ""  # overriding the default note
+        requirement_level:
+          recommended: When applicable.
+
+  - id: mcp.client.address_and_port.attributes
+    visibility: internal
+    attributes:
+      - ref: server.address
+        requirement_level:
+          recommended: If applicable.
+      - ref: server.port
+        requirement_level:
+          recommended: When `server.address` is set.

@@ -28,6 +28,14 @@ pub struct ClientCredentials {
     /// past it are registered again rather than presented.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_expires_at: Option<u64>,
+    /// How this client authenticates at the token endpoint
+    /// (`token_endpoint_auth_method`: `client_secret_basic`,
+    /// `client_secret_post`, `none`), as it was registered. Dynamic
+    /// registration fills it in from the server's answer, which may differ
+    /// from what was asked for (RFC 7591 §3.2.1), and the server may refuse
+    /// any other method. `None` picks one from the server's metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
 }
 
 impl std::fmt::Debug for ClientCredentials {
@@ -37,6 +45,10 @@ impl std::fmt::Debug for ClientCredentials {
             .field(
                 "client_secret",
                 &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
             )
             .finish()
     }
@@ -50,6 +62,7 @@ impl ClientCredentials {
             client_id: client_id.into(),
             client_secret: None,
             client_secret_expires_at: None,
+            token_endpoint_auth_method: None,
         }
     }
 
@@ -60,7 +73,17 @@ impl ClientCredentials {
             client_id: client_id.into(),
             client_secret: Some(Zeroizing::new(secret.into())),
             client_secret_expires_at: None,
+            token_endpoint_auth_method: None,
         }
+    }
+
+    /// The token-endpoint authentication method this client was registered
+    /// with (`client_secret_basic`, `client_secret_post`, `none`), for
+    /// pre-registered credentials at a server that holds clients to it.
+    #[must_use]
+    pub fn with_token_endpoint_auth_method(mut self, method: impl Into<String>) -> Self {
+        self.token_endpoint_auth_method = Some(method.into());
+        self
     }
 
     /// Whether the secret has expired (a public client's never does).
@@ -248,6 +271,9 @@ struct RegistrationResponse {
     /// `0` means the secret never expires (RFC 7591 §3.2.1).
     #[serde(default)]
     client_secret_expires_at: Option<u64>,
+    /// The method actually registered (RFC 7591 §3.2.1).
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
 }
 
 /// Resolve credentials at `as_meta`'s server per the spec's priority:
@@ -389,9 +415,10 @@ async fn obtain_one(
                     "dynamic registration rejected (HTTP {status}): {body}"
                 )));
             }
+            // The client secret is in here: wiped once parsed.
             let registered: RegistrationResponse = serde_json::from_slice(
                 &policy
-                    .body(resp)
+                    .secret_body(resp)
                     .await
                     .map_err(OAuthClientError::Registration)?,
             )
@@ -400,6 +427,7 @@ async fn obtain_one(
                 client_id: registered.client_id,
                 client_secret: registered.client_secret,
                 client_secret_expires_at: registered.client_secret_expires_at.filter(|at| *at != 0),
+                token_endpoint_auth_method: registered.token_endpoint_auth_method,
             })
         }
     }
