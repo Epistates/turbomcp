@@ -633,3 +633,49 @@ async fn an_acknowledgement_naming_another_request_completes_nothing() {
         .expect("the request's own answer");
     assert_eq!(tools.tools.len(), 1);
 }
+
+/// An acknowledgement whose `notifications` doesn't decode fails `listen`,
+/// and the client still cancels the subscription the acknowledgement opened.
+/// It used to return the error and leave the server holding the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listen_whose_acknowledgement_does_not_decode_is_cancelled() {
+    let listen_id = Arc::new(Mutex::new(Value::Null));
+    let cancelled = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (id_slot, seen) = (Arc::clone(&listen_id), Arc::clone(&cancelled));
+    let client = connect(None, move |method, frame| match method {
+        "subscriptions/listen" => {
+            *id_slot.lock().unwrap() = frame["id"].clone();
+            vec![json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": { "io.modelcontextprotocol/subscriptionId": frame["id"] },
+                    "notifications": "everything"
+                }
+            })]
+        }
+        "notifications/cancelled" => {
+            seen.lock()
+                .unwrap()
+                .push(frame["params"]["requestId"].clone());
+            vec![]
+        }
+        other => panic!("unexpected method {other}"),
+    })
+    .await;
+
+    let err = client
+        .listen(neutral::SubscriptionFilter::all_list_changed())
+        .await
+        .expect_err("an acknowledgement that doesn't decode fails the listen");
+    assert!(matches!(err, ClientError::Decode(_)), "{err:?}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cancelled.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *cancelled.lock().unwrap(),
+        vec![listen_id.lock().unwrap().clone()],
+        "the subscription is cancelled"
+    );
+}

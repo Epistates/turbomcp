@@ -52,9 +52,17 @@ impl Client {
             )
             .await?;
         let accepted = match ack.get("notifications") {
-            Some(filter) => {
-                crate::error::decode::<v0728::SubscriptionFilter>(filter.clone())?.into()
-            }
+            Some(filter) => match crate::error::decode::<v0728::SubscriptionFilter>(filter.clone())
+            {
+                Ok(filter) => filter.into(),
+                // The acknowledgement opened the subscription on the server,
+                // and no handle will exist to end it: end it here.
+                Err(e) => {
+                    self.conn
+                        .cancel_on_wire(&id, "the acknowledgement did not decode");
+                    return Err(e);
+                }
+            },
             None => neutral::SubscriptionFilter::default(),
         };
         Ok(Subscription::new(id, accepted, route, self.conn.clone()))
