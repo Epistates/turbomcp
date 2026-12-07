@@ -13,7 +13,10 @@ keywords = ["mcp", "proxy", "gateway", "aggregation", "llm"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-default = ["http"]
+default = ["http", "schema-validation"]
+# Check a downstream call's arguments, and an upstream's results, against
+# the tool's schemas (jsonschema).
+schema-validation = ["turbomcp-server/schema-validation", "turbomcp-client/schema-validation"]
 # Upstreams over Streamable HTTP.
 http = [
   "dep:turbomcp-transport-http", "turbomcp-transport-http/client",
@@ -28,9 +31,9 @@ websocket = ["http", "turbomcp-transport-http/websocket-client", "tokio/net"]
 parking_lot = { workspace = true }
 turbomcp-core = { workspace = true, features = ["std"] }
 turbomcp-protocol = { workspace = true }
-turbomcp-service = { workspace = true }
-turbomcp-server = { workspace = true }
-turbomcp-client = { workspace = true }
+turbomcp-service = { workspace = true, features = ["stdio"] }
+turbomcp-server = { workspace = true, features = ["uri-templates"] }
+turbomcp-client = { workspace = true, features = ["stdio", "cache"] }
 turbomcp-transport-http = { workspace = true, optional = true }
 turbomcp-auth = { workspace = true, optional = true }
 async-trait = { workspace = true }

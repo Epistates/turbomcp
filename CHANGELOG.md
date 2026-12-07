@@ -17,11 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool with no `#[tool(task)]` is `forbidden` as a task. Mark the tools that
   may run detached, or restore the beta.3 default with
   `.with_undeclared_task_support(TaskSupport::Optional)`.
-- **Features moved behind defaults.** The facade's default is `["server"]`.
-  With `default-features = false`, add back what you use: `turbomcp-client`'s
-  `stdio`, `schema-validation` and `cache`, `turbomcp-server`'s
-  `schema-validation` and `uri-templates`, and `turbomcp-service`'s `stdio`.
-  The telemetry feature `otlp` is now `otlp-grpc` or `otlp-http`.
+- **Features moved behind defaults.** The facade's default is
+  `["server", "schema-validation"]`. With `default-features = false`, add
+  `schema-validation` to keep checking tool arguments (server) and
+  structured results (client) against their schemas; `client` still brings
+  `connect_child` and response caching. Depending on the crates directly,
+  add back what you use: `turbomcp-client`'s `stdio`, `schema-validation`
+  and `cache`, `turbomcp-server`'s `schema-validation` and `uri-templates`,
+  and `turbomcp-service`'s `stdio`. For one OTLP exporter, enable
+  `otlp-grpc` or `otlp-http` instead of `otlp`, which is both.
 - **Moved names.** `Http` and `HttpConfig` come from `turbomcp::http`, no
   longer the prelude. `connect_http` is `turbomcp::client::connect_http`.
   `CompositeServer::into_server` is gone: use `McpServerCore::register`.
@@ -65,7 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-client` gates subprocess stdio (`stdio`), schema validation (`schema-validation`), and SEP-2549 caching (`cache`) behind default features.
   - `turbomcp-auth` dropped `oauth2 5` (eliminating `RUSTSEC-2026-0543` and 7 duplicate transitive crates from `deny.toml`), implementing RFC 7636 PKCE (`S256`), authorization URLs, and token exchanges directly over `token_endpoint::post_form`; added `resource-server` default feature; removed raw `with_http_client` SSRF bypasses; added RFC 8252 `client::LoopbackListener`, whose `wait_for_callback(&pending, timeout)` serves the callback path with hyper, concurrently, until the redirect carrying that authorization's `state` arrives (anything else is answered `400`, `404` or `405` and waited out).
   - `turbomcp-telemetry` split `otlp` into `otlp-grpc` and `otlp-http`, added unified `TelemetryLayer`, defaulted `SpanPolicy::record_error_descriptions` and `ClientTelemetry::include_server_address_metrics` to `false`, defaulted `extract_context` baggage extraction to off (opt in via `extract_context_with_baggage`), and added `ParentPolicy`.
-  - `turbomcp` facade added `default = ["server"]`, `auth-jwks`, `auth-introspection`, and dropped `Http` and `HttpConfig` from the `prelude` (import them from `turbomcp::http`).
+  - `turbomcp` facade added `default = ["server", "schema-validation"]`, `schema-validation` (jsonschema, for whichever of `server`, `client` and `proxy` is on), `auth-jwks`, `auth-introspection`, `otlp-grpc` and `otlp-http` (`otlp` is both), and dropped `Http` and `HttpConfig` from the `prelude` (import them from `turbomcp::http`). Internal crates now depend on each other with `default-features = false`, so a facade build links only what its features name: a `default-features = false, features = ["client"]` build no longer compiles jsonschema.
 - **Explicit per-tool task support**: `#[server]` removed the implicit `opt_in` side-channel for task support and added `#[tool(task = "forbidden")]`. With `with_tasks()` on, a tool that declares no task support is now `forbidden` (the spec's default) on every server, where beta.3 made it `optional` unless another tool in the same `#[server]` said `#[tool(task)]`. A tool runs as a task only when it opts in with `#[tool(task)]`; `ServerBuilder::with_undeclared_task_support(TaskSupport::Optional)` restores the old default for servers that opted in no tool; `#[resource]` and `#[prompt]` now support `scopes(...)`; `#[on_initialize]`, `#[on_cancelled]`, and `#[completion]` propagate `#[cfg(...)]` attributes.
 - **HTTP, WebSocket, Proxy & CLI hardening**:
   - Loopback `Http` listeners default to a loopback `Host` allowlist against DNS rebinding (`HttpConfig::with_any_host_allowed()` opts out), and `Host` checks apply to `.well-known/oauth-protected-resource` and Server Card routes.

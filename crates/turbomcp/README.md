@@ -240,17 +240,20 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | Feature | Enables |
 |---|---|
 | *(default)* | stdio transport (always linked) |
+| `schema-validation` | JSON Schema checks (jsonschema): a server checks tool arguments against `inputSchema`, a client checks `structuredContent` against `outputSchema` |
 | `http-server` | Streamable HTTP server endpoint (axum); no HTTP client unless `client` is on |
 | `http-client` | Streamable HTTP client transport (reqwest), without pulling in axum (implies `client`) |
 | `http` | Streamable HTTP: enables `http-server`, plus the client's HTTP transport when `client` is on |
 | `websocket-server` | WebSocket (bidirectional, non-spec) as a route on the HTTP endpoint (`http::WebSocketConfig`; implies `http-server`), without the client transport |
 | `websocket-client` | the WebSocket client transport (`client::connect_websocket`), without axum (implies `client`) |
 | `websocket` | both halves: `websocket-server`, plus the client transport when `client` is on (implies `http`) |
-| `client` | the typed `Client` + `ConnectMode` negotiation |
+| `client` | the typed `Client` + `ConnectMode` negotiation, `client::connect_child` (stdio), SEP-2549 response caching |
 | `auth` | OAuth 2.1 resource-server auth (bearer validation, RFC 9728 metadata) |
 | `client-oauth` | the OAuth 2.1 *client* flow (auth-code + PKCE, discovery, registration, refresh) → `turbomcp::client::oauth::OAuthSession` |
 | `telemetry` | OpenTelemetry tracing + metrics (`TraceContextLayer`, `MetricsLayer`, W3C `_meta` propagation, PII-safe spans) |
-| `otlp` | OpenTelemetry OTLP export pipeline (traces + metrics; implies `telemetry`) |
+| `otlp-grpc` | OpenTelemetry OTLP export (traces + metrics) over gRPC (implies `telemetry`) |
+| `otlp-http` | OpenTelemetry OTLP export (traces + metrics) over HTTP (implies `telemetry`) |
+| `otlp` | both OTLP exporters |
 | `ext-tasks` | the draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) |
 | `proxy` | the gateway: `proxy::RemoteServer` serves an upstream server as a local, mountable one (HTTP and WebSocket upstreams with `http` / `websocket` or `websocket-client`) |
 | `simd` | SIMD JSON (sonic-rs) as the default codec on native x86_64/aarch64; byte-compatible with the serde_json baseline |

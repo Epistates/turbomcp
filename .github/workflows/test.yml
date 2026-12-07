@@ -210,8 +210,16 @@ jobs:
         key: ${{ runner.os }}-cargo-features-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ runner.os }}-cargo-features-
 
+    - name: Install just
+      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      with:
+        tool: just
+
     - name: Check every feature pair on the facade
       run: cargo hack check -p turbomcp --feature-powerset --depth 2 --no-dev-deps
+
+    - name: Check each feature links what it promises
+      run: just feature-contract
 
   msrv:
     name: MSRV (1.95)

@@ -374,9 +374,10 @@ test:
   cargo test --workspace --all-features
   echo "Step 2/9: Running clippy on all crates, targets, and examples..."
   cargo clippy {{workspace_flags}} --all-targets --all-features -- -D warnings
-  echo "Step 3/9: Verifying the default-features facade lints and its doc examples compile..."
+  echo "Step 3/9: Verifying the default-features facade lints, its doc examples compile, and its features link what they promise..."
   cargo clippy -p turbomcp -- -D warnings
   cargo test -p turbomcp --doc
+  just feature-contract
   echo "Step 4/9: Testing non-default foundation configs (no_std core/protocol, serde_json codec)..."
   cargo test -p turbomcp-core -p turbomcp-protocol --no-default-features
   echo "Step 5/9: Checking formatting on all code (workspace + excluded crates)..."
@@ -402,6 +403,30 @@ test:
   echo "Step 9/9: Building the excluded crates against this tree..."
   just excluded-check
   echo "All tests, linting, and formatting checks passed!"
+
+# Check that the facade's features link what they promise and nothing heavier:
+# each knob that exists to leave a dependency out does leave it out. `cargo
+# hack` proves the combinations compile; this proves they mean something.
+[group: 'test']
+feature-contract:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  linked() { cargo tree -q -p turbomcp -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
+  has() { linked "$@" || { echo "error: turbomcp ${*:2} should link $1" >&2; exit 1; }; }
+  lacks() { ! linked "$@" || { echo "error: turbomcp ${*:2} links $1" >&2; exit 1; }; }
+  lacks jsonschema --no-default-features --features client
+  has jsonschema --no-default-features --features client,schema-validation
+  has jsonschema --no-default-features --features server,schema-validation
+  lacks jsonschema --no-default-features --features server
+  lacks tonic --features otlp-http
+  lacks reqwest --features otlp-grpc
+  has tonic --features otlp
+  lacks reqwest --features http-server
+  lacks reqwest --features websocket-server
+  lacks axum --no-default-features --features http-client
+  lacks axum --no-default-features --features websocket-client
+  lacks turbomcp-server --no-default-features --features client
+  echo "Feature contract holds."
 
 # Run tests only (no linting/formatting)
 [group: 'test']

@@ -17,7 +17,7 @@ name = "turbomcp"
 path = "src/main.rs"
 
 [dependencies]
-turbomcp = { workspace = true, features = ["client", "http", "websocket", "proxy", "client-oauth"] }
+turbomcp = { workspace = true, features = ["client", "http", "websocket", "proxy", "client-oauth", "schema-validation"] }
 turbomcp-protocol = { workspace = true }
 turbomcp-auth = { workspace = true, features = ["resource-server", "http-jwks"] }
 anyhow = { workspace = true }
