@@ -102,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Token and registration answers are wiped from memory** (`turbomcp-auth`). The parsed tokens and client secret were already wiped on drop, but the raw response body they were parsed from, holding the same access token, refresh token or client secret, was an ordinary buffer, as were the buffers it outgrew while being read. Every buffer the client reads such an answer into is now wiped when dropped.
 - **Identity attributes are named in TurboMCP's namespace** (`turbomcp-telemetry`). Server spans recorded the caller's subject and claim keys as `mcp.identity.sub` and `mcp.identity.claims`, inside the namespace the OpenTelemetry MCP conventions own, where an attribute they define later could mean something else. They are now `turbomcp.identity.sub` and `turbomcp.identity.claims`.
 - **`client.address` holds only an address** (`turbomcp-telemetry`). With the client address redacted (the default), server spans put the keyed hash of the IP in `client.address`, a field backends parse as an address for geo-IP lookups and service maps. The hash now goes in `turbomcp.client.address_hash`, and `client.address` is left unset.
+- **`turbomcp.server.active_operations` has a unit** (`turbomcp-telemetry`). The in-flight counter was exported with no unit; it is now `{operation}`, so backends that group or convert by unit read it as a count of operations.
 
 ### Fixed
 

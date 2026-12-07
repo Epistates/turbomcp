@@ -62,6 +62,7 @@ impl Instruments {
             in_flight: meter
                 .i64_up_down_counter("turbomcp.server.active_operations")
                 .with_description("MCP requests in flight.")
+                .with_unit("{operation}")
                 .build(),
             session_duration: meter
                 .f64_histogram("mcp.server.session.duration")
@@ -829,6 +830,37 @@ mod tests {
             ),
             1
         );
+    }
+
+    /// Every instrument says what it counts or measures: the durations in
+    /// seconds, the in-flight count in operations (UCUM's `{operation}`).
+    #[tokio::test]
+    async fn every_instrument_has_its_unit() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let mut svc =
+            MetricsLayer::with_meter(&provider.meter("test")).layer(Inner { fail: false });
+        let ping: JsonRpcMessage = JsonRpcRequest::new(1, "ping", None).into();
+        svc.ready().await.unwrap().call(ping.into()).await.unwrap();
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let units: std::collections::HashMap<String, String> = finished
+            .last()
+            .expect("a snapshot")
+            .scope_metrics()
+            .flat_map(|scope| scope.metrics())
+            .map(|m| (m.name().to_owned(), m.unit().to_owned()))
+            .collect();
+        assert_eq!(units["mcp.server.operation.duration"], "s");
+        assert_eq!(units["turbomcp.server.active_operations"], "{operation}");
     }
 
     #[test]
