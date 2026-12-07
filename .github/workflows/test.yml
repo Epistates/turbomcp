@@ -443,10 +443,10 @@ jobs:
         key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ runner.os }}-cargo-coverage-
 
-    # `--all-targets`, not `--lib`: this suite is deliberately integration-heavy
-    # — handlers are exercised through a real dispatcher and a real wire — so a
-    # lib-only measurement counts almost none of it and reports ~54% against a
-    # true ~90%.
+    # The targets come from the justfile too: every target but the benches.
+    # A lib-only measurement counts almost none of this integration-heavy
+    # suite (~54% against a true ~90%), and the instruction-count bench, run
+    # as a test, starts a Valgrind runner this job doesn't install.
     #
     # The excluded paths are code coverage cannot speak to: `@generated` wire
     # types (~400 emitted Default/From/Display impls the conversions never call;
@@ -459,9 +459,10 @@ jobs:
         set -euo pipefail
         IGNORE_RE=$(just --evaluate coverage_ignore)
         MIN_COVERAGE=$(just --evaluate coverage_min)
+        read -ra TARGETS <<<"$(just --evaluate coverage_targets)"
         echo "Excluding: ${IGNORE_RE}"
 
-        cargo llvm-cov --workspace --all-features --all-targets \
+        cargo llvm-cov --workspace --all-features "${TARGETS[@]}" \
           --lcov --output-path lcov.info --ignore-filename-regex "$IGNORE_RE"
         df -h /mnt
 

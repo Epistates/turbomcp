@@ -18,7 +18,7 @@ crates_dir := "crates"
 target_dir := "target"
 coverage_dir := "coverage"
 
-# Coverage. These two are the single source of truth: the `coverage` job in
+# Coverage. These three are the single source of truth: the `coverage` job in
 # .github/workflows/test.yml reads them back with `just --evaluate`, so a local
 # run and CI cannot disagree about what is measured or where the floor is.
 # Excluded are the things line coverage cannot speak to — `@generated` wire types
@@ -26,6 +26,12 @@ coverage_dir := "coverage"
 # the conformance suite and round-trip tests) and turbomcp-codegen, a build tool.
 coverage_ignore := '(tests?/|benches/|examples/|fuzz/|/(v2025_06_18|v2025_11_25|v2026_07_28)/types\.rs|turbomcp-codegen/)'
 coverage_min := "85"
+# Every target but the benches. The suite is integration-heavy, so `--lib`
+# alone counts almost none of it. Benches are left out because the
+# instruction-count bench has no test mode: run as a test, it starts its
+# Valgrind runner and fails wherever that isn't installed. They count for
+# nothing anyway, since `coverage_ignore` excludes their files.
+coverage_targets := "--lib --bins --tests --examples"
 
 # v4 codegen: root of the checked-out MCP schema (override with MCP_SCHEMA_ROOT)
 mcp_schema_root := env_var_or_default("MCP_SCHEMA_ROOT", "../reference/modelcontextprotocol/schema")
@@ -796,7 +802,7 @@ coverage:
   echo "Generating coverage report..."
   if command -v cargo-llvm-cov >/dev/null 2>&1; then
     cargo llvm-cov --html --output-dir {{coverage_dir}} {{workspace_flags}} \
-      {{all_features_flags}} --all-targets --ignore-filename-regex '{{coverage_ignore}}'
+      {{all_features_flags}} {{coverage_targets}} --ignore-filename-regex '{{coverage_ignore}}'
     echo "Coverage report generated in {{coverage_dir}}/index.html"
   else
     echo "cargo-llvm-cov not installed. Install with: cargo install cargo-llvm-cov"
@@ -811,7 +817,7 @@ coverage-text:
     echo "cargo-llvm-cov not installed. Install with: cargo install cargo-llvm-cov"
     exit 1
   fi
-  cargo llvm-cov {{workspace_flags}} {{all_features_flags}} --all-targets \
+  cargo llvm-cov {{workspace_flags}} {{all_features_flags}} {{coverage_targets}} \
     --summary-only --ignore-filename-regex '{{coverage_ignore}}'
   COVERAGE=$(cargo llvm-cov report --json --summary-only \
     --ignore-filename-regex '{{coverage_ignore}}' | jq -r '.data[0].totals.lines.percent')
