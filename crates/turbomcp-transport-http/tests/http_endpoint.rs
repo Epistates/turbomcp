@@ -6,6 +6,8 @@
 //! Tests drive the configured `turbomcp_transport_http::HttpService` via `tower::ServiceExt::oneshot`,
 //! so no socket is bound.
 
+#![cfg(feature = "server")]
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -59,6 +61,20 @@ impl WithTools for Calculator {
 }
 
 const DRAFT_META: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+
+/// A server that serves only `2026-07-28`, which has no sessions.
+#[derive(Clone)]
+struct ModernOnly;
+
+impl McpServerCore for ModernOnly {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("modern-only", "0.1.0")
+    }
+
+    fn supported_versions(&self) -> &'static [ProtocolVersion] {
+        &[ProtocolVersion::V2026_07_28]
+    }
+}
 
 fn app(config: HttpConfig) -> turbomcp_transport_http::HttpService {
     let dispatcher = VersionDispatcher::new(Calculator, MethodRouter::new().with_tools());
@@ -259,10 +275,13 @@ async fn get_is_405_until_subscriptions() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     // A 2026-07-28-only endpoint has no GET stream and answers 405 (`Allow: POST`).
-    let resp = app(HttpConfig::new().with_supported_versions(vec![ProtocolVersion::V2026_07_28]))
-        .oneshot(req())
-        .await
-        .unwrap();
+    let resp = service(
+        turbomcp_server::Server::new(VersionDispatcher::new(ModernOnly, MethodRouter::new())),
+        HttpConfig::new(),
+    )
+    .oneshot(req())
+    .await
+    .unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(resp.headers().get(header::ALLOW).unwrap(), "POST");
 }

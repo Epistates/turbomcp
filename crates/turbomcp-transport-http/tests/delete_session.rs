@@ -3,6 +3,8 @@
 //! 404, a subsequent request on the dead session is 404, and an endpoint with
 //! no terminator configured refuses with 405.
 
+#![cfg(feature = "server")]
+
 use std::sync::Arc;
 
 use axum::body::Body;

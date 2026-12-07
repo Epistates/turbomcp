@@ -499,17 +499,46 @@ fn www_authenticate(headers: &reqwest::header::HeaderMap) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join(", "))
 }
 
-/// The client [`HttpClientTransport::new`] uses: no redirects (a bearer token
-/// stays on its origin) and a bounded connect.
+/// The client [`HttpClientTransport::new`] uses: same-origin `307`/`308`
+/// redirects only (see [`same_origin_redirects`]) and a bounded connect.
 fn default_http_client(
     headers: reqwest::header::HeaderMap,
 ) -> Result<reqwest::Client, HttpClientError> {
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(same_origin_redirects())
         .connect_timeout(Duration::from_secs(10))
         .default_headers(headers)
         .build()
         .map_err(|e| HttpClientError::Build(Box::new(e)))
+}
+
+/// Follow a `307` or `308` to the same origin, at most a few times, and no
+/// other redirect.
+///
+/// Those two keep the method and body, so a `POST` arrives as it was sent,
+/// and on the same origin the bearer token stays where it belongs. A server
+/// mounted behind a slash redirect (`/mcp` to `/mcp/`, as Starlette-based
+/// servers answer) failed every request with "http status 307" when no
+/// redirect was followed. A redirect to another origin, or one that turns a
+/// `POST` into a `GET` (`301`, `302`, `303`), comes back to the caller as the
+/// status it is.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    const MAX_REDIRECTS: usize = 5;
+    reqwest::redirect::Policy::custom(|attempt| {
+        let keeps_request = matches!(
+            attempt.status(),
+            reqwest::StatusCode::TEMPORARY_REDIRECT | reqwest::StatusCode::PERMANENT_REDIRECT
+        );
+        let same_origin = attempt
+            .previous()
+            .last()
+            .is_some_and(|from| from.origin() == attempt.url().origin());
+        if keeps_request && same_origin && attempt.previous().len() <= MAX_REDIRECTS {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 impl Transport for HttpClientTransport {
@@ -750,6 +779,70 @@ impl Transport for HttpClientTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serve `app` on an ephemeral loopback port.
+    #[cfg(feature = "server")]
+    async fn serve(app: axum::Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    /// A `307`/`308` to the same origin is followed with the request's
+    /// method and body, as a server behind a slash redirect needs; one to
+    /// another origin, and one that would turn the `POST` into a `GET`, are
+    /// not, so a bearer token stays on its origin.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn only_a_same_origin_307_or_308_is_followed() {
+        use axum::http::{StatusCode, header};
+        use axum::routing::post;
+
+        let elsewhere = serve(axum::Router::new().route("/", post(|| async { "elsewhere" }))).await;
+        let to = |status: StatusCode, location: String| {
+            move || async move { (status, [(header::LOCATION, location)]) }
+        };
+        let app = axum::Router::new()
+            .route("/mcp/", post(|body: String| async move { body }))
+            .route(
+                "/307",
+                post(to(StatusCode::TEMPORARY_REDIRECT, "/mcp/".into())),
+            )
+            .route(
+                "/308",
+                post(to(StatusCode::PERMANENT_REDIRECT, "/mcp/".into())),
+            )
+            .route("/302", post(to(StatusCode::FOUND, "/mcp/".into())))
+            .route(
+                "/away",
+                post(to(
+                    StatusCode::TEMPORARY_REDIRECT,
+                    format!("http://{elsewhere}/"),
+                )),
+            )
+            .route(
+                "/loop",
+                post(to(StatusCode::TEMPORARY_REDIRECT, "/loop".into())),
+            );
+        let addr = serve(app).await;
+        let client = default_http_client(reqwest::header::HeaderMap::new()).unwrap();
+        let send = |path: &str| {
+            client
+                .post(format!("http://{addr}{path}"))
+                .body("the body")
+                .send()
+        };
+
+        for path in ["/307", "/308"] {
+            let resp = send(path).await.unwrap();
+            assert_eq!(resp.status(), 200, "{path}");
+            assert_eq!(resp.text().await.unwrap(), "the body", "{path}");
+        }
+        assert_eq!(send("/302").await.unwrap().status(), 302);
+        assert_eq!(send("/away").await.unwrap().status(), 307);
+        assert_eq!(send("/loop").await.unwrap().status(), 307);
+    }
 
     /// A bearer token goes over cleartext only to this machine.
     #[test]

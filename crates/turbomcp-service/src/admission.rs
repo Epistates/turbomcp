@@ -1,5 +1,6 @@
 //! A request's place under a transport's in-flight limit, and who holds it.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -16,13 +17,34 @@ use tokio::sync::OwnedSemaphorePermit;
 /// empty, so a clone something else keeps (a request context a handler
 /// stored) never holds a place past the work.
 #[derive(Clone, Debug)]
-pub struct Admission(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+pub struct Admission(Arc<Mutex<Option<AdmissionSlot>>>);
+
+/// A request's place, taken from its [`Admission`]: dropping it gives the
+/// place back, with everything [charged](Admission::charge) to it.
+#[derive(Debug)]
+pub struct AdmissionSlot {
+    _permit: OwnedSemaphorePermit,
+    charged: Vec<Box<dyn Any + Send + Sync>>,
+}
 
 impl Admission {
     /// The slot `permit` holds.
     #[must_use]
     pub fn new(permit: OwnedSemaphorePermit) -> Self {
-        Self(Arc::new(Mutex::new(Some(permit))))
+        Self(Arc::new(Mutex::new(Some(AdmissionSlot {
+            _permit: permit,
+            charged: Vec::new(),
+        }))))
+    }
+
+    /// Hold `place` (a place under another limit, such as a per-caller one)
+    /// for as long as the slot is held, and give it back with the slot, by
+    /// whoever ends up holding it. On a slot already given back or taken,
+    /// `place` is given back at once.
+    pub fn charge(&self, place: impl Any + Send + Sync) {
+        if let Some(slot) = self.0.lock().as_mut() {
+            slot.charged.push(Box::new(place));
+        }
     }
 
     /// Give the slot back, unless it has been taken.
@@ -33,7 +55,7 @@ impl Admission {
     /// Take the slot, to hold until the work it admitted ends. `None` once
     /// taken or released.
     #[must_use]
-    pub fn take(&self) -> Option<OwnedSemaphorePermit> {
+    pub fn take(&self) -> Option<AdmissionSlot> {
         self.0.lock().take()
     }
 
@@ -72,6 +94,31 @@ mod tests {
         assert!(kept.take().is_none(), "every clone is empty once taken");
         drop(held);
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    /// What a request was charged goes with its slot, to whoever takes it,
+    /// and comes back when the slot does: a handler running on past its
+    /// abandoned request keeps its caller's share, not just the endpoint's.
+    #[test]
+    fn a_charge_travels_with_the_slot() {
+        let slots = Arc::new(Semaphore::new(1));
+        let shares = Arc::new(Semaphore::new(1));
+        let admission = Admission::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        admission.charge(Arc::clone(&shares).try_acquire_owned().unwrap());
+        let held = admission.take();
+        admission.release();
+        assert_eq!(shares.available_permits(), 0, "the taker holds the charge");
+        drop(held);
+        assert_eq!(shares.available_permits(), 1);
+
+        let admission = Admission::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        admission.release();
+        admission.charge(Arc::clone(&shares).try_acquire_owned().unwrap());
+        assert_eq!(
+            shares.available_permits(),
+            1,
+            "a charge on a released slot is given back at once"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The server half: an axum endpoint that drives an [`McpService`].
 
+mod body;
 mod card;
 mod config;
 #[cfg(fuzzing)]
@@ -56,8 +57,8 @@ use guards::{
     expires_at, is_json, token_lapsed,
 };
 use reject::{
-    body_read_rejection, deadline_passed, envelope_rejection, insufficient_scope,
-    invalid_frame_response, lapsed_token_rejection, method_not_allowed,
+    body_read_rejection, deadline_passed, envelope_rejection, header_mismatch_rejection,
+    insufficient_scope, invalid_frame_response, lapsed_token_rejection, method_not_allowed,
     method_not_allowed_with_allow, not_acceptable_rejection, protocol_error_response,
     response_on_stateless_wire_rejection, service_unavailable, session_header_rejection,
     session_not_found, session_required_rejection, sessions_need_an_owner, too_many_requests,
@@ -123,6 +124,8 @@ struct HttpShared<S> {
     shutdown: CancellationToken,
     /// What open long-lived streams may hold.
     stream_budget: StreamBudget,
+    /// Each caller's share of the request admission pool.
+    request_budget: StreamBudget,
     /// Every request's call, each on a task of its own; graceful shutdown
     /// waits for them.
     calls: TaskTracker,
@@ -187,12 +190,11 @@ impl<S> HttpShared<S> {
 /// `.layer(…)`), which brings its supported revisions and its `DELETE`
 /// handler. A bare service works too and brings neither.
 ///
-/// Closing `subscriptions/listen` streams at shutdown is the listener's job,
-/// not the service's: [`Http`] does it. When you serve this yourself, call
-/// `ServerHandle::close_subscriptions` before firing the configured shutdown
-/// token.
+/// When you serve this yourself, shut it down with
+/// [`HttpService::shutdown`], as [`Http`] does for its own listener.
 pub fn service<H: ServerHandle>(server: H, config: HttpConfig) -> HttpService {
-    HttpService::new(router(server, config))
+    let closing = service::Closing::new(server.clone(), &config);
+    HttpService::new(router(server, config), closing)
 }
 
 /// The axum [`Router`] [`service`] wraps and the listener serves.
@@ -205,10 +207,10 @@ impl<S> HttpState<S> {
     /// What every request on the endpoint for `server`, configured by
     /// `config`, shares.
     fn new<H: ServerHandle<Service = S>>(server: &H, config: &HttpConfig) -> Self {
-        let supported_versions = config
-            .supported_versions
-            .clone()
-            .unwrap_or_else(|| server.supported_versions());
+        // The server's own set, never one the endpoint narrows: an endpoint
+        // that refused a revision its dispatcher still negotiated handed a
+        // legacy client a session every later request was refused on.
+        let supported_versions = server.supported_versions();
         let session_terminator = config
             .session_terminator
             .clone()
@@ -228,6 +230,7 @@ impl<S> HttpState<S> {
             supported_versions: supported_versions.into(),
             shutdown: config.shutdown.clone(),
             stream_budget: StreamBudget::new(config.max_streams, config.max_streams_per_client),
+            request_budget: StreamBudget::requests(config.max_in_flight_per_client),
             calls: config.calls.clone(),
             event_store: config.event_store.clone(),
             resumable: resume::ResumableStreams::default(),
@@ -370,15 +373,7 @@ async fn admit(
         Ok(response) => response,
         Err(_) => return deadline_passed(),
     };
-    let (parts, body) = response.into_parts();
-    let stream = futures::stream::unfold(
-        (body.into_data_stream(), slot),
-        |(mut stream, slot)| async move {
-            use futures::StreamExt as _;
-            stream.next().await.map(|chunk| (chunk, (stream, slot)))
-        },
-    );
-    Response::from_parts(parts, axum::body::Body::from_stream(stream))
+    response.map(|body| body::Holding::body(body, slot))
 }
 
 /// Streamable HTTP on a socket, as a target for `ServerBuilder::serve`:
@@ -438,18 +433,23 @@ impl Serve for Http {
 /// When the shutdown token fires, live `subscriptions/listen` requests get
 /// their closing responses first; only then does the endpoint stop accepting
 /// and start draining, with the listen streams still open to carry them.
+///
+/// The drain timeout bounds the whole shutdown, counted from when the token
+/// fires: each phase (closing the listen streams, draining connections,
+/// waiting for calls and WebSocket connections) gets what the ones before it
+/// left. Each used to get the full timeout, so a shutdown could take four
+/// times as long as configured and outlive an orchestrator's grace period.
 async fn serve_listener<H: ServerHandle>(
     listener: tokio::net::TcpListener,
     server: H,
     mut config: HttpConfig,
 ) -> Result<(), ProtocolError> {
-    let shutdown_timeout = config.shutdown_timeout;
+    let requested = config.shutdown.clone();
+    let deadline = Deadline::new(config.shutdown_timeout);
     let (shutdown, closing) =
-        close_then_shut_down(&server, config.shutdown.clone(), shutdown_timeout);
+        close_then_shut_down(&server, requested.clone(), config.shutdown_timeout);
     config.shutdown = shutdown.clone();
-    let calls = config.calls.clone();
-    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
-    let websocket = config.websocket.clone();
+    let remaining = Remaining::of(&config);
     let limits = Limits {
         connections: config.max_connections,
         connections_per_ip: config.max_connections_per_ip,
@@ -470,32 +470,87 @@ async fn serve_listener<H: ServerHandle>(
         tracing::info!(%addr, "turbomcp http transport listening");
     }
     let app = router(server, config);
-    let accepting = accept(listener, app, limits, shutdown, shutdown_timeout);
+    let accepting = accept(listener, app, limits, shutdown, deadline.clone());
+    // The clock starts when shutdown is asked for, not when the listen
+    // streams have closed.
+    let started = async {
+        requested.cancelled().await;
+        deadline.at();
+        std::future::pending::<()>().await;
+    };
     tokio::pin!(accepting);
     tokio::pin!(closing);
+    tokio::pin!(started);
     tokio::select! {
         result = &mut accepting => result.map_err(io_error)?,
         () = &mut closing => unreachable!("the close task never completes"),
+        () = &mut started => unreachable!("the clock never completes"),
     }
-    // A call whose client went away (a session's call outlives its
-    // response) is not one of the connections; wait for those too.
-    calls.close();
-    if tokio::time::timeout(shutdown_timeout, calls.wait())
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            running = calls.len(),
-            "requests still running at the end of the shutdown deadline"
-        );
-    }
-    // Upgraded sockets outlive the HTTP server's own drain: axum hands them
-    // off and stops tracking them.
-    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
-    if let Some(websocket) = websocket {
-        websocket.drained(shutdown_timeout).await;
-    }
+    remaining.finish_by(deadline.at()).await;
     Ok(())
+}
+
+/// When a shutdown's drain ends: its timeout after the shutdown began,
+/// fixed by whichever phase asks first.
+#[derive(Clone)]
+struct Deadline {
+    drain: Duration,
+    at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+}
+
+impl Deadline {
+    fn new(drain: Duration) -> Self {
+        Self {
+            drain,
+            at: Arc::default(),
+        }
+    }
+
+    /// The deadline, fixed now if nothing has asked yet.
+    fn at(&self) -> tokio::time::Instant {
+        *self
+            .at
+            .get_or_init(|| tokio::time::Instant::now() + self.drain)
+    }
+}
+
+/// What an endpoint waits for at shutdown beyond its connections: calls that
+/// outlived their responses (a session's call runs on after its client goes)
+/// and upgraded WebSocket connections, which axum hands off and stops
+/// tracking.
+#[derive(Clone)]
+struct Remaining {
+    calls: TaskTracker,
+    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+    websocket: Option<websocket::WebSocketConfig>,
+}
+
+impl Remaining {
+    fn of(config: &HttpConfig) -> Self {
+        Self {
+            calls: config.calls.clone(),
+            #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+            websocket: config.websocket.clone(),
+        }
+    }
+
+    /// Wait for them, until `deadline` at the latest.
+    async fn finish_by(&self, deadline: tokio::time::Instant) {
+        self.calls.close();
+        if tokio::time::timeout_at(deadline, self.calls.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                running = self.calls.len(),
+                "requests still running at the end of the shutdown deadline"
+            );
+        }
+        #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+        if let Some(websocket) = &self.websocket {
+            websocket.drained_by(deadline).await;
+        }
+    }
 }
 
 /// What the accept loop enforces before a request exists.
@@ -626,8 +681,63 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
     }
 }
 
+/// How often an HTTP/2 connection pings its peer. One that doesn't answer
+/// within hyper's keep-alive timeout (20 s) is closed: a peer that vanished
+/// mid-stream otherwise held its connection until TCP gave up, which takes
+/// many minutes.
+const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How many requests a connection has open, each counted until its response
+/// has been sent.
+struct Activity(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Clone for Activity {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+/// One open request's place in its connection's [`Activity`].
+struct Active(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Activity {
+    /// A connection with nothing open, and how to watch its count.
+    fn new() -> (Self, tokio::sync::watch::Receiver<usize>) {
+        let (count, open) = tokio::sync::watch::channel(0);
+        (Self(Arc::new(count)), open)
+    }
+
+    /// Count one more request open until the returned guard drops.
+    fn enter(&self) -> Active {
+        self.0.send_modify(|open| *open += 1);
+        Active(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
+/// Resolves once the connection `open` counts has had no request open for
+/// `after` in a row.
+async fn idle_for(mut open: tokio::sync::watch::Receiver<usize>, after: Duration) {
+    loop {
+        if open.wait_for(|open| *open == 0).await.is_err() {
+            // The connection's service is gone, and the connection with it.
+            return std::future::pending().await;
+        }
+        match tokio::time::timeout(after, open.changed()).await {
+            Err(_idle) => return,
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return std::future::pending().await,
+        }
+    }
+}
+
 /// Serve `app` on `listener` until `shutdown`, then let open connections
-/// finish their requests for up to `drain`.
+/// finish their requests until the `drain` deadline.
 ///
 /// `axum::serve` gives no header-read timeout (hyper's is inert without a
 /// timer) and no connection cap, and every request limit acts only once a
@@ -636,12 +746,18 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
 /// bound. This is the same loop with both: at the cap it stops accepting
 /// until a connection closes, and hyper closes one that takes longer than
 /// the timeout to send headers (which also bounds an idle keep-alive).
+///
+/// HTTP/2 has no header timeout in hyper, and no idle timeout: a peer that
+/// sent the preface and its settings, then nothing, held its connection
+/// forever. An HTTP/2 connection with no request open for the header
+/// timeout is closed with `GOAWAY`, and one whose peer stops answering
+/// pings is closed too.
 async fn accept(
     listener: tokio::net::TcpListener,
     app: Router,
     limits: Limits,
     shutdown: CancellationToken,
-    drain: std::time::Duration,
+    drain: Deadline,
 ) -> std::io::Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use tower::ServiceExt as _;
@@ -656,7 +772,9 @@ async fn accept(
     http.http1()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout);
-    http.http2().timer(TokioTimer::new());
+    http.http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(H2_KEEPALIVE_INTERVAL));
     loop {
         let slot = tokio::select! {
             slot = Arc::clone(&slots).acquire_owned() => {
@@ -696,13 +814,23 @@ async fn accept(
             tracing::debug!(error = %e, "could not set TCP_NODELAY");
         }
         // `ConnectInfo`, so the rate limiter can key anonymous requests on
-        // the peer address.
-        let service = app.clone().map_request(
+        // the peer address. Each request counts as open on its connection
+        // until its response has been sent.
+        let (activity, open) = Activity::new();
+        let app = app.clone();
+        let service = tower::service_fn(
             move |mut request: axum::http::Request<hyper::body::Incoming>| {
                 request
                     .extensions_mut()
                     .insert(axum::extract::ConnectInfo(peer));
-                request
+                let active = activity.enter();
+                let call = app.clone().oneshot(request);
+                async move {
+                    let response = call.await?;
+                    Ok::<_, std::convert::Infallible>(
+                        response.map(|body| body::Holding::body(body, active)),
+                    )
+                }
             },
         );
         let http = http.clone();
@@ -737,6 +865,7 @@ async fn accept(
                     }
                 }
             }
+            let h2 = &prefix[..filled] == H2_PREFACE;
             let stream = PrefixedStream {
                 prefix,
                 pos: 0,
@@ -748,11 +877,29 @@ async fn accept(
                 hyper_util::service::TowerToHyperService::new(service),
             );
             tokio::pin!(connection);
+            // HTTP/1 bounds an idle connection with its header timeout.
+            let idle = async {
+                if h2 {
+                    idle_for(open, header_read_timeout).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             let served = tokio::select! {
                 served = connection.as_mut() => served,
                 () = shutdown.cancelled() => {
                     connection.as_mut().graceful_shutdown();
                     connection.await
+                }
+                () = idle => {
+                    tracing::debug!(%peer, "idle HTTP/2 connection; closing");
+                    connection.as_mut().graceful_shutdown();
+                    // `GOAWAY` waits for the peer to acknowledge a ping, which
+                    // an idle peer may never do: it gets one more timeout.
+                    match tokio::time::timeout(header_read_timeout, connection).await {
+                        Ok(served) => served,
+                        Err(_) => return,
+                    }
                 }
             };
             if let Err(e) = served {
@@ -762,7 +909,7 @@ async fn accept(
     }
     drop(listener);
     connections.close();
-    if tokio::time::timeout(drain, connections.wait())
+    if tokio::time::timeout_at(drain.at(), connections.wait())
         .await
         .is_err()
     {
@@ -835,6 +982,34 @@ mod tests {
                 .contains_key(&RateKey::client(ip("10.1.2.3"))),
             "nothing is counted for the proxy"
         );
+    }
+
+    /// A JSON answer keeps its exact size through the admission pool, so it
+    /// goes out with `Content-Length`. Re-streaming the body to hold the
+    /// request's slot lost the size, and every response went out chunked.
+    #[tokio::test]
+    async fn a_json_response_keeps_its_length_through_admission() {
+        use http_body::Body as _;
+        let dispatcher = VersionDispatcher::new(Empty, MethodRouter::new());
+        let config = HttpConfig::new();
+        let state = HttpState::new(&dispatcher, &config);
+        let app = routes(dispatcher, state, &config);
+        let init = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            }
+        });
+        let resp = app.oneshot(post(None, &init)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let exact = resp.body().size_hint().exact();
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(exact, Some(body.len() as u64));
     }
 
     /// Ending a session is the dispatcher's to signal, and it does: it

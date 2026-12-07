@@ -81,9 +81,15 @@
 //! 4. Anything else without a session id (other than `initialize` and
 //!    `server/discover`) → `400` (the legacy path requires a session).
 //!
-//! Every refusal carries a JSON-RPC error body (with the request's id when
-//! it was read), so a client can tell this endpoint from a legacy HTTP+SSE
-//! server by the body, as the 2026-07-28 fallback rules have it.
+//! Every refusal at the endpoint's path carries a JSON-RPC error body (with
+//! the request's id when it was read), so a client can tell this endpoint
+//! from a legacy HTTP+SSE server by the body, as the 2026-07-28 fallback
+//! rules have it. The exceptions are the ones that rule doesn't read: an
+//! authentication challenge (`401`, or a `403` that names no missing scope),
+//! which carries only its `WWW-Authenticate` header, and a `503` when the
+//! authenticator can't reach what it checks tokens against, which carries
+//! `Retry-After`. A `400` always has a body, including a malformed
+//! `Authorization` header's.
 //!
 //! ## Security
 //!
