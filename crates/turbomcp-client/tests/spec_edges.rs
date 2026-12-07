@@ -442,3 +442,53 @@ async fn a_ping_that_reuses_an_in_flight_id_is_not_answered() {
     assert_eq!(answers.len(), 1, "{answers:?}");
     assert_eq!(answers[0]["result"]["action"], "accept", "{answers:?}");
 }
+
+/// Answers `tools/call` with a result whose middle block is an image
+/// without its `mimeType`, between two good text blocks.
+fn one_bad_block(method: &str, frame: &Value) -> Vec<Value> {
+    let result = match method {
+        "tools/list" => json!({ "tools": [], "resultType": "complete" }),
+        "tools/call" => json!({
+            "content": [
+                { "type": "text", "text": "before" },
+                { "type": "image", "data": "aGk=" },
+                { "type": "text", "text": "after" }
+            ],
+            "resultType": "complete"
+        }),
+        other => panic!("unexpected {other}"),
+    };
+    vec![result_for(frame, result)]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_malformed_content_block_fails_the_call_by_default() {
+    let (client, _) = connect(ClientBuilder::new("strict", "1"), one_bad_block).await;
+    assert!(matches!(
+        client.call_tool("shot", Map::new()).await,
+        Err(ClientError::Decode(_))
+    ));
+}
+
+/// A gateway relays tools that work from hosts that don't check their
+/// results: lenient, a block that doesn't decode costs that block, not the
+/// call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lenient_tool_results_leave_out_only_the_block_that_does_not_decode() {
+    let builder = ClientBuilder::new("lenient", "1").with_lenient_tool_results(true);
+    let (client, _) = connect(builder, one_bad_block).await;
+    let result = client
+        .call_tool("shot", Map::new())
+        .await
+        .expect("the rest of the result");
+    let texts: Vec<String> = result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            neutral::Content::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["before", "after"]);
+    assert_eq!(result.content.len(), 2);
+}

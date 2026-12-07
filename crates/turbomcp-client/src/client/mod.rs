@@ -166,6 +166,9 @@ pub struct Client {
     cache: Option<Arc<ResponseCache>>,
     /// Leave out list items that don't decode ([`ClientBuilder::with_lenient_lists`]).
     lenient_lists: bool,
+    /// Leave out tool result content blocks that don't decode
+    /// ([`ClientBuilder::with_lenient_tool_results`]).
+    lenient_tool_results: bool,
 }
 
 impl fmt::Debug for Client {
@@ -928,10 +931,25 @@ impl Client {
         {
             v = self.drive_legacy_task(handle.clone(), true, input).await?;
         }
-        let result: neutral::CallToolResult =
-            self.decode::<v0728::CallToolResult, legacy::CallToolResult, _>(v)?;
+        let result = self.decode_tool_result(v)?;
         self.check_output(name, &result).await?;
         Ok(result)
+    }
+
+    /// Decode a settled tool result, leaving out the content blocks that
+    /// don't decode when [`ClientBuilder::with_lenient_tool_results`] is on.
+    fn decode_tool_result(&self, v: Value) -> ClientResult<neutral::CallToolResult> {
+        if self.lenient_tool_results {
+            self.decode_leaving_out::<
+                v0728::CallToolResult,
+                legacy::CallToolResult,
+                v0728::ContentBlock,
+                legacy::ContentBlock,
+                _,
+            >(v, "tools/call", "content")
+        } else {
+            self.decode::<v0728::CallToolResult, legacy::CallToolResult, _>(v)
+        }
     }
 
     /// Drive task `task_id` to its end without cancelling it if the wait is
@@ -951,8 +969,7 @@ impl Client {
         } else {
             self.drive_legacy_task(current, false, None).await?
         };
-        let result: neutral::CallToolResult =
-            self.decode::<v0728::CallToolResult, legacy::CallToolResult, _>(v)?;
+        let result = self.decode_tool_result(v)?;
         if let Some(tool) = tool {
             self.check_output(tool, &result).await?;
         }

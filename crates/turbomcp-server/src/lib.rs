@@ -90,7 +90,7 @@ pub use response::{
 pub use router::{CapabilityFlags, MethodRouter};
 pub use runtime::Server;
 pub use session::{ExpiredSession, SessionBackend, SessionError, SessionState, SessionStore};
-pub use subscriptions::ServerNotifier;
+pub use subscriptions::{ServerNotifier, Subscriber};
 pub use task_handle::{TaskHandle, TaskLink};
 pub use tasks::{
     InputWaiter, NewTask, TaskBackend, TaskError, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,

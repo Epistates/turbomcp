@@ -106,7 +106,10 @@ pub struct ProxyArgs {
     #[arg(long, value_name = "N", default_value_t = 32)]
     pub max_connections_per_caller: u64,
 
-    /// Seconds an unused per-caller upstream connection stays open.
+    /// Seconds an unused upstream connection kept for one authenticated
+    /// caller, or one session, stays open (0: until shutdown). The
+    /// connection every caller shares, which is the only one over stdio,
+    /// and one holding a resource subscription stay open.
     #[arg(long, value_name = "SECONDS", default_value_t = 600)]
     pub idle_timeout: u64,
 
@@ -292,6 +295,7 @@ async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Conne
                 }
             }
         };
+        let outcome = outcome.map_err(refused_credentials);
         let retryable = matches!(
             outcome,
             Err(ProxyError::Connect { .. } | ProxyError::Dial { .. })
@@ -311,6 +315,24 @@ async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Conne
     }
 }
 
+/// An upstream that answered the handshake `401` or `403` needs
+/// credentials, which waiting won't bring: a configuration error, reported
+/// as one, where it was retried for `--retry-for` and then called
+/// unreachable.
+fn refused_credentials(error: ProxyError) -> ProxyError {
+    if let ProxyError::Connect { upstream, source } = &error
+        && let turbomcp::client::ClientError::Http(failure) = source.as_ref()
+        && matches!(failure.status, 401 | 403)
+    {
+        return ProxyError::Config(format!(
+            "{upstream} refused the gateway (HTTP {}): it needs credentials; set \
+             `turbomcp.auth` or an `Authorization` header in its entry",
+            failure.status
+        ));
+    }
+    error
+}
+
 /// Resolves on `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` (what `docker stop`
 /// and systemd send).
 ///
@@ -318,7 +340,7 @@ async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Conne
 /// is first polled: called first thing, a signal that lands after the
 /// listener is bound but before serving is polled is a shutdown, where it
 /// used to take the default action and kill the process without draining.
-fn terminated() -> impl std::future::Future<Output = ()> {
+pub(crate) fn terminated() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

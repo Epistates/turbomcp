@@ -219,7 +219,14 @@ pub(super) async fn handle_subscriptions_listen<S: McpServerCore>(
     agreed
         .resource_subscriptions
         .retain(|uri| !unwatched.contains(uri));
-    if let Err(e) = subs.insert_acknowledged(&peer, &id, agreed, slot, ack.into()) {
+    if let Err(e) = subs.insert_acknowledged(
+        &peer,
+        &id,
+        agreed,
+        crate::Subscriber::of(&ctx),
+        slot,
+        ack.into(),
+    ) {
         return Ok(Some(error_response(id, &e)));
     }
     for (extension, accepted) in &accepted_by {

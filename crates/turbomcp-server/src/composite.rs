@@ -140,7 +140,12 @@ trait Mounted: Send + Sync + 'static {
     fn has_completions(&self) -> bool;
     fn has_logging(&self) -> bool;
     fn capability_flags(&self) -> crate::router::CapabilityFlags;
-    fn watch(&self, uri: String, start: bool) -> Option<BoxFuture<'static, ()>>;
+    fn watch(
+        &self,
+        subscriber: crate::Subscriber,
+        uri: String,
+        start: bool,
+    ) -> Option<BoxFuture<'static, ()>>;
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>>;
     fn on_cancelled(
         &self,
@@ -249,8 +254,14 @@ impl<S: McpServerCore> Mounted for Erased<S> {
     fn capability_flags(&self) -> crate::router::CapabilityFlags {
         self.router.capability_flags(&self.server)
     }
-    fn watch(&self, uri: String, start: bool) -> Option<BoxFuture<'static, ()>> {
-        self.router.dispatch_watch(self.server.clone(), uri, start)
+    fn watch(
+        &self,
+        subscriber: crate::Subscriber,
+        uri: String,
+        start: bool,
+    ) -> Option<BoxFuture<'static, ()>> {
+        self.router
+            .dispatch_watch(self.server.clone(), subscriber, uri, start)
     }
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>> {
         let server = self.server.clone();
@@ -812,10 +823,15 @@ impl CompositeServer {
     where
         F: FnMut(&'a Mount, String) -> Option<BoxFuture<'static, McpResult<Option<T>>>>,
     {
-        if let Some((mount, _)) = self.flat_owner(name, lookup).await? {
+        let (owner, failed) = self.flat_owner(name, lookup).await;
+        if let Some((mount, _)) = owner? {
             return Ok(Some((mount, name.to_owned())));
         }
-        Ok(self.route(name))
+        match (self.route(name), failed) {
+            (Some(routed), _) => Ok(Some(routed)),
+            (None, Some(failed)) => Err(failed),
+            (None, None) => Ok(None),
+        }
     }
 
     /// The component a caller-visible name resolves to, as the dispatcher
@@ -830,11 +846,13 @@ impl CompositeServer {
     where
         F: FnMut(&'a Mount, String) -> Option<BoxFuture<'static, McpResult<Option<T>>>>,
     {
-        if let Some((_, found)) = self.flat_owner(&name, &mut lookup).await? {
+        let (owner, failed) = self.flat_owner(&name, &mut lookup).await;
+        if let Some((_, found)) = owner? {
             return Ok(Some(found));
         }
         let Some((mount, own)) = self.route(&name) else {
-            return Ok(None);
+            // The name may be the one flat mount that failed to answer's.
+            return failed.map_or(Ok(None), Err);
         };
         let Some(fut) = lookup(mount, own) else {
             return Ok(None);
@@ -866,30 +884,54 @@ impl CompositeServer {
     /// `CallToolResult` with `is_error`, indistinguishable from not knowing the
     /// name, so a call that genuinely ran and failed would be re-dispatched to
     /// the next server, running its side effects a second time.
+    ///
+    /// A flat mount whose lookup fails (an upstream that is down) is taken
+    /// not to have the name, so it can't take every other mount's names
+    /// down with it. Its failure comes back beside the answer, for the
+    /// caller to report when no other mount has the name either.
     async fn flat_owner<'a, T, F>(
         &'a self,
         name: &str,
         mut lookup: F,
-    ) -> McpResult<Option<(&'a Mount, T)>>
+    ) -> (McpResult<Option<(&'a Mount, T)>>, Option<McpError>)
     where
         F: FnMut(&'a Mount, String) -> Option<BoxFuture<'static, McpResult<Option<T>>>>,
     {
         let mut owner = None;
+        let mut failed = None;
         for mount in self.inner.mounts.iter().filter(|m| m.prefix.is_none()) {
             let Some(fut) = lookup(mount, name.to_owned()) else {
                 continue;
             };
-            if let Some(found) = fut.await? {
-                if owner.is_some() {
-                    return Err(McpError::internal(format!(
-                        "ambiguous flat component: {name}"
-                    )));
+            match fut.await {
+                Ok(Some(found)) => {
+                    if owner.is_some() {
+                        let ambiguous =
+                            McpError::internal(format!("ambiguous flat component: {name}"));
+                        return (Err(ambiguous), failed);
+                    }
+                    owner = Some((mount, found));
                 }
-                owner = Some((mount, found));
+                Ok(None) => {}
+                Err(e) => {
+                    unavailable(mount, &e);
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(owner)
+        (Ok(owner), failed)
     }
+}
+
+/// Log a mount that failed to answer, which the composite then leaves out:
+/// one unavailable mount (an upstream that is down) must not take every
+/// other mount's components down with it.
+fn unavailable(mount: &Mount, error: &McpError) {
+    tracing::warn!(
+        mount = %mount.label(),
+        error = %error,
+        "a mounted server failed to answer; serving the others"
+    );
 }
 
 /// `{prefix}{separator}{name}`.
@@ -962,6 +1004,11 @@ fn resume_cursor(mount: &Mount, own: &str) -> String {
 /// where the pagination does, rather than concatenating first pages and
 /// discarding the rest.
 ///
+/// A mount whose list fails is left out of the page (logged), so one
+/// unavailable mount doesn't fail the whole catalogue; the failure is the
+/// caller's only when no mount answered, or when it is the mount the caller's
+/// cursor resumes, whose cursor may be what it refused.
+///
 /// `$adapt` runs per item with the owning mount in scope, and may borrow
 /// anything the caller declared before the invocation (the duplicate-URI set,
 /// for the two resource lists).
@@ -977,14 +1024,25 @@ macro_rules! page_through {
         let mut next = None;
         let mut meta = serde_json::Map::new();
         let mut extra = serde_json::Map::new();
+        let (mut answered, mut failed) = (false, None);
         for $mount in &mounts[start..] {
             let mut params = $params.clone();
             // Only the mount the cursor names gets one; the rest start fresh.
             params.cursor = own.take();
+            let resuming = params.cursor.is_some();
             let Some(fut) = $mount.server.$dispatch($ctx.clone(), params) else {
                 continue;
             };
-            let page = fut.await?;
+            let page = match fut.await {
+                Ok(page) => page,
+                Err(e) if resuming => return Err(e),
+                Err(e) => {
+                    unavailable($mount, &e);
+                    failed.get_or_insert(e);
+                    continue;
+                }
+            };
+            answered = true;
             for (k, v) in page.meta {
                 meta.entry(k).or_insert(v);
             }
@@ -1000,6 +1058,9 @@ macro_rules! page_through {
                 next = Some(resume_cursor($mount, &cursor));
                 break;
             }
+        }
+        if let (false, Some(failed)) = (answered, failed) {
+            return Err(failed);
         }
         let mut out = <$result>::new(items);
         out.next_cursor = next;
@@ -1080,14 +1141,20 @@ impl CompositeServer {
     }
 
     /// Start or stop watching `uri` on every mount that serves resources.
-    /// URIs aren't prefixed, so which mount has it isn't known here; one
-    /// that doesn't simply has nothing to report.
-    async fn watch_everywhere(&self, uri: String, start: bool) {
+    ///
+    /// URIs aren't prefixed, so which mount has it isn't known here, and
+    /// it can't be looked up: a watch has no caller, and under a visibility
+    /// policy which mount serves a URI depends on who asks. So each mount
+    /// decides for itself. A local one that doesn't serve `uri` has nothing
+    /// to report; a mount that passes watches on elsewhere must check it
+    /// serves the URI first, as `turbomcp-proxy`'s `RemoteServer` does, so
+    /// a URI one upstream serves never reaches another.
+    async fn watch_everywhere(&self, subscriber: &crate::Subscriber, uri: String, start: bool) {
         let hooks = self
             .inner
             .mounts
             .iter()
-            .filter_map(|m| m.server.watch(uri.clone(), start));
+            .filter_map(|m| m.server.watch(subscriber.clone(), uri.clone(), start));
         futures::future::join_all(hooks).await;
     }
 }
@@ -1206,11 +1273,16 @@ impl CompositeServer {
     /// the first mount that lists it exactly, or else the first whose template
     /// matches it. Exact listings outrank templates across mounts, in the
     /// order the dispatcher's visibility check asks (resource, then template).
+    ///
+    /// A mount whose lookup fails (an upstream that is down) is passed over,
+    /// so it can't fail the reads of every mount after it. Its failure is
+    /// the answer only when no mount owns the URI, which it may have.
     async fn resource_owner(
         &self,
         base: &RequestContext,
         uri: &str,
     ) -> McpResult<Option<(&Mount, Owned)>> {
+        let mut failed = None;
         for mount in &self.inner.mounts {
             let Some(fut) = mount
                 .server
@@ -1218,8 +1290,13 @@ impl CompositeServer {
             else {
                 continue;
             };
-            if let Some(resource) = fut.await? {
-                return Ok(Some((mount, Owned::Resource(resource))));
+            match fut.await {
+                Ok(Some(resource)) => return Ok(Some((mount, Owned::Resource(resource)))),
+                Ok(None) => {}
+                Err(e) => {
+                    unavailable(mount, &e);
+                    failed.get_or_insert(e);
+                }
             }
         }
         for mount in &self.inner.mounts {
@@ -1229,11 +1306,16 @@ impl CompositeServer {
             ) else {
                 continue;
             };
-            if let Some(template) = fut.await? {
-                return Ok(Some((mount, Owned::Template(template))));
+            match fut.await {
+                Ok(Some(template)) => return Ok(Some((mount, Owned::Template(template)))),
+                Ok(None) => {}
+                Err(e) => {
+                    unavailable(mount, &e);
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(None)
+        failed.map_or(Ok(None), Err)
     }
 }
 
@@ -1246,12 +1328,12 @@ impl WithResources for CompositeServer {
         self.any_flag(|f| f.resources_subscribe)
     }
 
-    async fn watch_resource(&self, uri: String) {
-        self.watch_everywhere(uri, true).await;
+    async fn watch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
+        self.watch_everywhere(subscriber, uri, true).await;
     }
 
-    async fn unwatch_resource(&self, uri: String) {
-        self.watch_everywhere(uri, false).await;
+    async fn unwatch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
+        self.watch_everywhere(subscriber, uri, false).await;
     }
 
     async fn list_resources(
@@ -1466,7 +1548,7 @@ impl WithCompletions for CompositeServer {
                     if let Some(lookup) = mount.server.lookup_resource_template(
                         ListResourceTemplatesContext::new(ctx.base.clone()),
                         template_uri.clone(),
-                    ) && lookup.await?.is_some()
+                    ) && matches!(lookup.await, Ok(Some(_)))
                     {
                         return match mount.server.complete(ctx.clone(), params) {
                             Some(fut) => fut.await,
@@ -1478,9 +1560,12 @@ impl WithCompletions for CompositeServer {
                     let Some(fut) = mount.server.complete(ctx.clone(), params.clone()) else {
                         continue;
                     };
-                    let result = fut.await?;
-                    if !result.values.is_empty() {
-                        return Ok(result);
+                    match fut.await {
+                        Ok(result) if !result.values.is_empty() => return Ok(result),
+                        Ok(_) => {}
+                        // Suggestions are optional: one mount that can't
+                        // offer them leaves the others to.
+                        Err(e) => unavailable(mount, &e),
                     }
                 }
                 Ok(neutral::CompleteResult::new(vec![]))

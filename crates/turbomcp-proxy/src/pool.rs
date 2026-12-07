@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::sync::OnceCell;
 use turbomcp_core::{McpError, McpResult, RequestContext, SessionId};
+use turbomcp_server::Subscriber;
 
 use crate::link::{Lease, Link, Linker, Subject};
 
@@ -18,12 +19,13 @@ use crate::link::{Lease, Link, Linker, Subject};
 /// The choice matters for an upstream that asks callers for input
 /// (elicitation, sampling, roots) and for an upstream that keeps state per
 /// connection. A request for input has to reach the caller whose call caused
-/// it: on `2026-07-28` it comes back in the call's own result, and on
-/// Streamable HTTP on the call's own stream, so one shared connection
-/// attributes every request. On a `2025-11-25` stdio or WebSocket upstream
-/// nothing says whose a request is, and with two calls in flight on one
-/// connection the proxy refuses it rather than guess. Keying gives each
-/// caller (or session) its own connection, so the question is never open.
+/// it: on `2026-07-28` it comes back in the call's own result, so one
+/// shared connection attributes every request. A `2025-*` upstream may send
+/// one where nothing says whose it is (on stdio or WebSocket, or on a
+/// Streamable HTTP upstream's standalone stream), and with two calls in
+/// flight on one connection the proxy refuses it rather than guess. Keying
+/// gives each caller (or session) its own connection, so the question is
+/// never open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UpstreamKey {
@@ -42,26 +44,56 @@ pub enum UpstreamKey {
     Session,
 }
 
+/// Where a request's connection sits in the pool.
+struct Slot {
+    /// The pool key.
+    key: String,
+    /// The caller it counts against.
+    caller: String,
+    /// Every caller of its kind shares it (the [`Global`](UpstreamKey::Global)
+    /// connection, or the one anonymous callers share), so it is never
+    /// closed for idleness: there is no second one it would make room for,
+    /// and closing it ends whatever the upstream keeps per connection (a
+    /// browser session, a terminal) for everyone.
+    shared: bool,
+}
+
 impl UpstreamKey {
-    /// The pool key for a request, and the caller it counts against.
-    fn of(self, base: &RequestContext) -> (String, String) {
-        let principal = base
-            .identity
-            .principal_key()
+    /// Where `base`'s connection sits in the pool.
+    fn of(self, base: &RequestContext) -> Slot {
+        self.slot(
+            base.identity.principal_key(),
+            base.extensions.get::<SessionId>(),
+        )
+    }
+
+    /// The pool key of the connection that serves `subscriber`: the one
+    /// whose upstream subscriptions are its watches, and whose updates only
+    /// it (and whoever shares the key) may hear.
+    pub(crate) fn key_for(self, subscriber: &Subscriber) -> String {
+        self.slot(subscriber.principal.clone(), subscriber.session.as_ref())
+            .key
+    }
+
+    /// Where the connection of a caller `principal`, on `session`, sits.
+    fn slot(self, principal: Option<String>, session: Option<&SessionId>) -> Slot {
+        let caller = principal
+            .as_ref()
             .map_or_else(|| "anonymous".to_owned(), |p| format!("principal:{p}"));
-        let key = match self {
-            Self::Global => "global".to_owned(),
-            Self::Principal => principal.clone(),
-            Self::Session => base
-                .extensions
-                .get::<SessionId>()
-                .map_or_else(|| principal.clone(), |s| format!("session:{s}:{principal}")),
+        let (key, shared) = match (self, session) {
+            (Self::Global, _) => (crate::remote::GLOBAL_KEY.to_owned(), true),
+            (Self::Session, Some(s)) => (format!("session:{s}:{caller}"), false),
+            (Self::Principal | Self::Session, _) => (caller.clone(), principal.is_none()),
         };
-        (key, principal)
+        Slot {
+            key,
+            caller,
+            shared,
+        }
     }
 }
 
-/// How long an unused keyed connection stays open, by default.
+/// How long an unused per-caller connection stays open, by default.
 pub(crate) const DEFAULT_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How many keyed connections stay open at most, by default.
@@ -73,6 +105,44 @@ pub(crate) const DEFAULT_MAX_PER_CALLER: u64 = 32;
 
 /// Maximum interval between idle-connection sweeps.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a key waits after its first failed dial before dialling again;
+/// each further failure doubles it, up to [`BACKOFF_MAX`].
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
+
+/// The longest a key waits between dials of an upstream that keeps failing.
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// How long to wait before trying again after `failures` failures in a row:
+/// [`BACKOFF_MIN`] doubling to [`BACKOFF_MAX`], jittered (between half and
+/// all of it), so what failed together doesn't all try again at the same
+/// moment.
+pub(crate) fn backoff(failures: u32) -> Duration {
+    let full = BACKOFF_MIN
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(BACKOFF_MAX);
+    let jitter = f64::from(getrandom::u32().unwrap_or(u32::MAX)) / f64::from(u32::MAX);
+    full.mul_f64(0.5 + jitter / 2.0)
+}
+
+/// A key whose dials keep failing: calls are refused at once until `retry`,
+/// when the next call dials again.
+#[derive(Clone, Copy)]
+struct Backoff {
+    failures: u32,
+    retry: std::time::Instant,
+}
+
+impl Backoff {
+    /// The backoff after one more failure than `previous`.
+    fn after(previous: Option<Self>) -> Self {
+        let failures = previous.map_or(1, |b| b.failures.saturating_add(1));
+        Self {
+            failures,
+            retry: std::time::Instant::now() + backoff(failures),
+        }
+    }
+}
 
 /// RAII admission permit: releases the slot synchronously on drop or explicit
 /// [`Entry::release_permit`], without waiting for `moka`'s deferred eviction.
@@ -98,11 +168,34 @@ struct Entry {
     /// Calls waiting on the dial, the one dialling included: the entry is
     /// let go for a dial that never finished only when the last one leaves.
     waiting: AtomicUsize,
+    /// Never closed for idleness (see [`Slot::shared`]).
+    shared: bool,
 }
 
 impl Entry {
+    fn new(permit: Permit, subject: Subject, link: OnceCell<Arc<Link>>, shared: bool) -> Self {
+        Self {
+            permit: Mutex::new(Some(permit)),
+            subject,
+            link,
+            ended: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
+            shared,
+        }
+    }
+
     fn release_permit(&self) {
         let _ = self.permit.lock().take();
+    }
+
+    /// Whether idleness may close it: not while it is shared, opening, in
+    /// use, or subscribed to resources a downstream client watches.
+    fn keeps_open(&self) -> bool {
+        self.shared
+            || self
+                .link
+                .get()
+                .is_none_or(|link| link.in_use() || link.is_watching())
     }
 }
 
@@ -197,15 +290,22 @@ pub(crate) struct Pool {
     spare: Mutex<Option<Arc<Link>>>,
     links: moka::sync::Cache<String, Cell>,
     budget: Arc<Budget>,
-    sweeper: tokio::task::JoinHandle<()>,
+    /// Closes idle connections; `None` when nothing is closed for idleness.
+    sweeper: Option<tokio::task::JoinHandle<()>>,
     shutting_down: AtomicBool,
     /// Every connection acts for its caller, whose token it needs.
     for_callers: bool,
+    /// The keys whose last dial failed: an upstream that is down (a command
+    /// that exits at startup, an endpoint in an outage) is dialled again
+    /// after a growing wait, not once per request.
+    backoff: moka::sync::Cache<String, Backoff>,
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.sweeper.abort();
+        if let Some(sweeper) = &self.sweeper {
+            sweeper.abort();
+        }
     }
 }
 
@@ -214,7 +314,7 @@ impl Pool {
         key: UpstreamKey,
         linker: Linker,
         spare: Option<Arc<Link>>,
-        (idle, max, per_caller): (Duration, u64, u64),
+        (idle, max, per_caller): (Option<Duration>, u64, u64),
         for_callers: bool,
     ) -> Self {
         let runtime = tokio::runtime::Handle::current();
@@ -225,36 +325,38 @@ impl Pool {
         });
         // No capacity on the cache itself: admission is the budget's, and
         // the cache only ever drops a connection that went idle or died.
-        let links: moka::sync::Cache<String, Cell> = moka::sync::Cache::builder()
-            .time_to_idle(idle)
-            .eviction_listener(move |_key, cell: Cell, _cause| {
+        let mut links =
+            moka::sync::Cache::builder().eviction_listener(move |_key, cell: Cell, _cause| {
                 cell.release_permit();
                 if let Some(link) = cell.link.get().cloned() {
                     runtime.spawn(retire(link));
                 }
-            })
-            .build();
-        let sweep_interval = (idle / 3).clamp(Duration::from_millis(50), SWEEP_EVERY);
-        let sweeper = {
+            });
+        if let Some(idle) = idle {
+            links = links.time_to_idle(idle);
+        }
+        let links: moka::sync::Cache<String, Cell> = links.build();
+        let sweeper = idle.map(|idle| {
             let links = links.clone();
+            let every = (idle / 3).clamp(Duration::from_millis(50), SWEEP_EVERY);
             tokio::spawn(async move {
-                let mut every = tokio::time::interval(sweep_interval);
+                let mut every = tokio::time::interval(every);
                 loop {
                     every.tick().await;
                     // Idleness is counted in lookups, not calls: a call
                     // outlasting the idle time would otherwise have its
                     // connection retired under it, and a slow dial its
-                    // entry. A connection in use, or still opening, is
-                    // touched instead.
+                    // entry. A connection idleness may not close is touched
+                    // instead.
                     for (key, cell) in &links {
-                        if cell.link.get().is_none_or(|link| link.in_use()) {
+                        if cell.keeps_open() {
                             let _ = links.get(&*key);
                         }
                     }
                     links.run_pending_tasks();
                 }
             })
-        };
+        });
         Self {
             key,
             linker,
@@ -264,6 +366,10 @@ impl Pool {
             sweeper,
             shutting_down: AtomicBool::new(false),
             for_callers,
+            backoff: moka::sync::Cache::builder()
+                .max_capacity(max.saturating_mul(2))
+                .time_to_live(BACKOFF_MAX.saturating_mul(2))
+                .build(),
         }
     }
 
@@ -276,7 +382,11 @@ impl Pool {
                 self.linker.label
             )));
         }
-        let (key, caller) = self.key.of(base);
+        let Slot {
+            key,
+            caller,
+            shared,
+        } = self.key.of(base);
         let token = base.extensions.get::<turbomcp_service::SubjectToken>();
         if self.for_callers && token.is_none() {
             tracing::warn!(
@@ -288,18 +398,44 @@ impl Pool {
                 self.linker.label
             )));
         }
+        // A caller with no subject would share the one connection every such
+        // caller shares, and that connection's exchanged identity is whichever
+        // of them called last: one caller would reach the upstream as another.
+        if self.for_callers && base.identity.principal_key().is_none() {
+            tracing::warn!(
+                upstream = %self.linker.label,
+                "a caller with a token but no subject: the gateway's authenticator must name \
+                 each caller for token exchange"
+            );
+            return Err(McpError::internal(format!(
+                "upstream {} acts for its caller, and the gateway can't tell this caller apart \
+                 from others",
+                self.linker.label
+            )));
+        }
+        if let Some(backoff) = self.backoff.get(&key) {
+            let wait = backoff
+                .retry
+                .saturating_duration_since(std::time::Instant::now());
+            if !wait.is_zero() {
+                return Err(McpError::transport(format!(
+                    "upstream {} unavailable (trying again in {}s)",
+                    self.linker.label,
+                    wait.as_secs().max(1)
+                )));
+            }
+        }
         for _ in 0..2 {
             let cell = self
                 .links
                 .try_get_with(key.clone(), || {
                     let permit = self.budget.admit(&caller, &self.linker.label)?;
-                    Ok::<_, McpError>(Arc::new(Entry {
-                        permit: Mutex::new(Some(permit)),
-                        subject: Subject::default(),
-                        link: OnceCell::new(),
-                        ended: AtomicBool::new(false),
-                        waiting: AtomicUsize::new(0),
-                    }))
+                    Ok::<_, McpError>(Arc::new(Entry::new(
+                        permit,
+                        Subject::default(),
+                        OnceCell::new(),
+                        shared,
+                    )))
                 })
                 .map_err(|e| (*e).clone())?;
             if self.for_callers {
@@ -312,10 +448,28 @@ impl Pool {
                 .get_or_try_init(|| async {
                     let spare = self.spare.lock().take();
                     match spare {
-                        Some(link) if link.is_alive() => Ok(link),
+                        Some(link) if link.is_alive() => {
+                            // It watched nothing while it served no key; it
+                            // now watches what this key's subscribers do.
+                            if link.key().is_none() {
+                                link.adopt(&key);
+                                if let Some(resync) = self.linker.resync.get() {
+                                    resync(Arc::clone(&link), false).await;
+                                }
+                            }
+                            Ok(link)
+                        }
                         _ => {
                             let subject = self.for_callers.then(|| Arc::clone(&cell.subject));
-                            self.linker.link(subject).await
+                            let dialed = self.linker.link(subject, Some(key.clone())).await;
+                            match &dialed {
+                                Ok(_) => self.backoff.invalidate(&key),
+                                Err(_) => {
+                                    let previous = self.backoff.get(&key);
+                                    self.backoff.insert(key.clone(), Backoff::after(previous));
+                                }
+                            }
+                            dialed
                         }
                     }
                 })
@@ -411,13 +565,12 @@ impl Pool {
                 }
                 None => match self.budget.admit(caller, &self.linker.label) {
                     Ok(permit) => {
-                        let entry = Arc::new(Entry {
-                            permit: Mutex::new(Some(permit)),
-                            subject: Arc::clone(&cell.subject),
-                            link: OnceCell::new_with(Some(Arc::clone(link))),
-                            ended: AtomicBool::new(false),
-                            waiting: AtomicUsize::new(0),
-                        });
+                        let entry = Arc::new(Entry::new(
+                            permit,
+                            Arc::clone(&cell.subject),
+                            OnceCell::new_with(Some(Arc::clone(link))),
+                            cell.shared,
+                        ));
                         kept = Ok(Some(Arc::clone(&entry)));
                         moka::ops::compute::Op::Put(entry)
                     }
@@ -475,7 +628,9 @@ impl Pool {
     /// End every connection.
     pub(crate) async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
-        self.sweeper.abort();
+        if let Some(sweeper) = &self.sweeper {
+            sweeper.abort();
+        }
         let links: Vec<Arc<Link>> = self
             .links
             .iter()
@@ -499,6 +654,25 @@ async fn retire(link: Arc<Link>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each failure doubles the wait, from a second up to a minute, and the
+    /// jitter only ever shortens it, by at most half.
+    #[test]
+    fn a_failing_dial_backs_off() {
+        let mut last = None;
+        for failures in 1..=10u32 {
+            let before = std::time::Instant::now();
+            let backoff = Backoff::after(last);
+            assert_eq!(backoff.failures, failures);
+            let wait = backoff.retry - before;
+            let full = (BACKOFF_MIN * 2u32.pow(failures - 1)).min(BACKOFF_MAX);
+            assert!(
+                wait >= full / 2 && wait <= full + Duration::from_millis(50),
+                "{wait:?}"
+            );
+            last = Some(backoff);
+        }
+    }
 
     #[test]
     fn a_full_pool_refuses_rather_than_evicts() {

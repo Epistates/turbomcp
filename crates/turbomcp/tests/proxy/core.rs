@@ -736,6 +736,142 @@ async fn a_subscription_through_the_gateway_reaches_the_upstream() {
     }
 }
 
+/// Ends the first `subscriptions/listen` stream that watches `config://app`
+/// gracefully, shortly after it opens, as a load balancer closing an idle
+/// response or a server shedding its streams would. Counts the streams
+/// that watch it.
+#[derive(Clone)]
+struct EndFirstWatch<S> {
+    inner: S,
+    watches: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<S> tower::Layer<S> for EndFirstWatch<()> {
+    type Service = EndFirstWatch<S>;
+
+    fn layer(&self, inner: S) -> EndFirstWatch<S> {
+        EndFirstWatch {
+            inner,
+            watches: Arc::clone(&self.watches),
+        }
+    }
+}
+
+impl<S> tower::Service<turbomcp::McpRequest> for EndFirstWatch<S>
+where
+    S: tower::Service<
+            turbomcp::McpRequest,
+            Response = Option<turbomcp::JsonRpcMessage>,
+            Error = turbomcp::ProtocolError,
+        >,
+    S::Future: Send + 'static,
+{
+    type Response = Option<turbomcp::JsonRpcMessage>;
+    type Error = turbomcp::ProtocolError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: turbomcp::McpRequest) -> Self::Future {
+        let end = match &req.message {
+            turbomcp::JsonRpcMessage::Request(r)
+                if r.method == "subscriptions/listen"
+                    && r.params
+                        .as_ref()
+                        .is_some_and(|p| p.to_string().contains("config://app"))
+                    && self.watches.fetch_add(1, Ordering::SeqCst) == 0 =>
+            {
+                Some(r.id.clone())
+            }
+            _ => None,
+        };
+        let call = self.inner.call(req);
+        Box::pin(async move {
+            match end {
+                // The server answers a listen request only to end its
+                // stream: acknowledged, it says nothing more.
+                Some(id) => {
+                    let answered = call.await?;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Ok(answered
+                        .or_else(|| Some(turbomcp::JsonRpcResponse::success(id, json!({})).into())))
+                }
+                None => call.await,
+            }
+        })
+    }
+}
+
+/// A `2026-07-28` upstream's `subscriptions/listen` stream that ends while
+/// the connection lives is opened again, so the upstream's updates keep
+/// coming down. The gateway used to open it only when the watched set
+/// changed, so after the first stream ended it relayed nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_upstream_listen_stream_is_reopened() {
+    let watches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = Upstairs.into_server().layer(EndFirstWatch {
+        inner: (),
+        watches: Arc::clone(&watches),
+    });
+    let upstream_notifier = upstream.notifier();
+    let remote = remote(upstream, ConnectMode::Stateless).await;
+    let downstream = remote
+        .clone()
+        .into_server()
+        .layer(tower::layer::util::Identity::new());
+    remote.forward_changes_to(downstream.notifier());
+    let heard = Heard::default();
+    let client = turbomcp::testing::connect(
+        downstream,
+        ClientBuilder::new("a", "1")
+            .with_connect_mode(ConnectMode::Stateful)
+            .with_notifications(heard.clone()),
+    )
+    .await
+    .unwrap();
+    client.subscribe_resource("config://app").await.unwrap();
+
+    // The first stream watched the URI, then ended; a second one opens.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while watches.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stream was never reopened"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // What the gateway announces on reopening (it can't know what it
+    // missed) is not what this test is after: the upstream's own update is.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    heard.0.lock().unwrap().clear();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        upstream_notifier.resource_updated("config://app").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if heard
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "notifications/resources/updated")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no update came down once the first stream ended"
+        );
+    }
+}
+
 /// `ToolsOnly`, redeployed.
 #[derive(Clone)]
 struct ToolsOnlyV2;
@@ -1071,4 +1207,312 @@ async fn trace_context_crosses_the_hop_and_baggage_only_when_asked() {
             );
         }
     }
+}
+
+/// A resource subscription goes upstream only to an upstream that serves
+/// the URI. URIs aren't prefixed in a composite, so every mount is asked to
+/// watch every URI a client subscribes to; passed on as is, a URI one
+/// upstream serves (a user's file, a document id) would reach every other
+/// upstream, third parties included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_reaches_only_an_upstream_that_serves_it() {
+    for mode in [ConnectMode::Stateful, ConnectMode::Stateless] {
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&asked);
+        let upstream = Upstairs
+            .into_server()
+            .layer(tower::util::MapRequestLayer::new(
+                move |req: turbomcp::McpRequest| {
+                    if let turbomcp::JsonRpcMessage::Request(r) = &req.message
+                        && matches!(
+                            r.method.as_str(),
+                            "resources/subscribe" | "subscriptions/listen"
+                        )
+                    {
+                        record
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::to_string(&r.params).unwrap());
+                    }
+                    req
+                },
+            ));
+        let remote = remote(upstream, mode).await;
+        let client = turbomcp::testing::connect(
+            remote.clone().into_server(),
+            ClientBuilder::new("a", "1").with_connect_mode(ConnectMode::Stateful),
+        )
+        .await
+        .unwrap();
+        client
+            .subscribe_resource("elsewhere://theirs")
+            .await
+            .unwrap();
+        client.subscribe_resource("config://app").await.unwrap();
+
+        // Watches are synced in the order they came: once the upstream's own
+        // URI reached it, the foreign one was judged.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("config://app"))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{mode:?} upstream: its own URI was never subscribed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let asked = asked.lock().unwrap();
+        assert!(
+            !asked.iter().any(|p| p.contains("elsewhere://theirs")),
+            "{mode:?} upstream was asked to watch a URI it doesn't serve: {asked:?}"
+        );
+    }
+}
+
+/// Sends the caller to a sign-in page, under a fixed elicitation id. With
+/// `fresh`, each run's URL carries a new state token, as an OAuth-style
+/// flow's does.
+#[derive(Clone)]
+struct SignIn {
+    fresh: bool,
+    runs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[server(name = "sign-in", version = "1.0.0")]
+impl SignIn {
+    /// Asks the caller to sign in.
+    #[tool]
+    async fn sign_in(&self, ctx: &CallToolContext) -> McpResult<String> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let url = if self.fresh {
+            format!("https://auth.example/sign-in?state={run}")
+        } else {
+            "https://auth.example/sign-in".to_owned()
+        };
+        let outcome = ctx
+            .client
+            .elicit_url(
+                "sign-in",
+                neutral::ElicitUrlParams::new("Sign in", url).with_elicitation_id("fixed-id"),
+            )
+            .await?;
+        Ok(format!("{:?}", outcome.action))
+    }
+}
+
+/// Accepts every URL it is sent to, keeping them.
+#[derive(Clone, Default)]
+struct Visits(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl ElicitationHandler for Visits {
+    async fn elicit(
+        &self,
+        _ctx: &turbomcp::client::HandlerContext,
+        _request: neutral::ElicitParams,
+    ) -> ClientResult<neutral::ElicitOutcome> {
+        Ok(neutral::ElicitOutcome::new(
+            neutral::ElicitAction::Decline,
+            Map::new(),
+        ))
+    }
+
+    fn supports_url_mode(&self) -> bool {
+        true
+    }
+
+    async fn elicit_url(
+        &self,
+        _ctx: &turbomcp::client::HandlerContext,
+        request: neutral::ElicitUrlParams,
+    ) -> ClientResult<neutral::ElicitOutcome> {
+        self.0.lock().unwrap().push(request.url);
+        Ok(neutral::ElicitOutcome::new(
+            neutral::ElicitAction::Accept,
+            Map::new(),
+        ))
+    }
+}
+
+/// A `2026-07-28` caller answers a bridged URL elicitation on its retry,
+/// which runs the upstream call again: an upstream that keeps its
+/// elicitation id finds it free, and the call completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_url_elicitation_may_reuse_its_id() {
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remote = remote(
+        SignIn {
+            fresh: false,
+            runs: Arc::clone(&runs),
+        }
+        .into_server(),
+        ConnectMode::Stateful,
+    )
+    .await;
+    let visits = Visits::default();
+    let client = turbomcp::testing::connect(
+        remote.into_server().with_verbose_internal_errors(),
+        ClientBuilder::new("ada", "1.0.0")
+            .with_connect_mode(ConnectMode::Stateless)
+            .with_elicitation(visits.clone()),
+    )
+    .await
+    .unwrap();
+    let result = client.call_tool("sign_in", Map::new()).await.unwrap();
+    assert_eq!(
+        result.text_content().as_deref(),
+        Some("Accept"),
+        "{result:?}"
+    );
+    assert_eq!(visits.0.lock().unwrap().len(), 1);
+}
+
+/// The caller's consent to one URL is never replayed as consent to another:
+/// a retry whose URL changed puts the new URL to the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_to_one_url_is_not_consent_to_another() {
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remote = remote(
+        SignIn {
+            fresh: true,
+            runs: Arc::clone(&runs),
+        }
+        .into_server(),
+        ConnectMode::Stateful,
+    )
+    .await;
+    let visits = Visits::default();
+    let client = turbomcp::testing::connect(
+        remote.into_server().with_verbose_internal_errors(),
+        ClientBuilder::new("ada", "1.0.0")
+            .with_connect_mode(ConnectMode::Stateless)
+            .with_elicitation(visits.clone()),
+    )
+    .await
+    .unwrap();
+    // An upstream that asks something new every run never settles; what
+    // matters is who was asked what.
+    let _ = client.call_tool("sign_in", Map::new()).await;
+    let visits = visits.0.lock().unwrap();
+    assert!(
+        visits.contains(&"https://auth.example/sign-in?state=2".to_owned()),
+        "the second run's URL was answered without the caller seeing it: {visits:?}"
+    );
+}
+
+/// Lists a `stats` tool that promises structured output, then answers it
+/// with text only: an upstream that breaks its own `outputSchema`. (Its own
+/// lookup leaves the schema out, so its server doesn't catch it first.)
+#[derive(Clone)]
+struct Unstructured;
+
+impl McpServerCore for Unstructured {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("unstructured", "1.0.0")
+    }
+}
+
+impl WithTools for Unstructured {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![
+            neutral::Tool::new("stats", json!({"type": "object"})).with_output_schema(json!({
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"]
+            })),
+        ]))
+    }
+
+    async fn lookup_tool(
+        &self,
+        _ctx: &ListToolsContext,
+        name: String,
+    ) -> McpResult<Option<Arc<neutral::Tool>>> {
+        Ok((name == "stats")
+            .then(|| Arc::new(neutral::Tool::new("stats", json!({"type": "object"})))))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        Ok(neutral::CallToolResult::text("n is 3"))
+    }
+}
+
+/// A result that breaks the upstream's own `outputSchema` reaches the
+/// caller as a tool error naming the upstream, the tool and what is wrong,
+/// on either upstream revision. It used to be an internal error, masked as
+/// one that says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_breaking_its_output_schema_is_a_tool_error_that_says_why() {
+    for mode in [ConnectMode::Stateful, ConnectMode::Stateless] {
+        let remote = remote(ServerBuilder::new(Unstructured).with_tools(), mode).await;
+        let client = turbomcp::testing::connect(remote.into_server(), ClientBuilder::new("a", "1"))
+            .await
+            .unwrap();
+        client.list_all_tools().await.unwrap();
+        let result = client
+            .call_tool("stats", Map::new())
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        assert!(result.is_error, "{mode:?}: {result:?}");
+        let text = result.text_content().unwrap_or_default();
+        assert!(
+            text.contains("upstairs") && text.contains("`stats`") && text.contains("outputSchema"),
+            "{mode:?}: {text}"
+        );
+    }
+}
+
+/// A gateway keeps the response cache its upstream client was given: a
+/// repeat read of a resource the upstream says may be cached is answered
+/// from it. The cache used to be turned off on any connection every caller
+/// shares, although such a connection has one identity upstream, so what
+/// it caches is what any of its callers would be answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_connection_keeps_its_response_cache() {
+    use std::sync::atomic::AtomicUsize;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let upstream = Upstairs
+        .into_server()
+        .with_cache_policy(neutral::CachePolicy::public(Duration::from_secs(60)))
+        .layer(tower::util::MapRequestLayer::new(
+            move |req: turbomcp::McpRequest| {
+                if let turbomcp::JsonRpcMessage::Request(r) = &req.message
+                    && r.method == "resources/read"
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                req
+            },
+        ));
+    let remote = remote(upstream, ConnectMode::Stateless).await;
+    assert_eq!(remote.key(), turbomcp::proxy::UpstreamKey::Global);
+    // The caller's own cache off: only the gateway's may answer.
+    let client = turbomcp::testing::connect(
+        remote.into_server(),
+        ClientBuilder::new("a", "1").with_response_cache(false),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let read = client.read_resource("config://app").await.unwrap();
+        assert!(format!("{read:?}").contains("debug"));
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "the repeat read reached the upstream"
+    );
 }

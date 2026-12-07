@@ -23,8 +23,11 @@ turbomcp proxy --config servers.json --http 127.0.0.1:8080
 ```
 
 The configuration is the one MCP hosts already share: Claude Desktop's,
-Cursor's and Windsurf's `mcpServers`, VS Code's `servers` (`mcp.json`), or
-its `mcp.servers` (`settings.json`).
+Cursor's, Windsurf's and Gemini CLI's `mcpServers`, VS Code's `servers`
+(`mcp.json`), or its `mcp.servers` (`settings.json`), comments and trailing
+commas included. Windsurf's `serverUrl` and Gemini CLI's `httpUrl` are read
+as `url`. Gemini CLI's own `url` means the retired HTTP+SSE transport, so
+point such an entry at the server's Streamable HTTP endpoint.
 
 ```json
 {
@@ -60,7 +63,8 @@ servers whose entry allows them.
   is an error, not an empty string. `$${…}` is a literal `${…}`.
 - A command server inherits only what a program needs of the gateway's
   environment (`HOME`, `PATH`, `USER`, …, the official SDKs' list); give it
-  more under `env`, or set `"turbomcp": {"inherit": "all"}`.
+  more under `env` or in a `.env` file named by `envFile` (`env` wins), or
+  set `"turbomcp": {"inherit": "all"}`.
 - Each entry is read on its own: one the gateway can't use (`type: "sse"`,
   the 2024-11-05 transport the current revisions replaced with Streamable
   HTTP; a typo) is skipped with its reason, and `--only a,b` never reads the
@@ -112,10 +116,15 @@ is a typo rather than another host's setting.
 
 `timeout` is how long the server may go silent on a call (progress restarts
 the clock). `key` is `global` (one connection for every caller),
-`principal` (one per authenticated caller) or `session`. `auth` is
+`principal` (one per authenticated caller) or `session`. `tags` marks each
+of the server's tools, prompts and resources with those tags, in its `_meta`
+under `io.turbomcp/tags`, for clients to read. The `turbomcp` gateway applies
+no visibility policy, so tags hide nothing on their own. `auth` is
 `{"bearer": token}`, `{"clientCredentials": account}` (the gateway calls as
 itself), or `{"tokenExchange": account}`, which exchanges each caller's own
-token for one issued for the server and so needs `--auth-issuer`. An
+token for one issued for the server and so needs `--auth-issuer`. The two
+OAuth grants are for servers given by `url` over Streamable HTTP; an entry
+with a `ws://` or `wss://` URL takes only a bearer token. An
 `"Authorization": "Bearer …"` header, as hosts write it, is the same as
 `{"bearer": …}`; an entry gives one or the other. For rate
 limits, per-caller visibility or your own tools beside the remote ones,
@@ -155,14 +164,15 @@ WebSocket server (refused for a command, which takes credentials from its
 environment), `--bearer-stdin` and `--bearer-file` read the token rather than
 take it on the command line, and without any of them a server given by URL
 gets `TURBOMCP_BEARER` from the environment (a configured server keeps its
-own `auth`); `--inherit-env safe|all|none` says what a command inherits;
-`--timeout` bounds each request. Text a server sent is printed with control
+own `auth`); `--inherit-env safe|all|none` says what a command inherits,
+and `-e KEY=VALUE` (or `-e KEY`, to pass this environment's value) sets
+more, such as the token a server needs; `--timeout` bounds each request. Text a server sent is printed with control
 characters escaped.
 
 The exit status tells failures apart: `1` a tool that reported an error,
 `2` a usage or configuration error, `3` a server that couldn't be reached
-or started, `4` a server that answered with an error, and `70` anything
-else.
+or started, `4` a server that answered with an error, `130` Ctrl-C or
+`SIGTERM` (which also stops a command server), and `70` anything else.
 
 Logs go to stderr (`RUST_LOG` sets the level, default `warn`): under
 `proxy` over stdio, stdout is the protocol.

@@ -42,7 +42,7 @@ impl Credential {
         #[cfg(feature = "oauth")]
         let engine = |account: &crate::ServiceAccount| {
             let resource = upstream.resource().ok_or_else(|| {
-                ProxyError::Config("OAuth credentials are for HTTP and WebSocket upstreams".into())
+                ProxyError::Config("OAuth credentials are for HTTP upstreams".into())
             })?;
             let engine = turbomcp_auth::client::MachineAuthorization::new(
                 resource,
@@ -150,6 +150,45 @@ impl turbomcp_transport_http::oauth::SubjectSource for SlotSource {
             .lock()
             .as_ref()
             .map(|token| zeroize::Zeroizing::new(token.secret().to_owned()))
+    }
+}
+
+/// The program `command` names, found as Windows' own shell finds it.
+///
+/// `std::process::Command` tries only `.exe` on Windows, and the commands
+/// MCP configurations name most (`npx`, and other package runners) are
+/// `.cmd` shims, which it reported as not found. Resolved here through
+/// `PATHEXT`, in the `PATH` the child gets. A name with a directory in it,
+/// or one not found, is left as it is, for spawning to fail on as before.
+#[cfg(windows)]
+fn windows_program(
+    command: &str,
+    env: &std::collections::BTreeMap<String, String>,
+    inherit: Inherit,
+    cwd: Option<&std::path::Path>,
+) -> std::ffi::OsString {
+    if command.contains(['/', '\\', ':']) {
+        return command.into();
+    }
+    // Windows variable names ignore case (`Path` is common).
+    let path = match env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+    {
+        Some((_, value)) => Some(std::ffi::OsString::from(value)),
+        None => match inherit {
+            Inherit::Nothing => None,
+            Inherit::All | Inherit::Safe => std::env::var_os("PATH"),
+        },
+    };
+    let cwd = match cwd {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => std::env::current_dir(),
+    };
+    match (path, cwd) {
+        (Some(path), Ok(cwd)) => which::which_in(command, Some(path), cwd)
+            .map_or_else(|_| command.into(), std::path::PathBuf::into_os_string),
+        _ => command.into(),
     }
 }
 
@@ -270,6 +309,14 @@ pub(crate) async fn upstream(
         } => {
             // A child's credentials are its environment, which the operator
             // configured; there is no request to put a bearer on.
+            #[cfg(windows)]
+            let mut cmd = tokio::process::Command::new(windows_program(
+                command,
+                env,
+                *inherit,
+                cwd.as_deref(),
+            ));
+            #[cfg(not(windows))]
             let mut cmd = tokio::process::Command::new(command);
             match inherit {
                 Inherit::All => {}
