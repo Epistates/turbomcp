@@ -112,9 +112,7 @@ pub(crate) const TURBOMCP_CLIENT_ADDRESS_HASH: &str = "turbomcp.client.address_h
 pub(crate) const TURBOMCP_IDENTITY_SUB: &str = "turbomcp.identity.sub";
 /// The caller's claim keys, comma-separated (never their values).
 pub(crate) const TURBOMCP_IDENTITY_CLAIMS: &str = "turbomcp.identity.claims";
-#[cfg(feature = "client")]
 pub(crate) const SERVER_ADDRESS: &str = "server.address";
-#[cfg(feature = "client")]
 pub(crate) const SERVER_PORT: &str = "server.port";
 
 /// The low-cardinality network attributes, for metric labels and spans
@@ -160,6 +158,11 @@ pub(crate) fn method_label(method: &str, extra: &[String]) -> Cow<'static, str> 
 /// `None` when the message declares none (`initialize` carries it in the
 /// body instead).
 pub(crate) fn protocol_version(msg: &JsonRpcMessage) -> Option<&'static str> {
+    declared_version(msg).map(|version| version_label(&version))
+}
+
+/// The revision `msg` declares in its `_meta`, if it declares one.
+pub(crate) fn declared_version(msg: &JsonRpcMessage) -> Option<ProtocolVersion> {
     let params = match msg {
         JsonRpcMessage::Request(r) => r.params.as_ref(),
         JsonRpcMessage::Notification(n) => n.params.as_ref(),
@@ -169,7 +172,7 @@ pub(crate) fn protocol_version(msg: &JsonRpcMessage) -> Option<&'static str> {
         .get("_meta")?
         .get(meta::keys::PROTOCOL_VERSION)?
         .as_str()?;
-    Some(version_label(&ProtocolVersion::from_wire(declared)))
+    Some(ProtocolVersion::from_wire(declared))
 }
 
 /// `mcp.protocol.version` for `version`: its name when supported, else
@@ -321,7 +324,6 @@ impl Outcome {
     /// classifies it: "All JSON-RPC error codes SHOULD be considered errors."
     /// A tool name the model made up is the caller's mistake to a server,
     /// and a call that failed to the client.
-    #[cfg(feature = "client")]
     pub(crate) fn client_rpc_error(code: i32, message: &str) -> Self {
         Self::error_response(code, message, true)
     }

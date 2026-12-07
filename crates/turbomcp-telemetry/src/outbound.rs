@@ -4,6 +4,7 @@
 //! reported by the MCP client when it initiates the request or notification
 //! or by the MCP server when server initiates the operation."
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use opentelemetry::KeyValue;
@@ -11,7 +12,9 @@ use opentelemetry::metrics::Histogram;
 use serde_json::{Map, Value};
 use tracing::field::Empty;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-use turbomcp_service::{NetworkFacts, OutboundRequest};
+use turbomcp_core::{McpError, McpRequest, ProtocolVersion};
+use turbomcp_service::spi::SessionStreams;
+use turbomcp_service::{NetworkFacts, OutboundRequest, Peer, PeerObserver, PeerScope};
 
 use crate::propagation;
 use crate::semconv::{self, Outcome, Target};
@@ -241,5 +244,120 @@ impl Drop for OperationScope {
         if !self.finished {
             self.record(&Outcome::unanswered("cancelled"));
         }
+    }
+}
+
+/// How an operation the server sent its client ended, classified as a
+/// sender classifies it: every JSON-RPC error the client answered is an
+/// error, and so is no answer at all.
+fn sent_outcome(target: Option<&Target>, outcome: Result<&Value, &McpError>) -> Outcome {
+    let error = match outcome {
+        Ok(value) if matches!(target, Some(Target::Tool(_))) => return Outcome::result(value),
+        Ok(_) => return Outcome::default(),
+        Err(error) => error.without_data(),
+    };
+    let mut outcome = match error {
+        McpError::Rpc { code, message, .. } => return Outcome::client_rpc_error(*code, message),
+        McpError::Timeout(_) => Outcome::unanswered("timeout"),
+        McpError::Transport(_) => Outcome::unanswered("connection_lost"),
+        other => {
+            return Outcome::client_rpc_error(
+                other.jsonrpc_code(&ProtocolVersion::LATEST),
+                &other.to_string(),
+            );
+        }
+    };
+    outcome.message = Some(
+        turbomcp_core::budget::shortened(&error.to_string(), semconv::MAX_STATUS_DESCRIPTION)
+            .into_owned(),
+    );
+    outcome
+}
+
+impl PeerScope for OperationScope {
+    fn meta(&self) -> Map<String, Value> {
+        self.meta.clone()
+    }
+
+    fn finish(mut self: Box<Self>, outcome: Result<&Value, &McpError>) {
+        let outcome = sent_outcome(self.target.as_ref(), outcome);
+        self.record(&outcome);
+    }
+}
+
+/// Watches what a server sends its client, for one of the server layers:
+/// the span ([`TraceContextLayer`](crate::TraceContextLayer)) or the
+/// measurement ([`MetricsLayer`](crate::MetricsLayer)).
+pub(crate) struct Sender {
+    extra_methods: Arc<[String]>,
+    policy: crate::SpanPolicy,
+    traced: bool,
+    duration: Option<Histogram<f64>>,
+}
+
+impl core::fmt::Debug for Sender {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sender")
+            .field("traced", &self.traced)
+            .field("measured", &self.duration.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Sender {
+    /// The `mcp.client` span, with trace context for the client's span.
+    pub(crate) fn traced(policy: crate::SpanPolicy, extra_methods: Arc<[String]>) -> Arc<Self> {
+        Arc::new(Self {
+            extra_methods,
+            policy,
+            traced: true,
+            duration: None,
+        })
+    }
+
+    /// The `mcp.client.operation.duration` measurement.
+    pub(crate) fn measured(duration: Histogram<f64>, extra_methods: Arc<[String]>) -> Arc<Self> {
+        Arc::new(Self {
+            extra_methods,
+            policy: crate::SpanPolicy::default(),
+            traced: false,
+            duration: Some(duration),
+        })
+    }
+
+    /// Have the handles in `req`'s facts that reach its client (its
+    /// connection, and its session's streams) report to this.
+    pub(crate) fn watch(self: &Arc<Self>, req: &mut McpRequest) {
+        let network = req.extensions.get::<NetworkFacts>().cloned();
+        let version = semconv::declared_version(&req.message);
+        let observer: Arc<dyn PeerObserver> = self.clone();
+        if let Some(peer) = req.extensions.get::<Peer>().cloned() {
+            req.extensions.insert(peer.observed_by(
+                Arc::clone(&observer),
+                network.clone(),
+                version.clone(),
+            ));
+        }
+        if let Some(streams) = req.extensions.get::<SessionStreams>().cloned() {
+            req.extensions
+                .insert(streams.observed_by(observer, network, version));
+        }
+    }
+}
+
+impl PeerObserver for Sender {
+    fn start(&self, request: &OutboundRequest<'_>) -> Box<dyn PeerScope> {
+        // The peer is the client: its address is no `server.address`.
+        Box::new(start(
+            request,
+            &self.extra_methods,
+            &self.policy,
+            Recorded {
+                traced: self.traced,
+                server_address: false,
+                duration: self.duration.clone(),
+                server_address_on_metrics: false,
+            },
+        ))
     }
 }

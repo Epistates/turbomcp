@@ -855,3 +855,169 @@ async fn a_client_traces_what_it_sends_and_what_the_server_sends_it() {
         "{sampling:#?}"
     );
 }
+
+/// A server whose tool asks the client everything a server may, logging
+/// and reporting progress as it goes.
+#[derive(Clone)]
+struct Asker;
+
+impl McpServerCore for Asker {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("asker", "1.0.0")
+    }
+
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
+        router.with_tools()
+    }
+}
+
+impl WithTools for Asker {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![neutral::Tool::new(
+            "ask",
+            json!({ "type": "object" }),
+        )]))
+    }
+
+    async fn call_tool(
+        &self,
+        ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        ctx.log.info(json!("asking")).await;
+        ctx.progress.report(0.5, Some(1.0), None).await;
+        ctx.client
+            .create_message(
+                "sample",
+                neutral::CreateMessageParams::new(
+                    vec![neutral::SamplingMessage::text(neutral::Role::User, "hi")],
+                    10,
+                ),
+            )
+            .await?;
+        ctx.client
+            .elicit(
+                "name",
+                neutral::ElicitParams::new("name?", json!({ "type": "object", "properties": {} })),
+            )
+            .await?;
+        ctx.client.list_roots("roots").await?;
+        Ok(neutral::CallToolResult::text("asked"))
+    }
+}
+
+/// A server traces and measures what it sends its client, requests and
+/// notifications, as the `mcp.client` span and
+/// `mcp.client.operation.duration`: "reported ... by the MCP server when
+/// server initiates the operation". A request it sends while handling a
+/// call is a child of the call's span, and carries that trace to the client.
+#[tokio::test]
+async fn a_server_traces_what_it_sends_its_client() {
+    let conventions = Conventions::load();
+    let capture = Capture::start();
+    let meter = capture.meter();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (s_rd, s_wr) = split(server_io);
+    let telemetry = TelemetryLayer::with_policy(SpanPolicy::unredacted()).with_meter(&meter);
+    let server = Asker
+        .into_server()
+        .with_logging()
+        .with_session_observer(Arc::new(telemetry.clone()))
+        .layer(telemetry);
+    let notifier = server.notifier();
+    let serving = tokio::spawn(server.serve(OverTcp {
+        inner: LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec),
+        facts: NetworkFacts::http(Some("1.1")).with_peer("203.0.113.7", Some(50_123)),
+    }));
+    let (c_rd, c_wr) = split(client_io);
+    let client = ClientBuilder::new("agent", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_sampling(Answers)
+        .with_elicitation(Answers)
+        .with_roots(Answers)
+        .with_notifications(Answers)
+        .with_log_level(turbomcp_core::LogLevel::Debug)
+        .connect(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec))
+        .await
+        .expect("connect");
+    client
+        .call_tool_with(
+            "ask",
+            Map::new(),
+            &turbomcp_client::CallOptions::new().on_progress(|_| {}),
+        )
+        .await
+        .expect("asked");
+    notifier.tools_list_changed();
+    // The change goes out from a task of its own.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !capture
+        .spans
+        .get_finished_spans()
+        .unwrap()
+        .iter()
+        .any(|span| span.name == "notifications/tools/list_changed")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the list change never went out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    client.close().await;
+    drop(client);
+    serving.await.unwrap().unwrap();
+    let (spans, snapshot) = capture.finish();
+
+    let (_, _, problems) = check(&conventions, &spans, &snapshot);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let (sent, measured) = named(
+        &spans,
+        &SpanKind::Client,
+        &snapshot,
+        "mcp.client.operation.duration",
+    );
+    for method in [
+        "sampling/createMessage",
+        "elicitation/create",
+        "roots/list",
+        "notifications/message",
+        "notifications/progress",
+        "notifications/tools/list_changed",
+    ] {
+        assert!(
+            sent.contains(method),
+            "no server span for {method}: {sent:?}"
+        );
+        assert!(
+            measured.contains(method),
+            "no server measurement for {method}: {measured:?}"
+        );
+    }
+
+    let call = spans
+        .iter()
+        .find(|span| span.span_kind == SpanKind::Server && span.name == "tools/call ask")
+        .expect("the call's span");
+    let sampling = spans
+        .iter()
+        .find(|span| span.name == "sampling/createMessage")
+        .expect("the sampling span");
+    assert_eq!(
+        sampling.parent_span_id,
+        call.span_context.span_id(),
+        "asked while handling the call"
+    );
+    assert!(
+        !sampling
+            .attributes
+            .iter()
+            .any(|kv| kv.key.as_str().starts_with("server.")),
+        "the client is no server: {sampling:#?}"
+    );
+}

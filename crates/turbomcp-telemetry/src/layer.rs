@@ -26,6 +26,12 @@
 //!   Attributes the conventions don't define are named under `turbomcp.`:
 //!   `mcp.` is the conventions' own namespace.
 //!
+//! What the server sends its client through the request's connection (a
+//! sampling, elicitation or roots request, a log message, progress, a list
+//! change) gets a `CLIENT` span of its own, as the conventions describe for
+//! an operation the server initiates, with its trace context in the
+//! message's `_meta` so the client's span continues it.
+//!
 //! With a `tracing` subscriber carrying the `tracing-opentelemetry` layer (see
 //! the `otlp` module), these spans export as OTLP.
 
@@ -93,6 +99,10 @@ impl<S> Layer<S> for TraceContextLayer {
             inner,
             policy: self.policy.clone(),
             extra_methods: std::sync::Arc::clone(&self.extra_methods),
+            sender: crate::outbound::Sender::traced(
+                self.policy.clone(),
+                std::sync::Arc::clone(&self.extra_methods),
+            ),
         }
     }
 }
@@ -103,6 +113,8 @@ pub struct TraceContextService<S> {
     inner: S,
     policy: SpanPolicy,
     extra_methods: std::sync::Arc<[String]>,
+    /// Traces what the server sends the client while it handles a request.
+    sender: std::sync::Arc<crate::outbound::Sender>,
 }
 
 impl<S, E> Service<McpRequest> for TraceContextService<S>
@@ -118,6 +130,7 @@ where
     }
 
     fn call(&mut self, mut req: McpRequest) -> Self::Future {
+        self.sender.watch(&mut req);
         let target = Target::of(&req.message);
         let found = matches!(target, Some(Target::Tool(_)))
             .then(|| semconv::target_found(&mut req.extensions));

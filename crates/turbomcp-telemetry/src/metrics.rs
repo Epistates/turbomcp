@@ -1,6 +1,9 @@
 //! [`MetricsLayer`] — a [`tower::Layer`] recording the MCP semantic
 //! conventions' `mcp.server.operation.duration` histogram for each request
-//! and notification, plus an in-flight counter.
+//! and notification, plus an in-flight counter, and the
+//! `mcp.client.operation.duration` histogram for each request and
+//! notification the server sends its client (sampling, elicitation, roots,
+//! log messages, progress, list changes) through the request's connection.
 //!
 //! Like [`TraceContextLayer`](crate::TraceContextLayer) it is transport-
 //! agnostic (it sees `JsonRpcMessage`) and composes around a dispatcher as
@@ -41,6 +44,8 @@ use crate::semconv::{self, DURATION_BOUNDARIES, Outcome, Target};
 #[derive(Clone)]
 struct Instruments {
     duration: Histogram<f64>,
+    /// What the server sends its client, as its sender sees it.
+    sent: Histogram<f64>,
     in_flight: UpDownCounter<i64>,
     session_duration: Histogram<f64>,
 }
@@ -53,6 +58,15 @@ impl Instruments {
                 .with_description(
                     "Duration of an MCP request or notification as observed by the receiver, \
                      from receipt until the result or acknowledgement is sent.",
+                )
+                .with_unit("s")
+                .with_boundaries(DURATION_BOUNDARIES.to_vec())
+                .build(),
+            sent: meter
+                .f64_histogram("mcp.client.operation.duration")
+                .with_description(
+                    "Duration of an MCP request as observed by the sender, from sending it \
+                     until its response is received.",
                 )
                 .with_unit("s")
                 .with_boundaries(DURATION_BOUNDARIES.to_vec())
@@ -178,6 +192,10 @@ impl<S> Layer<S> for MetricsLayer {
             inner,
             instruments: Arc::clone(&self.instruments),
             extra_methods: Arc::clone(&self.extra_methods),
+            sender: crate::outbound::Sender::measured(
+                self.instruments.sent.clone(),
+                Arc::clone(&self.extra_methods),
+            ),
         }
     }
 }
@@ -188,6 +206,8 @@ pub struct Metrics<S> {
     inner: S,
     instruments: Arc<Instruments>,
     extra_methods: Arc<[String]>,
+    /// Measures what the server sends the client while it handles a request.
+    sender: Arc<crate::outbound::Sender>,
 }
 
 impl<S> core::fmt::Debug for Metrics<S> {
@@ -222,6 +242,7 @@ where
     }
 
     fn call(&mut self, mut req: McpRequest) -> Self::Future {
+        self.sender.watch(&mut req);
         // Requests and notifications are operations ("MCP request or
         // notification duration"); a response answers one of ours.
         let pending = match req.message.method() {
