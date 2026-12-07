@@ -397,3 +397,59 @@ async fn a_cancelled_listen_stops_task_notifications() {
         "a notification arrived on a cancelled subscription: {pushed:?}"
     );
 }
+
+/// One listen looks up a bounded number of ids however large the store is:
+/// each id is a lookup under the store's lock.
+#[tokio::test]
+async fn one_listen_looks_up_a_bounded_number_of_task_ids() {
+    let conn = "notif-test-bounded-conn";
+    let mut svc = VersionDispatcher::with_config(
+        Slow,
+        MethodRouter::new().with_tools(),
+        turbomcp_server::ServerConfig::new().with_extension(Arc::new(
+            TasksExtension::new()
+                .task_tools(["slow"])
+                .with_capacity(100_000)
+                .with_owner_limit(100_000),
+        )),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    let peer = Peer::new(conn, &tx);
+    let mut task_ids = Vec::new();
+    for id in 0..300 {
+        let created = call_some(
+            &mut svc,
+            &peer,
+            JsonRpcRequest::new(
+                id,
+                "tools/call",
+                Some(json!({ "name": "slow", "arguments": {}, "_meta": meta(conn, true) })),
+            ),
+        )
+        .await;
+        let JsonRpcMessage::Response(r) = created else {
+            panic!("expected response")
+        };
+        task_ids.push(r.result.unwrap()["taskId"].as_str().unwrap().to_owned());
+    }
+    let listen = call_none(
+        &mut svc,
+        &peer,
+        JsonRpcRequest::new(
+            1_000,
+            "subscriptions/listen",
+            Some(json!({
+                "_meta": meta(conn, true),
+                "notifications": { "taskIds": task_ids },
+            })),
+        ),
+    )
+    .await;
+    assert!(listen.is_none());
+    let ack = as_notification(rx.recv().await.expect("ack"));
+    let acknowledged = ack.params.as_ref().unwrap()["notifications"]["taskIds"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(acknowledged, 256);
+}

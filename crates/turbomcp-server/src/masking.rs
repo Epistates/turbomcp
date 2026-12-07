@@ -2,8 +2,9 @@
 //!
 //! An internal error's text is written for the operator: it wraps a database
 //! driver's message, an upstream response, a path. Masked, the client gets
-//! `internal error (ref: <id>)` and the full text goes to `tracing` under the
-//! same id, so a user's report can be matched to the log line.
+//! `internal error (ref: <id>; details in the server log)` and the full text
+//! goes to `tracing` under the same id, so a user's report can be matched to
+//! the log line.
 //!
 //! [`ServerBuilder::with_masked_internal_errors`]: crate::ServerBuilder::with_masked_internal_errors
 
@@ -23,7 +24,7 @@ pub(crate) fn enabled(extensions: &Extensions) -> bool {
 pub(crate) fn masked(detail: &str) -> String {
     let reference = uuid::Uuid::new_v4();
     tracing::error!(error_ref = %reference, error = detail, "internal error masked from the client");
-    format!("internal error (ref: {reference})")
+    format!("internal error (ref: {reference}; details in the server log)")
 }
 
 /// Mask an internal-error JSON-RPC error object if `mask` is enabled.

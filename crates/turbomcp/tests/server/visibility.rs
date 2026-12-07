@@ -575,8 +575,8 @@ async fn with_tasks_on_the_2025_11_25_list_is_still_filtered() {
     assert_eq!(field(&tools, "tools", "name"), ["read", "wipe"]);
     for tool in tools["tools"].as_array().unwrap() {
         assert_eq!(
-            tool["execution"]["taskSupport"], "optional",
-            "Tasks on and no tool opting in individually: every tool may be a task"
+            tool["execution"]["taskSupport"], "forbidden",
+            "Tasks on and no tool opting in: none may be a task"
         );
     }
 }
@@ -671,5 +671,80 @@ async fn completing_an_unknown_ref_is_refused_with_or_without_a_policy() {
             .message
             .replace("catalog://vault", "catalog://nowhere"),
         unknown.message
+    );
+}
+
+/// Two templates with one shape: a public one whose capture is typed, and a
+/// hidden one that takes any string.
+#[derive(Clone)]
+struct Users;
+
+#[server(name = "users", version = "1.0.0")]
+impl Users {
+    #[resource("users://{id}")]
+    async fn by_id(&self, id: u64) -> McpResult<String> {
+        Ok(format!("user #{id}"))
+    }
+
+    #[resource("users://{name}", tags("internal"))]
+    async fn by_name(&self, name: String) -> McpResult<String> {
+        Ok(format!("internal record for {name}"))
+    }
+}
+
+/// Visibility judges the template that will serve the read. A URI whose
+/// capture doesn't parse for the public template is the hidden template's,
+/// so it is refused as unknown rather than served by the hidden handler.
+#[tokio::test]
+async fn the_template_judged_is_the_template_that_serves_the_read() {
+    let mut svc = Users
+        .into_server()
+        .with_visibility(hides_internal())
+        .build();
+
+    let public = result(
+        &mut svc,
+        as_caller(
+            1,
+            request::RESOURCES_READ,
+            json!({ "uri": "users://42" }),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(public["contents"][0]["text"], json!("user #42"));
+
+    let hidden = error(
+        &mut svc,
+        as_caller(
+            2,
+            request::RESOURCES_READ,
+            json!({ "uri": "users://alice" }),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(
+        hidden.code,
+        McpError::resource_not_found("x").jsonrpc_code(&turbomcp::ProtocolVersion::V2026_07_28),
+    );
+    assert!(!hidden.message.contains("internal record"), "{hidden:?}");
+
+    // Without the policy the same URI reaches the string template, which
+    // is what the policy above withheld.
+    let mut open = Users.into_server().build();
+    let served = result(
+        &mut open,
+        as_caller(
+            3,
+            request::RESOURCES_READ,
+            json!({ "uri": "users://alice" }),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(
+        served["contents"][0]["text"],
+        json!("internal record for alice")
     );
 }

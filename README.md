@@ -68,6 +68,16 @@ for the limits and security contracts.
 
 ## Quickstart
 
+v4 is a prerelease, so name the version: a bare `cargo add turbomcp` picks the
+latest stable 3.x.
+
+```toml
+[dependencies]
+turbomcp = "4.0.0-beta.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = "0.3"
+```
+
 ```rust
 use turbomcp::prelude::*;
 
@@ -85,10 +95,16 @@ impl Hello {
 
 #[tokio::main]
 async fn main() -> Result<(), turbomcp::ProtocolError> {
-    // Logs MUST go to stderr — stdout carries the MCP protocol framing.
+    // Logs go to stderr: stdout carries the protocol.
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     Hello.run_stdio().await
 }
 ```
+
+An internal error (a `?` on an I/O or database error inside a tool) reaches
+the client as `internal error (ref: <id>; details in the server log)`, and its
+text goes to that log. `Hello.into_server().with_verbose_internal_errors()` sends the
+text itself, which helps while developing.
 
 See the [`turbomcp` crate README](crates/turbomcp/README.md) for the full API
 tour (tools/resources/prompts, structured output, HTTP, feature flags) and the

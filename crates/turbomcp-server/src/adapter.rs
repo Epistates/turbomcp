@@ -53,9 +53,11 @@ pub struct LegacySessionAdapter<S> {
     /// The connection's session, `Some(_)` once an `initialize` on it
     /// succeeded. Shared by every clone; ended when the last one drops.
     session: Arc<ConnectionSession>,
-    /// Set while an `initialize` is being answered; its sender drops once the
-    /// outcome is committed, which is what a message pipelined behind the
-    /// handshake waits on.
+    /// The last link of the queue behind an unanswered `initialize`: set by
+    /// the `initialize` (its sender drops once the outcome is committed) and
+    /// then by each message parked behind it (its sender drops once that
+    /// message has been called). A message that finds it unsettled waits on
+    /// it, so the queue is released one message at a time, in arrival order.
     handshake: Arc<Mutex<Option<watch::Receiver<()>>>>,
 }
 
@@ -151,12 +153,19 @@ impl<S> LegacySessionAdapter<S> {
         }
     }
 
-    /// The handshake a message must wait behind, if one is still in flight.
-    fn pending_handshake(&self) -> Option<watch::Receiver<()>> {
+    /// Join the queue behind an unanswered handshake, if there is one: the
+    /// turn to wait for (the handshake's, or the message ahead's), and this
+    /// message's own, to drop once it has been called.
+    fn queue_behind_handshake(&self) -> Option<(watch::Receiver<()>, watch::Sender<()>)> {
         let mut gate = self.handshake.lock();
         match gate.as_ref() {
-            // `Err` means the sender dropped: the handshake is settled.
-            Some(rx) if rx.has_changed().is_ok() => gate.clone(),
+            // `Err` means the sender dropped: the queue has drained.
+            Some(rx) if rx.has_changed().is_ok() => {
+                let ahead = rx.clone();
+                let (turn, behind) = watch::channel(());
+                *gate = Some(behind);
+                Some((ahead, turn))
+            }
             _ => {
                 *gate = None;
                 None
@@ -303,14 +312,20 @@ where
         // answered yet (`printf '%s\n' "$init" "$list" | server` does exactly
         // this) waits for it, then takes the session it established. Drivers
         // call in arrival order, so reading the session now would find none.
-        if let Some(mut handshake) = self.pending_handshake() {
+        // It also waits for the message queued ahead of it to be called, so
+        // the queue reaches the inner service in the order it arrived: a
+        // cancellation can't overtake the call it cancels.
+        if let Some((mut ahead, turn)) = self.queue_behind_handshake() {
             let session = Arc::clone(&self.session);
             let mut inner = self.inner.clone();
             return Box::pin(async move {
-                let _ = handshake.changed().await; // `Err` once it settles
+                let _ = ahead.changed().await; // `Err` once it settles
                 stamp(&session, &mut msg);
                 poll_fn(|cx| inner.poll_ready(cx)).await?;
-                inner.call(msg).await
+                let call = inner.call(msg);
+                // The next message's turn: this one is with the inner service.
+                drop(turn);
+                call.await
             });
         }
         stamp(&self.session, &mut msg);

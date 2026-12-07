@@ -200,10 +200,10 @@ impl WithTools for Echo {
         _ctx: &ListToolsContext,
         _params: neutral::ListParams,
     ) -> McpResult<neutral::ListToolsResult> {
-        Ok(neutral::ListToolsResult::new(vec![neutral::Tool::new(
-            "echo",
-            json!({"type": "object", "properties": {}}),
-        )]))
+        Ok(neutral::ListToolsResult::new(vec![
+            neutral::Tool::new("echo", json!({"type": "object", "properties": {}}))
+                .with_task_support(neutral::TaskSupport::Optional),
+        ]))
     }
 
     async fn call_tool(

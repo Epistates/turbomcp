@@ -7,9 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 4.0.0-beta.3
+
+- **Internal errors are masked by default.** A client now gets
+  `internal error (ref: <id>; details in the server log)`, and the text goes
+  to `tracing`. Install a subscriber (on stderr for a stdio server) to read
+  it, or build with `.with_verbose_internal_errors()` while developing.
+- **Tools don't run as tasks unless they say so.** With `with_tasks()` on, a
+  tool with no `#[tool(task)]` is `forbidden` as a task. Mark the tools that
+  may run detached, or restore the beta.3 default with
+  `.with_undeclared_task_support(TaskSupport::Optional)`.
+- **Features moved behind defaults.** The facade's default is `["server"]`.
+  With `default-features = false`, add back what you use: `turbomcp-client`'s
+  `stdio`, `schema-validation` and `cache`, `turbomcp-server`'s
+  `schema-validation` and `uri-templates`, and `turbomcp-service`'s `stdio`.
+  The telemetry feature `otlp` is now `otlp-grpc` or `otlp-http`.
+- **Moved names.** `Http` and `HttpConfig` come from `turbomcp::http`, no
+  longer the prelude. `connect_http` is `turbomcp::client::connect_http`.
+  `CompositeServer::into_server` is gone: use `McpServerCore::register`.
+- **A loopback HTTP server checks `Host`.** Bound to a loopback address, it
+  refuses a request whose `Host` isn't loopback (DNS rebinding). Behind a
+  tunnel or a local proxy that rewrites `Host`, allow each host with
+  `HttpConfig::with_allowed_host`, or call `with_any_host_allowed()`.
+- **`HttpClientTransport::with_headers` refuses `Authorization`.** Give the
+  token with `with_bearer` (or `with_bearer_source`), which keeps the
+  cleartext guard.
+- **`McpError::with_data` keeps the error's variant.** Code that matched an
+  `McpError::Rpc` after attaching data matches `error.without_data()` now.
+
 ### Breaking Changes & Security Hardening
 
-- **Safe-by-default internal error masking**: `turbomcp_core::McpError::to_jsonrpc_error` now redacts `Internal(_)` details to `"Internal error"` by default (use `to_jsonrpc_error_verbose` when operator detail is needed). `ServerConfig::mask_internal_errors` now defaults to `true` (clients receive `"internal error (ref: <uuid>)"` while full details remain logged under `error_ref`); opt out in development/tests via `ServerBuilder::with_verbose_internal_errors()`.
+- **Safe-by-default internal error masking**: `turbomcp_core::McpError::to_jsonrpc_error` now redacts `Internal(_)` details to `"Internal error"` by default (use `to_jsonrpc_error_verbose` when operator detail is needed). `ServerConfig::mask_internal_errors` now defaults to `true` (clients receive `"internal error (ref: <uuid>; details in the server log)"` while full details are logged through `tracing` under `error_ref`, so install a subscriber, on stderr for stdio); opt out in development/tests via `ServerBuilder::with_verbose_internal_errors()`.
 - **Decoupled crate features & standalone ergonomics**:
   - `turbomcp-transport-http` dropped its `turbomcp-client` dependency (`connect_http` moved to `turbomcp::client::connect_http`), and `websocket-client` is now standalone without pulling in `reqwest` or `eventsource-stream`.
   - `turbomcp-service` gates stdio I/O (`pub mod io`) behind `default = ["stdio"]` and promotes its internal SPI to `pub mod spi`.
@@ -17,11 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-client` gates subprocess stdio (`stdio`), schema validation (`schema-validation`), and SEP-2549 caching (`cache`) behind default features.
   - `turbomcp-auth` dropped `oauth2 5` (eliminating `RUSTSEC-2026-0543` and 7 duplicate transitive crates from `deny.toml`), implementing RFC 7636 PKCE (`S256`), authorization URLs, and token exchanges directly over `token_endpoint::post_form`; added `resource-server` default feature; removed raw `with_http_client` SSRF bypasses; added RFC 8252 `client::LoopbackListener`, whose `wait_for_callback(&pending, timeout)` serves the callback path with hyper, concurrently, until the redirect carrying that authorization's `state` arrives (anything else is answered `400`, `404` or `405` and waited out).
   - `turbomcp-telemetry` split `otlp` into `otlp-grpc` and `otlp-http`, added unified `TelemetryLayer`, defaulted `SpanPolicy::record_error_descriptions` and `ClientTelemetry::include_server_address_metrics` to `false`, defaulted `extract_context` baggage extraction to off (opt in via `extract_context_with_baggage`), and added `ParentPolicy`.
-  - `turbomcp` facade added `default = ["server"]`, `auth-jwks`, `auth-introspection`, and trimmed `prelude` to core handler ergonomics.
-- **Explicit per-tool task support**: `#[server]` removed the implicit `opt_in` side-channel for task support and added `#[tool(task = "forbidden")]`; `#[resource]` and `#[prompt]` now support `scopes(...)`; `#[on_initialize]`, `#[on_cancelled]`, and `#[completion]` propagate `#[cfg(...)]` attributes.
+  - `turbomcp` facade added `default = ["server"]`, `auth-jwks`, `auth-introspection`, and dropped `Http` and `HttpConfig` from the `prelude` (import them from `turbomcp::http`).
+- **Explicit per-tool task support**: `#[server]` removed the implicit `opt_in` side-channel for task support and added `#[tool(task = "forbidden")]`. With `with_tasks()` on, a tool that declares no task support is now `forbidden` (the spec's default) on every server, where beta.3 made it `optional` unless another tool in the same `#[server]` said `#[tool(task)]`. A tool runs as a task only when it opts in with `#[tool(task)]`; `ServerBuilder::with_undeclared_task_support(TaskSupport::Optional)` restores the old default for servers that opted in no tool; `#[resource]` and `#[prompt]` now support `scopes(...)`; `#[on_initialize]`, `#[on_cancelled]`, and `#[completion]` propagate `#[cfg(...)]` attributes.
 - **HTTP, WebSocket, Proxy & CLI hardening**:
   - Loopback `Http` listeners default to a loopback `Host` allowlist against DNS rebinding (`HttpConfig::with_any_host_allowed()` opts out), and `Host` checks apply to `.well-known/oauth-protected-resource` and Server Card routes.
-  - `DELETE /mcp` cancels in-flight session POST/GET work and tombstones the session against post-delete `EventStore` writes; detached resumable `GET` tasks are bounded by `HttpConfig::with_max_detached_streams`; accept loop enforces `HttpConfig::with_max_connections_per_ip` and bounds 0-byte/partial HTTP/2 preface sniffing under `header_read_timeout`; health checks bypass the admission semaphore.
+  - `DELETE /mcp` tombstones the session against post-delete `EventStore` writes; resumable `GET` streams waiting, with no connection attached, to be resumed are bounded by `HttpConfig::with_max_detached_streams` (default 256), each caller to its `with_max_streams_per_client` share, and a stream with no room to wait ends when its connection drops; accept loop enforces `HttpConfig::with_max_connections_per_ip` (per client, an IPv6 one by its `/64`; peers in `with_trusted_proxies` are exempt) and bounds 0-byte/partial HTTP/2 preface sniffing under `header_read_timeout`; health checks bypass the admission semaphore.
   - `GET /mcp` without `Mcp-Session-Id` on dual-stack/stateful endpoints now returns `400 Bad Request` (`405` is reserved for stateless-only endpoints or unsupported `DELETE`, with accurate `Allow` headers); RFC 9110 `Accept` specificity and duplicate `Content-Type` rejection enforced; WS inbound notifications are rate-limited.
   - `HttpClientTransport` blocks `Authorization` in `with_headers`, adds `header_timeout` / `sse_idle_timeout`, wakes `listen()` on session rotation, and hardens `pump_sse` (`404`/`429` `Retry-After`/event-type filtering). `WebSocketClientTransport` adds `WebSocketClientConfig` with cleartext-bearer refusal and upgrade subprotocol validation.
   - `turbomcp-client` catches panics in user callbacks (`dispatch_server_request`), enforces `input_timeout` in MRTR and task input loops, swaps `ToolCatalog` atomically in `list_all_tools`, and hardens `parse_elicit_url_params` against userinfo and BiDi phishing.
@@ -29,10 +57,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-cli` adds `ping` (a `server/discover` round trip on `2026-07-28`, which removed `ping`), `--bearer-stdin`, `--bearer-file`, `--network-policy`, config size cap, nested `${FOO:-${BAR}}` / `$$${VAR}` interpolation, Unicode BiDi escaping, and `-32601` tolerance on `resources/templates/list`.
   - `turbomcp-cli` server entries keep working with the `"Authorization": "Bearer …"` header hosts write: it becomes that server's bearer token, as `"turbomcp": {"auth": {"bearer": …}}` does, so it gets the gateway's cleartext and redaction guards. An entry with both, two spellings of the header, or another scheme (`Basic`, which beta.3 sent as is) is skipped with its reason. `--header "Authorization: …"` on the one-shot commands is a usage error pointing at `--bearer`, and `turbomcp proxy` logs a server whose entry it can't use as misconfigured rather than unreachable.
 
+### Added
+
+- **At-most-once MRTR `requestState`, opt-in** (`turbomcp-server`). `ServerBuilder::with_request_state_redeemer` (and `ServerConfig::with_request_state_redeemer`) takes a `RequestStateRedeemer`, whose one method, `redeem(id, expires)`, records a state's id and says whether it is the first time. A state that comes back a second time is then refused with `-32602`, as an invalid one is. `LocalRedeemer` keeps the record in this process only; replicas need one they share (Redis `SET NX`, say). Without one, a state is accepted as often as it comes back until it expires, as in beta.3, so a client can retry with the same state after a lost answer or a failed call. Sealed states now carry a random id for this.
+
+### Changed
+
+- **`GovernorRateLimiter` makes room for new callers in a full table** (`turbomcp-service`). In beta.3, once the table held `with_max_keys` callers, every new caller shared one overflow bucket until the periodic reclaim freed a place. The table is now split into 16 shards: a new caller in a full shard takes the place of a caller whose bucket has refilled completely, and only when none has does it share that shard's overflow bucket. A caller whose bucket hasn't refilled keeps it, however many new callers arrive. Shards are picked with a hash seeded per limiter, so which callers share a shard can't be predicted from outside.
+
 ### Fixed
 
 - **`TURBOMCP_BEARER` goes only to a server given by URL** (`turbomcp-cli`). It was the default for `--bearer` on every target, so with it exported, every command server was refused with a usage error, and a `--config --server` entry's own `auth` was replaced by it, which sent the token to that server's host. It now applies when no `--bearer`, `--bearer-stdin` or `--bearer-file` is given and the server is a URL on the command line. `probe` also reads `--bearer-stdin` once for its three connections, where it read stdin again for each and failed.
+- **`McpError::with_data` keeps the error's code on every revision** (`turbomcp-core`). Attaching data to a named error turned it into `McpError::Rpc` with the `2026-07-28` code, so `resource_not_found(uri).with_data(..)` reached a `2025-11-25` client as `-32602` instead of `-32002`, an internal error's detail skipped redaction, and `InsufficientScope` no longer triggered the step-up challenge. The error now stays inside the new `McpError::WithData`, which answers with its own code, message and HTTP status on each revision and keeps the spec's `data` members beside yours. Match on `McpError::without_data()` to ask which error it is. Returned from a `#[tool]`, an error with data is a protocol error, since a tool result has nowhere to carry `data`.
+- **A layer that isn't ready no longer reorders a connection's messages** (`turbomcp-service`, `turbomcp-server`). When a layer stacked with `ServerBuilder::layer` was not ready for a message (a saturated `ConcurrencyLimit`, a `Buffer`, a `RateLimit`), the stdio and WebSocket driver called it later from a spawned task while the messages behind it went straight through. A `notifications/cancelled` could then reach the server before the request it cancels, which ran to completion and answered, and a request pipelined behind `initialize` could be refused as not initialized. The driver now stops reading until the layer is ready, so messages reach the server in the order they arrived and the peer is held back instead of piling up waiting tasks. Messages pipelined behind an unanswered `initialize` are likewise released in arrival order.
 - **The client refuses a server that negotiates a stateful revision it doesn't speak** (`turbomcp-client`). A server answering `initialize` with `2025-03-26` or `2024-11-05` was accepted, and the client went on speaking a revision the server hadn't agreed to. It is now `ClientError::Protocol`, naming the revision. The probe that picks a handshake likewise counts only the stateful revisions this client supports.
+- **A `GET` that races a `DELETE` no longer leaves its stream open** (`turbomcp-transport-http`). A `GET` whose session check passed just before a `DELETE` ended the session registered its stream after the `DELETE` had closed the session's streams, so the stream stayed open, keep-alives and all, until the client hung up. The `GET` now checks the session again once its stream is registered, and answers `404` when it is gone.
+- **A call whose client hangs up before its stream starts no longer buffers its messages** (`turbomcp-transport-http`, with an event store). A session `POST` holds its call's messages until a response is about to carry the stream's id. A client that hung up before then left the call running, as the session wires ask, with every message it sent held in memory, never stored or delivered, until the call ended. Such a stream is now abandoned, and its messages are dropped: no client can ever name it to resume.
+- **A resume no longer skips the events of a stream evicted while running** (`turbomcp-transport-http`, `InMemoryEventStore`). A running stream evicted to make room, then recorded to again, started a fresh log that claimed nothing was missing, so a `Last-Event-ID` from before the eviction replayed only the later events, silently dropping the ones in between. The recreated log now records that the earlier events are gone, and such a resume is refused, as any other gap is.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

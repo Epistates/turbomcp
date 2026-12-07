@@ -119,15 +119,18 @@ struct StreamLog {
     finished: Option<(Instant, u64)>,
     /// The serialized size of `events`.
     bytes: usize,
+    /// Its place in [`Logs::created`].
+    created: u64,
 }
 
 impl StreamLog {
-    fn new() -> Self {
+    fn new(created: u64) -> Self {
         Self {
             events: VecDeque::new(),
             dropped_through: 0,
             finished: None,
             bytes: 0,
+            created,
         }
     }
 
@@ -145,20 +148,23 @@ impl StreamLog {
     }
 }
 
-/// Every stream, by session, with the finished ones in the order they
-/// finished.
+/// Every stream, by session, in the order they were created, with the
+/// finished ones also in the order they finished.
 ///
-/// That order is what the bounds evict by, oldest first, and what retention
-/// expires. Keeping it is what makes making room a lookup at the front
-/// rather than a scan of every stream under the lock: a full store (10,000
-/// streams by default, which a busy session fills in about a second) paid
-/// that scan on every new stream.
+/// Those orders are what the bounds evict by, oldest first, and what
+/// retention expires. Keeping them is what makes making room a lookup at the
+/// front rather than a scan of every stream under the lock: a full store
+/// (10,000 streams by default, which a busy session fills in about a second)
+/// paid that scan on every new stream. Each is keyed by a sequence number the
+/// stream keeps, so whichever way a stream leaves, [`Logs::remove`] takes it
+/// out of both, and neither holds more than the streams the store does.
 #[derive(Default)]
 struct Logs {
     sessions: HashMap<String, HashMap<String, StreamLog>>,
-    /// Order in which streams were created, for O(1) FIFO eviction when all
-    /// streams are still live.
-    order: VecDeque<(String, String)>,
+    /// Every stream by the order it was created, for evicting the oldest
+    /// when none has finished.
+    created: BTreeMap<u64, (String, String)>,
+    next_created: u64,
     /// The number of streams across every session.
     streams: usize,
     /// Finished streams by the order they finished. Completion times are
@@ -189,8 +195,14 @@ impl Logs {
         if streams.is_empty() {
             self.sessions.remove(session);
         }
+        self.forget(&log);
+    }
+
+    /// Take a stream that has left `sessions` out of the counts and orders.
+    fn forget(&mut self, log: &StreamLog) {
         self.streams -= 1;
         self.bytes -= log.bytes;
+        self.created.remove(&log.created);
         if let Some((_, order)) = log.finished {
             self.finished.remove(&order);
         }
@@ -202,6 +214,15 @@ impl Logs {
             return false;
         };
         // Popped from the order already; `remove` finds nothing left there.
+        self.remove(&session, &stream);
+        true
+    }
+
+    /// Remove the stream created first, if there is one.
+    fn remove_oldest(&mut self) -> bool {
+        let Some((_, (session, stream))) = self.created.pop_first() else {
+            return false;
+        };
         self.remove(&session, &stream);
         true
     }
@@ -313,19 +334,8 @@ impl InMemoryEventStore {
             logs.remove_oldest_finished();
         }
         while logs.streams >= self.max_streams {
-            if logs.remove_oldest_finished() {
-                continue;
-            }
-            // Every stream is still running: evict the oldest in O(1) amortized.
-            let mut evicted = false;
-            while let Some((session, stream)) = logs.order.pop_front() {
-                if logs.get(&session, &stream).is_some() {
-                    logs.remove(&session, &stream);
-                    evicted = true;
-                    break;
-                }
-            }
-            if !evicted {
+            // Every stream is still running: the oldest gives way.
+            if !logs.remove_oldest_finished() && !logs.remove_oldest() {
                 break;
             }
         }
@@ -392,31 +402,44 @@ impl EventStore for InMemoryEventStore {
             let mut logs = self.lock();
             let logs = &mut *logs;
             if logs.get(session, stream).is_none() {
-                // Enforce per-session stream cap before global eviction.
+                // At the session's own cap, it makes room from its own
+                // streams, as the store does from all of them: the one that
+                // finished first, else the oldest still running.
                 if let Some(session_streams) = logs.sessions.get(session)
                     && session_streams.len() >= self.max_streams_per_session
                 {
                     let victim = session_streams
                         .iter()
-                        .min_by_key(|(_, log)| log.finished.map_or(u64::MAX, |(_, ord)| ord))
+                        .min_by_key(|(_, log)| match log.finished {
+                            Some((_, finished)) => (false, finished),
+                            None => (true, log.created),
+                        })
                         .map(|(s, _)| s.clone());
                     if let Some(victim) = victim {
                         logs.remove(session, &victim);
                     }
                 }
                 self.make_room_for_a_stream(logs);
+                let created = logs.next_created;
+                logs.next_created += 1;
+                let mut log = StreamLog::new(created);
+                // A stream's events start at 1. One that arrives here later
+                // lost its log (evicted while running), and the events before
+                // this one with it: a resume from among them is refused, not
+                // served with a gap.
+                log.dropped_through = seq.saturating_sub(1);
                 // The session's key is allocated once, not with every stream.
                 match logs.sessions.get_mut(session) {
                     Some(streams) => {
-                        streams.insert(stream.to_owned(), StreamLog::new());
+                        streams.insert(stream.to_owned(), log);
                     }
                     None => {
-                        let streams = HashMap::from([(stream.to_owned(), StreamLog::new())]);
+                        let streams = HashMap::from([(stream.to_owned(), log)]);
                         logs.sessions.insert(session.to_owned(), streams);
                     }
                 }
-                logs.order
-                    .push_back((session.to_owned(), stream.to_owned()));
+                logs.created
+                    .insert(created, (session.to_owned(), stream.to_owned()));
                 logs.streams += 1;
             }
             let Some(log) = logs.get_mut(session, stream) else {
@@ -519,12 +542,8 @@ impl EventStore for InMemoryEventStore {
             let Some(streams) = logs.sessions.remove(session) else {
                 return Ok(());
             };
-            logs.streams -= streams.len();
             for log in streams.into_values() {
-                logs.bytes -= log.bytes;
-                if let Some((_, order)) = log.finished {
-                    logs.finished.remove(&order);
-                }
+                logs.forget(&log);
             }
             Ok(())
         })
@@ -584,12 +603,16 @@ impl DeletedSessions {
 }
 
 /// The streams whose calls are still running, by `(session, stream)`, plus
-/// per-session cancellation tokens and a tombstoned-session set so `DELETE`
-/// stops in-flight work and blocks post-delete replay writes.
+/// the recently deleted sessions, so a call still winding down after `DELETE`
+/// can't write its session's events back into the store.
+///
+/// Nothing here is kept per session beyond its running streams. A session's
+/// end is the dispatcher's to signal, and it reaches every stream from there:
+/// it cancels the session's calls, which ends their streams, and closes its
+/// `GET` stream through `SessionStreams`, on `DELETE` and idle expiry alike.
 #[derive(Clone, Default)]
 pub(super) struct ResumableStreams {
     live: Arc<Mutex<HashMap<(String, String), LiveStream>>>,
-    session_tokens: Arc<Mutex<HashMap<String, turbomcp_service::CancellationToken>>>,
     deleted: Arc<Mutex<DeletedSessions>>,
 }
 
@@ -597,8 +620,13 @@ pub(super) struct ResumableStreams {
 pub(super) struct Recorder(Handle);
 
 /// The side of a held stream (see [`ResumableStreams::open_held`]) that
-/// decides whether a client will ever see its id.
-pub(super) struct Publisher(Handle);
+/// decides whether a client will ever see its id. Dropped without
+/// publishing (its client hung up before the response began), it abandons
+/// the stream: nobody can name it, so nothing it sends is kept.
+pub(super) struct Publisher {
+    handle: Handle,
+    published: bool,
+}
 
 /// A stream's store, ids and live state, shared by its two sides.
 struct Handle {
@@ -607,39 +635,24 @@ struct Handle {
     session: String,
     stream: String,
     live: LiveStream,
+    /// Set when a held stream's [`Publisher`] is dropped unpublished. Apart
+    /// from `live`, whose lock a drop can't wait for.
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ResumableStreams {
-    /// Return (or create) the cancellation token for `session`, parented to
-    /// `shutdown`. Cancelled on `DELETE /mcp` or server shutdown.
-    pub(super) fn session_token(
-        &self,
-        session: &str,
-        shutdown: &turbomcp_service::CancellationToken,
-    ) -> turbomcp_service::CancellationToken {
-        let mut tokens = self.session_tokens.lock();
-        if let Some(tok) = tokens.get(session) {
-            return tok.clone();
-        }
-        // Bound the map against unbounded session growth by pruning cancelled
-        // entries if it grows large.
-        if tokens.len() >= MAX_DELETED_SESSIONS {
-            tokens.retain(|_, t| !t.is_cancelled());
-        }
-        let tok = shutdown.child_token();
-        tokens.insert(session.to_owned(), tok.clone());
-        tok
-    }
-
-    /// Terminate `session`: cancel its token (stopping in-flight POSTs and GET
-    /// tasks), tombstone it against post-delete `EventStore` writes, and drop
-    /// its live streams.
+    /// `session` was deleted: tombstone it against `EventStore` writes from
+    /// calls still winding down, and stop following its streams.
     pub(super) fn terminate_session(&self, session: &str) {
         self.deleted.lock().mark(session);
-        if let Some(tok) = self.session_tokens.lock().remove(session) {
-            tok.cancel();
-        }
         self.live.lock().retain(|(s, _), _| s != session);
+    }
+
+    /// How many sessions the endpoint keeps anything for here.
+    #[cfg(test)]
+    pub(super) fn sessions_held(&self) -> usize {
+        let sessions: HashSet<String> = self.live.lock().keys().map(|(s, _)| s.clone()).collect();
+        sessions.len()
     }
 
     pub(super) fn is_deleted(&self, session: &str) -> bool {
@@ -675,13 +688,17 @@ impl ResumableStreams {
         attached: mpsc::Sender<Numbered>,
     ) -> (Recorder, Publisher) {
         let stream = self.stream(store, session, attached, true);
-        let publisher = Publisher(Handle {
-            streams: self.clone(),
-            store: Arc::clone(&stream.store),
-            session: stream.session.clone(),
-            stream: stream.stream.clone(),
-            live: Arc::clone(&stream.live),
-        });
+        let publisher = Publisher {
+            handle: Handle {
+                streams: self.clone(),
+                store: Arc::clone(&stream.store),
+                session: stream.session.clone(),
+                stream: stream.stream.clone(),
+                live: Arc::clone(&stream.live),
+                abandoned: Arc::clone(&stream.abandoned),
+            },
+            published: false,
+        };
         (Recorder(stream), publisher)
     }
 
@@ -704,6 +721,7 @@ impl ResumableStreams {
                 held: held.then(Vec::new),
                 finished: false,
             })),
+            abandoned: Arc::default(),
         }
     }
 
@@ -754,7 +772,7 @@ impl ResumableStreams {
 impl Publisher {
     /// The stream's id, as event ids carry it.
     pub(super) fn id(&self) -> &str {
-        &self.0.stream
+        &self.handle.stream
     }
 
     /// A response is about to carry the stream's id, so a client may resume
@@ -763,35 +781,55 @@ impl Publisher {
     /// Under the stream's lock, as recording is, so a resume (which needs the
     /// id, so comes after this) finds every event before `next_seq` in the
     /// store.
-    pub(super) async fn publish(self) {
+    pub(super) async fn publish(mut self) {
+        self.published = true;
         let Handle {
             streams,
             store,
             session,
             stream,
             live: shared,
-        } = self.0;
+            ..
+        } = &self.handle;
         let mut live = shared.lock().await;
         let Some(held) = live.held.take() else {
             return;
         };
-        if streams.is_deleted(&session) {
+        if streams.is_deleted(session) {
             return;
         }
         for (seq, message) in &held {
-            if let Err(e) = store.append(&session, &stream, *seq, message).await {
+            if let Err(e) = store.append(session, stream, *seq, message).await {
                 tracing::warn!(error = %e, "could not record an event; it can't be replayed");
             }
         }
         if live.finished {
-            if let Err(e) = store.complete(&session, &stream).await {
+            if let Err(e) = store.complete(session, stream).await {
                 tracing::warn!(error = %e, "could not mark a stream complete");
             }
         } else {
             streams
                 .live
                 .lock()
-                .insert((session, stream), Arc::clone(&shared));
+                .insert((session.clone(), stream.clone()), Arc::clone(shared));
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        self.handle
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        // What it holds already goes now, if the recorder isn't mid-event;
+        // if it is, its next event finds the stream abandoned.
+        if let Ok(mut live) = self.handle.live.try_lock()
+            && let Some(held) = &mut live.held
+        {
+            *held = Vec::new();
         }
     }
 }
@@ -834,6 +872,11 @@ impl Recorder {
             let seq = live.next_seq;
             live.next_seq += 1;
             if let Some(held) = &mut live.held {
+                if self.0.abandoned.load(std::sync::atomic::Ordering::Acquire) {
+                    // Still held, so never recorded, but kept for nobody.
+                    *held = Vec::new();
+                    return;
+                }
                 held.push((seq, message.clone()));
             } else if self.0.streams.is_deleted(session) {
                 return;
@@ -879,6 +922,7 @@ impl Recorder {
             session,
             stream,
             live,
+            ..
         } = self.0;
         {
             let mut live = live.lock().await;
@@ -1162,10 +1206,130 @@ mod tests {
         let logs = store.lock();
         assert_eq!((logs.streams, logs.bytes), (0, 0));
         assert!(
-            logs.finished.is_empty(),
-            "a forgotten stream leaves the order too"
+            logs.finished.is_empty() && logs.created.is_empty(),
+            "a forgotten stream leaves the orders too"
         );
         assert!(logs.sessions.is_empty());
+    }
+
+    /// The creation order holds exactly the streams the store holds, however
+    /// each one left: a retention expiry, an eviction to make room, the
+    /// per-session cap, or its session being forgotten.
+    #[tokio::test]
+    async fn the_creation_order_holds_only_live_streams() {
+        let store = InMemoryEventStore::new()
+            .with_max_streams(4)
+            .with_max_streams_per_session(2)
+            .with_retention(Duration::ZERO);
+        let in_step = |store: &InMemoryEventStore| {
+            let logs = store.lock();
+            assert_eq!(logs.created.len(), logs.streams, "order and streams agree");
+        };
+        for round in 0..100 {
+            let session = format!("s{round}");
+            // Two streams, then a third past the per-session cap.
+            for stream in ["a", "b", "c"] {
+                store.append(&session, stream, 1, &note(1)).await.unwrap();
+                in_step(&store);
+            }
+            // One finishes and expires at once; the next new stream sweeps it.
+            store.complete(&session, "c").await.unwrap();
+            store.append(&session, "d", 1, &note(1)).await.unwrap();
+            in_step(&store);
+            if round % 2 == 0 {
+                store.forget_session(&session).await.unwrap();
+                in_step(&store);
+            }
+        }
+        let logs = store.lock();
+        assert!(logs.streams <= 4);
+        assert!(logs.created.len() <= 4, "{} entries", logs.created.len());
+    }
+
+    /// A session at its stream cap gives up a finished stream first, the
+    /// one that finished first, and only then its oldest running one. The
+    /// victim used to be whichever running stream the map yielded first.
+    #[tokio::test]
+    async fn a_session_at_its_cap_gives_up_its_oldest_stream() {
+        let store = InMemoryEventStore::new().with_max_streams_per_session(8);
+        let kept = |store: &InMemoryEventStore, session: &str, stream: &str| {
+            store.lock().get(session, stream).is_some()
+        };
+        for round in 0..20 {
+            let session = format!("s{round}");
+            for n in 0..8 {
+                store
+                    .append(&session, &format!("r{n}"), 1, &note(1))
+                    .await
+                    .unwrap();
+            }
+            store.append(&session, "new", 1, &note(1)).await.unwrap();
+            assert!(
+                !kept(&store, &session, "r0"),
+                "the oldest running stream went"
+            );
+            assert!(kept(&store, &session, "r1"));
+
+            store.complete(&session, "r5").await.unwrap();
+            store.complete(&session, "r3").await.unwrap();
+            store.append(&session, "newer", 1, &note(1)).await.unwrap();
+            assert!(!kept(&store, &session, "r5"), "the first to finish went");
+            assert!(kept(&store, &session, "r3") && kept(&store, &session, "r1"));
+        }
+    }
+
+    /// A held stream whose response went away unpublished (its client hung
+    /// up before the upgrade) keeps nothing: no client can ever name it. Its
+    /// call ran on, and every message it sent was held until the call ended,
+    /// an hour of progress for an hour-long call.
+    #[tokio::test]
+    async fn an_abandoned_held_stream_keeps_nothing() {
+        let store = Arc::new(InMemoryEventStore::new());
+        let streams = ResumableStreams::default();
+        let (tx, rx) = mpsc::channel(8);
+        let (recorder, publisher) = streams.open_held(store.clone(), "s", tx);
+        recorder.emit(note(1)).await;
+        drop((publisher, rx));
+        for n in 2..=100 {
+            recorder.emit(note(n)).await;
+        }
+        let held = recorder
+            .0
+            .live
+            .lock()
+            .await
+            .held
+            .as_ref()
+            .map_or(0, Vec::len);
+        assert_eq!(held, 0, "{held} messages held for nobody");
+        recorder.finish().await;
+        assert_eq!(store.lock().streams, 0, "nor does the store");
+    }
+
+    /// A running stream evicted to make room, then recorded to again, starts
+    /// over in the store. A resume from before the eviction would skip what
+    /// went with it, so it is refused, as any other gap is.
+    #[tokio::test]
+    async fn a_stream_recreated_after_eviction_refuses_a_resume_across_the_gap() {
+        let store = InMemoryEventStore::new().with_max_streams(2);
+        for seq in 1..=10 {
+            store.append("s", "a", seq, &note(seq)).await.unwrap();
+        }
+        store.append("t", "x", 1, &note(1)).await.unwrap();
+        store.append("t", "y", 1, &note(1)).await.unwrap();
+        assert!(store.lock().get("s", "a").is_none(), "evicted");
+
+        store.append("s", "a", 11, &note(11)).await.unwrap();
+        assert!(
+            store.replay("s", "a", 5, u64::MAX).await.unwrap().is_none(),
+            "events 6 to 10 are gone"
+        );
+        let seqs = |events: Vec<StoredEvent>| events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(
+            seqs(store.replay("s", "a", 10, u64::MAX).await.unwrap().unwrap()),
+            [11],
+            "a client that saw 10 misses nothing"
+        );
     }
 
     /// A held stream reaches the store only once published, whether that

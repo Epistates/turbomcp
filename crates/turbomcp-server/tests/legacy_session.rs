@@ -270,3 +270,82 @@ async fn resource_not_found_uses_the_legacy_code_on_this_wire() {
     let err = r.error.expect("resource-not-found error");
     assert_eq!(err.code, -32002, "{}", err.message);
 }
+
+/// Frames pipelined behind an unanswered `initialize` reach the inner service
+/// in the order they arrived once it is answered. Each used to wait for the
+/// handshake on its own, so whichever was polled first after it settled was
+/// called first: a `notifications/cancelled` could overtake the call it
+/// cancels.
+#[tokio::test]
+async fn frames_behind_an_unanswered_initialize_keep_their_order() {
+    use futures::FutureExt as _;
+    use std::sync::{Arc, Mutex};
+    use turbomcp_core::{JsonRpcNotification, JsonRpcResponse};
+
+    /// Records the method of every call; answers `initialize` only once
+    /// `answer` fires.
+    #[derive(Clone)]
+    struct Inner {
+        seen: Arc<Mutex<Vec<String>>>,
+        answer: Arc<tokio::sync::Notify>,
+    }
+
+    impl Service<McpRequest> for Inner {
+        type Response = Option<JsonRpcMessage>;
+        type Error = ProtocolError;
+        type Future = futures::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: McpRequest) -> Self::Future {
+            let (method, id) = match request.message {
+                JsonRpcMessage::Request(r) => (r.method, Some(r.id)),
+                JsonRpcMessage::Notification(n) => (n.method, None),
+                JsonRpcMessage::Response(_) => ("response".into(), None),
+            };
+            self.seen.lock().unwrap().push(method.clone());
+            let answer = Arc::clone(&self.answer);
+            Box::pin(async move {
+                if method == "initialize" {
+                    answer.notified().await;
+                }
+                Ok(id.map(|id| {
+                    JsonRpcResponse::success(id, json!({ "protocolVersion": "2025-11-25" })).into()
+                }))
+            })
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let mut svc = LegacySessionAdapter::new(Inner {
+        seen: Arc::clone(&seen),
+        answer: Arc::clone(&answer),
+    });
+
+    let mut init = svc.call(initialize_request(1, "2025-11-25").into());
+    let tool = svc.call(JsonRpcRequest::new(2, "tools/call", None).into());
+    let mut cancel = svc.call(
+        JsonRpcNotification::new("notifications/cancelled", Some(json!({ "requestId": 2 }))).into(),
+    );
+    assert!(
+        (&mut init).now_or_never().is_none(),
+        "initialize is waiting"
+    );
+    answer.notify_one();
+    init.await.unwrap();
+
+    // The cancellation is polled first; it still waits for the call ahead.
+    assert!((&mut cancel).now_or_never().is_none());
+    tool.await.unwrap();
+    cancel.await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["initialize", "tools/call", "notifications/cancelled"]
+    );
+}

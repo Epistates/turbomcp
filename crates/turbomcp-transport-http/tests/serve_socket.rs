@@ -189,3 +189,40 @@ async fn the_connection_cap_holds_new_clients_until_one_closes() {
     assert!(health(addr).await.is_ok(), "served once the slot frees");
     shutdown.cancel();
 }
+
+/// A POST on a fresh connection: whether it was served.
+async fn served(addr: SocketAddr) -> bool {
+    reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body("{}")
+        .timeout(Duration::from_millis(500))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// The per-IP connection cap holds an ordinary client to its share, but not
+/// a trusted proxy, whose connections carry every client behind it: counted
+/// as one client, it capped the whole server at the per-IP limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_proxy_is_not_held_to_the_per_ip_connection_cap() {
+    let (addr, shutdown) = serve(HttpConfig::new().with_max_connections_per_ip(1)).await;
+    let hog = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!served(addr).await, "a client is held to its cap");
+    drop(hog);
+    shutdown.cancel();
+
+    let (addr, shutdown) = serve(
+        HttpConfig::new()
+            .with_max_connections_per_ip(1)
+            .with_trusted_proxies([std::net::IpAddr::from(Ipv4Addr::LOCALHOST)]),
+    )
+    .await;
+    let _proxied = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(served(addr).await, "a proxy's connections aren't capped");
+    shutdown.cancel();
+}

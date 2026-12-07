@@ -1110,3 +1110,103 @@ async fn eof_cancels_what_is_in_flight() {
         .expect("clean EOF");
     assert_eq!(saw_close.load(Ordering::SeqCst), 1);
 }
+
+/// A layer that is not ready (a saturated `ConcurrencyLimit`, a `Buffer`, a
+/// `RateLimit`) holds the reader instead of letting later frames overtake the
+/// one it holds. The held frame used to be called from a spawned task, so a
+/// `notifications/cancelled` read after it was called first, matched nothing,
+/// and the request it cancelled ran to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_that_is_not_ready_keeps_frames_in_arrival_order() {
+    use std::sync::atomic::AtomicBool;
+    use turbomcp_core::JsonRpcNotification;
+
+    /// Not ready for the first frame until the test opens `gate`; ready at
+    /// once for every other frame. Records each method it is called with.
+    #[derive(Clone)]
+    struct HoldsTheFirst {
+        first: Arc<AtomicBool>,
+        open: Arc<AtomicBool>,
+        waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        /// Whether this clone holds the first frame, decided at its first poll.
+        held: Option<bool>,
+    }
+
+    impl Service<McpRequest> for HoldsTheFirst {
+        type Response = Option<JsonRpcMessage>;
+        type Error = ProtocolError;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            let held = *self
+                .held
+                .get_or_insert_with(|| self.first.swap(false, Ordering::SeqCst));
+            if held && !self.open.load(Ordering::SeqCst) {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: McpRequest) -> Self::Future {
+            let method = match &request.message {
+                JsonRpcMessage::Request(r) => r.method.clone(),
+                JsonRpcMessage::Notification(n) => n.method.clone(),
+                JsonRpcMessage::Response(_) => "response".into(),
+            };
+            self.seen.lock().unwrap().push(method);
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let open = Arc::new(AtomicBool::new(false));
+    let waker = Arc::new(std::sync::Mutex::new(None::<std::task::Waker>));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (in_tx, in_rx) = mpsc::channel(8);
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    let driver = tokio::spawn(serve_with(
+        MockTransport::new(in_rx, out_tx),
+        HoldsTheFirst {
+            first: Arc::new(AtomicBool::new(true)),
+            open: Arc::clone(&open),
+            waker: Arc::clone(&waker),
+            seen: Arc::clone(&seen),
+            held: None,
+        },
+        ServeConfig::default(),
+    ));
+
+    in_tx.send(request(7, "tools/call")).await.unwrap();
+    in_tx
+        .send(
+            JsonRpcNotification::new(
+                "notifications/cancelled",
+                Some(serde_json::json!({ "requestId": 7 })),
+            )
+            .into(),
+        )
+        .await
+        .unwrap();
+    // Time for the driver to read the cancellation, if it would.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing is called while the first frame waits for readiness"
+    );
+    open.store(true, Ordering::SeqCst);
+    if let Some(waker) = waker.lock().unwrap().take() {
+        waker.wake();
+    }
+
+    drop(in_tx);
+    tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("the held frame is released once the service is ready")
+        .unwrap()
+        .expect("clean shutdown on EOF");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["tools/call", "notifications/cancelled"]
+    );
+}

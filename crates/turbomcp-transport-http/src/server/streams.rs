@@ -23,7 +23,8 @@ use super::reject::{service_unavailable, too_many_streams};
 type OpenCounts = Arc<Mutex<HashMap<RateKey, usize>>>;
 
 /// Open long-lived streams: at most `max` in all and `per_client` for any one
-/// caller.
+/// caller. The endpoint keeps a second one for resumable `GET` streams
+/// waiting, with no connection attached, to be resumed.
 #[derive(Clone)]
 pub(super) struct StreamBudget {
     slots: Arc<Semaphore>,

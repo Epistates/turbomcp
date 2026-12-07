@@ -614,6 +614,28 @@ async fn a_mounts_cursor_never_reaches_another_mount() {
     assert_eq!(names(&second, "tools"), ["a__t1", "b__t0"]);
 }
 
+/// A cursor one replica issued resumes on another built the same way, and
+/// after a restart. Behind a load balancer a client's next page can land on
+/// any replica; cursors signed with a key each process drew at random were
+/// refused everywhere but where they were minted.
+#[tokio::test]
+async fn a_cursor_from_one_replica_resumes_on_another() {
+    let replica = || {
+        Composite::new(Implementation::new("gateway", "1.0.0"))
+            .mount("a", paged("a", 2))
+            .expect("mount a")
+            .mount("b", paged("b", 2))
+            .expect("mount b")
+    };
+    let mut first_replica = connect(replica()).await;
+    let mut second_replica = connect(replica()).await;
+
+    let first = list_page(&mut first_replica, 1, None).await;
+    let cursor = first["nextCursor"].as_str().expect("more pages").to_owned();
+    let second = list_page(&mut second_replica, 2, Some(&cursor)).await;
+    assert_eq!(names(&second, "tools"), ["a__t1", "b__t0"]);
+}
+
 /// A cursor the composite did not mint is a client error. Silently starting over
 /// would hand back a page the caller already has, and treating it as a mount's
 /// own cursor would leak one server's private state into another's parser.

@@ -116,6 +116,7 @@ tokio = { workspace = true, features = [
 ] }
 insta = { workspace = true }
 trybuild = { workspace = true }
+tracing-subscriber = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 axum = { workspace = true }
 http-body-util = "0.1"

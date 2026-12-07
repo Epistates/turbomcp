@@ -65,9 +65,6 @@ impl KeyRing {
     }
 }
 
-/// Maximum number of redeemed `jti` nonces tracked for replay protection.
-const MAX_REPLAY_ENTRIES: u64 = 65_536;
-
 /// Seals and opens `requestState` blobs with XChaCha20-Poly1305.
 ///
 /// A state round-trips through the client, so it is both attacker-controlled
@@ -88,16 +85,18 @@ pub(crate) struct StateSealer {
     keys: KeyRing,
     limit: usize,
     ttl: Duration,
-    /// Bounded cache of redeemed token ids (`jti`) to prevent replay within the
-    /// token's TTL window.
-    redeemed: moka::sync::Cache<[u8; 16], ()>,
 }
 
-fn build_replay_cache(ttl: Duration) -> moka::sync::Cache<[u8; 16], ()> {
-    moka::sync::Cache::builder()
-        .max_capacity(MAX_REPLAY_ENTRIES)
-        .time_to_live(ttl.max(Duration::from_secs(1)))
-        .build()
+/// An opened `requestState`: the handler's data, and what a
+/// [`RequestStateRedeemer`](crate::RequestStateRedeemer) needs to admit it
+/// once.
+pub(crate) struct OpenedState {
+    pub(crate) data: Value,
+    /// The id the state was sealed with (`jti`); `None` for a state sealed
+    /// before states carried one.
+    pub(crate) id: Option<String>,
+    /// When the state stops being accepted.
+    pub(crate) expires: SystemTime,
 }
 
 impl StateSealer {
@@ -108,7 +107,6 @@ impl StateSealer {
             keys: KeyRing::Ephemeral(StateKey::new(*key)),
             limit: DEFAULT_STATE_BYTES,
             ttl: DEFAULT_STATE_TTL,
-            redeemed: build_replay_cache(DEFAULT_STATE_TTL),
         }
     }
 
@@ -126,7 +124,6 @@ impl StateSealer {
             keys: KeyRing::Configured(keys.into()),
             limit: DEFAULT_STATE_BYTES,
             ttl: DEFAULT_STATE_TTL,
-            redeemed: build_replay_cache(DEFAULT_STATE_TTL),
         }
     }
 
@@ -139,15 +136,15 @@ impl StateSealer {
     /// The same sealer with a different redemption window.
     pub(crate) fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
-        self.redeemed = build_replay_cache(ttl);
         self
     }
 
     /// Seal handler `data` into the opaque wire string. The sealed payload
     /// binds the originating `method` (a request binding), the authenticated
     /// `subject` (a state minted for one principal can't be replayed by
-    /// another; `None` for an unauthenticated request), a single-use `jti`,
-    /// and an expiry.
+    /// another; `None` for an unauthenticated request), a random id (`jti`)
+    /// a [`RequestStateRedeemer`](crate::RequestStateRedeemer) can admit
+    /// once, and an expiry.
     pub(crate) fn seal(
         &self,
         method: &str,
@@ -208,18 +205,32 @@ impl StateSealer {
     }
 
     /// Open an inbound `requestState` and return the embedded handler data.
-    ///
-    /// The error is deliberately uniform: a forger learns nothing about
-    /// *which* check failed.
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn open(
         &self,
         method: &str,
         subject: Option<&str>,
         token: &str,
     ) -> McpResult<Value> {
-        fn rejected() -> McpError {
-            McpError::invalid_params("requestState failed verification")
-        }
+        self.open_state(method, subject, token)
+            .map(|opened| opened.data)
+    }
+
+    /// Open an inbound `requestState`: the embedded handler data, and the id
+    /// and expiry it was sealed with.
+    ///
+    /// The error is deliberately uniform ([`rejected_state`]): a forger
+    /// learns nothing about *which* check failed. Opening has no side
+    /// effects, so a state opens as often as it is presented until it
+    /// expires; at-most-once is a
+    /// [`RequestStateRedeemer`](crate::RequestStateRedeemer)'s job.
+    pub(crate) fn open_state(
+        &self,
+        method: &str,
+        subject: Option<&str>,
+        token: &str,
+    ) -> McpResult<OpenedState> {
+        let rejected = rejected_state;
         // Bound work before touching anything attacker-sized.
         if token.len() > 2 * self.limit {
             return Err(rejected());
@@ -268,24 +279,43 @@ impl StateSealer {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX);
-        let expired = if let Some(exp_ms) = parsed.get("exp_ms").and_then(Value::as_u64) {
-            exp_ms <= now_ms
-        } else {
-            let now_secs = now_ms / 1000;
-            parsed.get("exp").and_then(Value::as_u64).unwrap_or(0) <= now_secs
+        let expires_ms = match parsed.get("exp_ms").and_then(Value::as_u64) {
+            Some(exp_ms) => exp_ms,
+            None => parsed
+                .get("exp")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_mul(1000),
         };
-        if expired {
+        if expires_ms <= now_ms {
             return Err(rejected());
         }
-        if let Some(jti_str) = parsed.get("jti").and_then(Value::as_str) {
-            let decoded = URL_SAFE_NO_PAD.decode(jti_str).map_err(|_| rejected())?;
-            let jti: [u8; 16] = decoded.try_into().map_err(|_| rejected())?;
-            let already_used = self.redeemed.get(&jti).is_some();
-            if already_used {
-                return Err(rejected());
+        let id = match parsed.get("jti") {
+            None => None,
+            Some(jti) => {
+                let jti = jti.as_str().ok_or_else(rejected)?;
+                let decoded = URL_SAFE_NO_PAD.decode(jti).map_err(|_| rejected())?;
+                if decoded.len() != 16 {
+                    return Err(rejected());
+                }
+                Some(jti.to_owned())
             }
-            self.redeemed.insert(jti, ());
-        }
-        Ok(parsed.get("d").cloned().unwrap_or(Value::Null))
+        };
+        // An expiry this platform's clock can't hold (Windows' range is far
+        // narrower than Unix's) is not one this server issued.
+        let expires = UNIX_EPOCH
+            .checked_add(Duration::from_millis(expires_ms))
+            .ok_or_else(rejected)?;
+        Ok(OpenedState {
+            data: parsed.get("d").cloned().unwrap_or(Value::Null),
+            id,
+            expires,
+        })
     }
+}
+
+/// The one answer to a `requestState` that isn't accepted, whatever the
+/// reason.
+pub(crate) fn rejected_state() -> McpError {
+    McpError::invalid_params("requestState failed verification")
 }

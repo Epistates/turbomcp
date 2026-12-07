@@ -88,6 +88,10 @@ pub const DEFAULT_TTL_MS: i64 = 300_000;
 /// Default suggested polling interval, in milliseconds.
 pub const DEFAULT_POLL_INTERVAL_MS: i64 = 500;
 
+/// The most task ids one `subscriptions/listen` looks up. Ids past it are
+/// left out of the acknowledgement, as unknown ones are.
+const MAX_LISTEN_TASK_IDS: usize = 256;
+
 /// Decides whether a given `tools/call` should run as a task. Receives the tool
 /// name and the request context (identity, capabilities, …).
 type TaskDecider = Arc<dyn Fn(&str, &RequestContext) -> bool + Send + Sync>;
@@ -443,13 +447,13 @@ impl Extension for TasksExtension {
             return SubscribeOutcome::MissingCapability;
         }
         // Only the caller's own tasks: another's answers as if it didn't
-        // exist. Cap distinct lookups at the store's configured capacity.
-        let max_ids = self.capacity.max(1);
+        // exist. Each id is a store lookup, so one listen looks up at most
+        // `MAX_LISTEN_TASK_IDS`, whatever the store holds.
         let owner = owner(context);
         let mut seen = std::collections::HashSet::new();
         let mut ids = Vec::new();
         for id in task_ids.iter().filter_map(serde_json::Value::as_str) {
-            if seen.len() == max_ids {
+            if seen.len() == MAX_LISTEN_TASK_IDS {
                 break;
             }
             if seen.insert(id) && self.store.get(&owner, id).await.is_ok() {

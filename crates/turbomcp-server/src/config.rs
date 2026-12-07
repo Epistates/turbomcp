@@ -54,6 +54,7 @@ pub struct ServerConfig {
     pub(crate) state_keys: Option<(StateKeyBytes, Vec<StateKeyBytes>)>,
     pub(crate) request_state_limit: Option<usize>,
     pub(crate) request_state_ttl: Option<Duration>,
+    pub(crate) request_state_redeemer: Option<Arc<dyn crate::RequestStateRedeemer>>,
     pub(crate) inline_request_timeout: Duration,
     /// The settings made, by name, in order: a builder about to be mounted
     /// (whose dispatcher is the composite's) must have made none.
@@ -68,7 +69,7 @@ impl Default for ServerConfig {
             session_backend: None,
             tasks: false,
             task_backend: None,
-            undeclared_tasks: TaskSupport::Optional,
+            undeclared_tasks: TaskSupport::Forbidden,
             strict_elicitation_keys: false,
             extensions: Vec::new(),
             visibility: None,
@@ -84,6 +85,7 @@ impl Default for ServerConfig {
             state_keys: None,
             request_state_limit: None,
             request_state_ttl: None,
+            request_state_redeemer: None,
             inline_request_timeout: DEFAULT_INLINE_REQUEST_TIMEOUT,
             set: Vec::new(),
         }
@@ -177,9 +179,11 @@ impl ServerConfig {
     }
 
     /// The `2025-11-25` `execution.taskSupport` of a tool that declares none
-    /// once Tasks are on (default `optional`: every tool may run as a task).
-    /// [`TaskSupport::Forbidden`] makes tasks opt-in per tool
-    /// (`#[tool(task)]`), the spec's own default.
+    /// once Tasks are on. The default is [`TaskSupport::Forbidden`], the
+    /// spec's own: a tool runs as a task only when it opts in
+    /// (`#[tool(task)]`), so one that was never meant to outlive its caller
+    /// can't be started detached. [`TaskSupport::Optional`] lets every
+    /// undeclared tool run as a task.
     #[must_use]
     pub fn with_undeclared_task_support(mut self, support: TaskSupport) -> Self {
         self.undeclared_tasks = support;
@@ -326,8 +330,10 @@ impl ServerConfig {
     /// and often wraps what a client should not see: a SQL statement, a
     /// hostname, a connection string. Every internal error the server answers
     /// (a JSON-RPC `-32603`, or a tool's `isError` text) reads
-    /// `internal error (ref: <id>)`, and the original is logged through
-    /// `tracing` at `error` under the same `error_ref`. Errors meant for the
+    /// `internal error (ref: <id>; details in the server log)`, and the
+    /// original is logged through `tracing` at `error` under the same
+    /// `error_ref`, so install a `tracing` subscriber (on stderr for stdio)
+    /// to see it. Errors meant for the
     /// model (`McpError::tool_execution_failed`, invalid arguments) are
     /// unchanged. Use [`with_verbose_internal_errors`](Self::with_verbose_internal_errors)
     /// in local development or tests if you want raw internal messages on the
@@ -416,6 +422,27 @@ impl ServerConfig {
     pub fn with_request_state_ttl(mut self, ttl: Duration) -> Self {
         self.request_state_ttl = Some(ttl);
         self.mark("with_request_state_ttl")
+    }
+
+    /// Accept each MRTR `requestState` at most once, as `redeemer` records:
+    /// a state that comes back a second time is refused with `-32602`, as
+    /// an invalid one is.
+    ///
+    /// Without this a state is accepted as often as it comes back until it
+    /// expires, so a client may retry with the same state (its answer was
+    /// lost, or the call failed for a passing reason) and keep every answer
+    /// its user gave. Turn it on when a handler acts on those answers and
+    /// must not act twice; a state is spent before its handler runs, so a
+    /// failed call's state is spent too. [`LocalRedeemer`](crate::LocalRedeemer)
+    /// keeps the record in this process only: replicas need one they share
+    /// (see [`RequestStateRedeemer`](crate::RequestStateRedeemer)).
+    #[must_use]
+    pub fn with_request_state_redeemer(
+        mut self,
+        redeemer: Arc<dyn crate::RequestStateRedeemer>,
+    ) -> Self {
+        self.request_state_redeemer = Some(redeemer);
+        self.mark("with_request_state_redeemer")
     }
 
     /// How long a handler's inline request to a `2025-*` client

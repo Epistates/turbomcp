@@ -297,3 +297,36 @@ async fn a_mid_pagination_error_propagates() {
         .expect_err("the second page fails");
     assert_eq!(err.rpc_code(), Some(-32603));
 }
+
+/// A server that never declared `tools` is refused locally by the paging
+/// helper as by the single page, without sending `tools/list`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_all_tools_needs_the_tools_capability() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    spawn_scripted(server_io, |method, _| match method {
+        "server/discover" => Some(json!({ "result": {
+            "capabilities": { "resources": {} },
+            "supportedVersions": ["2026-07-28"],
+            "resultType": "complete", "cacheScope": "private", "ttlMs": 0
+        }})),
+        other => panic!("{other} reached a server that never declared it"),
+    });
+    let (rd, wr) = split(client_io);
+    let client = ClientBuilder::new("pager", "1.0.0")
+        .connect(CheckedTransport::new(LineTransport::new(
+            BufReader::new(rd),
+            wr,
+            SerdeJsonCodec,
+        )))
+        .await
+        .expect("handshake");
+    for err in [
+        client.list_tools(None).await.expect_err("no tools"),
+        client.list_all_tools().await.expect_err("no tools"),
+    ] {
+        assert!(
+            matches!(&err, ClientError::Protocol(m) if m.contains("did not declare `tools`")),
+            "{err:?}"
+        );
+    }
+}

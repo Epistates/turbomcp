@@ -278,12 +278,12 @@ pub use turbomcp_server::{
     GetPromptContext, Image, InitializeContext, InputWaiter, IntoCallToolResult,
     IntoGetPromptResult, IntoReadResourceResult, IntoServerBuilder, Json, LegacySessionAdapter,
     ListPromptsContext, ListResourceTemplatesContext, ListResourcesContext, ListToolsContext,
-    LocalBus, LogSender, McpServerCore, MethodRouter, NewTask, NotificationBus, Params,
-    ProgressReporter, ReadResourceContext, RootsChangedHandler, Server, ServerBuilder,
-    ServerConfig, ServerNotifier, SessionBackend, SessionError, SessionState, SessionStore,
-    TaskBackend, TaskError, TaskHandle, TaskLink, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,
-    TaskStore, TaskUpdate, UriTemplate, UriTemplateError, VersionDispatcher, WithCompletions,
-    WithPrompts, WithResources, WithTools,
+    LocalBus, LocalRedeemer, LogSender, McpServerCore, MethodRouter, NewTask, NotificationBus,
+    Params, ProgressReporter, ReadResourceContext, RequestStateRedeemer, RootsChangedHandler,
+    Server, ServerBuilder, ServerConfig, ServerNotifier, SessionBackend, SessionError,
+    SessionState, SessionStore, TaskBackend, TaskError, TaskHandle, TaskLink, TaskOutcome,
+    TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate, UriTemplateError,
+    VersionDispatcher, WithCompletions, WithPrompts, WithResources, WithTools,
 };
 
 /// Re-export of [`schemars`] for deriving `JsonSchema` on `#[tool]` argument
@@ -672,12 +672,11 @@ pub mod __macros {
     };
 }
 
-/// The common imports for building a server.
+/// The common imports for building a server, including the types a tool
+/// takes and returns (`Json`, `Image`, `Audio`, `Params`). A name you import
+/// yourself, `axum::Json` say, takes precedence over the glob.
 ///
-/// Collision-prone wrappers (`Json`, `Image`, `Audio`, `Params`) and
-/// feature-gated transports (`http::Http`, `http::HttpConfig`) live at the
-/// crate root / submodules rather than the prelude so `use turbomcp::prelude::*`
-/// stays additive and never shadows application or `axum` types.
+/// The transports live in their modules (`http::Http`, `http::HttpConfig`).
 pub mod prelude {
     pub use crate::neutral;
     pub use turbomcp_core::{
@@ -686,10 +685,11 @@ pub mod prelude {
     #[cfg(feature = "server")]
     #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
     pub use turbomcp_server::{
-        CallToolContext, CancelledContext, CompleteContext, Elicited, GetPromptContext,
-        InitializeContext, IntoServerBuilder, ListPromptsContext, ListResourceTemplatesContext,
-        ListResourcesContext, ListToolsContext, McpServerCore, ReadResourceContext, ServerBuilder,
-        WithCompletions, WithPrompts, WithResources, WithTools,
+        Audio, CallToolContext, CancelledContext, CompleteContext, Elicited, GetPromptContext,
+        Image, InitializeContext, IntoServerBuilder, Json, ListPromptsContext,
+        ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, McpServerCore,
+        Params, ReadResourceContext, ServerBuilder, WithCompletions, WithPrompts, WithResources,
+        WithTools,
     };
     pub use turbomcp_service::ProtocolError;
     pub use turbomcp_service::io::stdio;
