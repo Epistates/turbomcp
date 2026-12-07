@@ -14,13 +14,16 @@ use tracing_subscriber::layer::SubscriberExt;
 use turbomcp_core::{
     JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpRequest, SessionId, codes,
 };
-use turbomcp_telemetry::TraceContextLayer;
+use turbomcp_service::spi::TargetFound;
+use turbomcp_telemetry::{MetricsLayer, TelemetryLayer, TraceContextLayer};
 
 /// Answers with whatever it was built with.
 #[derive(Clone)]
 enum Answer {
     Result(Value),
     Fail(i32),
+    /// Finds the tool, as the dispatcher marks it, then fails with this code.
+    FoundThenFail(i32),
     /// Nothing, as the dispatcher answers a request its client cancelled.
     Nothing,
 }
@@ -35,13 +38,18 @@ impl Service<McpRequest> for Answer {
     }
 
     fn call(&mut self, req: McpRequest) -> Self::Future {
+        if matches!(self, Answer::FoundThenFail(_))
+            && let Some(found) = req.extensions.get::<TargetFound>()
+        {
+            found.set();
+        }
         let JsonRpcMessage::Request(r) = req.message else {
             return std::future::ready(Ok(None));
         };
         let reply = match self {
             Answer::Nothing => return std::future::ready(Ok(None)),
             Answer::Result(v) => JsonRpcResponse::success(r.id, v.clone()),
-            Answer::Fail(code) => JsonRpcResponse::error(
+            Answer::Fail(code) | Answer::FoundThenFail(code) => JsonRpcResponse::error(
                 r.id,
                 JsonRpcError {
                     code: *code,
@@ -58,7 +66,11 @@ async fn export(answer: Answer, req: McpRequest) -> SpanData {
     export_with(TraceContextLayer::new(), answer, req).await
 }
 
-async fn export_with(layer: TraceContextLayer, answer: Answer, req: McpRequest) -> SpanData {
+async fn export_with<L>(layer: L, answer: Answer, req: McpRequest) -> SpanData
+where
+    L: TowerLayer<Answer>,
+    L::Service: Service<McpRequest, Response = Option<JsonRpcMessage>, Error = Infallible>,
+{
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
@@ -202,4 +214,65 @@ async fn a_resource_read_records_its_uri_but_keeps_it_out_of_the_name() {
 async fn an_unanswered_request_is_a_cancelled_span() {
     let span = export(Answer::Nothing, call("add")).await;
     assert_eq!(attr_str(&span, "error.type").as_deref(), Some("cancelled"));
+}
+
+/// A tool name is the client's until the server finds it, and the span name
+/// is an indexed, low-cardinality field: a call to a tool nobody has keeps
+/// its name in `gen_ai.tool.name` only, so made-up names can't mint
+/// operations.
+#[tokio::test]
+async fn a_tool_nobody_found_stays_out_of_the_span_name() {
+    let span = export(Answer::Fail(codes::INVALID_PARAMS), call("made-up-7f3a")).await;
+    assert_eq!(span.name, "tools/call");
+    assert_eq!(
+        attr_str(&span, "gen_ai.tool.name").as_deref(),
+        Some("made-up-7f3a")
+    );
+
+    let span = export(Answer::Nothing, call("made-up-7f3a")).await;
+    assert_eq!(span.name, "tools/call");
+}
+
+/// A tool the server found names the span whatever happens next, with the
+/// tracing and metrics layers stacked either way round: they share the
+/// server's one signal.
+#[tokio::test]
+async fn a_tool_the_server_found_names_the_span_when_it_fails() {
+    let span = export(Answer::FoundThenFail(codes::INTERNAL_ERROR), call("add")).await;
+    assert_eq!(span.name, "tools/call add");
+
+    let span = export_with(
+        TelemetryLayer::new(),
+        Answer::FoundThenFail(codes::INTERNAL_ERROR),
+        call("add"),
+    )
+    .await;
+    assert_eq!(span.name, "tools/call add");
+
+    let metrics_outside =
+        tower::layer::util::Stack::new(TraceContextLayer::new(), MetricsLayer::new());
+    let span = export_with(
+        metrics_outside,
+        Answer::FoundThenFail(codes::INTERNAL_ERROR),
+        call("add"),
+    )
+    .await;
+    assert_eq!(span.name, "tools/call add");
+}
+
+/// Nothing looks a prompt up before its handler runs, so only an answer
+/// proves the name was one the server has.
+#[tokio::test]
+async fn a_prompt_names_the_span_only_when_it_is_answered() {
+    let get = |name: &str| {
+        McpRequest::new(JsonRpcRequest::new(
+            3,
+            "prompts/get",
+            Some(json!({ "name": name })),
+        ))
+    };
+    let span = export(Answer::Result(json!({ "messages": [] })), get("greet")).await;
+    assert_eq!(span.name, "prompts/get greet");
+    let span = export(Answer::Fail(codes::INVALID_PARAMS), get("made-up")).await;
+    assert_eq!(span.name, "prompts/get");
 }

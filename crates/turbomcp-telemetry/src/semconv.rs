@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use turbomcp_core::{JsonRpcMessage, ProtocolVersion, codes, meta};
 use turbomcp_protocol::methods::request;
+use turbomcp_service::spi::TargetFound;
 
 pub(crate) const MCP_METHOD_NAME: &str = "mcp.method.name";
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "mcp.protocol.version";
@@ -257,6 +258,19 @@ fn counts_as_failure(code: i32) -> bool {
     )
 }
 
+/// The flag the server sets once it finds the request's tool, shared by
+/// every layer that reads it: the one a layer outside this one attached, or
+/// a new one. A layer that attached its own would hide the outer layer's
+/// from the server.
+pub(crate) fn target_found(extensions: &mut turbomcp_core::Extensions) -> TargetFound {
+    if let Some(found) = extensions.get::<TargetFound>() {
+        return found.clone();
+    }
+    let found = TargetFound::default();
+    extensions.insert(found.clone());
+    found
+}
+
 /// Whether `message` is a request the server answers with a JSON-RPC
 /// response: every request but `subscriptions/listen`, whose acknowledgement
 /// goes out through the connection's writer instead.
@@ -354,6 +368,27 @@ impl Outcome {
             Self::other(OTHER)
         } else {
             Self::default()
+        }
+    }
+
+    /// Whether a request for `target` that ended this way may name it where
+    /// cardinality counts: the span name and metric labels. The name is the
+    /// client's until the server is known to have the target, and a client
+    /// that makes names up must not mint a series or an operation per name.
+    ///
+    /// A tool is known once the call succeeded or the server reports it
+    /// found it (`found`, which it sets before anything else can fail;
+    /// without one, nothing proves it). Nothing looks a prompt up before its
+    /// handler runs, so only an answer proves its name. A URI is never
+    /// low-cardinality.
+    pub(crate) fn names(&self, target: &Target, found: Option<&TargetFound>) -> bool {
+        if self.unknown_target {
+            return false;
+        }
+        match target {
+            Target::Tool(_) => self.error_type.is_none() || found.is_some_and(TargetFound::is_set),
+            Target::Prompt(_) => self.error_type.is_none(),
+            Target::Resource(_) => false,
         }
     }
 

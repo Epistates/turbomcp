@@ -5,10 +5,14 @@
 //! It is transport-agnostic (it sees `JsonRpcMessage`, like every shared RPC
 //! layer). For each request it:
 //!
-//! - names the span `{mcp.method.name} {target}` (`tools/call add`), with
-//!   `mcp.method.name`, `mcp.protocol.version`, `jsonrpc.request.id`, the
-//!   target's `gen_ai.tool.name` / `gen_ai.prompt.name` / `mcp.resource.uri`,
-//!   and `gen_ai.operation.name = execute_tool` on tool calls;
+//! - names the span `{mcp.method.name} {target}` (`tools/call add`) once
+//!   the target proves to be one the server has (the server found the tool,
+//!   or answered the call), and `{mcp.method.name}` otherwise, so names a
+//!   client makes up don't become operations; records `mcp.method.name`,
+//!   `mcp.protocol.version`, `jsonrpc.request.id`, the target's
+//!   `gen_ai.tool.name` / `gen_ai.prompt.name` / `mcp.resource.uri` whether
+//!   or not it was found, and `gen_ai.operation.name = execute_tool` on tool
+//!   calls;
 //! - parents it to the context the caller propagated in `_meta`
 //!   (`traceparent`, `tracestate`, `baggage`), linking whatever span was
 //!   current when the request arrived;
@@ -113,10 +117,12 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: McpRequest) -> Self::Future {
-        let is_tool = matches!(Target::of(&req.message), Some(Target::Tool(_)));
+    fn call(&mut self, mut req: McpRequest) -> Self::Future {
+        let target = Target::of(&req.message);
+        let found = matches!(target, Some(Target::Tool(_)))
+            .then(|| semconv::target_found(&mut req.extensions));
         let expects_response = semconv::expects_response(&req.message);
-        let span = self.make_span(&req);
+        let (span, named) = self.make_span(&req, target.as_ref());
         // Enter the span synchronously so work performed inside `inner.call`
         // (before the returned future is polled) inherits it too.
         let fut = {
@@ -126,7 +132,9 @@ where
         TracedFuture {
             inner: fut.instrument(span.clone()),
             span,
-            is_tool,
+            target,
+            found,
+            named,
             expects_response,
             record_error_descriptions: self.policy.record_error_descriptions,
             finished: false,
@@ -141,7 +149,11 @@ pin_project! {
         #[pin]
         inner: tracing::instrument::Instrumented<F>,
         span: tracing::Span,
-        is_tool: bool,
+        target: Option<Target>,
+        // The server's signal that it found the tool.
+        found: Option<turbomcp_service::spi::TargetFound>,
+        // The span's name with its target, for once the target is known.
+        named: Option<String>,
         expects_response: bool,
         record_error_descriptions: bool,
         finished: bool,
@@ -168,7 +180,20 @@ where
         let this = self.project();
         let result = std::task::ready!(this.inner.poll(cx));
         *this.finished = true;
-        let outcome = Outcome::of_for(&result, *this.is_tool, *this.expects_response);
+        let is_tool = matches!(this.target, Some(Target::Tool(_)));
+        let outcome = Outcome::of_for(&result, is_tool, *this.expects_response);
+        // "Span name SHOULD follow the format `{mcp.method.name} {target}`",
+        // but the name is an indexed, low-cardinality field, and the target
+        // the client's until the server is known to have it.
+        // It is renamed on the OpenTelemetry span itself: once a span has
+        // been entered, `tracing-opentelemetry` ignores a recorded
+        // `otel.name`.
+        if let Some(target) = this.target.as_ref()
+            && outcome.names(target, this.found.as_ref())
+            && let Some(named) = this.named.take()
+        {
+            this.span.context().span().update_name(named);
+        }
         if let Some(code) = outcome.status_code {
             this.span.record(semconv::RPC_STATUS_CODE, code.to_string());
         }
@@ -187,22 +212,25 @@ where
 }
 
 impl<S> TraceContextService<S> {
-    fn make_span(&self, req: &McpRequest) -> tracing::Span {
+    /// The request's span, named `{mcp.method.name}`, and the name it takes
+    /// once its target proves to be one the server has.
+    fn make_span(
+        &self,
+        req: &McpRequest,
+        target: Option<&Target>,
+    ) -> (tracing::Span, Option<String>) {
         let msg = &req.message;
         let method = msg
             .method()
             .map_or(std::borrow::Cow::Borrowed("(response)"), |m| {
                 semconv::method_label(m, &self.extra_methods)
             });
-        let target = Target::of(msg);
-        // "Span name SHOULD follow the format `{mcp.method.name} {target}`."
-        let name = match target.as_ref().and_then(Target::span_suffix) {
-            Some(suffix) => format!("{method} {suffix}"),
-            None => method.to_string(),
-        };
+        let named = target
+            .and_then(Target::span_suffix)
+            .map(|suffix| format!("{method} {suffix}"));
         let span = tracing::info_span!(
             "mcp.server",
-            otel.name = name.as_str(),
+            otel.name = method.as_ref(),
             otel.kind = "server",
             otel.status_code = Empty,
             otel.status_description = Empty,
@@ -232,7 +260,7 @@ impl<S> TraceContextService<S> {
         if let Some(version) = semconv::protocol_version(msg) {
             span.record(semconv::MCP_PROTOCOL_VERSION, version);
         }
-        match &target {
+        match target {
             Some(Target::Tool(name)) => {
                 span.record(semconv::GEN_AI_TOOL_NAME, name.as_str());
                 span.record(semconv::GEN_AI_OPERATION_NAME, "execute_tool");
@@ -350,7 +378,7 @@ impl<S> TraceContextService<S> {
             }
         }
 
-        span
+        (span, named)
     }
 }
 

@@ -75,6 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at `0.02`, `0.2` and `2`, and `mcp.client.session.duration` no longer
   carries `network.transport` or `network.protocol.version`. Update
   dashboards, alerts and queries that read the old names or values.
+- **A failed call may keep its span's plain name.** A `tools/call` span is
+  named `tools/call <tool>` only once the server has found the tool or the
+  call succeeded, and a `prompts/get` span `prompts/get <prompt>` only once
+  the prompt is answered; otherwise the span is `tools/call` or
+  `prompts/get`. Queries that need every call to one tool or prompt should
+  filter on `gen_ai.tool.name` or `gen_ai.prompt.name`.
 
 ### Breaking Changes & Security Hardening
 
@@ -138,6 +144,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A token that isn't a bearer token is refused by name** (`turbomcp-auth`). The client sent whatever access token the authorization server issued as a `Bearer`, whatever its `token_type`. A server that issues DPoP-bound tokens (`token_type: DPoP`) then refused every request, and the user saw an opaque `401` loop. Every grant now checks `token_type`: `Bearer` in any case, or none at all, is accepted, and anything else fails with the new `OAuthClientError::UnsupportedTokenType`, naming the type.
 - **A client authenticates the way it was registered** (`turbomcp-auth`). Dynamic registration ignored the `token_endpoint_auth_method` in the server's answer, which RFC 7591 lets differ from the request, and the client chose Basic or the request body from the server's metadata alone. A server that registered the client as `client_secret_post` while listing Basic too refused it with `invalid_client`, the client dropped its registration, and the next run registered again with the same result, leaving orphaned clients behind. `ClientCredentials` now keeps the method (a store persists it with the client), and every grant uses it. Pre-registered credentials can name theirs with `ClientCredentials::with_token_endpoint_auth_method`.
 - **A client counts every JSON-RPC error as a failed call** (`turbomcp-telemetry`). `ClientTelemetry` classified error responses by the server's rule, under which `-32700`, `-32600`, `-32601`, `-32602` and `-32002` are the caller's mistakes rather than failures. On the client those are failed calls, as the conventions say, so a call to a tool the model made up (`-32602`) left the span's status unset and no `error.type` on `mcp.client.operation.duration`, and the client's error rate missed exactly those calls. Every error response now sets `error.type` to its code and the span's status to `ERROR`. An HTTP response that ends a call without a JSON-RPC error now sets `error.type` to its status code (`503`) where it was `_OTHER`.
+- **A tool name the server doesn't have stays out of the span name** (`turbomcp-telemetry`). Server spans were named `tools/call <name>` from the name in the request, before anything checked it, so a fuzzer, a confused model or a hostile client calling random tool names created a new operation per name in the trace backend's index. A span now starts as `tools/call` and takes the tool's name once the server has found the tool or the call succeeded, the same signal that already guarded metric labels; a prompt's span takes its name once the prompt is answered. `gen_ai.tool.name` and `gen_ai.prompt.name` still carry the requested name. `TraceContextLayer` and `MetricsLayer` now share that signal whichever is stacked outside.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

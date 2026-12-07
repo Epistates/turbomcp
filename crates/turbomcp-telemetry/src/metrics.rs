@@ -223,7 +223,7 @@ where
                 }
                 let target = Target::of(&req.message);
                 let found = matches!(target, Some(Target::Tool(_)))
-                    .then(turbomcp_service::spi::TargetFound::default);
+                    .then(|| semconv::target_found(&mut req.extensions));
                 Some(Pending {
                     base,
                     target,
@@ -233,11 +233,6 @@ where
             }
             _ => None,
         };
-        if let Some(pending) = &pending
-            && let Some(found) = &pending.found
-        {
-            req.extensions.insert(found.clone());
-        }
         let inner = self.inner.call(req);
         if let Some(pending) = &pending {
             self.instruments.in_flight.add(1, &pending.base);
@@ -281,25 +276,23 @@ fn record(instruments: &Instruments, pending: Pending, outcome: &Outcome, start:
     let elapsed = start.elapsed().as_secs_f64();
     instruments.in_flight.add(-1, &pending.base);
     let mut labels = pending.base;
-    // A failed call names its tool only if the server found it.
-    let unresolved =
-        outcome.error_type.is_some() && pending.found.as_ref().is_some_and(|found| !found.is_set());
-    match &pending.target {
-        Some(Target::Tool(name)) => {
-            labels.push(KeyValue::new(
-                semconv::GEN_AI_OPERATION_NAME,
-                "execute_tool",
-            ));
-            if !outcome.unknown_target && !unresolved {
-                labels.push(KeyValue::new(semconv::GEN_AI_TOOL_NAME, name.clone()));
+    if let Some(target) = &pending.target {
+        let named = outcome.names(target, pending.found.as_ref());
+        match target {
+            Target::Tool(name) => {
+                labels.push(KeyValue::new(
+                    semconv::GEN_AI_OPERATION_NAME,
+                    "execute_tool",
+                ));
+                if named {
+                    labels.push(KeyValue::new(semconv::GEN_AI_TOOL_NAME, name.clone()));
+                }
             }
+            Target::Prompt(name) if named => {
+                labels.push(KeyValue::new(semconv::GEN_AI_PROMPT_NAME, name.clone()));
+            }
+            _ => {}
         }
-        // Nothing looks a prompt up before its handler runs, so a failed
-        // `prompts/get` never proves its name was checked.
-        Some(Target::Prompt(name)) if !outcome.unknown_target && outcome.error_type.is_none() => {
-            labels.push(KeyValue::new(semconv::GEN_AI_PROMPT_NAME, name.clone()));
-        }
-        _ => {}
     }
     if let Some(error_type) = &outcome.error_type {
         labels.push(KeyValue::new(semconv::ERROR_TYPE, error_type.to_string()));
