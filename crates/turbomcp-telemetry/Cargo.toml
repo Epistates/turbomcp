@@ -41,18 +41,24 @@ zeroize = { workspace = true }
 opentelemetry-otlp = { workspace = true, optional = true, features = ["metrics"] }
 tracing-subscriber = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
+# Reads the scheme of the collector's endpoint, to give an `https` one TLS.
+http = { workspace = true, optional = true }
 
 [features]
 default = []
 # `ClientTelemetry`: client spans, `mcp.client.operation.duration`, and trace
 # context injected into each request's `_meta`.
 client = ["dep:turbomcp-client"]
-# OTLP over gRPC (tonic).
+# OTLP over gRPC (tonic), with TLS for an `https` collector: rustls on
+# aws-lc (the provider the rest of the stack uses) and the OS trust store.
 otlp-grpc = [
     "dep:opentelemetry-otlp",
     "dep:tokio",
+    "dep:http",
     "opentelemetry_sdk/rt-tokio",
     "opentelemetry-otlp/grpc-tonic",
+    "opentelemetry-otlp/tls-aws-lc",
+    "opentelemetry-otlp/tls-roots",
     "dep:tracing-subscriber",
 ]
 # OTLP over HTTP/protobuf (reqwest + rustls). The blocking client: the

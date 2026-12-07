@@ -116,11 +116,24 @@ fn exporters(config: &OtlpConfig) -> Result<(SpanExporter, MetricExporter), Tele
         OtlpProtocol::Grpc => {
             #[cfg(feature = "otlp-grpc")]
             {
+                use opentelemetry_otlp::WithTonicConfig;
                 let mut spans = SpanExporter::builder().with_tonic();
                 let mut metrics = MetricExporter::builder().with_tonic();
                 if let Some(endpoint) = &config.endpoint {
                     spans = spans.with_endpoint(endpoint.clone());
                     metrics = metrics.with_endpoint(endpoint.clone());
+                }
+                if let Some(tls) = grpc_tls(
+                    config,
+                    opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+                ) {
+                    spans = spans.with_tls_config(tls);
+                }
+                if let Some(tls) = grpc_tls(
+                    config,
+                    opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+                ) {
+                    metrics = metrics.with_tls_config(tls);
                 }
                 (
                     spans.build().map_err(failed)?,
@@ -165,6 +178,33 @@ fn exporters(config: &OtlpConfig) -> Result<(SpanExporter, MetricExporter), Tele
                 ));
             }
         }
+    })
+}
+
+/// TLS for a gRPC exporter whose collector is `https`, found the way the
+/// exporter resolves its endpoint: the configured one, then the signal's own
+/// variable, then `OTEL_EXPORTER_OTLP_ENDPOINT`. It trusts the operating
+/// system's certificate store. Without it the exporter's default TLS trusts
+/// no certificate authority at all, so no collector's certificate verifies.
+#[cfg(feature = "otlp-grpc")]
+fn grpc_tls(
+    config: &OtlpConfig,
+    signal_endpoint_var: &str,
+) -> Option<opentelemetry_otlp::tonic_types::transport::ClientTlsConfig> {
+    let set = |value: String| Some(value).filter(|v| !v.trim().is_empty());
+    let endpoint = config
+        .endpoint
+        .clone()
+        .and_then(set)
+        .or_else(|| std::env::var(signal_endpoint_var).ok().and_then(set))
+        .or_else(|| {
+            std::env::var(opentelemetry_otlp::OTEL_EXPORTER_OTLP_ENDPOINT)
+                .ok()
+                .and_then(set)
+        })?;
+    let uri: http::Uri = endpoint.trim().parse().ok()?;
+    (uri.scheme() == Some(&http::uri::Scheme::HTTPS)).then(|| {
+        opentelemetry_otlp::tonic_types::transport::ClientTlsConfig::new().with_native_roots()
     })
 }
 
@@ -391,5 +431,19 @@ mod tests {
             assert_eq!(config.resolved_protocol(), protocol);
             exporters(&config).expect("exporters build");
         }
+    }
+
+    /// A hosted collector is reached over TLS: an `https` endpoint builds a
+    /// gRPC exporter (it failed to build with no TLS support compiled in).
+    #[cfg(feature = "otlp-grpc")]
+    #[tokio::test]
+    async fn a_grpc_exporter_builds_for_an_https_collector() {
+        let config = OtlpConfig::new("svc")
+            .with_protocol(OtlpProtocol::Grpc)
+            .with_endpoint("https://127.0.0.1:4317");
+        exporters(&config).expect("an https gRPC exporter builds");
+        assert!(grpc_tls(&config, "TURBOMCP_TEST_UNSET").is_some());
+        let plain = OtlpConfig::new("svc").with_endpoint("http://127.0.0.1:4317");
+        assert!(grpc_tls(&plain, "TURBOMCP_TEST_UNSET").is_none());
     }
 }
