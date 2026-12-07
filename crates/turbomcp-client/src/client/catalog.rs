@@ -9,8 +9,12 @@ pub(super) struct ToolCatalog {
     /// hasn't changed keeps.
     pub(super) previous: HashMap<String, ToolFacts>,
     pub(super) generation: u64,
-    /// The generation a complete listing (every page) last finished at.
+    /// The generation `facts` were completely listed at (every page), or
+    /// `None` while they hold only what a caller paging by hand fetched.
     pub(super) listed: Option<u64>,
+    /// The generation a listing this client ran on its own failed at: not
+    /// tried again on its own until the server says its tools changed.
+    pub(super) failed: Option<u64>,
 }
 
 impl Client {
@@ -32,15 +36,42 @@ impl Client {
     }
 
     /// Learn the tools again before a call, when what this client knew is out
-    /// of date (and it knew something: a client that never listed doesn't
-    /// start now). A failed listing leaves the facts unknown.
+    /// of date. Only a catalog that was listed completely is relisted: a
+    /// client that never listed doesn't start now, and one paging by hand
+    /// isn't made to fetch every page behind its back. Until the listing
+    /// succeeds, the facts are unknown (no mirrors, no validation).
     pub(super) async fn refresh_stale_tools(&self) {
-        let stale = {
-            let catalog = self.tools.lock();
-            !catalog.facts.is_empty() && catalog.generation != self.conn.tools_generation()
+        let stale = |catalog: &ToolCatalog, generation: u64| {
+            catalog.listed.is_some_and(|listed| listed != generation)
+                && catalog.failed != Some(generation)
         };
-        if stale && let Err(e) = self.list_all_tools().await {
-            tracing::debug!(error = %e, "could not re-learn the tools after list_changed");
+        if stale(&self.tools.lock(), self.conn.tools_generation()) {
+            self.relist_tools(stale).await;
+        }
+    }
+
+    /// List every tool on behalf of whoever needs it now. A caller arriving
+    /// while a listing runs waits for it rather than starting its own, then
+    /// asks `needed` (with the catalog and the current generation) whether a
+    /// listing is still called for. A failure is logged and remembered for
+    /// its generation, so the calls after it don't each pay for another.
+    /// Returns whether a listing ran and succeeded.
+    pub(super) async fn relist_tools(
+        &self,
+        needed: impl FnOnce(&ToolCatalog, u64) -> bool,
+    ) -> bool {
+        let _turn = self.relisting.lock().await;
+        let generation = self.conn.tools_generation();
+        if !needed(&self.tools.lock(), generation) {
+            return false;
+        }
+        match self.list_all_tools().await {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "could not learn the server's tools; calls go ahead without them");
+                self.tools.lock().failed = Some(generation);
+                false
+            }
         }
     }
 }

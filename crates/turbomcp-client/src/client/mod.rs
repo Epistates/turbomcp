@@ -155,6 +155,9 @@ pub struct Client {
     /// mirrors, its `taskSupport`, and its compiled `outputSchema`. Consulted
     /// on every `call_tool`.
     tools: Arc<Mutex<ToolCatalog>>,
+    /// Held while the client lists tools on its own, so callers that need
+    /// the catalog at once share one listing.
+    relisting: Arc<tokio::sync::Mutex<()>>,
     /// Bounds the `tasks/cancel` requests sent for abandoned tasks, which go
     /// out on tasks of their own (see `CancelTaskOnDrop`).
     abandoned: Arc<tokio::sync::Semaphore>,
@@ -522,6 +525,12 @@ impl Client {
             catalog.previous = std::mem::take(&mut catalog.facts);
         }
         catalog.generation = generation;
+        // A first page with no next one is the whole catalog; a first page
+        // with more after it leaves the facts partial until the caller (who
+        // is paging by hand) says otherwise.
+        if reset {
+            catalog.listed = result.next_cursor.is_none().then_some(generation);
+        }
         for name in rejected {
             catalog.facts.remove(&name);
         }
@@ -853,11 +862,16 @@ impl Client {
         // way is a `-32601` for a tool the server lists.
         // A tool missing from a complete listing that's still current isn't
         // learned by listing again: that cost a full listing on every call.
+        // A listing that fails leaves the support unknown, and the call goes
+        // out plain rather than failing over a catalog it didn't ask for.
         let support = match known(self) {
             Some(support) => support,
             None if self.listed_completely() => None,
             None => {
-                self.list_all_tools().await?;
+                self.relist_tools(|catalog, generation| {
+                    catalog.listed != Some(generation) && catalog.failed != Some(generation)
+                })
+                .await;
                 known(self).flatten()
             }
         };

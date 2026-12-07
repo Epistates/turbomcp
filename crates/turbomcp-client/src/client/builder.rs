@@ -391,6 +391,7 @@ impl ClientBuilder {
             request_meta,
             handler: self.handler.clone(),
             tools: Arc::new(Mutex::new(ToolCatalog::default())),
+            relisting: Arc::new(tokio::sync::Mutex::new(())),
             abandoned: Arc::new(tokio::sync::Semaphore::new(MAX_ABANDONED_CANCELS)),
             cache,
             lenient_lists: self.lenient_lists,
