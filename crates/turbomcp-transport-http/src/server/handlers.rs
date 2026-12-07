@@ -453,9 +453,9 @@ pub(super) fn apply_stateless_error_status(
 /// if it was accepted — stream every pushed message as an SSE event.
 ///
 /// The writer registration travels inside the stream state, so a client
-/// disconnect (axum drops the body) unregisters it; the registry prunes the
-/// subscription at its next publish (transports spec §Cancellation: closing
-/// the stream is the cancellation signal).
+/// disconnect (axum drops the body) unregisters it and ends the subscription
+/// (transports spec §Cancellation: closing the stream is the cancellation
+/// signal).
 pub(super) async fn listen_sse<S>(
     state: &HttpState<S>,
     mut request: McpRequest,
@@ -475,6 +475,14 @@ where
     };
     let (mut outlet, rx) = Outlet::open("http-sse", &mut request);
     outlet._slot = Some(slot);
+    // The subscription lasts as long as this stream: when the body is
+    // dropped (the client hung up) or ends, its `ConnectionClosed` fires and
+    // the server forgets the subscription and the watches it held.
+    let closed = CancellationToken::new();
+    request
+        .extensions
+        .insert(turbomcp_core::ConnectionClosed(closed.clone()));
+    outlet._closed = Some(closed.drop_guard());
 
     let id = request_id(&request.message);
     let mut svc = state.service.clone();
@@ -944,6 +952,7 @@ where
         _tx: tx,
         _guard: Some(guard),
         _slot: Some(slot),
+        _closed: None,
     };
     admission.release();
     until(

@@ -182,6 +182,9 @@ pub(crate) struct SubscriptionRegistry {
     watched: Mutex<HashMap<(String, Subscriber), usize>>,
     /// Told when a subscriber starts watching a URI or stops.
     watcher: std::sync::OnceLock<Watcher>,
+    /// The connections whose close is awaited, each once: see
+    /// [`end_with`](Self::end_with).
+    awaiting_close: Mutex<HashSet<String>>,
 }
 
 /// Who watches a resource: the caller behind a `resources/subscribe`, or a
@@ -413,6 +416,64 @@ impl SubscriptionRegistry {
         drop(live);
         self.watch(Some((&origin, watching)), gone);
         Ok(())
+    }
+
+    /// End `connection`'s subscriptions when `closed` fires: the transport's
+    /// [`ConnectionClosed`](turbomcp_core::ConnectionClosed), fired when the
+    /// connection, or the HTTP response stream a listen answered on, is gone.
+    ///
+    /// The subscriptions spec ends a subscription by closing its stream.
+    /// Left to the next publish or listen to find the stream closed, the
+    /// watches a closed connection held stayed on a server whose data rarely
+    /// changes, so its `unwatch_resource` never ran: for a gateway, an
+    /// upstream subscription kept open with nobody listening.
+    ///
+    /// One task per connection awaits the close. It holds the registry, and
+    /// so the server's watch hook, until then: a server serving a listen is
+    /// still in use, and the serve driver drops its service as the
+    /// connection ends, before the task has run.
+    pub(crate) fn end_with(self: &Arc<Self>, connection: &str, closed: &CancellationToken) {
+        if closed.is_cancelled() {
+            self.remove_connection(connection);
+            return;
+        }
+        if !self.awaiting_close.lock().insert(connection.to_owned()) {
+            return;
+        }
+        let registry = Arc::clone(self);
+        let (connection, closed) = (connection.to_owned(), closed.clone());
+        tokio::spawn(async move {
+            closed.cancelled().await;
+            registry.awaiting_close.lock().remove(&connection);
+            registry.remove_connection(&connection);
+        });
+    }
+
+    /// Drop every subscription `connection` opened.
+    fn remove_connection(&self, connection: &str) {
+        let mut gone = Vec::new();
+        {
+            let mut live = self.lock();
+            let mut draft_by_uri = self.draft_by_uri.lock();
+            live.retain(|key, sub| {
+                if key.0 != connection {
+                    return true;
+                }
+                for uri in &sub.uris {
+                    if let Some(set) = draft_by_uri.get_mut(uri) {
+                        set.remove(key);
+                        if set.is_empty() {
+                            draft_by_uri.remove(uri);
+                        }
+                    }
+                }
+                gone.extend(sub.watches());
+                false
+            });
+        }
+        if !gone.is_empty() {
+            self.watch(None, gone);
+        }
     }
 
     /// Drop the subscription opened by `(connection, id)`, if any. Wired to

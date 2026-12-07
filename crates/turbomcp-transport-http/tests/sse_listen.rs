@@ -304,6 +304,86 @@ async fn dropped_stream_is_pruned_and_later_streams_keep_working() {
     );
 }
 
+/// Serves resources and records every watch it hears, in order.
+#[derive(Clone, Default)]
+struct WatchedResources {
+    heard: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+}
+
+impl McpServerCore for WatchedResources {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("watched-resources", "0.1.0")
+    }
+}
+
+impl turbomcp_server::WithResources for WatchedResources {
+    async fn list_resources(
+        &self,
+        _ctx: &turbomcp_server::ListResourcesContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListResourcesResult> {
+        Ok(neutral::ListResourcesResult::new(vec![]))
+    }
+
+    async fn read_resource(
+        &self,
+        _ctx: &turbomcp_server::ReadResourceContext,
+        params: neutral::ReadResourceParams,
+    ) -> McpResult<neutral::ReadResourceResult> {
+        Ok(neutral::ReadResourceResult::text(params.uri, "x"))
+    }
+
+    async fn watch_resource(&self, _ctx: &turbomcp_server::WatchContext, uri: String) {
+        self.heard.lock().unwrap().push((uri, true));
+    }
+
+    async fn unwatch_resource(&self, _subscriber: &turbomcp_server::Subscriber, uri: String) {
+        self.heard.lock().unwrap().push((uri, false));
+    }
+}
+
+/// A client that drops its listen stream ends the subscription then: the
+/// server hears at once that the URI it watched is no longer watched,
+/// rather than when something next publishes to it or subscribes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_listen_stream_ends_its_watches() {
+    let server = WatchedResources::default();
+    let dispatcher = VersionDispatcher::new(server.clone(), MethodRouter::new().with_resources());
+    let app = service(dispatcher, HttpConfig::new());
+    let resp = app
+        .oneshot(listen_request(
+            1,
+            json!({ "resourceSubscriptions": ["mem://notes"] }),
+        ))
+        .await
+        .unwrap();
+    let mut body = resp.into_body();
+    let mut buffer = String::new();
+    let _ack = next_sse_chunk(&mut body, &mut buffer).await;
+    let heard = |n: usize| {
+        let heard = std::sync::Arc::clone(&server.heard);
+        async move {
+            for _ in 0..200 {
+                if heard.lock().unwrap().len() >= n {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            heard.lock().unwrap().clone()
+        }
+    };
+    assert_eq!(heard(1).await, vec![("mem://notes".to_owned(), true)]);
+
+    drop(body);
+    assert_eq!(
+        heard(2).await,
+        vec![
+            ("mem://notes".to_owned(), true),
+            ("mem://notes".to_owned(), false)
+        ]
+    );
+}
+
 // ---- legacy (2025-11-25) GET stream --------------------------------------------
 
 #[derive(Clone)]
