@@ -88,6 +88,18 @@ pub use propagation::{
 };
 pub use semconv::RedactionKey;
 
+/// The OpenTelemetry API these layers record through. Build providers from
+/// it (or pin your own dependency to the same version): a second copy of
+/// `opentelemetry` has its own global providers, and spans and measurements
+/// recorded through this one would go to a no-op provider without an error.
+pub use opentelemetry;
+/// The OpenTelemetry SDK these layers are tested against: providers,
+/// exporters, readers.
+pub use opentelemetry_sdk;
+/// The bridge from `tracing` spans, which [`TraceContextLayer`] opens, to
+/// OpenTelemetry spans.
+pub use tracing_opentelemetry;
+
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 mod client;
