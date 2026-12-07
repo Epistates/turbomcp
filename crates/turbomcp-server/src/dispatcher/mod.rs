@@ -119,6 +119,8 @@ struct Shared {
     inflight: Arc<InFlightRegistry>,
     subs: Arc<SubscriptionRegistry>,
     sealer: Arc<StateSealer>,
+    /// Admits each `requestState` once, when the server opted in.
+    redeemer: Option<Arc<dyn crate::RequestStateRedeemer>>,
     pending: Arc<PendingRequests>,
     /// Sends `2025-11-25` tasks' input requests to their clients.
     task_input: Arc<task_input::TaskInputRelay>,
@@ -565,6 +567,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
                 inflight: Arc::new(InFlightRegistry::default()),
                 subs,
                 sealer: Arc::new(sealer),
+                redeemer: config.request_state_redeemer,
                 task_input: Arc::new(task_input::TaskInputRelay::new(Arc::clone(&pending))),
                 pending,
                 extensions: Arc::new(config.extensions),

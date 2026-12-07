@@ -381,7 +381,6 @@ pub struct Composite {
     instructions: Option<String>,
     versions: &'static [ProtocolVersion],
     mounts: Vec<Mount>,
-    cursor_key: zeroize::Zeroizing<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Composite {
@@ -423,21 +422,14 @@ impl Composite {
     pub const DEFAULT_SEPARATOR: &str = "__";
 
     /// Start an empty composite identified by `info`.
-    ///
-    /// # Panics
-    /// Panics if the OS random source is unavailable when generating the cursor
-    /// HMAC key.
     #[must_use]
     pub fn new(info: Implementation) -> Self {
-        let mut cursor_key = zeroize::Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *cursor_key).expect("the OS random source is unavailable");
         Self {
             info,
             separator: Self::DEFAULT_SEPARATOR.to_owned(),
             instructions: None,
             versions: ProtocolVersion::SUPPORTED,
             mounts: Vec::new(),
-            cursor_key,
         }
     }
 
@@ -946,51 +938,19 @@ pub(crate) fn resume_at<'a>(
     Ok((at, Some(own.to_owned())))
 }
 
-/// Wrap a mount's own cursor and authenticate it with the composite's HMAC key
-/// so forged, tampered, or cross-server cursors are rejected.
-fn sign_resume_cursor(key: &[u8; 32], mount: &Mount, own: &str) -> String {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use hmac::{Hmac, KeyInit as _, Mac as _};
-    let mut plain = String::with_capacity(mount.cursor_id.len() + 1 + own.len());
-    plain.push_str(&mount.cursor_id);
-    plain.push(CURSOR_SEP);
-    plain.push_str(own);
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("32-byte HMAC key");
-    mac.update(plain.as_bytes());
-    let tag = mac.finalize().into_bytes();
-    let mut raw = Vec::with_capacity(16 + plain.len());
-    raw.extend_from_slice(&tag[..16]);
-    raw.extend_from_slice(plain.as_bytes());
-    URL_SAFE_NO_PAD.encode(raw)
-}
-
-/// Verify an HMAC-signed composite cursor and decode it into `(mount_index, own_cursor)`.
-fn verify_resume_at<'a>(
-    key: &[u8; 32],
-    cursor_ids: impl IntoIterator<Item = &'a str>,
-    cursor: Option<&str>,
-) -> McpResult<(usize, Option<String>)> {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use hmac::{Hmac, KeyInit as _, Mac as _};
-    let Some(cursor) = cursor else {
-        return Ok((0, None));
-    };
-    let bad = || {
-        McpError::invalid_params(format!(
-            "not a cursor this server issued: `{}`",
-            turbomcp_core::budget::shortened(cursor, 120)
-        ))
-    };
-    let raw = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad())?;
-    if raw.len() <= 16 {
-        return Err(bad());
-    }
-    let (tag, payload) = raw.split_at(16);
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("32-byte HMAC key");
-    mac.update(payload);
-    mac.verify_truncated_left(tag).map_err(|_| bad())?;
-    let plain = core::str::from_utf8(payload).map_err(|_| bad())?;
-    resume_at(cursor_ids, Some(plain))
+/// The cursor that resumes `mount` at its own cursor `own`.
+///
+/// It is not signed, and needs no secret: it can only name a mount and hand
+/// that mount a string, which is what any client may send any server. Every
+/// mount checks the cursors it is handed, and what a page returns is filtered
+/// for the caller's visibility afterwards. So a cursor one replica issued
+/// resumes on any other with the same mounts, and after a restart.
+fn resume_cursor(mount: &Mount, own: &str) -> String {
+    let mut cursor = String::with_capacity(mount.cursor_id.len() + 1 + own.len());
+    cursor.push_str(&mount.cursor_id);
+    cursor.push(CURSOR_SEP);
+    cursor.push_str(own);
+    cursor
 }
 
 /// One page of a composed list.
@@ -1009,8 +969,7 @@ macro_rules! page_through {
     ($self:ident, $ctx:ident, $params:ident, $dispatch:ident, $field:ident, $result:ty,
      |$mount:ident, $item:ident| $adapt:block) => {{
         let mounts = &$self.inner.mounts;
-        let (start, mut own) = verify_resume_at(
-            &$self.inner.cursor_key,
+        let (start, mut own) = resume_at(
             mounts.iter().map(|m| m.cursor_id.as_str()),
             $params.cursor.as_deref(),
         )?;
@@ -1038,7 +997,7 @@ macro_rules! page_through {
                 items.push($item);
             }
             if let Some(cursor) = page.next_cursor {
-                next = Some(sign_resume_cursor(&$self.inner.cursor_key, $mount, &cursor));
+                next = Some(resume_cursor($mount, &cursor));
                 break;
             }
         }

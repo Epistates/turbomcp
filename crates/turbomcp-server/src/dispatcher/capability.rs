@@ -29,7 +29,7 @@ use crate::context::{
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, ReadResourceContext,
 };
 use crate::logging::LogSender;
-use crate::mrtr::{ClientHandle, PendingRequests, StateSealer};
+use crate::mrtr::{ClientHandle, StateSealer, rejected_state};
 use crate::progress::ProgressReporter;
 use crate::router::MethodRouter;
 use crate::traits::McpServerCore;
@@ -494,7 +494,6 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
     id: RequestId,
 ) -> JsonRpcMessage {
     let sealer = &shared.sealer;
-    let pending = &shared.pending;
     let method = req.method.as_str();
     let ctx = ctx.clone();
     let list_params = match parse_list_params(req.params.as_ref()) {
@@ -592,13 +591,7 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     &McpError::resource_not_found(params.uri),
                 );
             }
-            let handle = match mrtr_handle::<W>(
-                req,
-                &ctx,
-                sealer,
-                pending,
-                shared.strict_elicitation_keys,
-            ) {
+            let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
                 Ok(h) => h,
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
             };
@@ -695,13 +688,7 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     &McpError::invalid_params(format!("unknown prompt: {}", params.name)),
                 );
             }
-            let handle = match mrtr_handle::<W>(
-                req,
-                &ctx,
-                sealer,
-                pending,
-                shared.strict_elicitation_keys,
-            ) {
+            let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
                 Ok(h) => h,
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
             };
@@ -784,10 +771,8 @@ pub(super) async fn call_prepared_tool<S: McpServerCore, W: WireFamily>(
         return super::task_required_refusal(shared, ctx, id, &tool.name);
     }
     let sealer = &shared.sealer;
-    let pending = &shared.pending;
     let ctx = ctx.clone();
-    let handle = match mrtr_handle::<W>(req, &ctx, sealer, pending, shared.strict_elicitation_keys)
-    {
+    let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
         Ok(h) => h,
         Err(e) => return error_response_for(id, &W::VERSION, &e),
     };
@@ -1046,13 +1031,12 @@ fn validate_mrtr_envelope(req: &JsonRpcRequest) -> McpResult<()> {
     Ok(())
 }
 
-fn mrtr_handle<W: WireFamily>(
+async fn mrtr_handle<W: WireFamily>(
     req: &JsonRpcRequest,
     ctx: &RequestContext,
-    sealer: &StateSealer,
-    pending: &Arc<PendingRequests>,
-    strict_keys: bool,
+    shared: &Shared,
 ) -> Result<ClientHandle, McpError> {
+    let pending = &shared.pending;
     if !W::MRTR {
         // The legacy session gate ran before dispatch, so the session id is
         // present on this path; its absence means no client channel.
@@ -1075,11 +1059,23 @@ fn mrtr_handle<W: WireFamily>(
         .map_err(|e| McpError::invalid_params(format!("invalid MRTR fields: {e}")))?
         .unwrap_or_default();
     let state_in = match &fields.request_state {
-        Some(token) => Some(sealer.open(
-            &request_binding(req),
-            ctx.identity.principal_key().as_deref(),
-            token,
-        )?),
+        Some(token) => {
+            let opened = shared.sealer.open_state(
+                &request_binding(req),
+                ctx.identity.principal_key().as_deref(),
+                token,
+            )?;
+            // At most once, when the server asked for it: checked only once
+            // the state has proved itself the caller's, so a stolen one
+            // can't spend the owner's.
+            if let Some(redeemer) = &shared.redeemer {
+                let id = opened.id.as_deref().ok_or_else(rejected_state)?;
+                if !redeemer.redeem(id, opened.expires).await? {
+                    return Err(rejected_state());
+                }
+            }
+            Some(opened.data)
+        }
         None => None,
     };
     Ok(ClientHandle::mrtr(
@@ -1087,7 +1083,7 @@ fn mrtr_handle<W: WireFamily>(
         ctx.client_capabilities.clone(),
         fields.input_responses.unwrap_or_default(),
         state_in,
-        strict_keys,
+        shared.strict_elicitation_keys,
     ))
 }
 

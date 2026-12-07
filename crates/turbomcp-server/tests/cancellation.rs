@@ -379,3 +379,97 @@ async fn a_cancelled_call_stays_unanswered_however_its_handler_ends() {
         driver.await.unwrap().expect("clean shutdown on EOF");
     }
 }
+
+/// Not ready for the first frame it sees until 100 ms have passed, as a
+/// saturated `ConcurrencyLimit` is; ready at once for every other frame.
+struct SlowToReadyOnce<S> {
+    inner: S,
+    first: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hold: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    decided: bool,
+}
+
+impl<S: Clone> Clone for SlowToReadyOnce<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            first: std::sync::Arc::clone(&self.first),
+            hold: None,
+            decided: false,
+        }
+    }
+}
+
+impl<S> Service<turbomcp_core::McpRequest> for SlowToReadyOnce<S>
+where
+    S: Service<turbomcp_core::McpRequest>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        if !self.decided {
+            self.decided = true;
+            if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.hold = Some(Box::pin(tokio::time::sleep(Duration::from_millis(100))));
+            }
+        }
+        if let Some(hold) = self.hold.as_mut() {
+            std::task::ready!(hold.as_mut().poll(cx));
+            self.hold = None;
+        }
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: turbomcp_core::McpRequest) -> Self::Future {
+        self.inner.call(request)
+    }
+}
+
+/// A layer that is not ready for a request (a saturated concurrency limit)
+/// doesn't let the cancellation behind it overtake it: the cancellation still
+/// cancels. The held request used to wait in a spawned task while the reader
+/// called the cancellation, which found nothing in flight, so the request
+/// answered anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_behind_a_request_a_layer_holds_still_cancels_it() {
+    let (started_tx, _started) = mpsc::unbounded_channel();
+    let (cancelled_tx, _cancelled) = mpsc::unbounded_channel();
+    let service = SlowToReadyOnce {
+        inner: VersionDispatcher::new(
+            Blocker {
+                started: started_tx,
+                cancelled: cancelled_tx,
+            },
+            MethodRouter::new().with_tools(),
+        ),
+        first: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        hold: None,
+        decided: false,
+    };
+    let (in_tx, in_rx) = mpsc::channel(8);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let transport = MockTransport {
+        inbound: in_rx,
+        outbound: out_tx,
+    };
+    let driver = tokio::spawn(serve_with(transport, service, ServeConfig::default()));
+
+    in_tx.send(call_tool(1, "slow")).await.unwrap();
+    in_tx.send(cancelled_note(json!(1))).await.unwrap();
+    in_tx.send(call_tool(2, "fast")).await.unwrap();
+
+    let reply = recv_reply(&mut out_rx).await;
+    assert_eq!(reply.id, Some(RequestId::from(2i64)));
+    // Well past the hold and the slow tool's 300ms: a lost cancel would
+    // answer by now.
+    let late = tokio::time::timeout(Duration::from_millis(700), out_rx.recv()).await;
+    assert!(late.is_err(), "the cancelled request answered: {late:?}");
+
+    drop(in_tx);
+    driver.await.unwrap().expect("clean shutdown on EOF");
+}
