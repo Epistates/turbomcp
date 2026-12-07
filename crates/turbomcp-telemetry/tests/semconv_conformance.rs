@@ -401,12 +401,35 @@ async fn exchange() -> (Vec<SpanData>, ResourceMetrics) {
 async fn telemetry_conforms_to_the_pinned_conventions() {
     let conventions = Conventions::load();
     let (spans, snapshot) = exchange().await;
+    let (kinds, measured, problems) = check(&conventions, &spans, &snapshot);
+    assert_eq!(kinds.len(), 2, "both ends traced: {spans:#?}");
+    for expected in [
+        "mcp.client.operation.duration",
+        "mcp.server.operation.duration",
+        "mcp.client.session.duration",
+        "mcp.server.session.duration",
+    ] {
+        assert!(measured.contains(expected), "no {expected}: {measured:?}");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Checks every span and measurement against the conventions: each
+/// attribute one the convention lists for that span or metric (or under
+/// `turbomcp.`), each `mcp.*` metric one it defines, with its unit and
+/// buckets. Returns the span kinds seen, the metrics measured, and what
+/// doesn't conform.
+fn check(
+    conventions: &Conventions,
+    spans: &[SpanData],
+    snapshot: &ResourceMetrics,
+) -> (BTreeSet<String>, BTreeSet<String>, Vec<String>) {
     let mut problems = Vec::new();
 
     let client_span = conventions.span("mcp.client");
     let server_span = conventions.span("mcp.server");
     let mut kinds = BTreeSet::new();
-    for span in &spans {
+    for span in spans {
         let allowed = match span.span_kind {
             SpanKind::Client => &client_span,
             SpanKind::Server => &server_span,
@@ -422,7 +445,6 @@ async fn telemetry_conforms_to_the_pinned_conventions() {
             allowed,
         ));
     }
-    assert_eq!(kinds.len(), 2, "both ends traced: {spans:#?}");
 
     let mut measured = BTreeSet::new();
     for metric in snapshot.scope_metrics().flat_map(|s| s.metrics()) {
@@ -461,18 +483,9 @@ async fn telemetry_conforms_to_the_pinned_conventions() {
             ));
         }
     }
-    for expected in [
-        "mcp.client.operation.duration",
-        "mcp.server.operation.duration",
-        "mcp.client.session.duration",
-        "mcp.server.session.duration",
-    ] {
-        assert!(measured.contains(expected), "no {expected}: {measured:?}");
-    }
-
     problems.sort();
     problems.dedup();
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    (kinds, measured, problems)
 }
 
 /// The `mcp.method.name` among `attributes`.
@@ -556,4 +569,289 @@ async fn every_method_the_conventions_name_is_labelled_and_measured() {
             "no measurement names {method}: {measured:?}"
         );
     }
+}
+
+/// A client that answers what a server asks of it.
+struct Answers;
+
+#[turbomcp_client::async_trait]
+impl turbomcp_client::SamplingHandler for Answers {
+    async fn create_message(
+        &self,
+        _ctx: &turbomcp_client::HandlerContext,
+        _params: neutral::CreateMessageParams,
+    ) -> turbomcp_client::ClientResult<neutral::CreateMessageResult> {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+        let context = tracing::Span::current().context();
+        let trace = context.span().span_context().trace_id().to_string();
+        *SAMPLED_IN.lock().unwrap() = Some(trace);
+        Ok(neutral::CreateMessageResult::text("model", "ok"))
+    }
+}
+
+#[turbomcp_client::async_trait]
+impl turbomcp_client::ElicitationHandler for Answers {
+    async fn elicit(
+        &self,
+        _ctx: &turbomcp_client::HandlerContext,
+        _request: neutral::ElicitParams,
+    ) -> turbomcp_client::ClientResult<neutral::ElicitOutcome> {
+        Ok(neutral::ElicitOutcome::new(
+            neutral::ElicitAction::Decline,
+            Map::new(),
+        ))
+    }
+}
+
+#[turbomcp_client::async_trait]
+impl turbomcp_client::RootsHandler for Answers {
+    async fn list_roots(
+        &self,
+        _ctx: &turbomcp_client::HandlerContext,
+    ) -> turbomcp_client::ClientResult<neutral::ListRootsResult> {
+        Ok(neutral::ListRootsResult::default())
+    }
+
+    fn list_changed(&self) -> bool {
+        true
+    }
+}
+
+#[turbomcp_client::async_trait]
+impl turbomcp_client::NotificationHandler for Answers {}
+
+/// The trace the server's sampling request continues.
+const SERVER_TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+/// The trace the sampling handler ran in.
+static SAMPLED_IN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The server→client requests the scripted server sends during a tool call,
+/// and the notifications it sends after them.
+const SERVER_REQUESTS: [&str; 4] = [
+    "ping",
+    "sampling/createMessage",
+    "elicitation/create",
+    "roots/list",
+];
+const SERVER_NOTIFICATIONS: [&str; 6] = [
+    "notifications/message",
+    "notifications/progress",
+    "notifications/resources/updated",
+    "notifications/resources/list_changed",
+    "notifications/tools/list_changed",
+    "notifications/prompts/list_changed",
+];
+
+/// The next frame from the client, or `None` once it hangs up.
+async fn recv<T: Transport>(io: &mut T) -> Option<JsonRpcMessage> {
+    io.recv().await.ok().flatten()
+}
+
+/// A `2025-11-25` server, scripted: it answers the handshake, and while
+/// the client waits on `tools/call` it asks the client every request a
+/// server may and sends it every notification, then answers the call.
+async fn scripted_server<T: Transport>(mut io: T) {
+    let Some(JsonRpcMessage::Request(init)) = recv(&mut io).await else {
+        panic!("initialize first")
+    };
+    io.send(
+        JsonRpcResponse::success(
+            init.id,
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "tools": {}, "logging": {} },
+                "serverInfo": { "name": "scripted", "version": "1.0.0" },
+            }),
+        )
+        .into(),
+    )
+    .await
+    .ok();
+    let mut call = None;
+    while call.is_none() {
+        match recv(&mut io).await.expect("the client's call") {
+            JsonRpcMessage::Request(r) if r.method == "tools/call" => call = Some(r.id),
+            JsonRpcMessage::Request(r) => {
+                io.send(JsonRpcResponse::success(r.id, json!({ "tools": [] })).into())
+                    .await
+                    .ok();
+            }
+            _ => {}
+        }
+    }
+    let params = |method: &str| match method {
+        "sampling/createMessage" => json!({
+            "messages": [{ "role": "user", "content": { "type": "text", "text": "hi" } }],
+            "maxTokens": 10,
+            "_meta": { "traceparent": format!("00-{SERVER_TRACE}-00f067aa0ba902b7-01") },
+        }),
+        "elicitation/create" => json!({
+            "message": "name?",
+            "requestedSchema": { "type": "object", "properties": {} },
+        }),
+        "notifications/message" => json!({ "level": "info", "data": "hello" }),
+        "notifications/progress" => json!({ "progressToken": "elsewhere", "progress": 1 }),
+        "notifications/resources/updated" => json!({ "uri": "file:///notes.txt" }),
+        _ => json!({}),
+    };
+    for (n, method) in SERVER_REQUESTS.iter().enumerate() {
+        io.send(JsonRpcRequest::new(100 + n as i64, *method, Some(params(method))).into())
+            .await
+            .ok();
+    }
+    for method in SERVER_NOTIFICATIONS {
+        io.send(JsonRpcNotification::new(method, Some(params(method))).into())
+            .await
+            .ok();
+    }
+    let mut answered = 0;
+    while answered < SERVER_REQUESTS.len() {
+        if let JsonRpcMessage::Response(_) = recv(&mut io).await.expect("an answer") {
+            answered += 1;
+        }
+    }
+    io.send(
+        JsonRpcResponse::success(
+            call.expect("the call"),
+            json!({ "content": [{ "type": "text", "text": "done" }] }),
+        )
+        .into(),
+    )
+    .await
+    .ok();
+    // Whatever else the client says, until it hangs up.
+    while recv(&mut io).await.is_some() {}
+}
+
+/// The methods named by the spans of `kind` and by `metric`'s measurements.
+fn named(
+    spans: &[SpanData],
+    kind: &SpanKind,
+    snapshot: &ResourceMetrics,
+    metric: &str,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let traced = spans
+        .iter()
+        .filter(|span| span.span_kind == *kind)
+        .filter_map(|span| method_of(span.attributes.iter()))
+        .collect();
+    let measured = snapshot
+        .scope_metrics()
+        .flat_map(|scope| scope.metrics())
+        .filter(|m| m.name() == metric)
+        .flat_map(|m| match m.data() {
+            AggregatedMetrics::F64(MetricData::Histogram(h)) => h
+                .data_points()
+                .filter_map(|dp| method_of(dp.attributes()))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    (traced, measured)
+}
+
+/// A client traces and measures what it sends, notifications included, as
+/// the `mcp.client` span and `mcp.client.operation.duration`, and what the
+/// server sends it, requests and notifications, as the `mcp.server` span and
+/// `mcp.server.operation.duration`: "reported ... by the MCP client when
+/// server initiates the operation". A server request's span continues the
+/// trace in its `_meta`.
+#[tokio::test]
+async fn a_client_traces_what_it_sends_and_what_the_server_sends_it() {
+    let conventions = Conventions::load();
+    let capture = Capture::start();
+    let meter = capture.meter();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (s_rd, s_wr) = split(server_io);
+    let server = tokio::spawn(scripted_server(LineTransport::new(
+        BufReader::new(s_rd),
+        s_wr,
+        DefaultCodec,
+    )));
+    let (c_rd, c_wr) = split(client_io);
+    let client = ClientBuilder::new("agent", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_sampling(Answers)
+        .with_elicitation(Answers)
+        .with_roots(Answers)
+        .with_notifications(Answers)
+        .with_observer(Arc::new(ClientTelemetry::with_meter(&meter)))
+        .connect(OverTcp {
+            inner: LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec),
+            facts: NetworkFacts::http(Some("1.1")).with_peer("mcp.example.com", Some(443)),
+        })
+        .await
+        .expect("connect");
+    client.call_tool("works", Map::new()).await.expect("works");
+    client.notify_roots_changed().await.expect("roots changed");
+    client.close().await;
+    drop(client);
+    server.await.unwrap();
+    let (spans, snapshot) = capture.finish();
+
+    let (_, _, problems) = check(&conventions, &spans, &snapshot);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let (sent, measured) = named(
+        &spans,
+        &SpanKind::Client,
+        &snapshot,
+        "mcp.client.operation.duration",
+    );
+    for method in [
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+        "notifications/roots/list_changed",
+    ] {
+        assert!(
+            sent.contains(method),
+            "no client span for {method}: {sent:?}"
+        );
+        assert!(
+            measured.contains(method),
+            "no client measurement for {method}: {measured:?}"
+        );
+    }
+
+    let (served, measured) = named(
+        &spans,
+        &SpanKind::Server,
+        &snapshot,
+        "mcp.server.operation.duration",
+    );
+    for method in SERVER_REQUESTS.iter().chain(&SERVER_NOTIFICATIONS) {
+        assert!(
+            served.contains(*method),
+            "no server span for {method}: {served:?}"
+        );
+        assert!(
+            measured.contains(*method),
+            "no server measurement for {method}: {measured:?}"
+        );
+    }
+
+    let sampling = spans
+        .iter()
+        .find(|span| span.name == "sampling/createMessage")
+        .expect("the sampling span");
+    assert_eq!(
+        sampling.span_context.trace_id().to_string(),
+        SERVER_TRACE,
+        "continues the server's trace"
+    );
+    assert_eq!(
+        SAMPLED_IN.lock().unwrap().as_deref(),
+        Some(SERVER_TRACE),
+        "the sampling handler runs in the span"
+    );
+    assert!(
+        sampling
+            .attributes
+            .iter()
+            .any(|kv| kv.key.as_str() == "jsonrpc.request.id"),
+        "{sampling:#?}"
+    );
 }

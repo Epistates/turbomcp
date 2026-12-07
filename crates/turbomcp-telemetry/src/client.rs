@@ -2,7 +2,11 @@
 //! `CLIENT` span and an `mcp.client.operation.duration` measurement for each
 //! request and notification a [`Client`](turbomcp_client::Client) sends, with
 //! the span's trace context injected into its `params._meta` so the server's
-//! span continues it.
+//! span continues it; and a `SERVER` span and an
+//! `mcp.server.operation.duration` measurement for each request and
+//! notification the server sends the client (sampling, elicitation, roots,
+//! log messages, progress, list changes), as the conventions describe "the
+//! processing of the MCP request or notification initiated by the peer".
 //!
 //! ```ignore
 //! use std::sync::Arc;
@@ -29,7 +33,10 @@ use opentelemetry::{KeyValue, global};
 use serde_json::{Map, Value};
 use tracing::field::Empty;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use turbomcp_client::{ClientError, OutboundRequest, RequestObserver, RequestScope};
+use turbomcp_client::{
+    ClientError, InboundRequest, InboundScope, OutboundRequest, RequestObserver, RequestScope,
+};
+use turbomcp_core::JsonRpcError;
 
 use crate::propagation;
 use crate::semconv::{self, DURATION_BOUNDARIES, Outcome, Target};
@@ -39,6 +46,7 @@ use crate::semconv::{self, DURATION_BOUNDARIES, Outcome, Target};
 #[derive(Clone)]
 pub struct ClientTelemetry {
     duration: Histogram<f64>,
+    served: Histogram<f64>,
     session_duration: Histogram<f64>,
     extra_methods: Arc<[String]>,
     include_server_address_metrics: bool,
@@ -77,6 +85,15 @@ impl ClientTelemetry {
             .with_unit("s")
             .with_boundaries(DURATION_BOUNDARIES.to_vec())
             .build();
+        let served = meter
+            .f64_histogram("mcp.server.operation.duration")
+            .with_description(
+                "Duration of an MCP request or notification as observed by the receiver, \
+                 from receipt until the result or acknowledgement is sent.",
+            )
+            .with_unit("s")
+            .with_boundaries(DURATION_BOUNDARIES.to_vec())
+            .build();
         let session_duration = meter
             .f64_histogram("mcp.client.session.duration")
             .with_description("The duration of the MCP session as observed by the MCP client.")
@@ -85,6 +102,7 @@ impl ClientTelemetry {
             .build();
         Self {
             duration,
+            served,
             session_duration,
             extra_methods: Arc::from([]),
             include_server_address_metrics: false,
@@ -214,6 +232,58 @@ impl RequestObserver for ClientTelemetry {
             base,
             target,
             duration: self.duration.clone(),
+            start: Instant::now(),
+            record_error_descriptions: self.policy.record_error_descriptions,
+            finished: false,
+        })
+    }
+
+    fn receive(&self, request: &InboundRequest<'_>) -> Box<dyn InboundScope> {
+        let method = semconv::method_label(request.method, &self.extra_methods);
+        let span = tracing::info_span!(
+            "mcp.server",
+            otel.name = method.as_ref(),
+            otel.kind = "server",
+            otel.status_code = Empty,
+            otel.status_description = Empty,
+            "mcp.method.name" = method.as_ref(),
+            "mcp.protocol.version" = Empty,
+            "jsonrpc.request.id" = Empty,
+            "error.type" = Empty,
+            "rpc.status_code" = Empty,
+            "network.transport" = Empty,
+            "network.protocol.name" = Empty,
+            "network.protocol.version" = Empty,
+        );
+        if let Some(id) = request.id {
+            span.record(semconv::JSONRPC_REQUEST_ID, semconv::request_id(id));
+        }
+        let mut base = vec![KeyValue::new(semconv::MCP_METHOD_NAME, method.into_owned())];
+        // The peer is the server: `client.address` would be this process.
+        if let Some(network) = request.network {
+            for label in semconv::network_labels(network) {
+                span.record(label.key.as_str(), label.value.as_str().as_ref());
+                base.push(label);
+            }
+        }
+        if let Some(version) = request.protocol_version {
+            let version = semconv::version_label(version);
+            span.record(semconv::MCP_PROTOCOL_VERSION, version);
+            base.push(KeyValue::new(semconv::MCP_PROTOCOL_VERSION, version));
+        }
+        if let Some(meta) = request
+            .params
+            .and_then(|params| params.get("_meta"))
+            .and_then(Value::as_object)
+        {
+            propagation::adopt_parent(&span, meta, &self.policy);
+        }
+        Box::new(ClientScope {
+            span,
+            meta: Map::new(),
+            base,
+            target: None,
+            duration: self.served.clone(),
             start: Instant::now(),
             record_error_descriptions: self.policy.record_error_descriptions,
             finished: false,
@@ -357,6 +427,23 @@ impl RequestScope for ClientScope {
 
     fn finish(mut self: Box<Self>, outcome: Result<&Value, &ClientError>) {
         let outcome = outcome_of(self.target.as_ref(), outcome);
+        self.record(&outcome);
+    }
+}
+
+/// What the client answered a request from the server, classified as the
+/// receiver of a request classifies it: a code that says the sender erred is
+/// not the receiver's failure.
+impl InboundScope for ClientScope {
+    fn span(&self) -> tracing::Span {
+        self.span.clone()
+    }
+
+    fn finish(mut self: Box<Self>, outcome: Result<&Value, &JsonRpcError>) {
+        let outcome = match outcome {
+            Ok(_) => Outcome::default(),
+            Err(error) => Outcome::rpc_error(error.code, &error.message),
+        };
         self.record(&outcome);
     }
 }
