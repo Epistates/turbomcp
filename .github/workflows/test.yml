@@ -661,9 +661,11 @@ jobs:
   semver:
     name: SemVer (public API)
     runs-on: ubuntu-latest
-    # Each crate is compared with its latest published 4.x. While the version
-    # is a pre-release, semver-checks treats the bump as major and passes; it
-    # becomes a real gate for patch and minor releases from 4.0.0 on.
+    # Each crate is compared with its latest published 4.x by `just
+    # semver-check`. From 4.0.0 on it gates patch and minor releases. While
+    # the version is a pre-release, it reports each crate's breaks as for a
+    # minor release, and fails only when there are breaks and the CHANGELOG's
+    # [Unreleased] has no "Upgrading from" section to announce them.
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -679,30 +681,14 @@ jobs:
       with:
         tool: cargo-semver-checks
 
+    - name: Install just
+      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      with:
+        tool: just
+
     - name: Check every published crate against its last published 4.x
       # Every published crate's API is public, not just the facade's: a user
       # can depend on turbomcp-server directly, and VERSIONING.md promises
       # them the same review. A crate with no 4.x on crates.io yet (new, or
-      # never released) has nothing to compare against and is skipped, and so
-      # is turbomcp-macros: semver-checks reads rustdoc JSON, which a
-      # proc-macro crate doesn't produce (its API is covered by the facade's).
-      run: |
-        crates=$(cargo metadata --no-deps --format-version 1 \
-          | jq -r '.packages[] | select(.publish != [])
-                   | select(any(.targets[]; .kind | index("lib"))) | .name')
-        failed=0
-        for crate in $crates; do
-          baseline=$(curl -sSf -H 'User-Agent: turbomcp-ci (nick@epistates.com)' \
-            "https://crates.io/api/v1/crates/$crate" 2>/dev/null \
-            | jq -r '[.versions[] | select(.yanked == false) | .num
-                     | select(startswith("4."))] | first // empty')
-          if [ -z "$baseline" ]; then
-            echo "::notice::$crate has no published 4.x baseline; skipped"
-            continue
-          fi
-          echo "::group::$crate against $baseline"
-          cargo semver-checks check-release --package "$crate" \
-            --baseline-version "$baseline" || failed=1
-          echo "::endgroup::"
-        done
-        exit $failed
+      # never released) has nothing to compare against and is skipped.
+      run: just semver-check

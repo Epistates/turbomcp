@@ -548,26 +548,77 @@ check-deps:
 # Security & Audit
 # =============================================================================
 
-# Check the public API against the last published 4.x for SemVer breakage.
-# No-op until a 4.x is on crates.io (there is nothing to compare against yet).
+# Check each published crate's public API against its last published 4.x.
+# With no arguments, every published library crate; name crates to check
+# only those. CI's `semver` job runs this recipe.
+#
+# From 4.0.0 on this is a gate: the version bump decides what may change.
+# While the version is a pre-release, cargo-semver-checks would treat any bump
+# as major and pass, so each crate is checked as a minor release instead and
+# the breaks it finds are reported. Breaks are allowed in a pre-release, but
+# only announced: the run fails when there are breaks and CHANGELOG.md's
+# `[Unreleased]` section has no `### Upgrading from` section.
 [group: 'quality']
-semver-check:
+semver-check *crates:
   #!/usr/bin/env bash
   set -euo pipefail
-  if ! command -v cargo-semver-checks >/dev/null 2>&1; then
-    echo "cargo-semver-checks not installed. Install with: cargo install cargo-semver-checks"
-    exit 0
+  command -v cargo-semver-checks >/dev/null 2>&1 || {
+    echo "cargo-semver-checks is not installed: cargo install cargo-semver-checks" >&2
+    exit 1
+  }
+  crates="{{crates}}"
+  if [ -z "$crates" ]; then
+    # turbomcp-macros is left out: semver-checks reads rustdoc JSON, which a
+    # proc-macro crate doesn't produce (the facade's API covers it).
+    crates=$(cargo metadata --no-deps --format-version 1 \
+      | jq -r '.packages[] | select(.publish != [])
+               | select(any(.targets[]; .kind | index("lib"))) | .name')
   fi
-  baseline=$(curl -sSf -H 'User-Agent: turbomcp (nick@epistates.com)' \
-    https://crates.io/api/v1/crates/turbomcp \
-    | jq -r '[.versions[] | select(.yanked == false) | .num
-             | select(startswith("4."))] | first // empty')
-  if [ -z "$baseline" ]; then
-    echo "No published 4.x baseline yet — nothing to compare against."
-    exit 0
+  case "{{version}}" in
+    *-*) prerelease=1; release_type=(--release-type minor) ;;
+    *) prerelease=0; release_type=() ;;
+  esac
+  summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+  log=$(mktemp)
+  trap 'rm -f "$log"' EXIT
+  breaking=() failed=()
+  for crate in $crates; do
+    baseline=$(curl -sSf -H 'User-Agent: turbomcp-semver-check (+https://github.com/Epistates/turbomcp)' \
+      "https://crates.io/api/v1/crates/$crate" 2>/dev/null \
+      | jq -r '[.versions[] | select(.yanked == false) | .num
+               | select(startswith("4."))] | first // empty') || baseline=
+    if [ -z "$baseline" ]; then
+      echo "$crate: no published 4.x to compare against; skipped"
+      continue
+    fi
+    echo "::group::$crate against $baseline"
+    status=0
+    cargo semver-checks check-release --package "$crate" \
+      --baseline-version "$baseline" "${release_type[@]}" 2>&1 | tee "$log" || status=$?
+    echo "::endgroup::"
+    if grep -q 'semver requires new major version' "$log"; then
+      breaking+=("$crate")
+      [ "$prerelease" = 1 ] || failed+=("$crate")
+    elif [ "$status" != 0 ]; then
+      failed+=("$crate")
+    fi
+  done
+  if [ "${#breaking[@]}" != 0 ]; then
+    echo "Breaking changes since the last published 4.x: ${breaking[*]}" | tee -a "$summary"
+    if [ "$prerelease" = 1 ]; then
+      unreleased=$(awk '/^## \[Unreleased\]/ { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md)
+      if grep -q '^### Upgrading from ' <<<"$unreleased"; then
+        echo "CHANGELOG.md [Unreleased] has an Upgrading section; check it names each break above." | tee -a "$summary"
+      else
+        echo "::error::breaking changes, but CHANGELOG.md [Unreleased] has no '### Upgrading from' section" | tee -a "$summary"
+        exit 1
+      fi
+    fi
   fi
-  echo "Comparing the public API against turbomcp $baseline"
-  cargo semver-checks check-release --package turbomcp --baseline-version "$baseline"
+  if [ "${#failed[@]}" != 0 ]; then
+    echo "::error::semver check failed for: ${failed[*]}" | tee -a "$summary"
+    exit 1
+  fi
 
 # Security audit of dependencies
 [group: 'security']
