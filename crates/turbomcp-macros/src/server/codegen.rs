@@ -574,16 +574,48 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         }
     });
 
-    let lookup_template_checks = templated.iter().map(|r| {
+    // One resolver picks the template that serves a URI: the first whose
+    // pattern matches and whose typed captures all parse. Both
+    // `lookup_resource_template` (what visibility and scopes judge) and
+    // `read_resource` (what runs) go through it, so the template judged is
+    // the template served.
+    let resolve_checks = templated.iter().enumerate().map(|(i, r)| {
         let cfgs = &r.cfgs;
         let uri = r.resource_uri();
-        let f = tmpl_fn(r);
+        let index = i as u32;
+        let parses = r.args.iter().map(|a| {
+            let ty = &a.ty;
+            let arg_name = a.ident.unraw().to_string();
+            let inner = option_inner(ty);
+            quote_spanned! {inner.span()=>
+                if !__vars.iter().find(|(k, _)| k == #arg_name).is_none_or(|(_, __v)| {
+                    #facade::__macros::parse_argument::<#inner>(#arg_name, __v).is_ok()
+                }) {
+                    break '__tmcp_try_tmpl;
+                }
+            }
+        });
         quote! {
             #(#cfgs)*
-            if #facade::__macros::match_uri_template(#uri, uri.as_str()).is_some() {
-                return ::core::result::Result::Ok(
-                    ::core::option::Option::Some(::core::clone::Clone::clone(&*Self::#f()))
-                );
+            '__tmcp_try_tmpl: {
+                if let ::core::option::Option::Some(__vars) =
+                    #facade::__macros::match_uri_template(#uri, uri)
+                {
+                    #(#parses)*
+                    return ::core::option::Option::Some((#index, __vars));
+                }
+            }
+        }
+    });
+
+    let lookup_template_arms = templated.iter().enumerate().map(|(i, r)| {
+        let cfgs = &r.cfgs;
+        let f = tmpl_fn(r);
+        let index = i as u32;
+        quote! {
+            #(#cfgs)*
+            ::core::option::Option::Some((#index, _)) => {
+                ::core::option::Option::Some(::core::clone::Clone::clone(&*Self::#f()))
             }
         }
     });
@@ -618,13 +650,11 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         }
     });
 
-    // Each templated resource: try to match the incoming URI, bind vars by name.
-    // If a typed variable's `FromStr` fails, fall through to try the next
-    // template rather than aborting immediately (only returning NotFound if no
-    // template matches).
-    let template_matches = templated.iter().map(|r| {
+    // Each templated resource, by the index the resolver chose: bind its
+    // captures by name. The resolver already checked that they parse.
+    let template_arms = templated.iter().enumerate().map(|(i, r)| {
         let cfgs = &r.cfgs;
-        let uri = r.resource_uri();
+        let index = i as u32;
         let method = &r.method;
         let default_mime = declared_mime_default(r);
         let scope_guard = (!r.scopes.is_empty()).then(|| {
@@ -643,25 +673,19 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
             let arg_name = a.ident.unraw().to_string();
             let inner = option_inner(ty);
             let parse = quote_spanned! {inner.span()=>
-                #facade::__macros::parse_argument::<#inner>(#arg_name, __v)
+                #facade::__macros::parse_argument::<#inner>(#arg_name, __v)?
             };
             if a.is_option {
                 quote! {
                     let #ident: #ty = match __vars.iter().find(|(k, _)| k == #arg_name).map(|(_, v)| v) {
-                        ::core::option::Option::Some(__v) => match #parse {
-                            ::core::result::Result::Ok(__parsed) => ::core::option::Option::Some(__parsed),
-                            ::core::result::Result::Err(_) => break '__tmcp_try_tmpl,
-                        },
+                        ::core::option::Option::Some(__v) => ::core::option::Option::Some(#parse),
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
                 }
             } else {
                 quote! {
                     let #ident: #ty = match __vars.iter().find(|(k, _)| k == #arg_name).map(|(_, v)| v) {
-                        ::core::option::Option::Some(__v) => match #parse {
-                            ::core::result::Result::Ok(__parsed) => __parsed,
-                            ::core::result::Result::Err(_) => break '__tmcp_try_tmpl,
-                        },
+                        ::core::option::Option::Some(__v) => #parse,
                         ::core::option::Option::None => {
                             return ::core::result::Result::Err(#facade::McpError::internal(
                                 ::std::format!("template var '{}' missing", #arg_name)
@@ -677,17 +701,13 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         });
         quote! {
             #(#cfgs)*
-            '__tmcp_try_tmpl: {
-                if let ::core::option::Option::Some(__vars) =
-                    #facade::__macros::match_uri_template(#uri, __uri)
-                {
-                    #(#extracts)*
-                    #scope_guard
-                    return #facade::IntoReadResourceResult::into_read_resource_result(
-                        self.#method(#(#call_args),*).await,
-                        __uri,
-                    ) #default_mime;
-                }
+            #index => {
+                #(#extracts)*
+                #scope_guard
+                return #facade::IntoReadResourceResult::into_read_resource_result(
+                    self.#method(#(#call_args),*).await,
+                    __uri,
+                ) #default_mime;
             }
         }
     });
@@ -733,6 +753,16 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         #inherent {
             #(#fixed_defs)*
             #(#template_defs)*
+
+            /// The template serving `uri`, with its captures.
+            #[doc(hidden)]
+            #[allow(unused_variables, clippy::type_complexity)]
+            fn __tmcp_resolve_template(
+                uri: &str,
+            ) -> ::core::option::Option<(u32, ::std::vec::Vec<(::std::string::String, ::std::string::String)>)> {
+                #(#resolve_checks)*
+                ::core::option::Option::None
+            }
         }
 
         #head {
@@ -753,8 +783,10 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
                 _ctx: &#facade::ListResourceTemplatesContext,
                 uri: ::std::string::String,
             ) -> #facade::McpResult<::core::option::Option<#facade::neutral::ResourceTemplate>> {
-                #(#lookup_template_checks)*
-                ::core::result::Result::Ok(::core::option::Option::None)
+                ::core::result::Result::Ok(match Self::__tmcp_resolve_template(uri.as_str()) {
+                    #(#lookup_template_arms)*
+                    _ => ::core::option::Option::None,
+                })
             }
 
             async fn list_resources(
@@ -782,7 +814,14 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
                     #(#fixed_arms)*
                     _ => {}
                 }
-                #(#template_matches)*
+                if let ::core::option::Option::Some((__index, __vars)) =
+                    Self::__tmcp_resolve_template(__uri)
+                {
+                    match __index {
+                        #(#template_arms)*
+                        _ => {}
+                    }
+                }
                 ::core::result::Result::Err(
                     #facade::McpError::resource_not_found(__uri)
                 )
