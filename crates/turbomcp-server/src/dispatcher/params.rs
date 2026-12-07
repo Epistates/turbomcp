@@ -74,9 +74,9 @@ pub(super) async fn legacy_context(
         return Ok(Err(JsonRpcResponse::error(req.id.clone(), err).into()));
     }
     let mut ctx = RequestContext::new(state.version.clone())
-        .with_client_info(state.client_info.clone())
+        .with_client_info(Arc::clone(&state.client_info))
         .with_identity(identity);
-    ctx.client_capabilities = Some(Arc::new(state.client_capabilities.clone()));
+    ctx.client_capabilities = Some(Arc::clone(&state.client_capabilities));
     ctx.log_level = state.log_level;
     ctx.extensions = ext.clone();
     if let Some(m) = req
