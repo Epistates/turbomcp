@@ -67,10 +67,12 @@ send another's subscribers to re-read.
 
 Which upstream connection serves a call is its `UpstreamKey`: one shared
 connection, one per authenticated caller, or one per downstream session.
-The default follows the upstream. A `2026-07-28` or Streamable HTTP upstream
-says whose each request for input is, so one connection serves everyone; a
-`2025-*` stdio upstream doesn't, so each caller gets its own (and its own
-child process, which also keeps per-user upstream state apart). A
+The default follows the revision the upstream speaks. A `2026-07-28`
+upstream says whose each request for input is, so one connection serves
+everyone; a `2025-*` upstream may ask where nothing says whose call caused
+it (on its standalone HTTP stream, or anywhere on stdio and WebSocket), so
+each caller gets its own (and, for stdio, its own child process, which
+also keeps per-user upstream state apart). A
 connection kept for one authenticated caller or one session closes once
 idle, unless it holds a resource subscription; the one every caller shares
 never does, so a stateful upstream behind it (a browser, a terminal) keeps

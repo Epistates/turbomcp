@@ -3,8 +3,9 @@
 //! whose call caused them, across delivery models.
 //!
 //! The upstream client attributes each request to the call it belongs to
-//! (SEP-2260: on `2026-07-28` in the call's own result, on Streamable HTTP by
-//! its stream, by `related-task` for a task) and hands it to that call's
+//! (SEP-2260: on `2026-07-28` in the call's own result, on Streamable HTTP
+//! when it comes on the call's own stream, by `related-task` for a task) and
+//! hands it to that call's
 //! [`Bridge`], which asks the downstream through the call's own
 //! [`ClientHandle`]. Every pairing of revisions works:
 //!

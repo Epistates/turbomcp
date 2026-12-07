@@ -349,10 +349,12 @@ impl RemoteServerBuilder {
     }
 
     /// Which upstream connection serves a call. The default follows the
-    /// upstream: [`UpstreamKey::Global`] where it attributes its requests
-    /// for input itself (a `2026-07-28` upstream, or Streamable HTTP), and
-    /// [`UpstreamKey::Principal`] otherwise (a `2025-*` stdio or WebSocket
-    /// upstream, one connection per caller).
+    /// revision the upstream speaks: [`UpstreamKey::Global`] for a
+    /// `2026-07-28` upstream, which ties every request for input to its
+    /// call, and [`UpstreamKey::Principal`] for a `2025-*` one, one
+    /// connection per caller, over any transport (a `2025-*` HTTP upstream
+    /// may ask on its standalone stream, where nothing says whose call
+    /// caused it).
     pub fn with_key(mut self, key: UpstreamKey) -> Self {
         self.key = Some(key);
         self
@@ -427,14 +429,10 @@ impl RemoteServerBuilder {
                     .into(),
             ));
         }
-        let (label, dial, by_stream) = match self.target {
+        let (label, dial) = match self.target {
             Target::Upstream(upstream) => {
                 let label = upstream.label();
                 crate::connect::check_auth(&upstream, &self.auth)?;
-                #[cfg(feature = "http")]
-                let by_stream = matches!(upstream, Upstream::Http { .. });
-                #[cfg(not(feature = "http"))]
-                let by_stream = false;
                 #[cfg(feature = "http")]
                 let credential =
                     crate::connect::Credential::of(&upstream, &self.auth, self.network.as_ref())?;
@@ -452,9 +450,9 @@ impl RemoteServerBuilder {
                             .await
                     })
                 });
-                (label, dial, by_stream)
+                (label, dial)
             }
-            Target::Dial { label, dial } => (label, dial, false),
+            Target::Dial { label, dial } => (label, dial),
         };
         let (changes, _) = broadcast::channel(CHANGE_BUFFER);
         let (updates_tx, updates) = tokio::sync::mpsc::channel(crate::link::UPDATES_BUFFER);
@@ -493,7 +491,7 @@ impl RemoteServerBuilder {
         let version = client.protocol_version().clone();
         let key = self.key.unwrap_or(if for_callers {
             UpstreamKey::Principal
-        } else if by_stream || !version.is_stateful() {
+        } else if !version.is_stateful() {
             UpstreamKey::Global
         } else {
             UpstreamKey::Principal

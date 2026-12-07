@@ -18,12 +18,13 @@ use crate::link::{Lease, Link, Linker, Subject};
 /// The choice matters for an upstream that asks callers for input
 /// (elicitation, sampling, roots) and for an upstream that keeps state per
 /// connection. A request for input has to reach the caller whose call caused
-/// it: on `2026-07-28` it comes back in the call's own result, and on
-/// Streamable HTTP on the call's own stream, so one shared connection
-/// attributes every request. On a `2025-11-25` stdio or WebSocket upstream
-/// nothing says whose a request is, and with two calls in flight on one
-/// connection the proxy refuses it rather than guess. Keying gives each
-/// caller (or session) its own connection, so the question is never open.
+/// it: on `2026-07-28` it comes back in the call's own result, so one
+/// shared connection attributes every request. A `2025-*` upstream may send
+/// one where nothing says whose it is (on stdio or WebSocket, or on a
+/// Streamable HTTP upstream's standalone stream), and with two calls in
+/// flight on one connection the proxy refuses it rather than guess. Keying
+/// gives each caller (or session) its own connection, so the question is
+/// never open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UpstreamKey {

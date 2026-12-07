@@ -47,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be started is `ClientError::Spawn` (it was `ClientError::Protocol`), and a
   server that exits during the handshake is `ClientError::ServerExited`
   (it was `ClientError::Closed`).
+- **A `2025-*` HTTP upstream gets a connection per caller by default**
+  (`turbomcp-proxy`, `turbomcp-cli`). A gateway that relied on one shared
+  connection to such an upstream (for state the upstream keeps per session)
+  sets `with_key(UpstreamKey::Global)`, or `"key": "global"` in a
+  `turbomcp proxy` config.
 
 ### Breaking Changes & Security Hardening
 
@@ -103,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **One upstream that is down no longer takes the whole gateway down** (`turbomcp-server`, `turbomcp-proxy`). A `Composite` failed a list when any mount's list failed, failed every call and lookup when a flat mount's lookup failed, and failed a read when any mount before the owner failed, so one unreachable `RemoteServer` cost every tool, prompt and resource the gateway serves. A mount that fails is now left out (with a `warn!` naming it) and the others answer; its failure is returned only when no mount answered a list, or when nothing else owns the name or URI asked for. Failed dials now back off per connection, from one second doubling to a minute (jittered), where every request dialled the dead upstream again: a stdio server that exits at startup was spawned once per request.
 - **A resource subscription reaches only an upstream that serves the URI** (`turbomcp-proxy`). A `Composite` asks every mount to watch every URI a client subscribes to, since URIs aren't prefixed, and `RemoteServer` passed each one on to every upstream connection it had: a `resources/subscribe`, or a URI in a `subscriptions/listen` filter, for a file or document one upstream serves went to every other upstream too, third parties included. Each connection now subscribes only to the watched URIs its own upstream lists or templates, the check inbound `resources/updated` already had, and checks again when the upstream's resource list changes.
 - **A bridged URL elicitation no longer replays consent onto another URL** (`turbomcp-proxy`). For a `2026-07-28` caller, an upstream's question ends the call and the caller's retry runs it again. A URL elicitation was matched to the caller's answer by its order alone, so when the rerun sent the user to a different URL (a fresh state token), the caller's "accept" for the first URL was handed to the upstream for one they never saw. It is now matched by its URL and message, so a changed URL is put to the caller again. The bridge's docs now say that replay suits upstreams that ask the same question each run and whose work before asking is safe to repeat.
+- **A `2025-*` HTTP upstream's question no longer reaches another caller** (`turbomcp-proxy`). The default `UpstreamKey` was `Global` for every Streamable HTTP upstream, on the grounds that a request for input comes on its call's own stream. A `2025-06-18` or `2025-11-25` server may also ask on its standalone `GET` stream, where nothing names the call, and the upstream client hands such a request to the one call in flight: one caller could be shown, and answer, a confirmation meant for another. The default is now `Principal` for any `2025-*` upstream, as it already was for stdio and WebSocket, and stays `Global` for a `2026-07-28` one.
 
 ## [4.0.0-beta.3] - 2026-11-30
 
