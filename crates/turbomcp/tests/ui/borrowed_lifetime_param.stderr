@@ -1,0 +1,5 @@
+error: a handler's arguments are decoded from the request into values it owns, so they can't borrow: take a type with no lifetime argument instead
+  --> tests/ui/borrowed_lifetime_param.rs:11:33
+   |
+11 |     async fn quote(&self, text: std::borrow::Cow<'_, str>) -> String {
+   |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^

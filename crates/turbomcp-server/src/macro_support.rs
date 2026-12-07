@@ -201,6 +201,9 @@ mod prompt_value {
     note = "take a `String` and convert it yourself, or use `Params<T>` (prompts) for a structured input"
 )]
 pub trait ArgumentType: core::str::FromStr<Err: core::fmt::Display> {}
+// Without `do_not_recommend`, rustc reports the blanket impl's unmet
+// bound (`FromStr`, or `Display` on its error) instead of the message above.
+#[diagnostic::do_not_recommend]
 impl<T: core::str::FromStr<Err: core::fmt::Display>> ArgumentType for T {}
 
 /// A prompt's arguments from the properties of `schema` (a

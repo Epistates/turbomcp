@@ -454,6 +454,16 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
     } else {
         quote!(__args: #ident #ty_generics)
     };
+    // Spanned at the return type, so a value no conversion accepts is
+    // reported there rather than at `#[server]`.
+    let ret = t.ret_span();
+    let at_ret = respanned(facade, ret);
+    let convert = quote_spanned! {ret=>
+        #at_ret::IntoCallToolResult::into_call_tool_result_for(
+            self.#method(#(#call_args),*).await,
+            __tmcp_ctx,
+        )
+    };
     quote! {
         #(#cfgs)*
         #name => {
@@ -468,12 +478,23 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
                     );
                 }
             };
-            #facade::IntoCallToolResult::into_call_tool_result_for(
-                self.#method(#(#call_args),*).await,
-                __tmcp_ctx,
-            )
+            #convert
         }
     }
+}
+
+/// `tokens` with every span set to `span`. The facade path is built at
+/// the call site; a conversion respans it so that rustc reports the whole
+/// call, not only its arguments, at the handler's return type.
+fn respanned(tokens: &TokenStream, span: Span) -> TokenStream {
+    tokens
+        .clone()
+        .into_iter()
+        .map(|mut t| {
+            t.set_span(span);
+            t
+        })
+        .collect()
 }
 
 // ---- codegen: resources ------------------------------------------------------
@@ -637,15 +658,20 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         let call_args = r.call_args(facade, |_| {
             quote!(::core::compile_error!("fixed resource takes no args"))
         });
+        let ret = r.ret_span();
+        let at_ret = respanned(facade, ret);
+        let convert = quote_spanned! {ret=>
+            #at_ret::IntoReadResourceResult::into_read_resource_result(
+                self.#method(#(#call_args),*).await,
+                #uri,
+            )
+        };
         let default_mime = declared_mime_default(r);
         quote! {
             #(#cfgs)*
             #uri => {
                 #scope_guard
-                return #facade::IntoReadResourceResult::into_read_resource_result(
-                    self.#method(#(#call_args),*).await,
-                    #uri,
-                ) #default_mime;
+                return #convert #default_mime;
             }
         }
     });
@@ -699,15 +725,20 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
             let f = &a.ident;
             quote!(#f)
         });
+        let ret = r.ret_span();
+        let at_ret = respanned(facade, ret);
+        let convert = quote_spanned! {ret=>
+            #at_ret::IntoReadResourceResult::into_read_resource_result(
+                self.#method(#(#call_args),*).await,
+                __uri,
+            )
+        };
         quote! {
             #(#cfgs)*
             #index => {
                 #(#extracts)*
                 #scope_guard
-                return #facade::IntoReadResourceResult::into_read_resource_result(
-                    self.#method(#(#call_args),*).await,
-                    __uri,
-                ) #default_mime;
+                return #convert #default_mime;
             }
         }
     });
@@ -1089,15 +1120,20 @@ pub(super) fn gen_prompt_get_arm(p: &Handler, facade: &TokenStream) -> TokenStre
         let f = &a.ident;
         quote!(#f)
     });
+    let ret = p.ret_span();
+    let at_ret = respanned(facade, ret);
+    let convert = quote_spanned! {ret=>
+        #at_ret::IntoGetPromptResult::into_get_prompt_result(
+            self.#method(#(#call_args),*).await
+        )
+    };
     quote! {
         #(#cfgs)*
         #name => {
             #scope_guard
             #(#extracts)*
             #whole
-            #facade::IntoGetPromptResult::into_get_prompt_result(
-                self.#method(#(#call_args),*).await
-            )
+            #convert
         }
     }
 }

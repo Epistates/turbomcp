@@ -1,0 +1,5 @@
+error: a handler's arguments are decoded from the request into values it owns, so they can't borrow: take `String` instead
+  --> tests/ui/borrowed_param.rs:12:33
+   |
+12 |     async fn greet(&self, name: &str) -> String {
+   |                                 ^^^^

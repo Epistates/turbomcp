@@ -1,0 +1,69 @@
+error[E0277]: a `#[tool]` can't return `Vec<std::string::String>`
+  --> tests/ui/bad_return_type.rs:12:30
+   |
+12 |     async fn names(&self) -> Vec<String> {
+   |                              ^^^ not a tool result
+   |
+   = help: the trait `IntoCallToolResult` is not implemented for `Vec<std::string::String>`
+   = note: a tool returns `String` or `&str`, a number or `bool`, `()`, `Json<T>` for structured output, `Image` or `Audio`, or a `CallToolResult`, each optionally in `McpResult<_>`
+   = note: for a list or a JSON value, return `Json<T>`, which also advertises the tool's `outputSchema`
+   = help: the following other types implement trait `IntoCallToolResult`:
+             &str
+             ()
+             CallToolResult
+             Json<T>
+             Result<T, McpError>
+             bool
+             f32
+             f64
+           and $N others
+
+error[E0277]: a `#[resource]` can't return `Value`
+  --> tests/ui/bad_return_type.rs:17:31
+   |
+17 |     async fn config(&self) -> serde_json::Value {
+   |                               ^^^^^^^^^^ not a resource result
+   |
+   = help: the trait `IntoReadResourceResult` is not implemented for `Value`
+   = note: a resource returns `String` or `&str` (its text), or a `ReadResourceResult` for other contents, each optionally in `McpResult<_>`
+help: the following other types implement trait `IntoReadResourceResult`
+  --> $WORKSPACE/crates/turbomcp-server/src/response.rs
+   |
+   |   impl IntoReadResourceResult for neutral::ReadResourceResult {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ReadResourceResult`
+...
+   |   impl IntoReadResourceResult for String {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `std::string::String`
+...
+   |   impl IntoReadResourceResult for &str {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str`
+...
+   | / impl<T> IntoReadResourceResult for McpResult<T>
+   | | where
+   | |     T: IntoReadResourceResult,
+   | |______________________________^ `Result<T, McpError>`
+
+error[E0277]: a `#[prompt]` can't return `u32`
+  --> tests/ui/bad_return_type.rs:22:30
+   |
+22 |     async fn count(&self) -> u32 {
+   |                              ^^^ not a prompt result
+   |
+   = help: the trait `IntoGetPromptResult` is not implemented for `u32`
+   = note: a prompt returns `String` or `&str` (one user message), or a `GetPromptResult` for several messages, each optionally in `McpResult<_>`
+help: the following other types implement trait `IntoGetPromptResult`
+  --> $WORKSPACE/crates/turbomcp-server/src/response.rs
+   |
+   |   impl IntoGetPromptResult for neutral::GetPromptResult {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `GetPromptResult`
+...
+   |   impl IntoGetPromptResult for String {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `std::string::String`
+...
+   |   impl IntoGetPromptResult for &str {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str`
+...
+   | / impl<T> IntoGetPromptResult for McpResult<T>
+   | | where
+   | |     T: IntoGetPromptResult,
+   | |___________________________^ `Result<T, McpError>`
