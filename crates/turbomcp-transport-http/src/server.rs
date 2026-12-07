@@ -619,6 +619,61 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
     }
 }
 
+/// How often an HTTP/2 connection pings its peer. One that doesn't answer
+/// within hyper's keep-alive timeout (20 s) is closed: a peer that vanished
+/// mid-stream otherwise held its connection until TCP gave up, which takes
+/// many minutes.
+const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How many requests a connection has open, each counted until its response
+/// has been sent.
+struct Activity(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Clone for Activity {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+/// One open request's place in its connection's [`Activity`].
+struct Active(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Activity {
+    /// A connection with nothing open, and how to watch its count.
+    fn new() -> (Self, tokio::sync::watch::Receiver<usize>) {
+        let (count, open) = tokio::sync::watch::channel(0);
+        (Self(Arc::new(count)), open)
+    }
+
+    /// Count one more request open until the returned guard drops.
+    fn enter(&self) -> Active {
+        self.0.send_modify(|open| *open += 1);
+        Active(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
+/// Resolves once the connection `open` counts has had no request open for
+/// `after` in a row.
+async fn idle_for(mut open: tokio::sync::watch::Receiver<usize>, after: Duration) {
+    loop {
+        if open.wait_for(|open| *open == 0).await.is_err() {
+            // The connection's service is gone, and the connection with it.
+            return std::future::pending().await;
+        }
+        match tokio::time::timeout(after, open.changed()).await {
+            Err(_idle) => return,
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return std::future::pending().await,
+        }
+    }
+}
+
 /// Serve `app` on `listener` until `shutdown`, then let open connections
 /// finish their requests for up to `drain`.
 ///
@@ -629,6 +684,12 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
 /// bound. This is the same loop with both: at the cap it stops accepting
 /// until a connection closes, and hyper closes one that takes longer than
 /// the timeout to send headers (which also bounds an idle keep-alive).
+///
+/// HTTP/2 has no header timeout in hyper, and no idle timeout: a peer that
+/// sent the preface and its settings, then nothing, held its connection
+/// forever. An HTTP/2 connection with no request open for the header
+/// timeout is closed with `GOAWAY`, and one whose peer stops answering
+/// pings is closed too.
 async fn accept(
     listener: tokio::net::TcpListener,
     app: Router,
@@ -649,7 +710,9 @@ async fn accept(
     http.http1()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout);
-    http.http2().timer(TokioTimer::new());
+    http.http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(H2_KEEPALIVE_INTERVAL));
     loop {
         let slot = tokio::select! {
             slot = Arc::clone(&slots).acquire_owned() => {
@@ -689,13 +752,23 @@ async fn accept(
             tracing::debug!(error = %e, "could not set TCP_NODELAY");
         }
         // `ConnectInfo`, so the rate limiter can key anonymous requests on
-        // the peer address.
-        let service = app.clone().map_request(
+        // the peer address. Each request counts as open on its connection
+        // until its response has been sent.
+        let (activity, open) = Activity::new();
+        let app = app.clone();
+        let service = tower::service_fn(
             move |mut request: axum::http::Request<hyper::body::Incoming>| {
                 request
                     .extensions_mut()
                     .insert(axum::extract::ConnectInfo(peer));
-                request
+                let active = activity.enter();
+                let call = app.clone().oneshot(request);
+                async move {
+                    let response = call.await?;
+                    Ok::<_, std::convert::Infallible>(
+                        response.map(|body| body::Holding::body(body, active)),
+                    )
+                }
             },
         );
         let http = http.clone();
@@ -730,6 +803,7 @@ async fn accept(
                     }
                 }
             }
+            let h2 = &prefix[..filled] == H2_PREFACE;
             let stream = PrefixedStream {
                 prefix,
                 pos: 0,
@@ -741,11 +815,29 @@ async fn accept(
                 hyper_util::service::TowerToHyperService::new(service),
             );
             tokio::pin!(connection);
+            // HTTP/1 bounds an idle connection with its header timeout.
+            let idle = async {
+                if h2 {
+                    idle_for(open, header_read_timeout).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             let served = tokio::select! {
                 served = connection.as_mut() => served,
                 () = shutdown.cancelled() => {
                     connection.as_mut().graceful_shutdown();
                     connection.await
+                }
+                () = idle => {
+                    tracing::debug!(%peer, "idle HTTP/2 connection; closing");
+                    connection.as_mut().graceful_shutdown();
+                    // `GOAWAY` waits for the peer to acknowledge a ping, which
+                    // an idle peer may never do: it gets one more timeout.
+                    match tokio::time::timeout(header_read_timeout, connection).await {
+                        Ok(served) => served,
+                        Err(_) => return,
+                    }
                 }
             };
             if let Err(e) = served {

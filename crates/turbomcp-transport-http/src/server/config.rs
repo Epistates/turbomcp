@@ -326,8 +326,10 @@ impl HttpConfig {
     /// How long a connection may take to send a request's headers, counted
     /// from when it is ready for one, so it also bounds an idle keep-alive
     /// connection (default 30 s). A peer sending a byte every few seconds is
-    /// closed instead of holding a connection open indefinitely. Applies to
-    /// the listener [`Http`](crate::Http) runs.
+    /// closed instead of holding a connection open indefinitely. An HTTP/2
+    /// connection with no request open for this long is closed as well, and
+    /// one whose peer stops answering pings. Applies to the listener
+    /// [`Http`](crate::Http) runs.
     #[must_use]
     pub fn with_header_read_timeout(mut self, timeout: Duration) -> Self {
         self.header_read_timeout = timeout;
