@@ -63,7 +63,8 @@ pub struct OtlpConfig {
     /// for HTTP).
     pub endpoint: Option<String>,
     /// The protocol. `None` reads `OTEL_EXPORTER_OTLP_PROTOCOL`, and
-    /// otherwise speaks gRPC.
+    /// otherwise speaks HTTP/protobuf, the OTLP specification's default, when
+    /// `otlp-http` is compiled in, and gRPC when only `otlp-grpc` is.
     pub protocol: Option<OtlpProtocol>,
 }
 
@@ -96,13 +97,14 @@ impl OtlpConfig {
 
     fn resolved_protocol(&self) -> OtlpProtocol {
         self.protocol.or_else(OtlpProtocol::from_env).unwrap_or({
-            #[cfg(feature = "otlp-grpc")]
-            {
-                OtlpProtocol::Grpc
-            }
-            #[cfg(all(not(feature = "otlp-grpc"), feature = "otlp-http"))]
+            // "The default transport SHOULD be `http/protobuf`."
+            #[cfg(feature = "otlp-http")]
             {
                 OtlpProtocol::HttpProtobuf
+            }
+            #[cfg(not(feature = "otlp-http"))]
+            {
+                OtlpProtocol::Grpc
             }
         })
     }
@@ -445,5 +447,19 @@ mod tests {
         assert!(grpc_tls(&config, "TURBOMCP_TEST_UNSET").is_some());
         let plain = OtlpConfig::new("svc").with_endpoint("http://127.0.0.1:4317");
         assert!(grpc_tls(&plain, "TURBOMCP_TEST_UNSET").is_none());
+    }
+
+    /// With both transports compiled in, the default is HTTP/protobuf, as
+    /// the OTLP exporter specification says it SHOULD be.
+    #[cfg(all(feature = "otlp-grpc", feature = "otlp-http"))]
+    #[test]
+    fn http_is_the_default_protocol() {
+        if std::env::var_os("OTEL_EXPORTER_OTLP_PROTOCOL").is_some() {
+            return;
+        }
+        assert_eq!(
+            OtlpConfig::new("svc").resolved_protocol(),
+            OtlpProtocol::HttpProtobuf
+        );
     }
 }

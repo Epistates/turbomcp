@@ -56,15 +56,15 @@
 //!
 #![cfg_attr(
     feature = "otlp",
-    doc = "With the `otlp` feature, [`init_otlp`] builds an OTLP exporter (gRPC, or",
-    doc = "HTTP/protobuf with [`OtlpProtocol::HttpProtobuf`] or"
+    doc = "With the `otlp` feature, [`init_otlp`] builds an OTLP exporter (HTTP/protobuf",
+    doc = "by default, or gRPC with [`OtlpProtocol::Grpc`] or"
 )]
 #![cfg_attr(
     not(feature = "otlp"),
-    doc = "With the `otlp` feature, `init_otlp` builds an OTLP exporter (gRPC, or",
-    doc = "HTTP/protobuf with `OtlpProtocol::HttpProtobuf` or"
+    doc = "With the `otlp` feature, `init_otlp` builds an OTLP exporter (HTTP/protobuf",
+    doc = "by default, or gRPC with `OtlpProtocol::Grpc` or"
 )]
-//! `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`) and installs a `tracing`
+//! `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`) and installs a `tracing`
 //! subscriber that exports the layer's spans and metrics. Without it,
 //! the spans flow to whatever `tracing` subscriber the host installs.
 #![forbid(unsafe_code)]

@@ -90,6 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `inject_context` inject only the trace context. To keep sending baggage
   to a server you trust, set `SpanPolicy::with_baggage_injection(true)` on
   `ClientTelemetry::with_policy`, or call `inject_context_with_baggage`.
+- **OTLP speaks HTTP/protobuf by default.** With `otlp-http` compiled in
+  (it is with `otlp`), `init_otlp` with no protocol set and no
+  `OTEL_EXPORTER_OTLP_PROTOCOL` now exports over HTTP/protobuf to port 4318,
+  not gRPC to port 4317. To keep gRPC, set
+  `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` or call
+  `OtlpConfig::with_protocol(OtlpProtocol::Grpc)`. A build with only
+  `otlp-grpc` still speaks gRPC.
 
 ### Breaking Changes & Security Hardening
 
@@ -131,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Telemetry follows the current OpenTelemetry MCP conventions** (`turbomcp-telemetry`). The conventions changed after beta.1: the JSON-RPC error code attribute was renamed to `rpc.status_code`, a `CallToolResult` with `isError` became `error.type = _OTHER`, and the duration histograms' bucket boundaries changed. Spans and metrics still used the old names, value and boundaries, so dashboards built on the conventions showed no status codes, tool-error rates keyed on `_OTHER` read zero, and percentiles merged with other MCP instrumentations came out skewed. They now match the conventions, and `mcp.client.session.duration` carries only the attributes the conventions list for a session (the protocol's name, not the transport or its version). The conventions are pinned to a commit, and a test checks every span and metric this crate emits against that commit's models: each attribute is one the conventions list for that span or metric or is under `turbomcp.`, and each `mcp.*` metric has the conventions' unit and buckets.
 - **Requests no longer carry baggage unless asked to** (`turbomcp-telemetry`). `ClientTelemetry` and `inject_context` put the current W3C `baggage` into every request's `_meta` beside the trace context, so entries set upstream (a tenant, a user id) went to every server a client called, third-party ones included, though the server side already ignored a caller's baggage by default. They now send the trace context alone. Opt in toward servers you trust with `SpanPolicy::with_baggage_injection(true)` on `ClientTelemetry::with_policy`, or call the new `inject_context_with_baggage`. The baggage is left out under any configured propagator, not only W3C's.
 - **`TelemetryGuard` on a single-threaded runtime** (`turbomcp-telemetry`). Dropping the guard shuts the exporters down, which blocks the thread doing it. Over gRPC on a `current_thread` Tokio runtime, which stdio servers often use, that thread is the one the gRPC client needs to run its I/O, so the drop now logs a warning and skips the flush instead of blocking the runtime on itself. `TelemetryGuard` and `init_otlp` document how to flush there: `tokio::task::spawn_blocking(move || guard.shutdown()).await` before the runtime ends. Over HTTP, whose client runs on threads of its own, the drop flushes on any runtime.
+- **OTLP defaults to HTTP/protobuf** (`turbomcp-telemetry`). When both transports are compiled in and neither the config nor `OTEL_EXPORTER_OTLP_PROTOCOL` names one, the exporter now speaks HTTP/protobuf, which the OpenTelemetry exporter specification makes the default and which managed backends and proxies accept most widely. It used to speak gRPC. An explicit protocol, from the config or the environment, still wins, and a build with only `otlp-grpc` still speaks gRPC.
 
 ### Fixed
 

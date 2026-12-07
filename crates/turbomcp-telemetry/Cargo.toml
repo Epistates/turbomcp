@@ -35,7 +35,7 @@ sha2 = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 
-# The OTLP export pipeline (gRPC via tonic) + a turnkey subscriber installer.
+# The OTLP export pipeline (HTTP/protobuf and gRPC) + a turnkey subscriber installer.
 # Off by default: the TraceContextLayer + W3C propagation + redaction work with
 # any `tracing` subscriber and pull no network/runtime deps.
 opentelemetry-otlp = { workspace = true, optional = true, features = ["metrics"] }
