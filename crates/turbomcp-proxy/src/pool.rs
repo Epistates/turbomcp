@@ -90,6 +90,39 @@ pub(crate) const DEFAULT_MAX_PER_CALLER: u64 = 32;
 /// Maximum interval between idle-connection sweeps.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
+/// How long a key waits after its first failed dial before dialling again;
+/// each further failure doubles it, up to [`BACKOFF_MAX`].
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
+
+/// The longest a key waits between dials of an upstream that keeps failing.
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// A key whose dials keep failing: calls are refused at once until `retry`,
+/// when the next call dials again.
+#[derive(Clone, Copy)]
+struct Backoff {
+    failures: u32,
+    retry: std::time::Instant,
+}
+
+impl Backoff {
+    /// The backoff after one more failure than `previous`. The wait is
+    /// jittered (between half and all of it), so keys that failed together
+    /// don't all dial again at the same moment.
+    fn after(previous: Option<Self>) -> Self {
+        let failures = previous.map_or(1, |b| b.failures.saturating_add(1));
+        let full = BACKOFF_MIN
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(BACKOFF_MAX);
+        let jitter = f64::from(getrandom::u32().unwrap_or(u32::MAX)) / f64::from(u32::MAX);
+        let wait = full.mul_f64(0.5 + jitter / 2.0);
+        Self {
+            failures,
+            retry: std::time::Instant::now() + wait,
+        }
+    }
+}
+
 /// RAII admission permit: releases the slot synchronously on drop or explicit
 /// [`Entry::release_permit`], without waiting for `moka`'s deferred eviction.
 struct Permit {
@@ -241,6 +274,10 @@ pub(crate) struct Pool {
     shutting_down: AtomicBool,
     /// Every connection acts for its caller, whose token it needs.
     for_callers: bool,
+    /// The keys whose last dial failed: an upstream that is down (a command
+    /// that exits at startup, an endpoint in an outage) is dialled again
+    /// after a growing wait, not once per request.
+    backoff: moka::sync::Cache<String, Backoff>,
 }
 
 impl Drop for Pool {
@@ -308,6 +345,10 @@ impl Pool {
             sweeper,
             shutting_down: AtomicBool::new(false),
             for_callers,
+            backoff: moka::sync::Cache::builder()
+                .max_capacity(max.saturating_mul(2))
+                .time_to_live(BACKOFF_MAX.saturating_mul(2))
+                .build(),
         }
     }
 
@@ -336,6 +377,18 @@ impl Pool {
                 self.linker.label
             )));
         }
+        if let Some(backoff) = self.backoff.get(&key) {
+            let wait = backoff
+                .retry
+                .saturating_duration_since(std::time::Instant::now());
+            if !wait.is_zero() {
+                return Err(McpError::transport(format!(
+                    "upstream {} unavailable (trying again in {}s)",
+                    self.linker.label,
+                    wait.as_secs().max(1)
+                )));
+            }
+        }
         for _ in 0..2 {
             let cell = self
                 .links
@@ -362,7 +415,15 @@ impl Pool {
                         Some(link) if link.is_alive() => Ok(link),
                         _ => {
                             let subject = self.for_callers.then(|| Arc::clone(&cell.subject));
-                            self.linker.link(subject).await
+                            let dialed = self.linker.link(subject).await;
+                            match &dialed {
+                                Ok(_) => self.backoff.invalidate(&key),
+                                Err(_) => {
+                                    let previous = self.backoff.get(&key);
+                                    self.backoff.insert(key.clone(), Backoff::after(previous));
+                                }
+                            }
+                            dialed
                         }
                     }
                 })
@@ -547,6 +608,25 @@ async fn retire(link: Arc<Link>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each failure doubles the wait, from a second up to a minute, and the
+    /// jitter only ever shortens it, by at most half.
+    #[test]
+    fn a_failing_dial_backs_off() {
+        let mut last = None;
+        for failures in 1..=10u32 {
+            let before = std::time::Instant::now();
+            let backoff = Backoff::after(last);
+            assert_eq!(backoff.failures, failures);
+            let wait = backoff.retry - before;
+            let full = (BACKOFF_MIN * 2u32.pow(failures - 1)).min(BACKOFF_MAX);
+            assert!(
+                wait >= full / 2 && wait <= full + Duration::from_millis(50),
+                "{wait:?}"
+            );
+            last = Some(backoff);
+        }
+    }
 
     #[test]
     fn a_full_pool_refuses_rather_than_evicts() {

@@ -77,6 +77,8 @@ struct Farm {
     dial_takes: Mutex<Duration>,
     /// The next dial fails (once it has taken its time).
     fail_next: AtomicBool,
+    /// Every dial fails: the upstream is down.
+    down: AtomicBool,
 }
 
 impl Farm {
@@ -88,6 +90,7 @@ impl Farm {
             together: Arc::new(tokio::sync::Barrier::new(2)),
             dial_takes: Mutex::new(Duration::ZERO),
             fail_next: AtomicBool::new(false),
+            down: AtomicBool::new(false),
         })
     }
 
@@ -115,7 +118,8 @@ impl Farm {
                 ended.fetch_add(1, Ordering::SeqCst);
             }));
             let takes = *farm.dial_takes.lock().unwrap();
-            let fails = farm.fail_next.swap(false, Ordering::SeqCst);
+            let fails =
+                farm.fail_next.swap(false, Ordering::SeqCst) || farm.down.load(Ordering::SeqCst);
             async move {
                 tokio::time::sleep(takes).await;
                 if fails {
@@ -556,4 +560,107 @@ async fn idleness_spares_a_subscribed_upstream() {
     );
     ada.unsubscribe_resource("note://watched").await.unwrap();
     until_ended(&farm, 1, "the connection outlived its subscription").await;
+}
+
+/// An upstream that is down is dialled again after a growing wait, not once
+/// per request: a command that exits at startup would otherwise be spawned
+/// for every call, each waiting out its failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_dial_is_not_retried_at_once() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+
+    farm.down.store(true, Ordering::SeqCst);
+    let bob = caller(&remote, "bob", true).await;
+    assert!(bob.call_tool("whoami", Map::new()).await.is_err());
+    assert_eq!(farm.opened(), 2);
+    let refused = bob.call_tool("whoami", Map::new()).await.unwrap_err();
+    assert!(refused.to_string().contains("trying again"), "{refused}");
+    assert_eq!(farm.opened(), 2, "a failed dial was retried at once");
+    // Another caller's connection is not held back by bob's failures.
+    assert_eq!(call(&ada, "whoami").await, "1");
+
+    farm.down.store(false, Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(result) = bob.call_tool("whoami", Map::new()).await {
+            assert_eq!(result.text_content().as_deref(), Some("3"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the upstream was never dialled again"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One upstream that is down costs its own components, not the gateway's
+/// whole catalogue: the local tools beside it are still listed and called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_down_upstream_leaves_the_rest_of_the_gateway_serving() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Global)
+        .connect()
+        .await
+        .unwrap();
+    for flat in [false, true] {
+        let local = Numbered {
+            n: 0,
+            together: Arc::new(tokio::sync::Barrier::new(1)),
+        };
+        let gateway = turbomcp::Composite::new(turbomcp::Implementation::new("gateway", "1.0.0"));
+        let gateway = if flat {
+            gateway.mount_flat(remote.clone().into_server()).unwrap()
+        } else {
+            gateway.mount("farm", remote.clone().into_server()).unwrap()
+        };
+        let gateway = gateway.mount("local", local.into_server()).unwrap();
+        let client = turbomcp::testing::connect(
+            gateway.into_server(),
+            ClientBuilder::new("ada", "1.0.0").with_connect_mode(ConnectMode::Stateful),
+        )
+        .await
+        .unwrap();
+        if !flat {
+            farm.down.store(true, Ordering::SeqCst);
+            farm.servers.lock().unwrap()[0].abort();
+        }
+        // Once the connection's end is noticed, only the local tools remain.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let tools: Vec<String> = client
+                .list_all_tools()
+                .await
+                .unwrap_or_else(|e| panic!("flat {flat}: {e}"))
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            if tools.iter().all(|t| t.starts_with("local__")) {
+                assert_eq!(tools.len(), 3, "flat {flat}: {tools:?}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "flat {flat}: the down upstream's tools are still listed: {tools:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(call(&client, "local__whoami").await, "0", "flat {flat}");
+        // The down upstream comes first, and serves the same URI: the read
+        // goes to the mount that answered.
+        client
+            .read_resource("note://watched")
+            .await
+            .unwrap_or_else(|e| panic!("flat {flat}: {e}"));
+    }
 }

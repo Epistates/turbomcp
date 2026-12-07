@@ -3943,6 +3943,7 @@ version = "4.0.0-beta.3"
 dependencies = [
  "async-trait",
  "futures",
+ "getrandom 0.4.3",
  "http",
  "moka",
  "parking_lot 0.13.0",
