@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **One message could abort a TurboMCP server.** Before `serde_json`
+  1.0.157, nested `$serde_json::private::RawValue` wrappers each restarted
+  the 128-level nesting limit, so a single crafted message overflowed the
+  stack and aborted the process, on every transport
+  ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)).
+  The path needs `serde_json`'s `raw_value` feature, which TurboMCP turns
+  on. TurboMCP now requires `serde_json` 1.0.157 or later.
+- The same release fixes
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649): in
+  1.0.131 to 1.0.156 a `RawValue` deserialized from a `Map` could hold more
+  than one JSON value. TurboMCP itself never deserializes a `RawValue`.
+
 ## [4.0.0-beta.3] - 2026-11-30
 
 ### Upgrading from 4.0.0-beta.2

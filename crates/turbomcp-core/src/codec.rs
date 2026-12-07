@@ -514,4 +514,39 @@ mod tests {
         // Far past either limit, both refuse without exhausting the stack.
         assert!(!accepts(&DefaultCodec::default(), 100_000));
     }
+
+    /// RUSTSEC-2026-0650: before `serde_json` 1.0.157, each nested raw-value
+    /// wrapper restarted the depth count, so a single frame of nested
+    /// wrappers overflowed the stack and aborted the process. The frame must
+    /// come back as a value or an error, and so must the params a handler
+    /// would convert out of it. Reaching the end of the test is the check.
+    /// The dev-dependency turns on `raw_value`, the feature that makes the
+    /// wrapper special.
+    #[test]
+    fn nested_raw_value_wrappers_do_not_overflow_the_stack() {
+        fn payload(layers: usize) -> alloc::string::String {
+            let mut nested = alloc::string::String::from("1");
+            for _ in 0..layers {
+                let text = alloc::format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                    .replace('\\', "\\u005c")
+                    .replace('"', "\\u0022");
+                nested = alloc::format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+            }
+            nested
+        }
+        let frame = alloc::format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}}"#,
+            payload(200)
+        );
+        for decoded in [
+            decode_message(&SerdeJsonCodec, frame.as_bytes()),
+            decode_message(&DefaultCodec::default(), frame.as_bytes()),
+        ] {
+            if let Ok(JsonRpcMessage::Request(request)) = decoded {
+                let params = request.params.expect("the frame carries params");
+                let _ = serde_json::from_value::<serde_json::Value>(params.clone());
+                let _ = serde_json::from_str::<serde_json::Value>(&params.to_string());
+            }
+        }
+    }
 }
