@@ -49,7 +49,9 @@ pub use handler::{
     ClientHandlers, ElicitationHandler, HandlerContext, NotificationHandler, RootsHandler,
     SamplingHandler,
 };
-pub use observe::{ClosedSession, OutboundRequest, RequestObserver, RequestScope};
+pub use observe::{
+    ClosedSession, InboundRequest, InboundScope, OutboundRequest, RequestObserver, RequestScope,
+};
 pub use options::CallOptions;
 #[cfg(feature = "stdio")]
 #[cfg_attr(docsrs, doc(cfg(feature = "stdio")))]

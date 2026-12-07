@@ -1,8 +1,8 @@
 //! [`ClientTelemetry`] — the client half (feature `client`): an OpenTelemetry
 //! `CLIENT` span and an `mcp.client.operation.duration` measurement for each
-//! request a [`Client`](turbomcp_client::Client) sends, with the span's trace
-//! context injected into the request's `params._meta` so the server's span
-//! continues it.
+//! request and notification a [`Client`](turbomcp_client::Client) sends, with
+//! the span's trace context injected into its `params._meta` so the server's
+//! span continues it.
 //!
 //! ```ignore
 //! use std::sync::Arc;
@@ -141,7 +141,7 @@ impl RequestObserver for ClientTelemetry {
             "mcp.method.name" = method.as_ref(),
             "mcp.protocol.version" = Empty,
             "mcp.resource.uri" = Empty,
-            "jsonrpc.request.id" = crate::semconv::request_id(request.id).as_str(),
+            "jsonrpc.request.id" = Empty,
             "gen_ai.tool.name" = Empty,
             "gen_ai.prompt.name" = Empty,
             "gen_ai.operation.name" = Empty,
@@ -153,6 +153,9 @@ impl RequestObserver for ClientTelemetry {
             "server.address" = Empty,
             "server.port" = Empty,
         );
+        if let Some(id) = request.id {
+            span.record(semconv::JSONRPC_REQUEST_ID, semconv::request_id(id));
+        }
         let mut base = vec![KeyValue::new(
             semconv::MCP_METHOD_NAME,
             method.clone().into_owned(),

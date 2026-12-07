@@ -97,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` or call
   `OtlpConfig::with_protocol(OtlpProtocol::Grpc)`. A build with only
   `otlp-grpc` still speaks gRPC.
+- **A `RequestObserver` sees notifications too.** `OutboundRequest::id`
+  is now `Option<&RequestId>`: `start` is also called for each
+  notification the client sends, with `None`, and its scope ends once the
+  notification is written. An observer that reads the id handles `None`.
+  The new `RequestObserver::receive`, which by default watches nothing,
+  sees what the server sends.
 
 ### Breaking Changes & Security Hardening
 
@@ -126,6 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`methods::notification::ALL`** (`turbomcp-protocol`). Every notification method, in both directions, as `methods::request::ALL` lists the requests.
 - **`SessionEndReason::Failed`** (`turbomcp-service`). A session tied to a connection (stdio, WebSocket) whose connection failed, rather than closed, now ends with this reason. The serve driver says so through the new `spi::ConnectionFailed`, which it attaches to each request. `EndedSession::network_protocol_name` (set with `with_network_protocol_name`) carries the protocol of the connection that opened the session, which `SessionState::network_protocol` (`turbomcp-server`) records at `initialize`.
 - **The OpenTelemetry crates, re-exported** (`turbomcp-telemetry`). `turbomcp_telemetry::opentelemetry`, `opentelemetry_sdk` and `tracing_opentelemetry` (also under `turbomcp::telemetry`) are the versions the layers record through. An application that depended on another version got a second copy with its own global providers, and the layers' spans and measurements went to a no-op provider with no error; building providers from the re-exports rules that out.
+- **An observer sees a client's notifications and what the server sends it** (`turbomcp-client`). `RequestObserver::start` now also sees each notification the client sends (`OutboundRequest::id` is `None`), adds its `_meta` entries as it does to a request, and ends it once the transport has written it. The new `RequestObserver::receive` hands back an `InboundScope` for each request and notification the server sends (an `InboundRequest`): a request's ends with the client's answer, a notification's once the client's handlers have had it. The client's handler runs inside the span `InboundScope::span` returns.
 
 ### Changed
 
