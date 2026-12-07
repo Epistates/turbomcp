@@ -25,6 +25,9 @@ use super::{OAuthClientError, TokenSet};
 /// How the client authenticates at the token endpoint.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ClientAuth<'a> {
+    /// No client authentication: the `client_id` in the body, even when the
+    /// client holds a secret (`none`).
+    None,
     /// The secret in `Authorization: Basic`.
     Basic,
     /// The secret in the body (`client_secret_post`).
@@ -113,9 +116,22 @@ impl core::fmt::Debug for ClientAssertion {
 const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 impl ClientAuth<'_> {
-    /// RFC 8414 §2's default is Basic; an authorization server that offers
-    /// only `client_secret_post` gets the secret in the body.
-    pub(crate) fn for_server(server: &AuthorizationServerMetadata) -> Self {
+    /// How `credentials` authenticate at `server`: the method they were
+    /// registered with, which the server may hold the client to. Failing
+    /// that, RFC 8414 §2's default is Basic; an authorization server that
+    /// offers only `client_secret_post` gets the secret in the body.
+    pub(crate) fn for_server(
+        server: &AuthorizationServerMetadata,
+        credentials: &ClientCredentials,
+    ) -> Self {
+        match credentials.token_endpoint_auth_method.as_deref() {
+            Some("client_secret_basic") => return Self::Basic,
+            Some("client_secret_post") => return Self::Post,
+            Some("none") => return Self::None,
+            // A method this client has no means for (`private_key_jwt`
+            // without a key, `tls_client_auth`): the server's list decides.
+            _ => {}
+        }
         let Some(methods) = &server.token_endpoint_auth_methods_supported else {
             return Self::Basic;
         };
@@ -225,7 +241,7 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
             form.push(("client_id", &credentials.client_id));
             form.push(("client_secret", secret.as_str()));
         }
-        (None, _) => form.push(("client_id", &credentials.client_id)),
+        (None, _) | (_, ClientAuth::None) => form.push(("client_id", &credentials.client_id)),
         #[cfg(not(feature = "jwt"))]
         (Some(_), ClientAuth::Never(_)) => unreachable!("never constructed"),
     }

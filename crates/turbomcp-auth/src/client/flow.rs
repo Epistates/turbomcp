@@ -651,7 +651,7 @@ impl OAuthClient {
                 .map_err(OAuthClientError::Discovery)?;
         }
         require_secure_url(&self.redirect_uri, "the redirect URI")?;
-        let auth = ClientAuth::for_server(&discovered.server);
+        let auth = ClientAuth::for_server(&discovered.server, credentials);
         let form = vec![
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
@@ -779,7 +779,7 @@ impl OAuthClient {
                 .validate_url(endpoint)
                 .map_err(OAuthClientError::Discovery)?;
         }
-        let auth = ClientAuth::for_server(&discovered.server);
+        let auth = ClientAuth::for_server(&discovered.server, credentials);
         let form = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),

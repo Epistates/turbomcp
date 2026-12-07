@@ -61,7 +61,14 @@ struct MockState {
     /// The `token_type` the code exchange answers with: `None` leaves it out.
     /// Defaults to `bearer` (see [`spawn_mock`]).
     token_type: Option<Option<String>>,
+    /// Register clients as confidential, authenticating with this method
+    /// (and refuse any other at the token endpoint), though the metadata
+    /// lists both secret methods.
+    registered_auth_method: Option<String>,
 }
+
+/// The secret a client registered with `registered_auth_method` gets.
+const REGISTERED_SECRET: &str = "registered-secret";
 
 type Shared = Arc<Mutex<MockState>>;
 
@@ -114,6 +121,10 @@ async fn as_metadata(State((state, base)): State<(Shared, String)>) -> impl Into
     if !s.omit_pkce {
         meta["code_challenge_methods_supported"] = json!(["S256"]);
     }
+    if s.registered_auth_method.is_some() {
+        meta["token_endpoint_auth_methods_supported"] =
+            json!(["client_secret_basic", "client_secret_post"]);
+    }
     axum::Json(meta)
 }
 
@@ -121,8 +132,18 @@ async fn register(
     State((state, _)): State<(Shared, String)>,
     axum::Json(body): axum::Json<Value>,
 ) -> impl IntoResponse {
-    state.lock().unwrap().registrations.push(body);
-    axum::Json(json!({ "client_id": "dyn-client-1" }))
+    let mut s = state.lock().unwrap();
+    s.registrations.push(body);
+    // RFC 7591 §3.2.1: the answer carries the metadata actually registered,
+    // which may differ from what the client asked for.
+    match &s.registered_auth_method {
+        Some(method) => axum::Json(json!({
+            "client_id": "dyn-client-1",
+            "client_secret": REGISTERED_SECRET,
+            "token_endpoint_auth_method": method,
+        })),
+        None => axum::Json(json!({ "client_id": "dyn-client-1" })),
+    }
 }
 
 async fn authorize(
@@ -161,10 +182,26 @@ async fn authorize(
 
 async fn token(
     State((state, _)): State<(Shared, String)>,
+    headers: axum::http::HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let mut s = state.lock().unwrap();
     s.token_forms.push(form.clone());
+    // A server that enforces the method it registered the client with.
+    let basic = headers.contains_key(axum::http::header::AUTHORIZATION);
+    let post = form.get("client_secret").map(String::as_str) == Some(REGISTERED_SECRET);
+    let authenticated = match s.registered_auth_method.as_deref() {
+        Some("client_secret_post") => post && !basic,
+        Some("client_secret_basic") => basic && !post,
+        _ => true,
+    };
+    if !authenticated {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "invalid_client"})),
+        )
+            .into_response();
+    }
     let grant = form.get("grant_type").map(String::as_str);
     if grant == Some("refresh_token") {
         let live = if s.no_refresh_rotation {
@@ -1216,5 +1253,36 @@ async fn a_token_that_isnt_a_bearer_token_is_refused() {
             );
             assert!(engine.stored_tokens(&discovered).await.unwrap().is_none());
         }
+    }
+}
+
+/// RFC 7591 §3.2.1: registration answers with the metadata actually
+/// registered. A server that registers the client as `client_secret_post`,
+/// though its metadata lists Basic too, refuses Basic as `invalid_client`;
+/// sending Basic dropped the client, registered it again, and failed again.
+/// The method registered is the one used, for the code and the refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auth_method_a_client_registered_with_is_used() {
+    for method in ["client_secret_post", "client_secret_basic"] {
+        let state = Shared::default();
+        state.lock().unwrap().registered_auth_method = Some(method.to_owned());
+        let base = spawn_mock(Arc::clone(&state)).await;
+        let engine = engine(&base);
+        let discovered = engine.discover(None).await.unwrap();
+        let credentials = engine.credentials(&discovered).await.unwrap();
+        let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+        let callback = browser(&pending.authorize_url).await;
+        let tokens = engine
+            .complete(&discovered, &credentials, pending, &callback)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+        engine
+            .refresh(&discovered, &credentials, &tokens)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+        assert_eq!(state.lock().unwrap().registrations.len(), 1, "{method}");
+        // A store keeps the method with the client, so a later run uses it.
+        let stored = serde_json::to_value(&credentials).unwrap();
+        assert_eq!(stored["token_endpoint_auth_method"], method);
     }
 }

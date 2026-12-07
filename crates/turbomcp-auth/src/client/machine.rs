@@ -254,10 +254,10 @@ impl MachineAuthorization {
         #[cfg(feature = "jwt")]
         let auth = match &self.assertion {
             Some(key) => ClientAuth::PrivateKeyJwt(key, &discovered.server.issuer),
-            None => ClientAuth::for_server(&discovered.server),
+            None => ClientAuth::for_server(&discovered.server, &self.credentials),
         };
         #[cfg(not(feature = "jwt"))]
-        let auth = ClientAuth::for_server(&discovered.server);
+        let auth = ClientAuth::for_server(&discovered.server, &self.credentials);
         post_form(
             &self.http,
             &self.network,

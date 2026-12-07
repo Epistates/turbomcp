@@ -362,7 +362,7 @@ impl EnterpriseAuthorization {
             ("assertion", id_jag.token.as_str()),
             ("resource", discovered.resource.resource.as_str()),
         ];
-        let auth = ClientAuth::for_server(&discovered.server);
+        let auth = ClientAuth::for_server(&discovered.server, &self.credentials);
         let response: TokenResponse = self
             .post_form(
                 &discovered.server.token_endpoint,
