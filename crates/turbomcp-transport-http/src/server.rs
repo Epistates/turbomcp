@@ -134,8 +134,9 @@ struct HttpShared<S> {
     sse_polling: Option<SsePolling>,
     /// How long a detached resumable `GET` stream waits to be resumed.
     detached_stream_ttl: Duration,
-    /// Bounded task budget for detached resumable `GET` background tasks.
-    detached_budget: Arc<tokio::sync::Semaphore>,
+    /// What resumable `GET` streams with no connection attached may hold
+    /// while they wait to be resumed.
+    detached_budget: StreamBudget,
     /// Maximum POST request body bytes, enforced *after* auth and rate limits.
     max_body_bytes: usize,
 }
@@ -232,7 +233,10 @@ impl<S> HttpState<S> {
             resumable: resume::ResumableStreams::default(),
             sse_polling: config.sse_polling,
             detached_stream_ttl: config.detached_stream_ttl,
-            detached_budget: Arc::new(tokio::sync::Semaphore::new(config.max_detached_streams)),
+            detached_budget: StreamBudget::new(
+                config.max_detached_streams,
+                config.max_streams_per_client,
+            ),
             max_body_bytes: config.max_body_bytes,
         }))
     }

@@ -858,10 +858,8 @@ where
             Err(e) => return protocol_error_response(&e, None),
         }
     }
-    let slot = match state
-        .stream_budget
-        .admit(client_key(subject.as_deref(), client_ip))
-    {
+    let client = client_key(subject.as_deref(), client_ip);
+    let slot = match state.stream_budget.admit(client.clone()) {
         Ok(slot) => slot,
         Err(rejection) => return *rejection,
     };
@@ -892,7 +890,7 @@ where
                         .is_none_or(|v| {
                             ProtocolVersion::from_wire(v) != ProtocolVersion::V2025_06_18
                         });
-                    resumable_get(&state, store, sid, prime, slot)
+                    resumable_get(&state, store, sid, prime, slot, client)
                 }
             },
         );
@@ -959,16 +957,20 @@ pub(super) fn until_then(
 /// connection carried the stream included. The stream ends when a fresh `GET`
 /// replaces it, the session ends, the server shuts down, or no connection has
 /// carried it for `detached_stream_ttl`.
+///
+/// While no connection carries it, the stream holds a place in the detached
+/// budget, charged to `client`, who opened it. A stream that loses its
+/// connection when there is no place for it ends at once, as at its TTL:
+/// one caller hanging up on stream after stream can wait out only its own
+/// share, not the endpoint's.
 pub(super) fn resumable_get<S>(
     state: &HttpState<S>,
     store: Arc<dyn resume::EventStore>,
     session: &str,
     prime: bool,
     slot: StreamSlot,
+    client: RateKey,
 ) -> Response {
-    let Ok(detached_permit) = Arc::clone(&state.detached_budget).try_acquire_owned() else {
-        return service_unavailable("too many detached resumable streams on this endpoint");
-    };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<JsonRpcMessage>(SSE_CHANNEL_CAPACITY);
     let peer = Peer::new(format!("http-get-{}", uuid::Uuid::new_v4()), &tx);
     let close = state.shutdown.child_token();
@@ -977,14 +979,17 @@ pub(super) fn resumable_get<S>(
     let recorder = state.resumable.open(store, session, attached);
     let stream = recorder.id().to_owned();
     let ttl = state.detached_stream_ttl;
+    let detached_budget = state.detached_budget.clone();
     state.calls.spawn(async move {
-        // The registry entry, the queue's only sender, and the detached-stream
-        // permit live until this task exits.
-        let (_tx, _guard, _detached_permit) = (tx, guard, detached_permit);
+        // The registry entry and the queue's only sender: while this task
+        // runs, the dispatcher reaches the stream, connection or not.
+        let (_tx, _guard) = (tx, guard);
         let check = (ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(5));
         let mut tick = tokio::time::interval(check);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut detached_since: Option<tokio::time::Instant> = None;
+        // Since when no connection has carried the stream, and its place in
+        // the detached budget meanwhile.
+        let mut detached: Option<(tokio::time::Instant, StreamSlot)> = None;
         loop {
             tokio::select! {
                 () = close.cancelled() => break,
@@ -994,13 +999,17 @@ pub(super) fn resumable_get<S>(
                 },
                 _ = tick.tick() => {
                     if recorder.attached().await {
-                        detached_since = None;
-                    } else if detached_since
-                        .get_or_insert_with(tokio::time::Instant::now)
-                        .elapsed()
-                        >= ttl
-                    {
-                        break;
+                        detached = None;
+                    } else if let Some((since, _)) = &detached {
+                        if since.elapsed() >= ttl {
+                            break;
+                        }
+                    } else {
+                        match detached_budget.admit(client.clone()) {
+                            Ok(place) => detached = Some((tokio::time::Instant::now(), place)),
+                            // No room to wait for a resume.
+                            Err(_) => break,
+                        }
                     }
                 }
             }

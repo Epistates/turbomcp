@@ -275,3 +275,105 @@ async fn an_expired_session_ends_its_get_stream() {
     initialize(&app).await;
     ends(stream.into_body()).await;
 }
+
+/// The detached-stream cap counts streams waiting for a client to come back,
+/// not every resumable `GET`: it was taken when a stream opened, so with the
+/// default event store the 257th session's `GET` got `503` while every
+/// stream before it still had its client attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attached_get_streams_do_not_count_as_detached() {
+    let app = service(dispatcher(), HttpConfig::new());
+    let mut streams = Vec::new();
+    for _ in 0..300 {
+        let sid = initialize(&app).await;
+        let resp = app.clone().oneshot(get(&sid)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        streams.push(resp.into_body());
+    }
+}
+
+/// The id a resumable stream primes its client with, `{stream}:0`.
+async fn primer(body: &mut turbomcp_transport_http::HttpBody) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = body.frame().await.expect("a frame").expect("frame ok");
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&data).into_owned();
+            if let Some(id) = text.lines().find_map(|l| l.strip_prefix("id: ")) {
+                return id.trim().to_owned();
+            }
+        }
+    })
+    .await
+    .expect("the stream should be primed")
+}
+
+fn resume_get(sid: &str, last_event_id: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri("/mcp")
+        .header(header::ACCEPT, "text/event-stream")
+        .header("mcp-session-id", sid)
+        .header("last-event-id", last_event_id)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Open a session's `GET` stream from `ip`, then hang up: the stream waits
+/// to be resumed. Returns the session and the id to resume from.
+async fn open_and_hang_up(
+    app: &turbomcp_transport_http::HttpService,
+    ip: [u8; 4],
+) -> (String, String) {
+    let sid = initialize(app).await;
+    let resp = app.clone().oneshot(from(ip, get(&sid))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let id = primer(&mut body).await;
+    drop(body);
+    (sid, id)
+}
+
+/// One caller can't hold every detached stream: it gets its per-client
+/// share, and a stream of its that has no room to wait ends at once. Opening
+/// a `GET` and hanging up, over and over, used to keep the whole endpoint's
+/// allowance for the stream TTL, and every other client's resumable `GET`
+/// was refused meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_caller_holds_only_its_share_of_detached_streams() {
+    let app = service(
+        dispatcher(),
+        HttpConfig::new()
+            .with_max_streams_per_client(2)
+            .with_detached_stream_ttl(Duration::from_secs(2)),
+    );
+    let mut mine = Vec::new();
+    for _ in 0..3 {
+        mine.push(open_and_hang_up(&app, [192, 0, 2, 1]).await);
+    }
+    let theirs = open_and_hang_up(&app, [192, 0, 2, 2]).await;
+    // Every stream notices its connection is gone well within this, and
+    // none has waited out its TTL yet.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let mut resumed = 0;
+    for (sid, id) in &mine {
+        let resp = app
+            .clone()
+            .oneshot(from([192, 0, 2, 1], resume_get(sid, id)))
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::OK {
+            resumed += 1;
+        }
+    }
+    assert_eq!(resumed, 2, "the caller's share is 2");
+    let resp = app
+        .clone()
+        .oneshot(from([192, 0, 2, 2], resume_get(&theirs.0, &theirs.1)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "another caller has its own");
+}

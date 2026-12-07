@@ -319,9 +319,14 @@ impl HttpConfig {
         self
     }
 
-    /// Bound detached resumable `GET` background tasks waiting for a client to
-    /// reconnect (default 256). Over it, opening a new resumable `GET` stream
-    /// answers `503 Service Unavailable`.
+    /// Bound the session `GET` streams waiting, with no connection attached,
+    /// for their clients to resume them (default 256; needs an
+    /// [event store](Self::with_event_store)). Each caller may hold its
+    /// [per-client share](Self::with_max_streams_per_client) of them. A
+    /// stream that loses its connection when there is no room ends instead
+    /// of waiting, and its client opens a fresh one. A stream with a
+    /// connection attached doesn't count: those are bounded by
+    /// [`with_max_streams`](Self::with_max_streams).
     #[must_use]
     pub fn with_max_detached_streams(mut self, limit: usize) -> Self {
         self.max_detached_streams = limit.max(1);
