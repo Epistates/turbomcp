@@ -16,7 +16,9 @@ use turbomcp::prelude::*;
 ```
 
 The prelude still brings in the macros, `McpResult`, `McpError`, the per-RPC
-context types, and `run_stdio`.
+context types, `run_stdio`, and the types a tool takes and returns (`Json`,
+`Image`, `Audio`, `Params`). The HTTP transport's `Http` and `HttpConfig` come
+from `turbomcp::http`.
 
 ## Tool return types
 
