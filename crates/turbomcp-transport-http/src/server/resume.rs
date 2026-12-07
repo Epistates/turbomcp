@@ -615,8 +615,13 @@ pub(super) struct ResumableStreams {
 pub(super) struct Recorder(Handle);
 
 /// The side of a held stream (see [`ResumableStreams::open_held`]) that
-/// decides whether a client will ever see its id.
-pub(super) struct Publisher(Handle);
+/// decides whether a client will ever see its id. Dropped without
+/// publishing (its client hung up before the response began), it abandons
+/// the stream: nobody can name it, so nothing it sends is kept.
+pub(super) struct Publisher {
+    handle: Handle,
+    published: bool,
+}
 
 /// A stream's store, ids and live state, shared by its two sides.
 struct Handle {
@@ -625,6 +630,9 @@ struct Handle {
     session: String,
     stream: String,
     live: LiveStream,
+    /// Set when a held stream's [`Publisher`] is dropped unpublished. Apart
+    /// from `live`, whose lock a drop can't wait for.
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ResumableStreams {
@@ -675,13 +683,17 @@ impl ResumableStreams {
         attached: mpsc::Sender<Numbered>,
     ) -> (Recorder, Publisher) {
         let stream = self.stream(store, session, attached, true);
-        let publisher = Publisher(Handle {
-            streams: self.clone(),
-            store: Arc::clone(&stream.store),
-            session: stream.session.clone(),
-            stream: stream.stream.clone(),
-            live: Arc::clone(&stream.live),
-        });
+        let publisher = Publisher {
+            handle: Handle {
+                streams: self.clone(),
+                store: Arc::clone(&stream.store),
+                session: stream.session.clone(),
+                stream: stream.stream.clone(),
+                live: Arc::clone(&stream.live),
+                abandoned: Arc::clone(&stream.abandoned),
+            },
+            published: false,
+        };
         (Recorder(stream), publisher)
     }
 
@@ -704,6 +716,7 @@ impl ResumableStreams {
                 held: held.then(Vec::new),
                 finished: false,
             })),
+            abandoned: Arc::default(),
         }
     }
 
@@ -754,7 +767,7 @@ impl ResumableStreams {
 impl Publisher {
     /// The stream's id, as event ids carry it.
     pub(super) fn id(&self) -> &str {
-        &self.0.stream
+        &self.handle.stream
     }
 
     /// A response is about to carry the stream's id, so a client may resume
@@ -763,35 +776,55 @@ impl Publisher {
     /// Under the stream's lock, as recording is, so a resume (which needs the
     /// id, so comes after this) finds every event before `next_seq` in the
     /// store.
-    pub(super) async fn publish(self) {
+    pub(super) async fn publish(mut self) {
+        self.published = true;
         let Handle {
             streams,
             store,
             session,
             stream,
             live: shared,
-        } = self.0;
+            ..
+        } = &self.handle;
         let mut live = shared.lock().await;
         let Some(held) = live.held.take() else {
             return;
         };
-        if streams.is_deleted(&session) {
+        if streams.is_deleted(session) {
             return;
         }
         for (seq, message) in &held {
-            if let Err(e) = store.append(&session, &stream, *seq, message).await {
+            if let Err(e) = store.append(session, stream, *seq, message).await {
                 tracing::warn!(error = %e, "could not record an event; it can't be replayed");
             }
         }
         if live.finished {
-            if let Err(e) = store.complete(&session, &stream).await {
+            if let Err(e) = store.complete(session, stream).await {
                 tracing::warn!(error = %e, "could not mark a stream complete");
             }
         } else {
             streams
                 .live
                 .lock()
-                .insert((session, stream), Arc::clone(&shared));
+                .insert((session.clone(), stream.clone()), Arc::clone(shared));
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        self.handle
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        // What it holds already goes now, if the recorder isn't mid-event;
+        // if it is, its next event finds the stream abandoned.
+        if let Ok(mut live) = self.handle.live.try_lock()
+            && let Some(held) = &mut live.held
+        {
+            *held = Vec::new();
         }
     }
 }
@@ -834,6 +867,11 @@ impl Recorder {
             let seq = live.next_seq;
             live.next_seq += 1;
             if let Some(held) = &mut live.held {
+                if self.0.abandoned.load(std::sync::atomic::Ordering::Acquire) {
+                    // Still held, so never recorded, but kept for nobody.
+                    *held = Vec::new();
+                    return;
+                }
                 held.push((seq, message.clone()));
             } else if self.0.streams.is_deleted(session) {
                 return;
@@ -879,6 +917,7 @@ impl Recorder {
             session,
             stream,
             live,
+            ..
         } = self.0;
         {
             let mut live = live.lock().await;
@@ -1232,6 +1271,34 @@ mod tests {
             assert!(!kept(&store, &session, "r5"), "the first to finish went");
             assert!(kept(&store, &session, "r3") && kept(&store, &session, "r1"));
         }
+    }
+
+    /// A held stream whose response went away unpublished (its client hung
+    /// up before the upgrade) keeps nothing: no client can ever name it. Its
+    /// call ran on, and every message it sent was held until the call ended,
+    /// an hour of progress for an hour-long call.
+    #[tokio::test]
+    async fn an_abandoned_held_stream_keeps_nothing() {
+        let store = Arc::new(InMemoryEventStore::new());
+        let streams = ResumableStreams::default();
+        let (tx, rx) = mpsc::channel(8);
+        let (recorder, publisher) = streams.open_held(store.clone(), "s", tx);
+        recorder.emit(note(1)).await;
+        drop((publisher, rx));
+        for n in 2..=100 {
+            recorder.emit(note(n)).await;
+        }
+        let held = recorder
+            .0
+            .live
+            .lock()
+            .await
+            .held
+            .as_ref()
+            .map_or(0, Vec::len);
+        assert_eq!(held, 0, "{held} messages held for nobody");
+        recorder.finish().await;
+        assert_eq!(store.lock().streams, 0, "nor does the store");
     }
 
     /// A held stream reaches the store only once published, whether that
