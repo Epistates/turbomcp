@@ -5,8 +5,10 @@
 //!
 //! The framing lives in [`LineTransport`], generic over any async byte streams,
 //! so it is unit-testable over an in-memory pipe. [`StdioTransport`]/[`stdio`]
-//! specialize it to stdin/stdout; [`serve_stdio`] pairs it with a service (the
-//! dispatcher).
+//! specialize it to stdin/stdout. A server serves it with
+//! `server.serve(stdio())`, which wires the session adapter and closes listen
+//! streams at shutdown; a transport author drives a bare service with
+//! [`serve_with`](crate::serve_with)`(stdio(), service, config)`.
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Stdout};
 use tokio::sync::mpsc;
@@ -15,7 +17,7 @@ use tokio_util::io::StreamReader;
 use turbomcp_core::codec::{Bytes, Codec, CodecError, DefaultCodec, decode_message};
 use turbomcp_core::{InvalidFrame, JsonRpcMessage};
 
-use crate::{McpService, ProtocolError, ServeConfig, Transport};
+use crate::Transport;
 
 /// Failures from the line transport.
 #[derive(Debug, thiserror::Error)]
@@ -613,36 +615,6 @@ impl tokio::io::AsyncRead for StdinReader {
             None => std::task::Poll::Ready(Ok(())),
         }
     }
-}
-
-/// Serve `service` over stdin/stdout until the peer closes stdin, exactly as
-/// given. For a stateful (`initialize`-handshake) client to work, `service`
-/// has to be wrapped in the server's `LegacySessionAdapter`, which stamps the
-/// connection's session onto every later request; the facade's
-/// `ServerBuilder::serve(stdio())` does that for you.
-///
-/// # Errors
-/// Propagates transport and service errors from the driver loop.
-pub async fn serve_stdio<S>(service: S) -> Result<(), ProtocolError>
-where
-    S: McpService + Clone,
-    S::Future: Send + 'static,
-{
-    crate::serve(stdio(), service).await
-}
-
-/// Serve `service` over stdin/stdout with explicit [`ServeConfig`] — the entry
-/// point when you need a shutdown token, drain timeout, or concurrency bound.
-///
-/// # Errors
-/// Propagates transport and service errors from the driver loop.
-pub async fn serve_stdio_with<S>(service: S, config: ServeConfig) -> Result<(), ProtocolError>
-where
-    S: McpService + Clone,
-    S::Future: Send + 'static,
-{
-    let transport = stdio().with_write_timeout(Some(config.write_timeout));
-    crate::serve_with(transport, service, config).await
 }
 
 #[cfg(test)]

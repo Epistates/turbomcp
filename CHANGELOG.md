@@ -124,6 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caller's subscribers only. Code that relayed `changes()` itself should
   call `forward_changes_to`.
 - **Closing listens names the connection.** `ServerHandle::close_subscriptions`, `VersionDispatcher::close_subscriptions` and `close_then_shut_down` take the connection whose listens to close: `None` closes every connection's, as before. A hand-written `ServerHandle` adds the parameter, and code that closes everything at shutdown (an axum embedding, say) passes `None`.
+- **`serve_stdio` and `serve_stdio_with` are gone.** Serve a server with `server.serve(stdio())` (or `server.serve(Pipe::new(stdio()).with_config(config))` for a shutdown token or limits). A bare service is `serve_with(stdio(), service, config)`.
 
 
 ### Breaking Changes & Security Hardening
@@ -173,6 +174,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Contradictory `ProtocolVersion` constants** (`turbomcp-core`). `STATEFUL` listed the two stateful revisions this build supports, while `is_stateful()` is also true of `2024-11-05` and `2025-03-26`, so the two answered "is this version stateful?" differently. The constant is now `SUPPORTED_STATEFUL`, which says what it lists. `STATELESS` (always `[V2026_07_28]`, the same as `is_stateless()`) and `is_recognized()` (nothing read it) are removed.
 - **The `test-util` feature** (`turbomcp-core`). It only made `RequestContext::test_default()` available, which it now always is.
 - **`JsonRpcMessage::from_value` and `InvalidFrame::invalid`** (`turbomcp-core`). They decoded a frame that was already a `serde_json::Value`, where a key given twice has already collapsed into one, so they accepted frames that `decode_message` and every transport refuse. Decode from bytes with `codec::decode_message`, which says which error a bad frame is owed.
+- **Breaking:** `turbomcp_service::io::serve_stdio` and `serve_stdio_with`. They served a raw service, so a stateful client failed after `initialize` unless you added the session adapter yourself, and listen streams were cut off at shutdown instead of closed. `server.serve(stdio())` does all of that; a transport author driving a bare service uses `serve_with(stdio(), service, config)`.
+
 
 ### Fixed
 

@@ -16,7 +16,7 @@
 //!    not know.
 //!
 //! The adapter is itself an `McpService`, so it slots into `serve`/
-//! `serve_stdio` wherever a bare dispatcher would.
+//! `serve_with` wherever a bare dispatcher would.
 //!
 //! The session id travels in the request's extensions, so a client can't name
 //! someone else's session: there is nothing in the message to forge.
