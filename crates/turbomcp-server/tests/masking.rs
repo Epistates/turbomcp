@@ -102,7 +102,7 @@ fn tool(name: &str) -> Value {
 
 fn is_reference(text: &str) -> bool {
     text.strip_prefix("internal error (ref: ")
-        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.strip_suffix("; details in the server log)"))
         .is_some_and(uuid_like)
 }
 

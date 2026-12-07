@@ -22,6 +22,10 @@ impl HelloServer {
 
 #[tokio::main]
 async fn main() -> Result<(), turbomcp::ProtocolError> {
-    // Logs MUST go to stderr — stdout carries the MCP protocol framing.
+    // Logs go to stderr: stdout carries the protocol. An internal error's
+    // details land here, since the client only gets a reference to them.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
     HelloServer.run_stdio().await
 }

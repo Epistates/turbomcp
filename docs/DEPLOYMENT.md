@@ -20,14 +20,16 @@ builder's `.layer(…)`), not a bare dispatcher, or authenticated legacy
 sessions are refused for want of a session terminator. Put TLS at the server or a trusted
 reverse proxy; configure allowed hosts/origins and trusted proxies explicitly.
 
-**Mask internal errors in production.** By default an internal error's text
-reaches the client, as a JSON-RPC `-32603` or a tool's `isError` text: handy
-while developing, and a leak in production, where that text is often a SQL
-statement, a hostname or a connection string (`?` on a library error builds
-one with its whole cause chain). `ServerBuilder::with_masked_internal_errors()`
-answers `internal error (ref: <id>)` instead and logs the original under the
-same `error_ref`. Errors meant for the model (`McpError::tool_execution_failed`,
-invalid arguments) are unchanged.
+**Internal errors are masked by default.** An internal error's text is often a
+SQL statement, a hostname or a connection string (`?` on a library error builds
+one with its whole cause chain), so the client gets
+`internal error (ref: <id>; details in the server log)` as a JSON-RPC `-32603`
+or a tool's `isError` text, and the original is logged through `tracing` at
+`error` under the same `error_ref`. Install a `tracing` subscriber to see it
+(on stderr for a stdio server: stdout carries the protocol).
+`ServerBuilder::with_verbose_internal_errors()` sends the text itself, which is
+handy while developing. Errors meant for the model
+(`McpError::tool_execution_failed`, invalid arguments) are never masked.
 
 A callable tool must resolve through `WithTools::lookup_tool`. Macro-generated
 tools have a direct lookup with process-lifetime cached metadata; custom schema

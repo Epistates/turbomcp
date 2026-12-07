@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes & Security Hardening
 
-- **Safe-by-default internal error masking**: `turbomcp_core::McpError::to_jsonrpc_error` now redacts `Internal(_)` details to `"Internal error"` by default (use `to_jsonrpc_error_verbose` when operator detail is needed). `ServerConfig::mask_internal_errors` now defaults to `true` (clients receive `"internal error (ref: <uuid>)"` while full details remain logged under `error_ref`); opt out in development/tests via `ServerBuilder::with_verbose_internal_errors()`.
+- **Safe-by-default internal error masking**: `turbomcp_core::McpError::to_jsonrpc_error` now redacts `Internal(_)` details to `"Internal error"` by default (use `to_jsonrpc_error_verbose` when operator detail is needed). `ServerConfig::mask_internal_errors` now defaults to `true` (clients receive `"internal error (ref: <uuid>; details in the server log)"` while full details are logged through `tracing` under `error_ref`, so install a subscriber, on stderr for stdio); opt out in development/tests via `ServerBuilder::with_verbose_internal_errors()`.
 - **Decoupled crate features & standalone ergonomics**:
   - `turbomcp-transport-http` dropped its `turbomcp-client` dependency (`connect_http` moved to `turbomcp::client::connect_http`), and `websocket-client` is now standalone without pulling in `reqwest` or `eventsource-stream`.
   - `turbomcp-service` gates stdio I/O (`pub mod io`) behind `default = ["stdio"]` and promotes its internal SPI to `pub mod spi`.

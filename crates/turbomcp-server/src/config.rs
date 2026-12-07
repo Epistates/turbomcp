@@ -330,8 +330,10 @@ impl ServerConfig {
     /// and often wraps what a client should not see: a SQL statement, a
     /// hostname, a connection string. Every internal error the server answers
     /// (a JSON-RPC `-32603`, or a tool's `isError` text) reads
-    /// `internal error (ref: <id>)`, and the original is logged through
-    /// `tracing` at `error` under the same `error_ref`. Errors meant for the
+    /// `internal error (ref: <id>; details in the server log)`, and the
+    /// original is logged through `tracing` at `error` under the same
+    /// `error_ref`, so install a `tracing` subscriber (on stderr for stdio)
+    /// to see it. Errors meant for the
     /// model (`McpError::tool_execution_failed`, invalid arguments) are
     /// unchanged. Use [`with_verbose_internal_errors`](Self::with_verbose_internal_errors)
     /// in local development or tests if you want raw internal messages on the

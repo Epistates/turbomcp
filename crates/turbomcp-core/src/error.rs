@@ -738,8 +738,9 @@ impl From<serde_json::Error> for McpError {
 impl McpError {
     /// An [`McpError::Internal`] carrying `error` and every cause behind it
     /// (`outer: cause: root`), so `?` on a library error keeps the chain the
-    /// operator needs. With `ServerBuilder::with_masked_internal_errors` the text
-    /// goes to the server's log, not the client.
+    /// operator needs. A server masks internal errors by default, so the text
+    /// goes to its log, not the client
+    /// (`ServerBuilder::with_verbose_internal_errors` sends it).
     #[must_use]
     pub fn from_error(error: &(dyn core::error::Error + 'static)) -> Self {
         use core::fmt::Write as _;
