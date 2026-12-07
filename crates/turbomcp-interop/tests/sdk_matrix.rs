@@ -6,19 +6,29 @@
 //! `add` tool that prints `READY <port>`, and a client that connects to a
 //! URL, lists the tools, calls `add(2, 3)` and prints a JSON line.
 //!
+//! Against the TypeScript SDK the matrix also runs the server-to-client
+//! paths, where implementations most often disagree: `client_flows.mjs` and
+//! `server_flows.mjs` answer an elicitation, report and collect progress, and
+//! cancel a running call, against turbomcp's [`Flows`] server and client.
+//!
 //! A peer whose toolchain (`node`, `uv`, `go`) is missing is skipped with a
 //! note, so the suite runs anywhere; CI sets `TURBOMCP_INTEROP_REQUIRE=1`,
 //! which turns a skip into a failure.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::OnceCell;
-use turbomcp::client::{ClientBuilder, ConnectMode, connect_http};
+use turbomcp::client::{
+    CallOptions, ClientBuilder, ClientResult, ConnectMode, ElicitationHandler, HandlerContext,
+    async_trait, connect_http,
+};
 use turbomcp::http::{Http, HttpConfig};
 use turbomcp::prelude::*;
 
@@ -31,6 +41,101 @@ impl Adder {
     #[tool]
     async fn add(&self, a: i64, b: i64) -> String {
         (a + b).to_string()
+    }
+}
+
+/// The server-to-client paths: a tool that elicits, one that reports
+/// progress, and one that runs until it is cancelled.
+#[derive(Clone, Default)]
+struct Flows {
+    /// The ids of the `wait` calls that ended by cancellation.
+    cancelled: Arc<Mutex<HashSet<String>>>,
+}
+
+/// The form `confirm` asks for, on both sides of the matrix.
+fn confirm_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"],
+    })
+}
+
+#[server(name = "turbomcp-flows", version = "1.0.0")]
+impl Flows {
+    /// Ask the user to confirm.
+    #[tool]
+    async fn confirm(&self, ctx: &CallToolContext, what: String) -> McpResult<String> {
+        let outcome = ctx
+            .client
+            .elicit(
+                "confirm",
+                neutral::ElicitParams::new(format!("Confirm {what}?"), confirm_schema()),
+            )
+            .await?;
+        let ok = matches!(outcome.action, neutral::ElicitAction::Accept)
+            && outcome.content.get("ok") == Some(&json!(true));
+        Ok(if ok {
+            format!("confirmed {what}")
+        } else {
+            format!("declined {what}")
+        })
+    }
+
+    /// Count, reporting progress.
+    #[tool]
+    async fn count(&self, ctx: &CallToolContext, to: u32) -> String {
+        for i in 1..=to {
+            ctx.progress
+                .report(f64::from(i), Some(f64::from(to)), None)
+                .await;
+        }
+        format!("counted to {to}")
+    }
+
+    /// Wait until cancelled.
+    #[tool]
+    async fn wait(&self, ctx: &CallToolContext, id: String) -> String {
+        // A cancelled handler either sees its token or is dropped, whichever
+        // the dispatcher gets to first; the guard records both.
+        struct Recorded(Arc<Mutex<HashSet<String>>>, String);
+        impl Drop for Recorded {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().insert(std::mem::take(&mut self.1));
+            }
+        }
+        let _recorded = Recorded(Arc::clone(&self.cancelled), id);
+        ctx.progress.report(1.0, None, None).await;
+        ctx.base.cancellation.cancelled().await;
+        "cancelled".into()
+    }
+
+    /// Whether `wait` saw its cancellation.
+    #[tool]
+    async fn was_cancelled(&self, id: String) -> String {
+        self.cancelled.lock().unwrap().contains(&id).to_string()
+    }
+}
+
+/// turbomcp's elicitation handler in the matrix: accepts, and records what
+/// it was asked.
+#[derive(Clone, Default)]
+struct Confirmer(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl ElicitationHandler for Confirmer {
+    async fn elicit(
+        &self,
+        _ctx: &HandlerContext,
+        request: neutral::ElicitParams,
+    ) -> ClientResult<neutral::ElicitOutcome> {
+        self.0.lock().unwrap().push(request.message);
+        let mut content = Map::new();
+        content.insert("ok".into(), json!(true));
+        Ok(neutral::ElicitOutcome::new(
+            neutral::ElicitAction::Accept,
+            content,
+        ))
     }
 }
 
@@ -154,7 +259,13 @@ impl Sdk {
 
     /// Start the peer's server; its URL once it says it is serving.
     async fn serve(self) -> (PeerServer, String) {
-        let mut command = self.command("server");
+        self.serve_as("server").await
+    }
+
+    /// Start the peer program `role` as a server; its URL once it says it
+    /// is serving.
+    async fn serve_as(self, role: &str) -> (PeerServer, String) {
+        let mut command = self.command(role);
         // Its own process group: `uv run` and `go run` start the real server
         // as a grandchild, which killing the direct child leaves running
         // (holding the test's stdout open, so the run never ends).
@@ -183,11 +294,17 @@ impl Sdk {
 
     /// Run the peer's client against `url` in `era`; what it printed.
     async fn call(self, url: &str, era: &str) -> Value {
+        self.call_as("client", url, era).await
+    }
+
+    /// Run the peer program `role` as a client against `url` in `era`; what
+    /// it printed.
+    async fn call_as(self, role: &str, url: &str, era: &str) -> Value {
         // stderr is captured, not inherited, so a failure carries its own
         // reason instead of leaving it interleaved with the other peers' output.
         let out = tokio::time::timeout(
             Duration::from_secs(120),
-            self.command("client").args([url, era]).output(),
+            self.command(role).args([url, era]).output(),
         )
         .await
         .expect("the peer client finishes")
@@ -226,12 +343,20 @@ impl Drop for PeerServer {
 
 /// Serve [`Adder`] over HTTP on an ephemeral port.
 async fn turbomcp_server() -> (String, turbomcp::CancellationToken) {
+    serve_turbomcp(Adder).await
+}
+
+/// Serve `server` over HTTP on an ephemeral port.
+async fn serve_turbomcp<S>(server: S) -> (String, turbomcp::CancellationToken)
+where
+    S: McpServerCore + Clone + Send + Sync + 'static,
+{
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let shutdown = turbomcp::CancellationToken::new();
-    tokio::spawn(Adder.into_server().serve(
+    tokio::spawn(server.into_server().serve(
         Http::listener(listener).with_config(HttpConfig::new().with_shutdown(shutdown.clone())),
     ));
     (url, shutdown)
@@ -287,6 +412,124 @@ async fn turbomcp_drives_peer_server(sdk: Sdk) {
     }
 }
 
+/// The peer's client answers turbomcp's elicitation, collects its progress
+/// and cancels its running call, in both eras.
+async fn peer_client_flows(sdk: Sdk) {
+    if !sdk.ready().await {
+        return;
+    }
+    let server = Flows::default();
+    let (url, shutdown) = serve_turbomcp(server).await;
+    for era in ["legacy", "modern"] {
+        let seen = sdk.call_as("client_flows", &url, era).await;
+        assert_eq!(
+            seen,
+            json!({
+                "asked": ["Confirm the deploy?"],
+                "confirmed": "confirmed the deploy",
+                "progress": [[1, 3], [2, 3], [3, 3]],
+                "counted": "counted to 3",
+                "aborted": true,
+                "cancelled": true,
+            }),
+            "{sdk:?} client, {era} era"
+        );
+    }
+    shutdown.cancel();
+}
+
+/// turbomcp's client answers the peer server's elicitation, collects its
+/// progress and cancels its running call, in both eras.
+async fn turbomcp_client_flows(sdk: Sdk) {
+    if !sdk.ready().await {
+        return;
+    }
+    let (_child, url) = sdk.serve_as("server_flows").await;
+    for (mode, era) in [
+        (ConnectMode::Stateful, ProtocolVersion::V2025_11_25),
+        (ConnectMode::Stateless, ProtocolVersion::V2026_07_28),
+    ] {
+        let confirmer = Confirmer::default();
+        let client = connect_http(
+            ClientBuilder::new("turbomcp-interop", "1.0.0")
+                .with_connect_mode(mode)
+                .with_elicitation(confirmer.clone()),
+            &url,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{sdk:?} server, {era}: connect: {e}"));
+        assert_eq!(client.protocol_version(), &era, "{sdk:?} server");
+
+        let confirmed = client
+            .call_tool("confirm", json!({ "what": "the deploy" }))
+            .await
+            .expect("confirm");
+        assert_eq!(
+            confirmed.text_content().as_deref(),
+            Some("confirmed the deploy"),
+            "{sdk:?} server, {era}"
+        );
+        assert_eq!(
+            *confirmer.0.lock().unwrap(),
+            ["Confirm the deploy?"],
+            "{sdk:?} server, {era}"
+        );
+
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reports);
+        let options = CallOptions::new()
+            .on_progress(move |p| sink.lock().unwrap().push((p.progress, p.total)));
+        let counted = client
+            .call_tool_with("count", json!({ "to": 3 }), &options)
+            .await
+            .expect("count");
+        assert_eq!(
+            counted.text_content().as_deref(),
+            Some("counted to 3"),
+            "{sdk:?} server, {era}"
+        );
+        // A report can trail the result it belongs to (they travel as
+        // separate messages), so wait for it rather than read once.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while reports.lock().unwrap().len() < 3 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *reports.lock().unwrap(),
+            [(1.0, Some(3.0)), (2.0, Some(3.0)), (3.0, Some(3.0))],
+            "{sdk:?} server, {era}"
+        );
+
+        // Cancel on the first report, which says the call is running.
+        let id = format!("turbomcp-{era}");
+        let token = turbomcp::CancellationToken::new();
+        let on_report = token.clone();
+        let options = CallOptions::new()
+            .with_cancellation(token)
+            .on_progress(move |_| on_report.cancel());
+        let ended = client
+            .call_tool_with("wait", json!({ "id": id }), &options)
+            .await;
+        assert!(ended.is_err(), "{sdk:?} server, {era}: {ended:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = client
+                .call_tool("was_cancelled", json!({ "id": id }))
+                .await
+                .expect("was_cancelled");
+            if seen.text_content().as_deref() == Some("true") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{sdk:?} server, {era}: the server never saw the cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        client.close().await;
+    }
+}
+
 use turbomcp_core::ProtocolVersion;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -317,4 +560,14 @@ async fn go_client_drives_turbomcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turbomcp_drives_go_server() {
     turbomcp_drives_peer_server(Sdk::Go).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typescript_client_answers_turbomcp_server() {
+    peer_client_flows(Sdk::TypeScript).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turbomcp_client_answers_typescript_server() {
+    turbomcp_client_flows(Sdk::TypeScript).await;
 }
