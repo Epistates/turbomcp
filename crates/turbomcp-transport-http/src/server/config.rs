@@ -310,9 +310,17 @@ impl HttpConfig {
         self
     }
 
-    /// The most concurrent TCP connections accepted from any single peer IP
-    /// (default 128). Over it, new connections from that IP are immediately
-    /// closed so a single host cannot starve the listener's connection slots.
+    /// The most concurrent TCP connections accepted from any one client
+    /// (default 128). Over it, a new connection from that client is closed at
+    /// once, so a single host cannot starve the listener's connection slots.
+    /// A client is its socket peer's address, an IPv6 one by its `/64`.
+    ///
+    /// A peer listed in [`with_trusted_proxies`](Self::with_trusted_proxies)
+    /// is not held to this: its connections carry every client behind it,
+    /// and the request and stream limits count those by the address it
+    /// forwards. Behind a reverse proxy, list it there, or the whole server
+    /// is capped at this many connections. Applies to the listener
+    /// [`Http`](crate::Http) runs.
     #[must_use]
     pub fn with_max_connections_per_ip(mut self, limit: usize) -> Self {
         self.max_connections_per_ip = limit.max(1);

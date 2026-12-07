@@ -453,6 +453,7 @@ async fn serve_listener<H: ServerHandle>(
     let limits = Limits {
         connections: config.max_connections,
         connections_per_ip: config.max_connections_per_ip,
+        trusted_proxies: config.trusted_proxies.clone().into(),
         header_read_timeout: config.header_read_timeout,
     };
     if let Ok(addr) = listener.local_addr() {
@@ -501,44 +502,72 @@ async fn serve_listener<H: ServerHandle>(
 struct Limits {
     connections: usize,
     connections_per_ip: usize,
+    trusted_proxies: Arc<[IpNet]>,
     header_read_timeout: std::time::Duration,
 }
 
-/// Per-IP concurrent connection tracker with RAII release on connection close.
-#[derive(Clone, Default)]
+/// How many connections each client has open.
+type ConnectionCounts = Arc<parking_lot::Mutex<std::collections::HashMap<RateKey, usize>>>;
+
+/// Open connections per client, each counted until it closes.
+///
+/// A client is its address as every per-client limit counts it
+/// ([`RateKey::client`]: an IPv6 address by its `/64`, which one host can
+/// rotate through). A trusted proxy is no one client: its connections carry
+/// every client behind it, whose fairness the request limits keep, by the
+/// address it forwards. Counting it as one capped the whole server at the
+/// per-IP limit, with the proxy dropping the rest.
+#[derive(Clone)]
 struct PerIpConnections {
-    counts: Arc<parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    counts: ConnectionCounts,
+    trusted_proxies: Arc<[IpNet]>,
 }
 
+/// One connection's place in [`PerIpConnections`], given back when it
+/// closes. A trusted proxy's connection holds none.
 struct IpConnGuard {
-    counts: Arc<parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
-    ip: std::net::IpAddr,
+    counted: Option<(ConnectionCounts, RateKey)>,
 }
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
-        let mut map = self.counts.lock();
-        if let Some(n) = map.get_mut(&self.ip) {
+        let Some((counts, client)) = self.counted.take() else {
+            return;
+        };
+        let mut map = counts.lock();
+        if let Some(n) = map.get_mut(&client) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                map.remove(&self.ip);
+                map.remove(&client);
             }
         }
     }
 }
 
 impl PerIpConnections {
-    fn try_acquire(&self, ip: std::net::IpAddr, limit: usize) -> Option<IpConnGuard> {
-        let ip = ip.to_canonical();
+    fn new(trusted_proxies: Arc<[IpNet]>) -> Self {
+        Self {
+            counts: Arc::default(),
+            trusted_proxies,
+        }
+    }
+
+    /// A place for one more connection from `peer`, or `None` when its
+    /// client already has `limit` open.
+    fn try_acquire(&self, peer: std::net::IpAddr, limit: usize) -> Option<IpConnGuard> {
+        let peer = peer.to_canonical();
+        if self.trusted_proxies.iter().any(|net| net.contains(&peer)) {
+            return Some(IpConnGuard { counted: None });
+        }
+        let client = RateKey::client(peer);
         let mut map = self.counts.lock();
-        let count = map.entry(ip).or_insert(0);
+        let count = map.entry(client.clone()).or_insert(0);
         if *count >= limit {
             return None;
         }
         *count += 1;
         Some(IpConnGuard {
-            counts: Arc::clone(&self.counts),
-            ip,
+            counted: Some((Arc::clone(&self.counts), client)),
         })
     }
 }
@@ -618,7 +647,7 @@ async fn accept(
     use tower::ServiceExt as _;
 
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
-    let per_ip = PerIpConnections::default();
+    let per_ip = PerIpConnections::new(Arc::clone(&limits.trusted_proxies));
     let connections = TaskTracker::new();
     // Auto HTTP/1.1 + HTTP/2: browsers and HTTP/2 clients multiplex SSE,
     // `subscriptions/listen`, and POSTs over one connection without hitting
@@ -772,6 +801,40 @@ mod tests {
                 .header("mcp-protocol-version", "2025-11-25");
         }
         request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn ip(addr: &str) -> std::net::IpAddr {
+        addr.parse().unwrap()
+    }
+
+    /// An IPv6 host counts by its `/64`, as for every other per-client
+    /// limit: keyed by the full address, one host walked past the cap by
+    /// rotating through its `/64`.
+    #[test]
+    fn connections_are_counted_per_client_and_a_trusted_proxy_is_not() {
+        let per_ip = PerIpConnections::new(Arc::from(["10.0.0.0/8".parse::<IpNet>().unwrap()]));
+        let _held = per_ip.try_acquire(ip("2001:db8:1:2::1"), 1).unwrap();
+        assert!(per_ip.try_acquire(ip("2001:db8:1:2::2"), 1).is_none());
+        assert!(per_ip.try_acquire(ip("2001:db8:1:3::1"), 1).is_some());
+
+        let v4 = per_ip.try_acquire(ip("203.0.113.7"), 1).unwrap();
+        assert!(
+            per_ip.try_acquire(ip("::ffff:203.0.113.7"), 1).is_none(),
+            "an IPv4-mapped peer is its IPv4 client"
+        );
+        drop(v4);
+        assert!(per_ip.try_acquire(ip("203.0.113.7"), 1).is_some());
+
+        let _proxied: Vec<_> = (0..10)
+            .map(|_| per_ip.try_acquire(ip("10.1.2.3"), 1).unwrap())
+            .collect();
+        assert!(
+            !per_ip
+                .counts
+                .lock()
+                .contains_key(&RateKey::client(ip("10.1.2.3"))),
+            "nothing is counted for the proxy"
+        );
     }
 
     /// Ending a session is the dispatcher's to signal, and it does: it
