@@ -151,6 +151,41 @@ pub fn wide_call_named(name: &str) -> JsonRpcRequest {
     )
 }
 
+/// An `initialize` for the `2025-11-25` wire, from a client that says what
+/// real ones say about themselves.
+pub fn legacy_initialize() -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        0,
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {
+                "roots": { "listChanged": true },
+                "sampling": { "context": {}, "tools": {} },
+                "elicitation": { "form": {}, "url": {} },
+                "experimental": { "vendor.example/feature": { "enabled": true, "modes": ["a", "b", "c"] } },
+            },
+            "clientInfo": {
+                "name": "bench-client",
+                "title": "Bench Client",
+                "version": "1.2.3",
+                "description": "A client whose handshake carries what real ones carry.",
+                "websiteUrl": "https://client.example.com",
+            },
+        })),
+    )
+}
+
+/// [`tools_call`] on a `2025-11-25` session: no `_meta`, the session says
+/// which revision it is.
+pub fn legacy_tools_call() -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        1,
+        "tools/call",
+        Some(json!({ "name": "add", "arguments": { "a": 2.0, "b": 40.0 } })),
+    )
+}
+
 /// A bearer identity with a realistic claim set (a few KB of JWT body),
 /// which every per-request context clone used to copy.
 pub fn bearer_identity() -> Identity {
