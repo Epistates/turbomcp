@@ -58,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TasksExtension::with_max_run_ms(Some(ms))`. A custom `TaskBackend` reads
   the run limit from the new `NewTask::max_run_ms`, which `NewTask::new`
   sets to the TTL.
+- **`WithResources::watch_resource` and `unwatch_resource` take the
+  subscriber** (`turbomcp-server`). They are now
+  `watch_resource(&self, subscriber: &Subscriber, uri: String)`, and are
+  called once per URI and subscriber (a caller's principal and, on
+  `2025-*`, its session) rather than once per URI. A server that watches a
+  source once for everyone counts its subscribers per URI. To tell only
+  some subscribers of a change, use `ServerNotifier::resource_updated_to`.
+- **`RemoteServer::changes` carries `resources/updated` only under
+  `UpstreamKey::Global`** (`turbomcp-proxy`). Under a per-caller key, an
+  update is its own caller's, and `forward_changes_to` delivers it to that
+  caller's subscribers only. Code that relayed `changes()` itself should
+  call `forward_changes_to`.
 
 ### Breaking Changes & Security Hardening
 
@@ -125,6 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`turbomcp` refuses an option it doesn't know by name** (`turbomcp-cli`). An unknown option before the server (a typo, or an option another subcommand has) was taken for the command to run, so `turbomcp tools --bogus npx …` failed with "could not start upstream `--bogus`". It is now a usage error (exit status 2) that names the option. Everything from the server on is still the server's own, flags included.
 - **Ctrl-C during an operation stops its command server** (`turbomcp-cli`). A command server runs in a process group of its own, which a terminal's `SIGINT` doesn't reach, and the signal ended `turbomcp` without running the cleanup that stops the server, so one that doesn't exit when its stdin closes kept running. `SIGINT` and `SIGTERM` now end the operation and its server, and `turbomcp` exits with status `130`.
 - **A command such as `npx` starts on Windows** (`turbomcp-proxy`, `turbomcp-cli`). `std::process::Command` looks only for `.exe` files, and the commands host configurations name most are `.cmd` shims (`npx` is `npx.cmd`), so they failed as not found. A stdio upstream's bare command name is now resolved through `PATHEXT` in the `PATH` the server gets, as Windows' own shell resolves it, using the `which` crate (a Windows-only dependency).
+- **One caller's resource updates no longer reach another through the gateway** (`turbomcp-server`, `turbomcp-proxy`). Under `UpstreamKey::Principal` or `Session`, a URI one caller watched was subscribed upstream on every caller's connection, and an update any connection reported went to every downstream subscriber of the URI. One caller's upstream could tell another caller something meant for it alone, and the URI could say what the first caller was working on. Each subscriber's watches now go upstream only on the connection that serves it, and an update reaches only the subscribers of the connection that heard it. Under `Global`, one connection serves everyone, as before. To make this possible, the server's watch hooks hear who subscribed (the new `Subscriber`), and `ServerNotifier::resource_updated_to` delivers an update to some subscribers only.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

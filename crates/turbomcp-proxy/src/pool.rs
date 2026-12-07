@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::sync::OnceCell;
 use turbomcp_core::{McpError, McpResult, RequestContext, SessionId};
+use turbomcp_server::Subscriber;
 
 use crate::link::{Lease, Link, Linker, Subject};
 
@@ -60,13 +61,27 @@ struct Slot {
 impl UpstreamKey {
     /// Where `base`'s connection sits in the pool.
     fn of(self, base: &RequestContext) -> Slot {
-        let principal = base.identity.principal_key();
+        self.slot(
+            base.identity.principal_key(),
+            base.extensions.get::<SessionId>(),
+        )
+    }
+
+    /// The pool key of the connection that serves `subscriber`: the one
+    /// whose upstream subscriptions are its watches, and whose updates only
+    /// it (and whoever shares the key) may hear.
+    pub(crate) fn key_for(self, subscriber: &Subscriber) -> String {
+        self.slot(subscriber.principal.clone(), subscriber.session.as_ref())
+            .key
+    }
+
+    /// Where the connection of a caller `principal`, on `session`, sits.
+    fn slot(self, principal: Option<String>, session: Option<&SessionId>) -> Slot {
         let caller = principal
             .as_ref()
             .map_or_else(|| "anonymous".to_owned(), |p| format!("principal:{p}"));
-        let session = base.extensions.get::<SessionId>();
         let (key, shared) = match (self, session) {
-            (Self::Global, _) => ("global".to_owned(), true),
+            (Self::Global, _) => (crate::remote::GLOBAL_KEY.to_owned(), true),
             (Self::Session, Some(s)) => (format!("session:{s}:{caller}"), false),
             (Self::Principal | Self::Session, _) => (caller.clone(), principal.is_none()),
         };
@@ -433,10 +448,20 @@ impl Pool {
                 .get_or_try_init(|| async {
                     let spare = self.spare.lock().take();
                     match spare {
-                        Some(link) if link.is_alive() => Ok(link),
+                        Some(link) if link.is_alive() => {
+                            // It watched nothing while it served no key; it
+                            // now watches what this key's subscribers do.
+                            if link.key().is_none() {
+                                link.adopt(&key);
+                                if let Some(resync) = self.linker.resync.get() {
+                                    resync(Arc::clone(&link), false).await;
+                                }
+                            }
+                            Ok(link)
+                        }
                         _ => {
                             let subject = self.for_callers.then(|| Arc::clone(&cell.subject));
-                            let dialed = self.linker.link(subject).await;
+                            let dialed = self.linker.link(subject, Some(key.clone())).await;
                             match &dialed {
                                 Ok(_) => self.backoff.invalidate(&key),
                                 Err(_) => {

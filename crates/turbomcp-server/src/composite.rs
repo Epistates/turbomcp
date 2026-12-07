@@ -140,7 +140,12 @@ trait Mounted: Send + Sync + 'static {
     fn has_completions(&self) -> bool;
     fn has_logging(&self) -> bool;
     fn capability_flags(&self) -> crate::router::CapabilityFlags;
-    fn watch(&self, uri: String, start: bool) -> Option<BoxFuture<'static, ()>>;
+    fn watch(
+        &self,
+        subscriber: crate::Subscriber,
+        uri: String,
+        start: bool,
+    ) -> Option<BoxFuture<'static, ()>>;
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>>;
     fn on_cancelled(
         &self,
@@ -249,8 +254,14 @@ impl<S: McpServerCore> Mounted for Erased<S> {
     fn capability_flags(&self) -> crate::router::CapabilityFlags {
         self.router.capability_flags(&self.server)
     }
-    fn watch(&self, uri: String, start: bool) -> Option<BoxFuture<'static, ()>> {
-        self.router.dispatch_watch(self.server.clone(), uri, start)
+    fn watch(
+        &self,
+        subscriber: crate::Subscriber,
+        uri: String,
+        start: bool,
+    ) -> Option<BoxFuture<'static, ()>> {
+        self.router
+            .dispatch_watch(self.server.clone(), subscriber, uri, start)
     }
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>> {
         let server = self.server.clone();
@@ -1138,12 +1149,12 @@ impl CompositeServer {
     /// to report; a mount that passes watches on elsewhere must check it
     /// serves the URI first, as `turbomcp-proxy`'s `RemoteServer` does, so
     /// a URI one upstream serves never reaches another.
-    async fn watch_everywhere(&self, uri: String, start: bool) {
+    async fn watch_everywhere(&self, subscriber: &crate::Subscriber, uri: String, start: bool) {
         let hooks = self
             .inner
             .mounts
             .iter()
-            .filter_map(|m| m.server.watch(uri.clone(), start));
+            .filter_map(|m| m.server.watch(subscriber.clone(), uri.clone(), start));
         futures::future::join_all(hooks).await;
     }
 }
@@ -1317,12 +1328,12 @@ impl WithResources for CompositeServer {
         self.any_flag(|f| f.resources_subscribe)
     }
 
-    async fn watch_resource(&self, uri: String) {
-        self.watch_everywhere(uri, true).await;
+    async fn watch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
+        self.watch_everywhere(subscriber, uri, true).await;
     }
 
-    async fn unwatch_resource(&self, uri: String) {
-        self.watch_everywhere(uri, false).await;
+    async fn unwatch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
+        self.watch_everywhere(subscriber, uri, false).await;
     }
 
     async fn list_resources(

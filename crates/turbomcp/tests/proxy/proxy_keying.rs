@@ -79,6 +79,8 @@ struct Farm {
     fail_next: AtomicBool,
     /// Every dial fails: the upstream is down.
     down: AtomicBool,
+    /// Each opened server's notifier, in opening order.
+    notifiers: Mutex<Vec<turbomcp::ServerNotifier>>,
 }
 
 impl Farm {
@@ -91,7 +93,13 @@ impl Farm {
             dial_takes: Mutex::new(Duration::ZERO),
             fail_next: AtomicBool::new(false),
             down: AtomicBool::new(false),
+            notifiers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The notifier of the `n`th server opened (from 1).
+    fn notifier(&self, n: usize) -> turbomcp::ServerNotifier {
+        self.notifiers.lock().unwrap()[n - 1].clone()
     }
 
     fn opened(&self) -> usize {
@@ -106,12 +114,14 @@ impl Farm {
             use turbomcp::testing::TestServer as _;
             let n = farm.opened.fetch_add(1, Ordering::SeqCst) + 1;
             let (server_end, client_end) = turbomcp::memory::pair();
-            let handle = Numbered {
+            let server = Numbered {
                 n,
                 together: Arc::clone(&farm.together),
             }
             .into_server()
-            .into_handle();
+            .layer(tower::layer::util::Identity::new());
+            farm.notifiers.lock().unwrap().push(server.notifier());
+            let handle = server.into_handle();
             let ended = Arc::clone(&farm.ended);
             farm.servers.lock().unwrap().push(tokio::spawn(async move {
                 let _ = server_end.serve(handle).await;
@@ -662,5 +672,109 @@ async fn a_down_upstream_leaves_the_rest_of_the_gateway_serving() {
             .read_resource("note://watched")
             .await
             .unwrap_or_else(|e| panic!("flat {flat}: {e}"));
+    }
+}
+
+/// The notification methods a downstream client heard.
+#[derive(Clone, Default)]
+struct Heard(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl turbomcp::client::NotificationHandler for Heard {
+    async fn on_notification(&self, method: String, _params: Option<Value>) {
+        self.0.lock().unwrap().push(method);
+    }
+}
+
+impl Heard {
+    fn updates(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "notifications/resources/updated")
+            .count()
+    }
+}
+
+/// `name`, authenticated, connected to a gateway server of its own over
+/// `remote` that relays the upstream's changes, with what it hears.
+async fn watching(remote: &RemoteServer, name: &'static str) -> (Client, Heard) {
+    let server = remote
+        .clone()
+        .into_server()
+        .layer(tower::util::MapRequestLayer::new(move |req: McpRequest| {
+            req.with(Identity::bearer(name, Map::new()))
+        }));
+    remote.forward_changes_to(server.notifier());
+    let heard = Heard::default();
+    let client = turbomcp::testing::connect(
+        server,
+        ClientBuilder::new(name, "1.0.0")
+            .with_connect_mode(ConnectMode::Stateful)
+            .with_notifications(heard.clone()),
+    )
+    .await
+    .unwrap();
+    (client, heard)
+}
+
+/// Announce `uri` changed on `upstream` until `heard` hears it.
+async fn until_heard(upstream: &turbomcp::ServerNotifier, uri: &str, heard: &Heard, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while heard.updates() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        upstream.resource_updated(uri).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An update one caller's upstream connection reports reaches that caller
+/// and no other, though both watch the same URI: each caller's upstream may
+/// tell it something different, and the URI alone can say what the caller
+/// is working on. The update used to reach every subscriber of the URI,
+/// and each caller's watches went upstream on every caller's connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_callers_resource_update_never_reaches_another() {
+    for mode in [ConnectMode::Stateful, ConnectMode::Stateless] {
+        let farm = Farm::new();
+        let remote = farm
+            .remote(mode)
+            .with_key(UpstreamKey::Principal)
+            .connect()
+            .await
+            .unwrap();
+        let (ada, ada_heard) = watching(&remote, "ada").await;
+        let (bob, bob_heard) = watching(&remote, "bob").await;
+        assert_eq!(call(&ada, "whoami").await, "1", "{mode:?}");
+        assert_eq!(call(&bob, "whoami").await, "2", "{mode:?}");
+        ada.subscribe_resource("note://watched").await.unwrap();
+        bob.subscribe_resource("note://watched").await.unwrap();
+
+        until_heard(
+            &farm.notifier(1),
+            "note://watched",
+            &ada_heard,
+            &format!("{mode:?}: ada never heard her own update"),
+        )
+        .await;
+        // Long enough for a relay to bob, had there been one.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(bob_heard.updates(), 0, "{mode:?}: bob heard ada's update");
+
+        let ada_before = ada_heard.updates();
+        until_heard(
+            &farm.notifier(2),
+            "note://watched",
+            &bob_heard,
+            &format!("{mode:?}: bob never heard his own update"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            ada_heard.updates(),
+            ada_before,
+            "{mode:?}: ada heard bob's update"
+        );
     }
 }

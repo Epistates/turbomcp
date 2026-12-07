@@ -147,8 +147,10 @@ impl Inputs {
     }
 }
 
-/// The resource URIs downstream clients watch.
-pub(crate) type Watched = Arc<Mutex<std::collections::BTreeSet<String>>>;
+/// The resource URIs downstream clients watch, by the pool key of the
+/// connection that serves them, each with how many subscribers watch it.
+pub(crate) type Watched =
+    Arc<Mutex<std::collections::HashMap<String, std::collections::BTreeMap<String, usize>>>>;
 
 impl Linker {
     /// Hold a new connection's handshake against the first one's. A
@@ -196,8 +198,12 @@ impl Linker {
     }
 
     /// Open a link, for `subject` when it acts for a caller, and run the
-    /// handshake.
-    pub(crate) async fn link(&self, subject: Option<Subject>) -> Result<Arc<Link>, ProxyError> {
+    /// handshake. `key` is the pool key it serves, when it serves one yet.
+    pub(crate) async fn link(
+        &self,
+        subject: Option<Subject>,
+        key: Option<String>,
+    ) -> Result<Arc<Link>, ProxyError> {
         let (tap, _) = broadcast::channel(CHANGE_BUFFER);
         let completions = crate::bridge::completions();
         let mut client = self.client.clone().with_notifications(ChangeTap {
@@ -233,6 +239,7 @@ impl Linker {
             subscribed: AtomicBool::new(false),
             tap: tap.clone(),
             label: self.label.clone(),
+            key: key.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             client,
         });
         {
@@ -286,6 +293,10 @@ pub(crate) struct Link {
     /// Where its change notifications go first.
     tap: broadcast::Sender<Change>,
     label: String,
+    /// The pool key it serves: whose watches it subscribes to upstream, and
+    /// whose subscribers hear the updates it reports. Unset only on the
+    /// startup connection until a key adopts it.
+    key: std::sync::OnceLock<String>,
 }
 
 /// One connection's upstream subscriptions.
@@ -336,6 +347,17 @@ impl Drop for Link {
 }
 
 impl Link {
+    /// The pool key it serves, once one has adopted it.
+    pub(crate) fn key(&self) -> Option<&str> {
+        self.key.get().map(String::as_str)
+    }
+
+    /// Serve `key` (the startup connection, adopted). A link keeps the
+    /// first key it was given.
+    pub(crate) fn adopt(&self, key: &str) {
+        let _ = self.key.set(key.to_owned());
+    }
+
     /// Whether a call is using the connection.
     pub(crate) fn in_use(&self) -> bool {
         self.leases.load(Ordering::Acquire) > 0

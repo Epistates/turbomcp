@@ -504,14 +504,17 @@ impl<S: McpServerCore> VersionDispatcher<S> {
         let supported: Arc<[ProtocolVersion]> = server.supported_versions().into();
         let pending = Arc::new(PendingRequests::with_timeout(config.inline_request_timeout));
         let router = Arc::new(router);
-        // The server hears when a resource gains its first subscriber and
-        // loses its last (`WithResources::watch_resource`), however many
-        // sessions and listen streams come and go in between.
+        // The server hears when a subscriber starts watching a resource and
+        // when it stops (`WithResources::watch_resource`), however many of
+        // its sessions' subscriptions and listen streams come and go in
+        // between.
         let subs = Arc::new(SubscriptionRegistry::default());
         if router.has_resources() {
             let (watching, hooks) = (server.clone(), Arc::clone(&router));
             subs.set_watcher(crate::subscriptions::Watcher::new(Arc::new(
-                move |uri, start| hooks.dispatch_watch(watching.clone(), uri, start),
+                move |subscriber, uri, start| {
+                    hooks.dispatch_watch(watching.clone(), subscriber, uri, start)
+                },
             )));
         }
         // A custom backend keeps its own eviction policy, so the idle timeout
@@ -1465,7 +1468,12 @@ async fn handle_request<S: McpServerCore>(
                         match resource_hidden(shared, router, &server, &ctx, &uri).await {
                             Ok(true) => {}
                             Ok(false) => {
-                                if let Err(e) = subs.legacy_subscribe(sid, ext, uri) {
+                                if let Err(e) = subs.legacy_subscribe(
+                                    sid,
+                                    ext,
+                                    uri,
+                                    ctx.identity.principal_key(),
+                                ) {
                                     return Ok(error_response_for(id, &version, &e));
                                 }
                             }
