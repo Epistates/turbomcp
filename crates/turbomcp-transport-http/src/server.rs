@@ -1,5 +1,6 @@
 //! The server half: an axum endpoint that drives an [`McpService`].
 
+mod body;
 mod card;
 mod config;
 #[cfg(fuzzing)]
@@ -370,15 +371,7 @@ async fn admit(
         Ok(response) => response,
         Err(_) => return deadline_passed(),
     };
-    let (parts, body) = response.into_parts();
-    let stream = futures::stream::unfold(
-        (body.into_data_stream(), slot),
-        |(mut stream, slot)| async move {
-            use futures::StreamExt as _;
-            stream.next().await.map(|chunk| (chunk, (stream, slot)))
-        },
-    );
-    Response::from_parts(parts, axum::body::Body::from_stream(stream))
+    response.map(|body| body::Holding::body(body, slot))
 }
 
 /// Streamable HTTP on a socket, as a target for `ServerBuilder::serve`:
@@ -835,6 +828,34 @@ mod tests {
                 .contains_key(&RateKey::client(ip("10.1.2.3"))),
             "nothing is counted for the proxy"
         );
+    }
+
+    /// A JSON answer keeps its exact size through the admission pool, so it
+    /// goes out with `Content-Length`. Re-streaming the body to hold the
+    /// request's slot lost the size, and every response went out chunked.
+    #[tokio::test]
+    async fn a_json_response_keeps_its_length_through_admission() {
+        use http_body::Body as _;
+        let dispatcher = VersionDispatcher::new(Empty, MethodRouter::new());
+        let config = HttpConfig::new();
+        let state = HttpState::new(&dispatcher, &config);
+        let app = routes(dispatcher, state, &config);
+        let init = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            }
+        });
+        let resp = app.oneshot(post(None, &init)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let exact = resp.body().size_hint().exact();
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(exact, Some(body.len() as u64));
     }
 
     /// Ending a session is the dispatcher's to signal, and it does: it
