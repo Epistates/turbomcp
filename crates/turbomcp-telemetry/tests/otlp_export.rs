@@ -93,3 +93,25 @@ async fn spans_and_metrics_reach_the_collector_over_http() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// On a current-thread runtime, as stdio servers often use, dropping the
+/// guard still flushes over HTTP: its exporters need no runtime to run on.
+#[tokio::test]
+async fn dropping_the_guard_flushes_over_http_on_a_current_thread_runtime() {
+    let (endpoint, received) = collector();
+    let guard = init_otlp_providers(
+        OtlpConfig::new("svc")
+            .with_protocol(OtlpProtocol::HttpProtobuf)
+            .with_endpoint(endpoint),
+    )
+    .expect("the pipeline builds");
+    guard
+        .tracer_provider()
+        .tracer("probe")
+        .in_span("probe", |_| {});
+    drop(guard);
+    assert!(
+        received.traces.load(Ordering::SeqCst) > 0,
+        "the guard's drop exported nothing"
+    );
+}
