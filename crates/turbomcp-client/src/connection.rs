@@ -71,10 +71,9 @@ struct Inner {
     /// Frames the client wants to send (the actor owns the receiver). The actor
     /// holds only a `WeakSender`, so dropping all handles closes the channel.
     outbound: mpsc::Sender<Frame>,
-    /// Cancellations that found `outbound` full, sent once it drains (so
-    /// never ahead of the request they cancel). Bounded in practice by the
-    /// requests that can be pending.
-    overflow: mpsc::UnboundedSender<Frame>,
+    /// The runtime the actor runs on, where a cancellation that finds
+    /// `outbound` full waits for room (see [`Connection::cancel_on_wire`]).
+    runtime: tokio::runtime::Handle,
     /// In-flight requests awaiting a response (shared with the actor).
     pending: Arc<Pending>,
     /// Monotonic request-id source (process-local; integer ids).
@@ -209,7 +208,6 @@ impl Connection {
     {
         // Capacity mirrors the server driver's default outbound buffer.
         let (tx, rx) = mpsc::channel::<Frame>(1024);
-        let (overflow, overflow_rx) = mpsc::unbounded_channel::<Frame>();
         let pending: Arc<Pending> = Arc::new(Mutex::new(HashMap::new()));
         let weak_out = tx.downgrade();
         let shutdown = tokio_util::sync::CancellationToken::new();
@@ -225,7 +223,7 @@ impl Connection {
         let tools_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         tokio::spawn(actor(
             transport,
-            (rx, overflow_rx),
+            rx,
             SessionState {
                 pending: Arc::clone(&pending),
                 handler,
@@ -243,7 +241,7 @@ impl Connection {
         Self {
             inner: Arc::new(Inner {
                 outbound: tx,
-                overflow,
+                runtime: tokio::runtime::Handle::current(),
                 pending,
                 next_id: AtomicI64::new(1),
                 request_timeout,
@@ -560,9 +558,12 @@ impl Connection {
     /// SHOULD stop processing, free resources, and send no response).
     ///
     /// This runs from a `Drop`, which cannot await. `try_send` keeps it in
-    /// order behind the request; when the queue is full it waits in the
-    /// overflow, which the actor sends once the queue has drained. Closing
-    /// the connection here instead failed every other call on it.
+    /// order behind the request. When the queue is full, a task on the
+    /// actor's runtime waits for room with `send`: the channel serves waiting
+    /// senders first in, first out, and hands them freed room before any
+    /// `try_send` can take it, so the cancellation still goes out after the
+    /// request it cancels and steady traffic can't starve it. Closing the
+    /// connection here instead failed every other call on it.
     pub(crate) fn cancel_on_wire(&self, id: &RequestId, reason: &str) {
         let params = serde_json::json!({ "requestId": id, "reason": reason });
         let msg = JsonRpcMessage::Notification(turbomcp_core::JsonRpcNotification::new(
@@ -572,7 +573,11 @@ impl Connection {
         match self.inner.outbound.try_send((msg, Extensions::new())) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(frame)) => {
-                let _ = self.inner.overflow.send(frame);
+                let outbound = self.inner.outbound.clone();
+                self.inner.runtime.spawn(async move {
+                    // Closed means the actor is gone, and the request with it.
+                    let _ = outbound.send(frame).await;
+                });
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 tracing::debug!(request_id = ?id, "connection closed; nothing to cancel");
@@ -666,7 +671,7 @@ struct SessionState {
 
 async fn actor<T>(
     mut transport: T,
-    (mut outbound, mut overflow): (mpsc::Receiver<Frame>, mpsc::UnboundedReceiver<Frame>),
+    mut outbound: mpsc::Receiver<Frame>,
     state: SessionState,
     lifecycle: (
         tokio_util::sync::CancellationToken,
@@ -764,30 +769,6 @@ async fn actor<T>(
                     dispatch.inflight.remove(&id);
                 }
             },
-            // Overflowed cancellations take priority over regular outbound
-            // frames (this `select!` is biased) so cancellations never starve
-            // under steady traffic.
-            Some((msg, facts)) = overflow.recv() => {
-                // If an outbound request was cancelled, also abort any inbound
-                // server requests tied to it so orphaned handlers stop promptly.
-                abort_related_if_cancelled(&msg, &mut dispatch);
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
-                        match result {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                tracing::debug!(error = %e, "client transport send_with failed; closing");
-                                break;
-                            }
-                            Err(_) => {
-                                tracing::debug!("client transport send_with timed out; closing");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
             // Outbound: a frame to put on the wire.
             out = outbound.recv() => {
                 match out {
@@ -1652,6 +1633,74 @@ mod tests {
     fn a_task_augmented_request_defers_to_tasks_cancel() {
         let augmented = json!({ "name": "slow", "task": { "ttl": 1000 } });
         assert!(!cancellable("tools/call", Some(&augmented)));
+    }
+
+    /// A cancellation that finds the outbound queue full still goes out
+    /// after the request it cancels, and arrives while other callers keep
+    /// the queue full.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancellation_behind_a_full_queue_never_overtakes_its_request() {
+        use turbomcp_core::JsonRpcRequest;
+        let (mut server, client) = turbomcp_service::memory::pair();
+        let conn = Connection::connect_with_cache(
+            client,
+            (Duration::from_secs(30), Duration::from_secs(30)),
+            ClientHandlers::default(),
+            None,
+            None,
+        );
+        let request =
+            |id: i64| JsonRpcMessage::Request(JsonRpcRequest::new(id, "tools/list", None));
+
+        // Nothing reads the server end, so the in-memory pipe and then the
+        // client's queue fill.
+        let mut queued = 0_i64;
+        while conn
+            .inner
+            .outbound
+            .try_send((request(queued + 1), Extensions::new()))
+            .is_ok()
+        {
+            queued += 1;
+        }
+        let cancelled: Vec<i64> = (queued - 20..=queued).collect();
+        for id in &cancelled {
+            conn.cancel_on_wire(&RequestId::Number(*id), "abandoned");
+        }
+        // Steady traffic behind them.
+        let busy = {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                for id in 0..200 {
+                    let _ = conn.send_message(request(1_000_000 + id)).await;
+                }
+            })
+        };
+
+        let mut sent = std::collections::HashSet::new();
+        let mut seen_cancels = 0;
+        while seen_cancels < cancelled.len() {
+            let frame = tokio::time::timeout(Duration::from_secs(10), server.recv())
+                .await
+                .expect("every cancellation arrives")
+                .unwrap()
+                .unwrap();
+            match frame {
+                JsonRpcMessage::Request(r) => {
+                    sent.insert(r.id);
+                }
+                JsonRpcMessage::Notification(n) => {
+                    let id = n.params.as_ref().unwrap()["requestId"].as_i64().unwrap();
+                    assert!(
+                        sent.contains(&RequestId::Number(id)),
+                        "the cancellation of {id} overtook its request"
+                    );
+                    seen_cancels += 1;
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        busy.abort();
     }
 
     #[test]
