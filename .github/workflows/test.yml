@@ -113,6 +113,9 @@ jobs:
     - name: Doc tests (default features on facade)
       run: cargo test -p turbomcp --doc
 
+    - name: Doc tests (client-only facade)
+      run: cargo test -p turbomcp --doc --no-default-features --features client
+
     - name: Rustdoc warnings check
       env:
         RUSTDOCFLAGS: "-D warnings"

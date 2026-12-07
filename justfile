@@ -377,6 +377,7 @@ test:
   echo "Step 3/9: Verifying the default-features facade lints, its doc examples compile, and its features link what they promise..."
   cargo clippy -p turbomcp -- -D warnings
   cargo test -p turbomcp --doc
+  cargo test -p turbomcp --doc --no-default-features --features client
   just feature-contract
   echo "Step 4/9: Testing non-default foundation configs (no_std core/protocol, serde_json codec)..."
   cargo test -p turbomcp-core -p turbomcp-protocol --no-default-features
@@ -460,6 +461,7 @@ test-docs:
   @echo "Testing documentation examples..."
   cargo test {{workspace_flags}} --all-features --doc
   cargo test -p turbomcp --doc
+  cargo test -p turbomcp --doc --no-default-features --features client
 
 # Build and test all examples
 [group: 'test']
