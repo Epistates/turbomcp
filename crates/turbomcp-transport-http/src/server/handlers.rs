@@ -249,13 +249,19 @@ where
         }
     } else if let Some(sid) = session_header {
         let session = SessionId::new(sid);
-        if let Some(terminator) = &state.session_terminator {
-            match terminator.owns(&session, subject.as_deref()).await {
-                Ok(true) => {}
-                Ok(false) => return session_not_found(request_id(&msg).as_ref()),
+        // One call answers whether the caller owns the session and what it
+        // negotiated, and hands the request what the server read for it.
+        let stored = match &state.session_terminator {
+            Some(terminator) => match terminator.admit(&session, subject.as_deref()).await {
+                Ok(Some(view)) => {
+                    ext.extend(&view.extensions);
+                    view.version
+                }
+                Ok(None) => return session_not_found(request_id(&msg).as_ref()),
                 Err(e) => return protocol_error_response(&e, request_id(&msg)),
-            }
-        }
+            },
+            None => None,
+        };
         if !message_has_version(&msg) {
             // What this session actually negotiated, in preference order:
             //
@@ -272,10 +278,6 @@ where
             //    backend cannot look up.
             // 3. `2025-11-25`, which keeps tolerant clients (rmcp, Codex)
             //    working when neither is available.
-            let stored = match &state.session_terminator {
-                Some(t) => t.negotiated_version(&session).await,
-                None => None,
-            };
             let session_version = stored
                 .or_else(|| header_version.map(ProtocolVersion::from_wire))
                 .filter(ProtocolVersion::is_stateful)

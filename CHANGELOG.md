@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `#[server(protocols(...))]` or `McpServerCore::supported_versions`. An
   endpoint narrowed apart from its server handed a legacy client a session
   that every later request was refused on.
+- **`SessionTerminator::negotiated_version` is now `admit`.** A custom
+  terminator that implemented it moves the version into `admit`, which
+  checks ownership as `owns` does and returns a `SessionView` with the
+  version, or `None` for a session the caller may not use. Without an
+  override, `admit` calls `owns`.
 
 ### Breaking Changes & Security Hardening
 
@@ -70,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`GovernorRateLimiter` makes room for new callers in a full table** (`turbomcp-service`). In beta.3, once the table held `with_max_keys` callers, every new caller shared one overflow bucket until the periodic reclaim freed a place. The table is now split into 16 shards: a new caller in a full shard takes the place of a caller whose bucket has refilled completely, and only when none has does it share that shard's overflow bucket. A caller whose bucket hasn't refilled keeps it, however many new callers arrive. Shards are picked with a hash seeded per limiter, so which callers share a shard can't be predicted from outside.
+- **A request on a legacy session reads the session store twice, not four times** (`turbomcp-transport-http`, `turbomcp-server`, `turbomcp-service`). The endpoint checked the session's owner (two reads), looked up its negotiated version (a third), and the dispatcher read the session again for the request. The endpoint now asks once, with `SessionTerminator::admit`, and the request carries the session the dispatcher read for it. With a session store across the network, each read is a round trip.
 
 ### Fixed
 

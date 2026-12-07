@@ -61,7 +61,7 @@ pub use peer::{Delivery, Peer, PeerClosed, Reserved};
 pub use ratelimit::GovernorRateLimiter;
 pub use ratelimit::{AsyncRateLimiter, RateKey, RateLimitFuture, RateLimiter};
 pub use serve::{ServeConfig, serve, serve_with};
-pub use session::{SessionTerminator, SessionVersionFuture, TerminateFuture};
+pub use session::{SessionAdmitFuture, SessionTerminator, SessionView, TerminateFuture};
 pub use session_observer::{EndedSession, SessionEndReason, SessionObserver, StartedSession};
 pub use transport::{
     HttpFailure, ParamHeaders, RelatedRequest, Transport, TransportCapabilities, TransportFailure,
