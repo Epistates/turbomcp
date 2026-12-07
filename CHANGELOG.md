@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection to such an upstream (for state the upstream keeps per session)
   sets `with_key(UpstreamKey::Global)`, or `"key": "global"` in a
   `turbomcp proxy` config.
+- **A `2026-07-28` task runs past its TTL** (`turbomcp-ext-tasks`). The TTL
+  (`with_ttl_ms`, five minutes by default) is now only how long a finished
+  task is kept. To stop long-running tasks as beta.3 did, set
+  `TasksExtension::with_max_run_ms(Some(ms))`. A custom `TaskBackend` reads
+  the run limit from the new `NewTask::max_run_ms`, which `NewTask::new`
+  sets to the TTL.
 
 ### Breaking Changes & Security Hardening
 
@@ -113,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`turbomcp` can pass a command server the variables it needs** (`turbomcp-cli`). A command server inherits only what a program needs to run (`--inherit-env safe`, as MCP hosts do), so a server that reads a token from the environment started without it and failed with its own error, and the help's "set more with the command's own environment" pointed at nothing. The new `-e/--env KEY=VALUE` (repeatable; `-e KEY` passes this environment's value) sets them, for a command on the command line or a configured one. When a command server starts but doesn't complete the handshake, the error is followed by a hint naming `--env`.
 - **A gateway caller learns why an upstream's tool result was refused** (`turbomcp-proxy`). A result that broke the upstream tool's own `outputSchema` (or left out the `structuredContent` it promises), or that wasn't a valid tool result at all, failed the call as an internal error, which the gateway masks, so the caller saw only "internal error" and the same tool worked when called directly from a host that doesn't validate. Such a result now reaches the caller as a tool error (`isError: true`) naming the upstream, the tool and what is wrong, and the gateway logs a warning. The result itself is still not passed on, since the gateway, as a server, must keep to the schema it advertises.
 - **`turbomcp` reads the configuration files VS Code and other hosts write** (`turbomcp-cli`). VS Code's `settings.json` and `mcp.json` are JSONC, and a comment or trailing comma in either failed the whole file as "not an mcpServers configuration", although the docs said both were supported. Comments and trailing commas are now accepted (nothing looser). Windsurf's `serverUrl` and Gemini CLI's `httpUrl` are read as `url`, and VS Code's `envFile` gives a command server the variables in a `.env` file, under those in `env`.
+- **A `2026-07-28` task is no longer killed when its TTL runs out** (`turbomcp-ext-tasks`, `turbomcp-server`). The extension's TTL, five minutes by default and one value for every tool, also limited how long a task could run, so any tool task that took longer was cancelled and failed, although tasks exist for work that takes minutes or hours and SEP-2663 treats `ttlMs` as retention. The TTL is now how long a finished task is kept, and the `ttlMs` a task reports counts from its creation, as the spec has it: the time it has run plus the TTL, a value that grows while it runs. A time limit is a separate setting, `TasksExtension::with_max_run_ms`, off by default; a task that reaches it fails with "did not finish within its time limit". `2025-11-25` tasks keep their TTL as their time limit.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

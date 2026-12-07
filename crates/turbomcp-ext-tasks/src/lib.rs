@@ -83,7 +83,8 @@ const OWNED_METHODS: &[&str] = &[
     method::TASKS_CANCEL,
 ];
 
-/// Default task retention, in milliseconds (5 minutes).
+/// Default task retention, in milliseconds (5 minutes): how long a finished
+/// task is kept.
 pub const DEFAULT_TTL_MS: i64 = 300_000;
 /// Default suggested polling interval, in milliseconds.
 pub const DEFAULT_POLL_INTERVAL_MS: i64 = 500;
@@ -108,6 +109,7 @@ pub struct TasksExtension {
     subs: Arc<TaskSubscriptions>,
     taskify: Option<TaskDecider>,
     ttl_ms: Option<i64>,
+    max_run_ms: Option<i64>,
     poll_interval_ms: Option<i64>,
     capacity: usize,
     owner_limit: usize,
@@ -126,6 +128,7 @@ impl core::fmt::Debug for TasksExtension {
             // explains why a call did or did not become a task.
             .field("taskify", &self.taskify.is_some())
             .field("ttl_ms", &self.ttl_ms)
+            .field("max_run_ms", &self.max_run_ms)
             .field("poll_interval_ms", &self.poll_interval_ms)
             .finish_non_exhaustive()
     }
@@ -138,6 +141,7 @@ impl Default for TasksExtension {
             subs: Arc::new(TaskSubscriptions::default()),
             taskify: None,
             ttl_ms: Some(DEFAULT_TTL_MS),
+            max_run_ms: None,
             poll_interval_ms: Some(DEFAULT_POLL_INTERVAL_MS),
             capacity: TaskStore::DEFAULT_CAPACITY,
             owner_limit: TaskStore::DEFAULT_OWNER_LIMIT,
@@ -188,13 +192,16 @@ impl TasksExtension {
     /// Override the task time-to-live in milliseconds (`None` ⇒ unlimited).
     /// Default: [`DEFAULT_TTL_MS`].
     ///
-    /// A task still running when its TTL runs out is cancelled and marked
-    /// `failed`; a finished one is kept for one more TTL, then deleted.
+    /// The TTL is retention: a finished task is kept for a TTL after it
+    /// finishes, then deleted. A running task is never stopped for it (bound
+    /// that with [`with_max_run_ms`](Self::with_max_run_ms)); the `ttlMs` it
+    /// reports counts from its creation, as the spec has it, so it grows
+    /// while the task runs.
     ///
     /// # Panics
     ///
     /// On a TTL that is not positive: only `None` means unlimited, and zero or
-    /// less would fail every task the moment it started.
+    /// less would delete every task the moment it finished.
     #[must_use]
     pub fn with_ttl_ms(mut self, ttl_ms: Option<i64>) -> Self {
         assert!(
@@ -202,6 +209,24 @@ impl TasksExtension {
             "task TTL must be positive, or None for unlimited"
         );
         self.ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Stop a task that runs longer than `max_run_ms` milliseconds and mark
+    /// it `failed` (`None`, the default: let it run as long as it takes, as
+    /// tasks exist for work that takes minutes or hours).
+    ///
+    /// # Panics
+    ///
+    /// On a limit that is not positive: only `None` means unlimited, and zero
+    /// or less would fail every task the moment it started.
+    #[must_use]
+    pub fn with_max_run_ms(mut self, max_run_ms: Option<i64>) -> Self {
+        assert!(
+            max_run_ms.is_none_or(|ms| ms > 0),
+            "a task's time limit must be positive, or None for unlimited"
+        );
+        self.max_run_ms = max_run_ms;
         self
     }
 
@@ -511,6 +536,7 @@ impl Extension for TasksExtension {
         // Anonymous callers share an owner; their running limit is counted
         // per client address instead, so one can't spend everyone's.
         let new_task = NewTask::new(self.ttl_ms)
+            .with_max_run_ms(self.max_run_ms)
             .with_poll_interval_ms(self.poll_interval_ms)
             .with_quota_key(turbomcp_server::quota_key(&context));
         let task = match self
@@ -556,8 +582,8 @@ impl Extension for TasksExtension {
                     data: None,
                 };
                 // The client never learns the task's id: settle it, so it
-                // doesn't hold its owner's running slot until its TTL ends
-                // (if it has one).
+                // doesn't hold its owner's running slot until its time limit
+                // ends (if it has one).
                 cancel.cancel();
                 self.store
                     .complete(&task.task_id, TaskOutcome::Error(failed.clone()))
@@ -570,13 +596,12 @@ impl Extension for TasksExtension {
         let store_for_notify = Arc::clone(&store);
         let task_id = task.task_id.clone();
         let task_id_for_log = task_id.clone();
-        let ttl = task.ttl_ms;
         // A tool-level `isError: true` is still a `completed` task here,
         // unlike on `2025-11-25`.
         turbomcp_server::spawn_task_work(
             store,
             task_id,
-            ttl,
+            self.max_run_ms,
             cancel,
             run.run(),
             move |out| match out {
