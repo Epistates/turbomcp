@@ -874,18 +874,33 @@ impl SubscriptionRegistry {
     /// the subscription down". An *abrupt* close still carries no response, so
     /// delivery is best-effort: a connection whose writer is already gone is
     /// simply dropped.
-    pub(crate) async fn close_all(&self) {
-        // Take the targets and clear under the lock — it must not be held
-        // across an await, and a subscription being torn down must stop
+    pub(crate) async fn close_all(&self, connection: Option<&str>) {
+        // Take the targets and forget them under the lock — it must not be
+        // held across an await, and a subscription being torn down must stop
         // receiving notifications either way.
         let mut gone = Vec::new();
         let targets: Vec<(RequestId, Peer)> = {
             let mut live = self.lock();
-            self.draft_by_uri.lock().clear();
-            live.drain()
-                .map(|((_, id), sub)| {
+            let mut draft_by_uri = self.draft_by_uri.lock();
+            let closing: Vec<(String, RequestId)> = live
+                .keys()
+                .filter(|(conn, _)| connection.is_none_or(|only| conn == only))
+                .cloned()
+                .collect();
+            closing
+                .into_iter()
+                .filter_map(|key| {
+                    let sub = live.remove(&key)?;
+                    for uri in &sub.uris {
+                        if let Some(set) = draft_by_uri.get_mut(uri) {
+                            set.remove(&key);
+                            if set.is_empty() {
+                                draft_by_uri.remove(uri);
+                            }
+                        }
+                    }
                     gone.extend(sub.watches());
-                    (id, sub.peer)
+                    Some((key.1, sub.peer))
                 })
                 .collect()
         };
@@ -1303,7 +1318,7 @@ pub(crate) mod tests {
             filter(true, &[]),
         );
 
-        reg.close_all().await;
+        reg.close_all(None).await;
 
         // Each listen request is answered with the frozen `2026-07-28` closing
         // envelope: `resultType: complete` plus the subscription id, carried on

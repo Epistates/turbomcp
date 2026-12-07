@@ -1,6 +1,7 @@
 //! A `subscriptions/listen` lasts as long as the connection that carries
 //! it: when the connection closes, the server hears at once that the URIs
-//! it watched are no longer watched.
+//! it watched are no longer watched, and shutting one connection down
+//! closes that connection's listens alone.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use turbomcp_server::{
     IntoServerBuilder, ListResourcesContext, McpServerCore, MethodRouter, ReadResourceContext,
     Subscriber, WatchContext, WithResources,
 };
-use turbomcp_service::{ServeConfig, Transport, serve_with};
+use turbomcp_service::{CancellationToken, Pipe, ServeConfig, Transport, serve_with};
 
 struct MockTransport {
     inbound: mpsc::Receiver<JsonRpcMessage>,
@@ -155,5 +156,94 @@ async fn a_closed_connection_ends_its_listens_watches() {
             ("db://customers/42".to_owned(), false)
         ],
         "the server hears the watch end when its connection closes"
+    );
+}
+
+/// One client of a server served over many connections, each a `Pipe`
+/// with its own shutdown token: `(to the server, from the server)`.
+struct Client {
+    to: mpsc::Sender<JsonRpcMessage>,
+    from: mpsc::UnboundedReceiver<JsonRpcMessage>,
+}
+
+impl Client {
+    async fn listen(&mut self, uri: &str) {
+        self.to
+            .send(
+                JsonRpcRequest::new(
+                    1,
+                    "subscriptions/listen",
+                    Some(json!({
+                        "notifications": { "resourceSubscriptions": [uri] },
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        },
+                    })),
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        let ack = self.next().await.expect("an acknowledgement");
+        assert!(
+            matches!(&ack, JsonRpcMessage::Notification(n)
+                if n.method == "notifications/subscriptions/acknowledged"),
+            "{ack:?}"
+        );
+    }
+
+    async fn next(&mut self) -> Option<JsonRpcMessage> {
+        tokio::time::timeout(Duration::from_millis(500), self.from.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// An accept loop that gives each connection its own shutdown token, to
+/// disconnect one client, used to close every connection's listens: each
+/// client got the closing response, and its subscription was gone.
+#[tokio::test]
+async fn shutting_one_connection_down_closes_its_listens_alone() {
+    let source = Source {
+        uri: "db://customers/42",
+        heard: Arc::default(),
+    };
+    let server = source.clone().into_server().into_runtime();
+    let notifier = server.notifier();
+    let connect = |shutdown: CancellationToken| {
+        let (to, inbound) = mpsc::channel(8);
+        let (outbound, from) = mpsc::unbounded_channel();
+        let pipe = Pipe::new(MockTransport { inbound, outbound })
+            .with_config(ServeConfig::default().with_shutdown(shutdown));
+        let serving = tokio::spawn(server.clone().serve(pipe));
+        (Client { to, from }, serving)
+    };
+    let (kicked_token, kept_token) = (CancellationToken::new(), CancellationToken::new());
+    let (mut kicked, kicked_serving) = connect(kicked_token.clone());
+    let (mut kept, _kept_serving) = connect(kept_token);
+    kicked.listen("db://customers/42").await;
+    kept.listen("db://customers/42").await;
+
+    kicked_token.cancel();
+    let closing = kicked.next().await.expect("the closing response");
+    assert!(
+        matches!(&closing, JsonRpcMessage::Response(r) if r.result.as_ref()
+            .is_some_and(|v| v["resultType"] == "complete")),
+        "{closing:?}"
+    );
+    kicked_serving.await.unwrap().unwrap();
+    assert!(
+        kept.next().await.is_none(),
+        "the other connection's listen is left alone"
+    );
+
+    notifier.resource_updated("db://customers/42").await;
+    let update = kept.next().await.expect("the update");
+    assert!(
+        matches!(&update, JsonRpcMessage::Notification(n)
+            if n.method == "notifications/resources/updated"),
+        "{update:?}"
     );
 }

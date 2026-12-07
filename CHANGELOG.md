@@ -123,6 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update is its own caller's, and `forward_changes_to` delivers it to that
   caller's subscribers only. Code that relayed `changes()` itself should
   call `forward_changes_to`.
+- **Closing listens names the connection.** `ServerHandle::close_subscriptions`, `VersionDispatcher::close_subscriptions` and `close_then_shut_down` take the connection whose listens to close: `None` closes every connection's, as before. A hand-written `ServerHandle` adds the parameter, and code that closes everything at shutdown (an axum embedding, say) passes `None`.
+
 
 ### Breaking Changes & Security Hardening
 
@@ -225,6 +227,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A prompt that takes its arguments whole as `Params<T>` reads each field as the type it declares** (`turbomcp-macros`). Prompt arguments arrive as strings, and a field such as `depth: u8`, `strict: bool` or an enum used to be refused with "invalid type: string". Numbers, booleans and enum variants are parsed from the string; a list, map or struct field is read from the string as JSON; an `Option` field is `None` when the argument is absent. A value that does not parse names its field in the error.
 - **A tool whose input schema has branches accepts the fields the branches declare** (`turbomcp-macros`). The generated `inputSchema` was closed with `additionalProperties: false`, which sees only the root's own `properties`, so a `Params<T>` with a `#[serde(flatten)]` enum (schemars puts each variant's fields in `oneOf` branches), or a `schema_extend` that adds an `allOf`, `anyOf` or `oneOf`, refused every field a branch declares, and no call could succeed. A root with applicators is now closed with `unevaluatedProperties: false`, which admits what the matching branch declares and still refuses an argument no branch declares. A schema without applicators keeps `additionalProperties: false`. `schema_extend` is now merged before the schema is closed, so an `additionalProperties` or `unevaluatedProperties` it sets still wins.
 - **A `subscriptions/listen` ends when the connection or stream that carries it closes** (`turbomcp-server`, `turbomcp-transport-http`). A closed listen was found and forgotten only when something next published to one of its URIs or opened another subscription, so on a server whose data rarely changes, `unwatch_resource` could wait indefinitely: for a gateway, the upstream subscription stayed open with nobody listening. The server now forgets a listen, and tells `unwatch_resource`, as soon as its connection ends (stdio, a WebSocket, a `Pipe`) or, over HTTP, as soon as its response stream is dropped or ends.
+- **Shutting one `Pipe` connection down closes that connection's listens alone** (`turbomcp-service`, `turbomcp-server`). A `Pipe`'s shutdown token closed every live `subscriptions/listen` on the server, so an accept loop that serves one server over many connections and gives each its own token, to disconnect one client, sent every other client the closing response and dropped their subscriptions. `ServerHandle::close_subscriptions` now names the connection whose listens to close, and a `Pipe` names its own.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

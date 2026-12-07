@@ -198,7 +198,7 @@ async fn shutdown_closes_the_listen_stream_with_a_result_envelope() {
     let ack = event_json(&next_sse_chunk(&mut body, &mut buffer).await);
     assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
 
-    closer.close_subscriptions().await;
+    closer.close_subscriptions(None).await;
 
     // The closing envelope arrives on the listen stream, addressed to the
     // listen request's own id.

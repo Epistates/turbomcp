@@ -686,15 +686,19 @@ impl<S: McpServerCore> VersionDispatcher<S> {
         }
     }
 
-    /// End every live `subscriptions/listen` subscription at graceful
-    /// shutdown, answering each listen request with the frozen `2026-07-28`
-    /// `SubscriptionsListenResult` envelope before clearing the registry.
-    /// Best-effort: a connection that is already gone gets nothing, which the
-    /// spec allows (an abrupt close carries no response). The runtime
+    /// End the live `subscriptions/listen` subscriptions of `connection`, or
+    /// of every connection for `None`, at graceful shutdown, answering each
+    /// listen request with the frozen `2026-07-28` `SubscriptionsListenResult`
+    /// envelope before forgetting it. Best-effort: a connection that is
+    /// already gone gets nothing, which the spec allows (an abrupt close
+    /// carries no response). The runtime
     /// ([`Server::serve`](crate::Server::serve)) calls it at shutdown, before
     /// any transport drains.
-    pub async fn close_subscriptions(&self) {
-        self.shared.subs.close_all().await;
+    pub async fn close_subscriptions(&self, connection: Option<&turbomcp_core::ConnectionId>) {
+        self.shared
+            .subs
+            .close_all(connection.map(turbomcp_core::ConnectionId::as_str))
+            .await;
     }
 }
 
