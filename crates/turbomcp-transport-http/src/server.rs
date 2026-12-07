@@ -431,18 +431,23 @@ impl Serve for Http {
 /// When the shutdown token fires, live `subscriptions/listen` requests get
 /// their closing responses first; only then does the endpoint stop accepting
 /// and start draining, with the listen streams still open to carry them.
+///
+/// The drain timeout bounds the whole shutdown, counted from when the token
+/// fires: each phase (closing the listen streams, draining connections,
+/// waiting for calls and WebSocket connections) gets what the ones before it
+/// left. Each used to get the full timeout, so a shutdown could take four
+/// times as long as configured and outlive an orchestrator's grace period.
 async fn serve_listener<H: ServerHandle>(
     listener: tokio::net::TcpListener,
     server: H,
     mut config: HttpConfig,
 ) -> Result<(), ProtocolError> {
-    let shutdown_timeout = config.shutdown_timeout;
+    let requested = config.shutdown.clone();
+    let deadline = Deadline::new(config.shutdown_timeout);
     let (shutdown, closing) =
-        close_then_shut_down(&server, config.shutdown.clone(), shutdown_timeout);
+        close_then_shut_down(&server, requested.clone(), config.shutdown_timeout);
     config.shutdown = shutdown.clone();
-    let calls = config.calls.clone();
-    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
-    let websocket = config.websocket.clone();
+    let remaining = Remaining::of(&config);
     let limits = Limits {
         connections: config.max_connections,
         connections_per_ip: config.max_connections_per_ip,
@@ -463,32 +468,87 @@ async fn serve_listener<H: ServerHandle>(
         tracing::info!(%addr, "turbomcp http transport listening");
     }
     let app = router(server, config);
-    let accepting = accept(listener, app, limits, shutdown, shutdown_timeout);
+    let accepting = accept(listener, app, limits, shutdown, deadline.clone());
+    // The clock starts when shutdown is asked for, not when the listen
+    // streams have closed.
+    let started = async {
+        requested.cancelled().await;
+        deadline.at();
+        std::future::pending::<()>().await;
+    };
     tokio::pin!(accepting);
     tokio::pin!(closing);
+    tokio::pin!(started);
     tokio::select! {
         result = &mut accepting => result.map_err(io_error)?,
         () = &mut closing => unreachable!("the close task never completes"),
+        () = &mut started => unreachable!("the clock never completes"),
     }
-    // A call whose client went away (a session's call outlives its
-    // response) is not one of the connections; wait for those too.
-    calls.close();
-    if tokio::time::timeout(shutdown_timeout, calls.wait())
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            running = calls.len(),
-            "requests still running at the end of the shutdown deadline"
-        );
-    }
-    // Upgraded sockets outlive the HTTP server's own drain: axum hands them
-    // off and stops tracking them.
-    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
-    if let Some(websocket) = websocket {
-        websocket.drained(shutdown_timeout).await;
-    }
+    remaining.finish_by(deadline.at()).await;
     Ok(())
+}
+
+/// When a shutdown's drain ends: its timeout after the shutdown began,
+/// fixed by whichever phase asks first.
+#[derive(Clone)]
+struct Deadline {
+    drain: Duration,
+    at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+}
+
+impl Deadline {
+    fn new(drain: Duration) -> Self {
+        Self {
+            drain,
+            at: Arc::default(),
+        }
+    }
+
+    /// The deadline, fixed now if nothing has asked yet.
+    fn at(&self) -> tokio::time::Instant {
+        *self
+            .at
+            .get_or_init(|| tokio::time::Instant::now() + self.drain)
+    }
+}
+
+/// What an endpoint waits for at shutdown beyond its connections: calls that
+/// outlived their responses (a session's call runs on after its client goes)
+/// and upgraded WebSocket connections, which axum hands off and stops
+/// tracking.
+#[derive(Clone)]
+struct Remaining {
+    calls: TaskTracker,
+    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+    websocket: Option<websocket::WebSocketConfig>,
+}
+
+impl Remaining {
+    fn of(config: &HttpConfig) -> Self {
+        Self {
+            calls: config.calls.clone(),
+            #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+            websocket: config.websocket.clone(),
+        }
+    }
+
+    /// Wait for them, until `deadline` at the latest.
+    async fn finish_by(&self, deadline: tokio::time::Instant) {
+        self.calls.close();
+        if tokio::time::timeout_at(deadline, self.calls.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                running = self.calls.len(),
+                "requests still running at the end of the shutdown deadline"
+            );
+        }
+        #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+        if let Some(websocket) = &self.websocket {
+            websocket.drained_by(deadline).await;
+        }
+    }
 }
 
 /// What the accept loop enforces before a request exists.
@@ -675,7 +735,7 @@ async fn idle_for(mut open: tokio::sync::watch::Receiver<usize>, after: Duration
 }
 
 /// Serve `app` on `listener` until `shutdown`, then let open connections
-/// finish their requests for up to `drain`.
+/// finish their requests until the `drain` deadline.
 ///
 /// `axum::serve` gives no header-read timeout (hyper's is inert without a
 /// timer) and no connection cap, and every request limit acts only once a
@@ -695,7 +755,7 @@ async fn accept(
     app: Router,
     limits: Limits,
     shutdown: CancellationToken,
-    drain: std::time::Duration,
+    drain: Deadline,
 ) -> std::io::Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use tower::ServiceExt as _;
@@ -847,7 +907,7 @@ async fn accept(
     }
     drop(listener);
     connections.close();
-    if tokio::time::timeout(drain, connections.wait())
+    if tokio::time::timeout_at(drain.at(), connections.wait())
         .await
         .is_err()
     {

@@ -297,3 +297,146 @@ async fn an_http2_connection_with_a_stream_open_is_not_idle() {
     }
     shutdown.cancel();
 }
+
+/// A tool that never answers, for calls still running at shutdown.
+#[derive(Clone)]
+struct Hangs;
+
+impl McpServerCore for Hangs {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("hangs", "0.1.0")
+    }
+}
+
+impl WithTools for Hangs {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![neutral::Tool::new(
+            "hang",
+            json!({"type": "object"}),
+        )]))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        std::future::pending().await
+    }
+}
+
+/// `Hangs`, whose listen streams take forever to close at shutdown.
+#[derive(Clone)]
+struct SlowToClose(turbomcp_server::Server<Hangs>);
+
+impl turbomcp_service::ServerHandle for SlowToClose {
+    type Service = <turbomcp_server::Server<Hangs> as turbomcp_service::ServerHandle>::Service;
+    type Connection =
+        <turbomcp_server::Server<Hangs> as turbomcp_service::ServerHandle>::Connection;
+
+    fn service(&self) -> Self::Service {
+        self.0.service()
+    }
+
+    fn connection(&self) -> Self::Connection {
+        self.0.connection()
+    }
+
+    fn supported_versions(&self) -> Vec<turbomcp_core::ProtocolVersion> {
+        self.0.supported_versions()
+    }
+
+    fn session_terminator(
+        &self,
+    ) -> Option<std::sync::Arc<dyn turbomcp_service::SessionTerminator>> {
+        self.0.session_terminator()
+    }
+
+    fn close_subscriptions(&self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The drain timeout bounds the whole shutdown. Closing the listen streams,
+/// draining connections, waiting for calls and waiting for WebSocket
+/// connections each got the full timeout, one after another, so a server
+/// asked to drain in 2 s took 4 here, and up to four times the timeout in
+/// all: past an orchestrator's grace period, it was killed mid-drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_takes_the_drain_timeout_in_all() {
+    use turbomcp_service::ServerHandle as _;
+    const DRAIN: Duration = Duration::from_secs(2);
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let server = SlowToClose(turbomcp_server::Server::new(VersionDispatcher::new(
+        Hangs,
+        MethodRouter::new().with_tools(),
+    )));
+    assert!(server.session_terminator().is_some());
+    let serving = tokio::spawn(
+        Http::listener(listener)
+            .with_config(
+                HttpConfig::new()
+                    .with_shutdown(shutdown.clone())
+                    .with_drain_timeout(DRAIN),
+            )
+            .serve(server),
+    );
+
+    // A session, and a call on it that will still be running at shutdown:
+    // its client gives up, and a session's call runs on.
+    let url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::new();
+    let init = client
+        .post(&url)
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), 200);
+    let sid = init.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let call = client
+        .post(&url)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", "2025-11-25")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "hang", "arguments": {} }
+        }))
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(call.is_err(), "the call never answers");
+
+    let started = std::time::Instant::now();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(30), serving)
+        .await
+        .expect("the server stops")
+        .unwrap()
+        .expect("and exits Ok");
+    let took = started.elapsed();
+    // Two phases here wait out the timeout: closing the listen streams, and
+    // the call. Generous on top, for a loaded machine.
+    assert!(took >= DRAIN - Duration::from_millis(200), "{took:?}");
+    assert!(took < DRAIN + Duration::from_millis(1500), "{took:?}");
+}

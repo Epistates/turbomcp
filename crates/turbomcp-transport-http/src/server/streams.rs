@@ -46,12 +46,12 @@ impl StreamBudget {
         }
     }
 
-    /// Wait, for at most `within`, until every slot is back: every stream
-    /// admitted has ended.
+    /// Wait, until `deadline` at the latest, for every slot to come back:
+    /// every stream admitted has ended.
     #[cfg(any(feature = "websocket", feature = "websocket-server"))]
-    pub(super) async fn drained(&self, within: std::time::Duration) {
+    pub(super) async fn drained_by(&self, deadline: tokio::time::Instant) {
         let all = u32::try_from(self.max).unwrap_or(u32::MAX);
-        let _ = tokio::time::timeout(within, self.slots.acquire_many(all)).await;
+        let _ = tokio::time::timeout_at(deadline, self.slots.acquire_many(all)).await;
     }
 
     /// A slot for one more stream from `client`, or the response refusing it:
