@@ -68,7 +68,9 @@ async fn a_server_can_keep_its_identity_off_its_results() {
     let result = client.call_tool("work", Map::new()).await.unwrap();
     assert_eq!(result.meta["com.example/trace"], "t-1");
     assert!(
-        !result.meta.contains_key("io.modelcontextprotocol/serverInfo"),
+        !result
+            .meta
+            .contains_key("io.modelcontextprotocol/serverInfo"),
         "{:?}",
         result.meta
     );
