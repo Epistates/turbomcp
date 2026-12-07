@@ -1380,6 +1380,65 @@ impl CompositeServer {
     }
 }
 
+impl CompositeServer {
+    /// The mount that declares what a `ref/resource` completion names: the
+    /// first that lists `uri` as a resource, else the first that lists a
+    /// template whose `uriTemplate` is `uri` exactly. The same order, and
+    /// the same exact match, as the dispatcher's check of the reference.
+    ///
+    /// Not [`resource_owner`](Self::resource_owner): that matches `uri` as a
+    /// concrete URI against each mount's templates, and a template's text
+    /// can match another mount's pattern (`files://{+p}` matches the string
+    /// `files://{path}{?rev}`).
+    async fn reference_owner(&self, base: &RequestContext, uri: &str) -> McpResult<Option<&Mount>> {
+        let mut failed = None;
+        for mount in &self.inner.mounts {
+            let Some(fut) = mount
+                .server
+                .lookup_resource(ListResourcesContext::new(base.clone()), uri.to_owned())
+            else {
+                continue;
+            };
+            match fut.await {
+                Ok(Some(_)) => return Ok(Some(mount)),
+                Ok(None) => {}
+                Err(e) => {
+                    unavailable(mount, &e);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        for mount in &self.inner.mounts {
+            let found = crate::catalog::find(
+                |params| {
+                    let listed = mount.server.list_resource_templates(
+                        ListResourceTemplatesContext::new(base.clone()),
+                        params,
+                    );
+                    async move {
+                        let Some(listed) = listed else {
+                            return Ok((Vec::new(), None));
+                        };
+                        let page = listed.await?;
+                        Ok((page.resource_templates, page.next_cursor))
+                    }
+                },
+                |t: &neutral::ResourceTemplate| t.uri_template == uri,
+            )
+            .await;
+            match found {
+                Ok(Some(_)) => return Ok(Some(mount)),
+                Ok(None) => {}
+                Err(e) => {
+                    unavailable(mount, &e);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        failed.map_or(Ok(None), Err)
+    }
+}
+
 impl WithResources for CompositeServer {
     fn resources_list_changed(&self) -> bool {
         self.any_flag(|f| f.resources_list_changed)
@@ -1600,36 +1659,21 @@ impl WithCompletions for CompositeServer {
                     None => Ok(neutral::CompleteResult::new(vec![])),
                 }
             }
-            // A resource-template reference names a URI template, which is not
-            // prefixed. Route directly to the mount that declares the template
-            // when possible, falling back to scanning completing mounts.
+            // A resource reference names a listed resource's URI or a
+            // template's exact `uriTemplate`, which aren't prefixed. It goes
+            // to the mount that declares it, found as the dispatcher found it
+            // when it judged the reference, and to no other: a mount that
+            // doesn't declare the template has no business answering for it,
+            // and may be one the caller can't see.
             neutral::CompletionReference::ResourceTemplate { uri, .. } => {
-                let template_uri = uri.clone();
-                for mount in &self.inner.mounts {
-                    if let Some(lookup) = mount.server.lookup_resource_template(
-                        ListResourceTemplatesContext::new(ctx.base.clone()),
-                        template_uri.clone(),
-                    ) && matches!(lookup.await, Ok(Some(_)))
-                    {
-                        return match mount.server.complete(ctx.clone(), params) {
-                            Some(fut) => fut.await,
-                            None => Ok(neutral::CompleteResult::new(vec![])),
-                        };
-                    }
+                let uri = uri.clone();
+                let Some(mount) = self.reference_owner(&ctx.base, &uri).await? else {
+                    return Ok(neutral::CompleteResult::new(vec![]));
+                };
+                match mount.server.complete(ctx.clone(), params) {
+                    Some(fut) => fut.await,
+                    None => Ok(neutral::CompleteResult::new(vec![])),
                 }
-                for mount in &self.inner.mounts {
-                    let Some(fut) = mount.server.complete(ctx.clone(), params.clone()) else {
-                        continue;
-                    };
-                    match fut.await {
-                        Ok(result) if !result.values.is_empty() => return Ok(result),
-                        Ok(_) => {}
-                        // Suggestions are optional: one mount that can't
-                        // offer them leaves the others to.
-                        Err(e) => unavailable(mount, &e),
-                    }
-                }
-                Ok(neutral::CompleteResult::new(vec![]))
             }
             // `CompletionReference` is `#[non_exhaustive]`. A kind added later
             // has no routing rule here yet, and an empty completion is always a
