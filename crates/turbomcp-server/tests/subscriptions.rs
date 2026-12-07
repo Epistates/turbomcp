@@ -391,7 +391,7 @@ async fn a_hidden_uri_is_acknowledged_like_an_unknown_one_but_never_watched() {
         Guarded,
         MethodRouter::new().with_resources(),
         turbomcp_server::ServerConfig::new().with_visibility(std::sync::Arc::new(
-            turbomcp_server::Visibility::new().hiding_tagged(["internal"]),
+            turbomcp_server::Visibility::new().with_hidden_tags(["internal"]),
         )),
     );
     let notifier = service.notifier();

@@ -1080,7 +1080,7 @@ async fn a_read_goes_to_the_mount_the_policy_judged() {
         .unwrap()
         .into_server()
         .with_visibility(std::sync::Arc::new(
-            turbomcp::Visibility::new().hiding_tagged(["internal"]),
+            turbomcp::Visibility::new().with_hidden_tags(["internal"]),
         ))
         .build();
     let read = |id: i64, uri: &str| {
@@ -1414,7 +1414,7 @@ async fn a_template_completion_goes_to_the_mount_that_declares_it() {
         .unwrap()
         .into_server()
         .with_visibility(std::sync::Arc::new(
-            turbomcp::Visibility::new().hiding_tagged(["internal"]),
+            turbomcp::Visibility::new().with_hidden_tags(["internal"]),
         ))
         .build();
     let complete = |id: i64, uri: &str| {

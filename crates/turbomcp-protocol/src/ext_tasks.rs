@@ -46,12 +46,17 @@ pub struct Task {
     pub last_updated_at: String,
     /// Time-to-live from creation in integer milliseconds; `null` for
     /// unlimited. Always present (possibly null), per spec.
-    #[serde(rename = "ttlMs", default)]
+    #[serde(
+        rename = "ttlMs",
+        deserialize_with = "crate::lenient::option_integer",
+        default
+    )]
     pub ttl_ms: Option<i64>,
     /// Suggested polling interval in integer milliseconds.
     #[serde(
         rename = "pollIntervalMs",
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::lenient::option_integer",
         default
     )]
     pub poll_interval_ms: Option<i64>,
@@ -174,4 +179,41 @@ pub struct UpdateTaskParams {
     /// SEP-2663: an update without it is malformed, not empty.
     #[serde(rename = "inputResponses")]
     pub input_responses: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// JSON Schema counts `60000.0` as the integer `60000`, and the task
+    /// fields are read through `flatten`, which buffers each number first.
+    #[test]
+    fn task_durations_spelled_as_whole_floats_decode() {
+        let fields = r#""taskId":"t","status":"working","createdAt":"c","lastUpdatedAt":"c","ttlMs":60000.0,"pollIntervalMs":500.0"#;
+        let created: CreateTaskResult =
+            serde_json::from_str(&alloc::format!(r#"{{"resultType":"task",{fields}}}"#)).unwrap();
+        assert_eq!(created.task.ttl_ms, Some(60_000));
+        assert_eq!(created.task.poll_interval_ms, Some(500));
+        let detailed: DetailedTask =
+            serde_json::from_str(&alloc::format!(r#"{{"resultType":"complete",{fields}}}"#))
+                .unwrap();
+        assert_eq!(detailed.task.ttl_ms, Some(60_000));
+        assert_eq!(detailed.task.poll_interval_ms, Some(500));
+    }
+
+    #[test]
+    fn a_null_ttl_is_unlimited_and_a_fraction_is_refused() {
+        let task: Task = serde_json::from_str(
+            r#"{"taskId":"t","status":"working","createdAt":"c","lastUpdatedAt":"c","ttlMs":null}"#,
+        )
+        .unwrap();
+        assert_eq!(task.ttl_ms, None);
+        assert_eq!(task.poll_interval_ms, None);
+        assert!(
+            serde_json::from_str::<Task>(
+                r#"{"taskId":"t","status":"working","createdAt":"c","lastUpdatedAt":"c","ttlMs":1.5}"#,
+            )
+            .is_err()
+        );
+    }
 }

@@ -15,7 +15,7 @@
 //! let dispatcher = my_server
 //!     .into_server()
 //!     .with_tools()
-//!     .with_extension(Arc::new(TasksExtension::new().task_tools(["slow_tool"])))
+//!     .with_extension(Arc::new(TasksExtension::new().with_task_tools(["slow_tool"])))
 //!     .build();
 //! ```
 //!
@@ -44,8 +44,8 @@
 //! `2025-11-25` core Tasks. `#[tool(task = "required")]` marks a tool that
 //! can only run as a task; a client that hasn't declared the extension gets
 //! `-32021` for it rather than a synchronous run. To decide otherwise, name
-//! the tools with [`TasksExtension::task_tools`] or supply a predicate with
-//! [`TasksExtension::task_policy`]; either replaces the default for every tool
+//! the tools with [`TasksExtension::with_task_tools`] or supply a predicate with
+//! [`TasksExtension::with_task_policy`]; either replaces the default for every tool
 //! but a required one, which has no synchronous path to fall back to.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -155,8 +155,8 @@ impl Default for TasksExtension {
 
 impl TasksExtension {
     /// Create the extension with an empty registry. Tools declared
-    /// task-capable become tasks; [`task_tools`](Self::task_tools) /
-    /// [`task_policy`](Self::task_policy) replace that rule.
+    /// task-capable become tasks; [`with_task_tools`](Self::with_task_tools) /
+    /// [`with_task_policy`](Self::with_task_policy) replace that rule.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -165,7 +165,7 @@ impl TasksExtension {
     /// Run the named tools as tasks (when the client declared the extension),
     /// plus any tool that can only run as one.
     #[must_use]
-    pub fn task_tools<I, S>(mut self, names: I) -> Self
+    pub fn with_task_tools<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -178,10 +178,10 @@ impl TasksExtension {
     }
 
     /// Decide per call whether to taskify, with full access to the tool name and
-    /// request context. Supersedes any prior [`task_tools`](Self::task_tools).
+    /// request context. Supersedes any prior [`with_task_tools`](Self::with_task_tools).
     /// A tool that can only run as a task is one regardless.
     #[must_use]
-    pub fn task_policy<F>(mut self, policy: F) -> Self
+    pub fn with_task_policy<F>(mut self, policy: F) -> Self
     where
         F: Fn(&str, &RequestContext) -> bool + Send + Sync + 'static,
     {

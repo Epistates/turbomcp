@@ -101,6 +101,26 @@ pub enum ClientError {
     /// notification, say), found before anything was sent.
     #[error("client configuration error: {0}")]
     Config(String),
+
+    /// A tool's arguments didn't serialize to a JSON object, so the call was
+    /// never sent.
+    #[error("invalid tool arguments: {0}")]
+    InvalidArguments(String),
+
+    /// The tool ran and reported a failure (`isError`), from a call that
+    /// treats one as an error
+    /// ([`Client::call_tool_as`](crate::Client::call_tool_as)). The result
+    /// carries what the tool said.
+    #[error(
+        "tool `{tool}` failed{}",
+        .result.text_content().map(|text| format!(": {text}")).unwrap_or_default()
+    )]
+    ToolError {
+        /// The tool that was called.
+        tool: String,
+        /// Its result, with `is_error` set.
+        result: Box<turbomcp_protocol::neutral::CallToolResult>,
+    },
 }
 
 impl ClientError {
@@ -144,6 +164,11 @@ impl ClientError {
             },
             Self::Timeout => McpError::timeout(self.to_string()),
             Self::Closed | Self::StreamLost => McpError::transport(self.to_string()),
+            Self::InvalidArguments(why) => McpError::invalid_params(why.clone()),
+            Self::ToolError { tool, result } => McpError::tool_execution_failed(
+                tool.clone(),
+                result.text_content().unwrap_or_default(),
+            ),
             _ => McpError::internal(self.to_string()),
         }
     }

@@ -41,9 +41,6 @@ jobs:
         sudo rm -rf /usr/local/share/powershell /usr/share/swift
         sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
 
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
@@ -116,6 +113,11 @@ jobs:
     - name: Doc tests (default features on facade)
       run: cargo test -p turbomcp --doc
 
+    # Every target of the facade (tests, examples, bench, doc examples)
+    # builds without the server: a client-only user runs these too.
+    - name: Tests (client-only facade)
+      run: cargo test -p turbomcp --no-default-features --features client
+
     - name: Rustdoc warnings check
       env:
         RUSTDOCFLAGS: "-D warnings"
@@ -151,14 +153,6 @@ jobs:
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
         toolchain: stable
-
-    # turbomcp-telemetry's `otlp` feature exports over gRPC (tonic), whose build
-    # script needs protoc. The Linux jobs apt-get it; this installs the same tool
-    # on both runners.
-    - name: Install protoc
-      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-      with:
-        tool: protoc
 
     - name: Cache cargo registry & target
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -200,9 +194,6 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
@@ -224,8 +215,16 @@ jobs:
         key: ${{ runner.os }}-cargo-features-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ runner.os }}-cargo-features-
 
+    - name: Install just
+      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      with:
+        tool: just
+
     - name: Check every feature pair on the facade
       run: cargo hack check -p turbomcp --feature-powerset --depth 2 --no-dev-deps
+
+    - name: Check each feature links what it promises
+      run: just feature-contract
 
   msrv:
     name: MSRV (1.95)
@@ -240,9 +239,6 @@ jobs:
       run: |
         sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
         sudo rm -rf /usr/local/.ghcup /usr/local/lib/android
-
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
     # The published crates declare `rust-version = "1.95"` (VERSIONING.md has
     # the policy). The other CI jobs use `stable`, so an MSRV regression (a
@@ -415,9 +411,6 @@ jobs:
         sudo chown "$USER" /mnt/cargo-coverage
         df -h / /mnt /tmp
 
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
@@ -481,7 +474,7 @@ jobs:
           --ignore-filename-regex "$IGNORE_RE" | jq -r '.data[0].totals.lines.percent')
         echo "Line coverage: ${COVERAGE}%"
 
-        if ! printf '%s' "$COVERAGE" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+        if ! grep -Eq '^[0-9]+(\.[0-9]+)?$' <<<"$COVERAGE"; then
           echo "::error::could not parse a coverage percentage (got '${COVERAGE}')"
           exit 1
         fi
@@ -608,9 +601,6 @@ jobs:
         toolchain: stable
         components: rustfmt, clippy
 
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
     # Keyed on this crate's own lockfile, and caching its own target dir — it
     # shares neither with the workspace.
     - name: Cache cargo registry & target
@@ -681,12 +671,92 @@ jobs:
         TURBOMCP_PERF_FACTOR: '1.5'
       run: cargo test --release --test perf_parity -- --nocapture
 
+  instructions:
+    name: Instruction counts (dispatch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Wall-clock benches move with the runner's load, so they can't gate a
+    # change; instruction counts under Valgrind don't. The base revision is
+    # measured first, on the same runner and toolchain, and the change fails
+    # when a benchmark's count rises past the budget in
+    # crates/turbomcp/benches/dispatch_instructions.rs.
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      with:
+        toolchain: stable
+
+    - name: Cache cargo registry & target
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          ~/.cargo/bin/gungraun-runner
+          target/
+        key: ${{ runner.os }}-cargo-instructions-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: ${{ runner.os }}-cargo-instructions-
+
+    - name: Install Valgrind
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+
+    - name: Install just
+      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      with:
+        tool: just
+
+    # The runner must match the library's exact version, which Cargo.toml pins.
+    - name: Install gungraun-runner
+      run: |
+        want=$(sed -n 's/^gungraun = "=\(.*\)"$/\1/p' Cargo.toml)
+        have=$(gungraun-runner --version 2>/dev/null | awk '{print $2}' || true)
+        if [ "$have" != "$want" ]; then
+          cargo install gungraun-runner --version "$want" --locked --force
+        fi
+
+    # Skipped when the base has no such benchmark, or pins another gungraun,
+    # whose counts aren't comparable; the change is then measured alone.
+    - name: Measure the base revision
+      env:
+        BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      run: |
+        # Results restored from the cache belong to other revisions; without
+        # a baseline gungraun would compare with the latest of them.
+        rm -rf target/gungraun
+        pin() { git show "$1:Cargo.toml" | sed -n 's/^gungraun = "=\(.*\)"$/\1/p'; }
+        if git cat-file -e "$BASE:crates/turbomcp/benches/dispatch_instructions.rs" 2>/dev/null \
+          && [ "$(pin "$BASE")" = "$(pin HEAD)" ]; then
+          git checkout --quiet "$BASE"
+          just bench-instructions --save-baseline=base
+          git checkout --quiet "$GITHUB_SHA"
+          echo "BASELINE=--baseline=base" >> "$GITHUB_ENV"
+        else
+          echo "No comparable baseline at ${BASE:-the base}; this revision is measured alone." \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Compare this revision with it
+      run: |
+        if [ -n "${BASELINE:-}" ]; then
+          just bench-instructions "$BASELINE"
+        else
+          just bench-instructions
+        fi
+
   semver:
     name: SemVer (public API)
     runs-on: ubuntu-latest
-    # Each crate is compared with its latest published 4.x. While the version
-    # is a pre-release, semver-checks treats the bump as major and passes; it
-    # becomes a real gate for patch and minor releases from 4.0.0 on.
+    # Each crate is compared with its latest published 4.x by `just
+    # semver-check`. From 4.0.0 on it gates patch and minor releases. While
+    # the version is a pre-release, it reports each crate's breaks as for a
+    # minor release, and fails only when there are breaks and the CHANGELOG's
+    # [Unreleased] has no "Upgrading from" section to announce them.
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -702,30 +772,14 @@ jobs:
       with:
         tool: cargo-semver-checks
 
+    - name: Install just
+      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      with:
+        tool: just
+
     - name: Check every published crate against its last published 4.x
       # Every published crate's API is public, not just the facade's: a user
       # can depend on turbomcp-server directly, and VERSIONING.md promises
       # them the same review. A crate with no 4.x on crates.io yet (new, or
-      # never released) has nothing to compare against and is skipped, and so
-      # is turbomcp-macros: semver-checks reads rustdoc JSON, which a
-      # proc-macro crate doesn't produce (its API is covered by the facade's).
-      run: |
-        crates=$(cargo metadata --no-deps --format-version 1 \
-          | jq -r '.packages[] | select(.publish != [])
-                   | select(any(.targets[]; .kind | index("lib"))) | .name')
-        failed=0
-        for crate in $crates; do
-          baseline=$(curl -sSf -H 'User-Agent: turbomcp-ci (nick@epistates.com)' \
-            "https://crates.io/api/v1/crates/$crate" 2>/dev/null \
-            | jq -r '[.versions[] | select(.yanked == false) | .num
-                     | select(startswith("4."))] | first // empty')
-          if [ -z "$baseline" ]; then
-            echo "::notice::$crate has no published 4.x baseline; skipped"
-            continue
-          fi
-          echo "::group::$crate against $baseline"
-          cargo semver-checks check-release --package "$crate" \
-            --baseline-version "$baseline" || failed=1
-          echo "::endgroup::"
-        done
-        exit $failed
+      # never released) has nothing to compare against and is skipped.
+      run: just semver-check

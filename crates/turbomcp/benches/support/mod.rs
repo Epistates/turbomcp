@@ -1,0 +1,141 @@
+//! What the dispatch benchmarks measure, shared by the wall-clock
+//! (`dispatch`) and instruction-count (`dispatch_instructions`) benches so
+//! the two always run the same server on the same requests.
+
+use serde_json::json;
+use turbomcp::prelude::*;
+use turbomcp::{Identity, JsonRpcRequest, Params};
+
+/// A tool input the size real servers' run to: thirty described fields.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+struct Wide {
+    /// The first field, described the way real tools describe theirs.
+    f00: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f01: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f02: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f03: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f04: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f05: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f06: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f07: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f08: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f09: Option<String>,
+    /// A field. Its description is a sentence long, like most.
+    f10: Option<u32>,
+    /// A field. Its description is a sentence long, like most.
+    f11: Option<u32>,
+    /// A field. Its description is a sentence long, like most.
+    f12: Option<u32>,
+    /// A field. Its description is a sentence long, like most.
+    f13: Option<u32>,
+    /// A field. Its description is a sentence long, like most.
+    f14: Option<u32>,
+    /// A field. Its description is a sentence long, like most.
+    f15: Option<bool>,
+    /// A field. Its description is a sentence long, like most.
+    f16: Option<bool>,
+    /// A field. Its description is a sentence long, like most.
+    f17: Option<bool>,
+    /// A field. Its description is a sentence long, like most.
+    f18: Option<bool>,
+    /// A field. Its description is a sentence long, like most.
+    f19: Option<bool>,
+    /// A field. Its description is a sentence long, like most.
+    f20: Option<Vec<String>>,
+    /// A field. Its description is a sentence long, like most.
+    f21: Option<Vec<String>>,
+    /// A field. Its description is a sentence long, like most.
+    f22: Option<Vec<String>>,
+    /// A field. Its description is a sentence long, like most.
+    f23: Option<Vec<String>>,
+    /// A field. Its description is a sentence long, like most.
+    f24: Option<Vec<String>>,
+    /// A field. Its description is a sentence long, like most.
+    f25: Option<f64>,
+    /// A field. Its description is a sentence long, like most.
+    f26: Option<f64>,
+    /// A field. Its description is a sentence long, like most.
+    f27: Option<f64>,
+    /// A field. Its description is a sentence long, like most.
+    f28: Option<f64>,
+    /// A field. Its description is a sentence long, like most.
+    f29: Option<f64>,
+    /// The one required field.
+    id: String,
+}
+
+#[derive(Clone)]
+pub struct BenchServer;
+
+#[server(name = "bench", version = "1.0.0")]
+impl BenchServer {
+    /// Add two numbers.
+    #[tool(description = "Add two numbers")]
+    async fn add(&self, a: f64, b: f64) -> String {
+        format!("{}", a + b)
+    }
+
+    /// Take a wide input.
+    #[tool]
+    async fn wide(&self, Params(w): Params<Wide>) -> String {
+        w.id
+    }
+}
+
+/// A `tools/call` for `add`, stamped with the draft protocol version so it takes
+/// the modern dispatch path (mirrors the macro server tests).
+pub fn tools_call() -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        1,
+        "tools/call",
+        Some(json!({
+            "name": "add",
+            "arguments": { "a": 2.0, "b": 40.0 },
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {} },
+        })),
+    )
+}
+
+/// A `tools/call` for `wide`, the tool with the large input schema.
+pub fn wide_call() -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        1,
+        "tools/call",
+        Some(json!({
+            "name": "wide",
+            "arguments": { "id": "x", "f00": "a", "f10": 3, "f20": ["b"] },
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {} },
+        })),
+    )
+}
+
+/// A bearer identity with a realistic claim set (a few KB of JWT body),
+/// which every per-request context clone used to copy.
+pub fn bearer_identity() -> Identity {
+    let mut claims = serde_json::Map::new();
+    claims.insert("iss".into(), json!("https://auth.example.com"));
+    claims.insert("sub".into(), json!("user-1234"));
+    claims.insert(
+        "scope".into(),
+        json!("tools:read tools:write resources:read"),
+    );
+    for i in 0..40 {
+        claims.insert(
+            format!("claim_{i}"),
+            json!(format!("value-{i}-{}", "x".repeat(40))),
+        );
+    }
+    Identity::bearer("user-1234", claims)
+}

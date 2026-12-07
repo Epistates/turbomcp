@@ -442,7 +442,7 @@ impl Composite {
     /// `separator` is empty or has a character outside the spec's tool-name
     /// set (`[A-Za-z0-9_.-]`), or a prefix already mounted would make the
     /// split ambiguous with it.
-    pub fn separator(mut self, separator: impl Into<String>) -> McpResult<Self> {
+    pub fn with_separator(mut self, separator: impl Into<String>) -> McpResult<Self> {
         let separator = separator.into();
         if separator.is_empty()
             || !separator
@@ -1867,17 +1867,17 @@ mod tests {
 
     #[test]
     fn the_separator_is_configurable_and_checked() {
-        let dotted = composite().separator(".").unwrap();
+        let dotted = composite().with_separator(".").unwrap();
         dotted
             .mount("weather", Bare.into_server())
             .expect("a prefix without the separator");
-        assert!(composite().separator("").is_err());
-        assert!(composite().separator("/").is_err());
+        assert!(composite().with_separator("").is_err());
+        assert!(composite().with_separator("/").is_err());
         // Changing it re-checks what is already mounted.
         let err = composite()
             .mount("we-ather", Bare.into_server())
             .unwrap()
-            .separator("-")
+            .with_separator("-")
             .expect_err("`we-ather` contains the new separator");
         assert!(err.to_string().contains("ambiguous"), "{err}");
     }

@@ -324,7 +324,7 @@ let dispatcher = MyServer
     .into_server()
     .with_visibility(Arc::new(
         Visibility::new()
-            .hiding_tagged(["internal"])
+            .with_hidden_tags(["internal"])
             .with_declared_scopes_required(),
     ))
     .build();
@@ -360,7 +360,7 @@ Three differences worth knowing:
   ```
 
 `ComponentFilter`'s include/exclude/version triple has no direct counterpart:
-`hiding_tagged` covers exclusion, inclusion is the complement of it, and there
+`with_hidden_tags` covers exclusion, inclusion is the complement of it, and there
 is no per-component version to filter on (see the tags section above).
 
 ## Tasks

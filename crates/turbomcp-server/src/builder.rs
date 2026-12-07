@@ -135,7 +135,7 @@ impl<S: McpServerCore> ServerBuilder<S> {
         ///     .into_server()
         ///     .with_visibility(Arc::new(
         ///         Visibility::new()
-        ///             .hiding_tagged(["internal"])
+        ///             .with_hidden_tags(["internal"])
         ///             .with_declared_scopes_required(),
         ///     ))
         ///     .build();

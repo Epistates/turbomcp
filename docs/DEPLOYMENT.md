@@ -128,7 +128,7 @@ key in that validator for every added issuer; use it only for shared key trust.
 JWKS refreshes coalesce and failed refreshes establish a cooldown.
 
 Opaque access tokens are validated by RFC 7662 introspection:
-`IntrospectionValidator` (`turbomcp-auth` feature `introspection`) posts the
+`IntrospectionValidator` (facade feature `auth-introspection`) posts the
 token to the authorization server's introspection endpoint, authenticated
 as the resource server (`ClientAuth::basic`, `post` or `bearer`), and
 accepts it only if it is `active`, names this resource in `aud`, and is

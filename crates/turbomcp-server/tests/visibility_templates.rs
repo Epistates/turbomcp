@@ -84,7 +84,7 @@ async fn uris_under_a_hidden_malformed_template_stay_hidden() {
         HandRolled,
         MethodRouter::new().with_resources(),
         turbomcp_server::ServerConfig::new()
-            .with_visibility(Arc::new(Visibility::new().hiding_tagged(["internal"]))),
+            .with_visibility(Arc::new(Visibility::new().with_hidden_tags(["internal"]))),
     );
 
     let under = read(&mut svc, "vault://keys/root").await;
@@ -179,7 +179,7 @@ async fn an_overridden_lookup_lets_the_policy_judge_unlisted_uris() {
         Dynamic,
         MethodRouter::new().with_resources(),
         turbomcp_server::ServerConfig::new()
-            .with_visibility(Arc::new(Visibility::new().hiding_tagged(["internal"]))),
+            .with_visibility(Arc::new(Visibility::new().with_hidden_tags(["internal"]))),
     );
     let public = read_dynamic(&mut svc, "note://public/1").await;
     assert_eq!(

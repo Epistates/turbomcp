@@ -80,7 +80,7 @@ impl Catalog {
 const DRAFT: &str = "2026-07-28";
 
 fn hides_internal() -> Arc<Visibility> {
-    Arc::new(Visibility::new().hiding_tagged(["internal"]))
+    Arc::new(Visibility::new().with_hidden_tags(["internal"]))
 }
 
 fn dispatcher(policy: Option<Arc<Visibility>>) -> VersionDispatcher<Catalog> {

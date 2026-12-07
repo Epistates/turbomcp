@@ -4,7 +4,8 @@
 //! workspace crates and the `#[server]` / `#[tool]` / `#[resource]` / `#[prompt]`
 //! macros, plus a [`prelude`] for the common imports.
 //!
-//! ```
+#![cfg_attr(feature = "server", doc = "```")]
+#![cfg_attr(not(feature = "server"), doc = "```ignore")]
 //! use turbomcp::prelude::*;
 //!
 //! #[derive(Clone)]
@@ -36,7 +37,8 @@
 //! (`CallToolResult { isError: true }`) the model can read and correct, not a
 //! transport error.
 //!
-//! ```
+#![cfg_attr(feature = "server", doc = "```")]
+#![cfg_attr(not(feature = "server"), doc = "```ignore")]
 //! use turbomcp::prelude::*;
 //! use turbomcp::{Image, Json};
 //!
@@ -180,7 +182,8 @@ pub use turbomcp_service::{
 /// also the smallest complete worked example of the shape (see its source).
 /// Compose it, or your own, around the built dispatcher:
 ///
-/// ```no_run
+#[cfg_attr(feature = "server", doc = "```no_run")]
+#[cfg_attr(not(feature = "server"), doc = "```ignore")]
 /// use turbomcp::prelude::*;
 /// use turbomcp::TracingLayer;
 ///
@@ -300,7 +303,8 @@ pub use schemars;
 /// dual-stack like the macro's `run_stdio()` (every revision the server
 /// accepts, stateful clients included):
 ///
-/// ```no_run
+#[cfg_attr(feature = "server", doc = "```no_run")]
+#[cfg_attr(not(feature = "server"), doc = "```ignore")]
 /// use turbomcp::prelude::*;
 ///
 /// # #[derive(Clone)]
@@ -535,8 +539,8 @@ pub use turbomcp_service::{
 /// [`MetricsLayer`](telemetry::MetricsLayer) (`mcp.server.operation.duration`
 /// plus an in-flight counter), with `client` also `telemetry::ClientTelemetry`
 /// for the client's requests (`ClientBuilder::with_observer`), and an optional
-/// OTLP export pipeline (feature `otlp`, traces + metrics). Enable with the
-/// `telemetry` feature.
+/// OTLP export pipeline (traces + metrics; feature `otlp-grpc` or
+/// `otlp-http`, or `otlp` for both). Enable with the `telemetry` feature.
 #[cfg(feature = "telemetry")]
 #[cfg_attr(docsrs, doc(cfg(feature = "telemetry")))]
 pub use turbomcp_telemetry as telemetry;

@@ -483,9 +483,10 @@ impl From<CompleteResult> for v0728::CompleteResult {
 // - `CallToolResult.structuredContent` is an *object* by schema, so a neutral
 //   non-object `structured_content` value cannot be represented and is dropped
 //   (the draft wire keeps any JSON value — see `From<CallToolResult>` below);
-// - `ToolInputSchema` is closed (`properties`/`required`/`$schema`/`type`):
-//   any other top-level schema keywords a handler put in `input_schema` are
-//   not representable on this wire version and do not survive conversion.
+// - `ToolInputSchema` declares only `properties`/`required`/`$schema`/`type`;
+//   any other top-level keyword a handler put in `input_schema` rides its
+//   flattened `extra` and survives conversion. Only a root that isn't an
+//   object schema falls back to `{"type":"object"}`.
 
 impl From<Content> for legacy::ContentBlock {
     fn from(c: Content) -> Self {
@@ -935,9 +936,10 @@ impl From<CompleteResult> for legacy::CompleteResult {
 //
 // The inverse of every conversion above: a client deserializes a server's
 // result into the negotiated version's wire type (codegenned, spec-exact) and
-// narrows it to the neutral common subset. Version-specific envelope fields
-// (`resultType` / `cacheScope` / `ttlMs` / `_meta` / annotations / icons) are
-// dropped — they aren't part of the cross-version surface a client consumes.
+// narrows it to the neutral types. `_meta`, annotations, icons and undeclared
+// keys (`extra`) come through, and `cacheScope`/`ttlMs` become the neutral
+// `CachePolicy`. Only `resultType` is dropped: a neutral result is complete
+// by construction.
 //
 // **Content is fully modeled.** Neutral `Content` covers every wire content
 // block kind — text, image, audio, embedded resource, and resource link — so
