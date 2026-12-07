@@ -679,3 +679,23 @@ async fn a_listen_whose_acknowledgement_does_not_decode_is_cancelled() {
         "the subscription is cancelled"
     );
 }
+
+/// `with_log_level` asks for log messages; a server that refuses
+/// `logging/setLevel` still gets connected to, without them. The refusal
+/// used to fail the whole `connect`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_log_level_does_not_fail_the_connection() {
+    let client = connect_legacy(
+        ClientBuilder::new("logger", "1.0.0").with_log_level(LogLevel::Info),
+        |method, frame| match method {
+            "logging/setLevel" => vec![json!({
+                "jsonrpc": "2.0", "id": frame["id"],
+                "error": { "code": -32603, "message": "logging is broken" }
+            })],
+            "tools/list" => vec![result_for(frame, json!({ "tools": [] }))],
+            other => panic!("unexpected method {other}"),
+        },
+    )
+    .await;
+    assert!(client.list_tools(None).await.unwrap().tools.is_empty());
+}

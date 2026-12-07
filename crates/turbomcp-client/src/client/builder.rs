@@ -306,6 +306,9 @@ impl ClientBuilder {
     /// handshake sends when the server declared `logging`. Messages arrive
     /// at [`NotificationHandler::on_notification`]. Logging is deprecated as
     /// of `2026-07-28` (SEP-2577) but remains in the spec.
+    ///
+    /// A server that refuses `logging/setLevel` is connected to anyway,
+    /// without log messages, and the refusal is logged at `warn`.
     #[must_use]
     pub fn with_log_level(mut self, level: LogLevel) -> Self {
         self.log_level = Some(level);
@@ -392,11 +395,19 @@ impl ClientBuilder {
             cache,
             lenient_lists: self.lenient_lists,
         };
+        // Log messages are a nicety: a server that refuses the level is
+        // still a server to talk to, just without them.
         if let Some(level) = self.log_level
             && !client.version.is_stateless()
             && client.server_supports("logging")
         {
-            client.set_level(level).await?;
+            match client.set_level(level).await {
+                Ok(()) => {}
+                Err(ClientError::Closed) => return Err(ClientError::Closed),
+                Err(error) => {
+                    tracing::warn!(%error, "the server refused logging/setLevel; continuing without log messages");
+                }
+            }
         }
         Ok(client)
     }
