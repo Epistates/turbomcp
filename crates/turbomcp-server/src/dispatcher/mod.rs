@@ -154,8 +154,9 @@ struct Shared {
     cancellation_grace: Option<std::time::Duration>,
     /// `2025-11-25` `execution.taskSupport` for a tool that declares none.
     undeclared_tasks: TaskSupport,
-    /// The server's identity as `2026-07-28` results carry it.
-    server_info: Arc<handshake::ServerInfoMeta>,
+    /// The server's identity as `2026-07-28` results carry it; `None` when
+    /// they don't.
+    server_info: Option<Arc<handshake::ServerInfoMeta>>,
 }
 
 /// What a server runs when a client's roots change. See
@@ -623,7 +624,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
                 cancellation: config.cancellation,
                 cancellation_grace: config.cancellation_grace,
                 undeclared_tasks: config.undeclared_tasks,
-                server_info: Arc::default(),
+                server_info: config.server_info_meta.then(Arc::default),
             },
         };
         dispatcher.warn_on_public_per_caller_results();
@@ -835,12 +836,16 @@ async fn handle<S: McpServerCore>(
             // "Servers SHOULD identify themselves in each result's `_meta`"
             // on the stateless wire, which has no `initialize` result to say
             // it once in.
-            let identity = matches!(
-                classify_version(req.params.as_ref(), &supported),
-                VersionRoute::Modern
-            )
-            .then(|| server.server_info());
-            let server_info = Arc::clone(&shared.server_info);
+            let identity = shared
+                .server_info
+                .clone()
+                .filter(|_| {
+                    matches!(
+                        classify_version(req.params.as_ref(), &supported),
+                        VersionRoute::Modern
+                    )
+                })
+                .map(|meta| (meta, server.server_info()));
             // Everything the handler sends on the request's behalf (progress,
             // logs) stops when it is answered: see `RequestLifetime`.
             let (lifetime, _ended) = crate::subscriptions::RequestLifetime::start();
@@ -1005,7 +1010,7 @@ async fn handle<S: McpServerCore>(
                 return Ok(None);
             }
             let mut out = out?;
-            if let Some(identity) = identity.and_then(|i| server_info.render(i)) {
+            if let Some(identity) = identity.and_then(|(meta, i)| meta.render(i)) {
                 handshake::stamp_server_info(&mut out, identity);
             }
             Ok(Some(out))

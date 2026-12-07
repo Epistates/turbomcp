@@ -54,3 +54,22 @@ async fn a_result_keeps_its_meta_but_not_the_protocols_keys() {
         assert_eq!(prompt.meta["com.example/variant"], "b", "{mode:?}");
     }
 }
+
+/// A server configured not to name itself leaves `serverInfo` off its
+/// results, and a handler still can't put another's there.
+#[tokio::test]
+async fn a_server_can_keep_its_identity_off_its_results() {
+    let client = turbomcp::testing::connect(
+        Traced.into_server().with_server_info_meta(false),
+        ClientBuilder::new("t", "1").with_connect_mode(ConnectMode::Stateless),
+    )
+    .await
+    .unwrap();
+    let result = client.call_tool("work", Map::new()).await.unwrap();
+    assert_eq!(result.meta["com.example/trace"], "t-1");
+    assert!(
+        !result.meta.contains_key("io.modelcontextprotocol/serverInfo"),
+        "{:?}",
+        result.meta
+    );
+}

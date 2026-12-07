@@ -50,6 +50,7 @@ pub struct ServerConfig {
     pub(crate) cancellation_grace: Option<Duration>,
     pub(crate) schema_cache_capacity: Option<u64>,
     pub(crate) mask_internal_errors: bool,
+    pub(crate) server_info_meta: bool,
     pub(crate) logging: bool,
     pub(crate) state_keys: Option<(StateKeyBytes, Vec<StateKeyBytes>)>,
     pub(crate) request_state_limit: Option<usize>,
@@ -81,6 +82,7 @@ impl Default for ServerConfig {
             cancellation_grace: Some(DEFAULT_CANCELLATION_GRACE),
             schema_cache_capacity: None,
             mask_internal_errors: true,
+            server_info_meta: true,
             logging: false,
             state_keys: None,
             request_state_limit: None,
@@ -328,6 +330,18 @@ impl ServerConfig {
     pub fn with_schema_cache_capacity(mut self, capacity: u64) -> Self {
         self.schema_cache_capacity = Some(capacity);
         self.mark("with_schema_cache_capacity")
+    }
+
+    /// Whether each `2026-07-28` result names this server in its `_meta`
+    /// (`io.modelcontextprotocol/serverInfo`), as the spec says a server
+    /// should "unless specifically configured not to" (default `true`).
+    /// `false` keeps the server's name and version off every answer but
+    /// `server/discover`'s, which has nowhere else to put them, and saves
+    /// the bytes on each.
+    #[must_use]
+    pub fn with_server_info_meta(mut self, include: bool) -> Self {
+        self.server_info_meta = include;
+        self.mark("with_server_info_meta")
     }
 
     /// Send clients a reference instead of an internal error's text.
