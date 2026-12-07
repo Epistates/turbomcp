@@ -174,9 +174,11 @@ impl RemoteServerBuilder {
         Self {
             target,
             auth: OutboundAuth::None,
-            // One malformed item upstream costs that item, not the catalogue.
+            // One malformed item upstream costs that item, not the catalogue,
+            // and one malformed block of a tool result costs that block.
             client: ClientBuilder::new("turbomcp-proxy", env!("CARGO_PKG_VERSION"))
-                .with_lenient_lists(true),
+                .with_lenient_lists(true)
+                .with_lenient_tool_results(true),
             catalog_ttl: DEFAULT_CATALOG_TTL,
             shutdown_grace: Duration::from_secs(2),
             forward_input: true,
@@ -621,8 +623,11 @@ impl RemoteServer {
     /// downstream callers; handlers set on `client` for them are replaced.
     /// A gateway usually wants
     /// [`with_lenient_lists`](turbomcp_client::ClientBuilder::with_lenient_lists)
-    /// on `client`, as the builder's default client has it: one malformed
-    /// item upstream then costs that item, not the whole catalogue.
+    /// and
+    /// [`with_lenient_tool_results`](turbomcp_client::ClientBuilder::with_lenient_tool_results)
+    /// on `client`, as the builder's default client has them: one malformed
+    /// item upstream then costs that item, not the whole catalogue, and one
+    /// malformed block of a tool result costs that block, not the call.
     ///
     /// # Errors
     /// The handshake failing.

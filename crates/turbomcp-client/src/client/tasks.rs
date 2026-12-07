@@ -919,6 +919,24 @@ impl Client {
         if !self.lenient_lists {
             return self.decode::<D, L, N>(value);
         }
+        self.decode_leaving_out::<D, L, DI, LI, N>(value, method, key)
+    }
+
+    /// [`decode`](Self::decode), leaving out the items of the array under
+    /// `key` that don't decode as `DI` (draft) or `LI` (legacy), each logged
+    /// at `warn`. Fails as `decode` does when no item was at fault.
+    pub(super) fn decode_leaving_out<D, L, DI, LI, N>(
+        &self,
+        value: Value,
+        method: &str,
+        key: &str,
+    ) -> ClientResult<N>
+    where
+        D: DeserializeOwned + Into<N>,
+        L: DeserializeOwned + Into<N>,
+        DI: DeserializeOwned,
+        LI: DeserializeOwned,
+    {
         // Zero-clone fast path: deserialize by reference so we only touch
         // `value` when strict decoding actually fails.
         let strict: ClientResult<N> = if self.version == ProtocolVersion::V2026_07_28 {
@@ -951,10 +969,11 @@ impl Client {
                 Err(why) => {
                     tracing::warn!(
                         method,
+                        key,
                         index,
                         name = item.get("name").and_then(serde_json::Value::as_str),
                         error = %why,
-                        "left out a list item this client can't decode"
+                        "left out an item this client can't decode"
                     );
                     false
                 }
