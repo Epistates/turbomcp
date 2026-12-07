@@ -1435,3 +1435,29 @@ async fn a_template_completion_goes_to_the_mount_that_declares_it() {
         "the declaring mount answers, not the hidden one whose pattern matches the template's text"
     );
 }
+
+/// A tool looked up through a prefixed mount comes back as the same `Arc`
+/// while the mount hands out the same definition, so the dispatcher's
+/// validator cache, keyed by that `Arc`, finds its compiled schema. Each
+/// lookup used to rename a fresh copy.
+#[tokio::test]
+async fn a_prefixed_tool_is_the_same_definition_on_each_lookup() {
+    use turbomcp::WithTools;
+    let gateway = Composite::new(Implementation::new("gateway", "1.0.0"))
+        .mount("weather", Weather.into_server())
+        .unwrap()
+        .build();
+    let ctx = turbomcp::ListToolsContext::new(Default::default());
+    let first = gateway
+        .lookup_tool(&ctx, "weather__forecast".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let again = gateway
+        .lookup_tool(&ctx, "weather__forecast".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.name, "weather__forecast");
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+}

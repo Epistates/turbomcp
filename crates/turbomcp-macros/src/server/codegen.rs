@@ -121,15 +121,7 @@ pub(super) fn gen_tools_impl(target: &Target, tools: &[Handler]) -> TokenStream 
         .filter(|t| t.params.is_none())
         .map(|t| gen_args_struct(target, t));
     // One definition per tool, behind a hidden associated fn that both the
-    // list and the lookup use: on concrete servers its schema is generated
-    // once via `LazyLock`; on generic impls it builds directly to avoid E0401.
-    let tool_fn = |t: &Handler| {
-        format_ident!(
-            "__tmcp_tool_{}",
-            t.method.unraw(),
-            span = Span::mixed_site()
-        )
-    };
+    // list and the lookup use, its schema generated once (`built_once`).
     let definitions = tools.iter().map(|t| {
         let cfgs = &t.cfgs;
         let f = tool_fn(t);
@@ -308,6 +300,15 @@ pub(super) fn gen_args_struct(target: &Target, t: &Handler) -> TokenStream {
     }
 }
 
+/// The hidden associated fn that returns a tool's definition.
+fn tool_fn(t: &Handler) -> Ident {
+    format_ident!(
+        "__tmcp_tool_{}",
+        t.method.unraw(),
+        span = Span::mixed_site()
+    )
+}
+
 pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
     let self_ty = target.ty;
     let facade = target.facade();
@@ -411,17 +412,7 @@ pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
         ::std::sync::Arc::new(#facade::neutral::Tool::new(#name, __schema)
             #desc #title #annotations #output_schema #task_support #tags #scopes #extras)
     };
-    if target.is_generic() {
-        quote!({ #build })
-    } else {
-        quote! {
-            {
-                static __TOOL: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::Tool>> =
-                    ::std::sync::LazyLock::new(|| { #build });
-                ::std::sync::Arc::clone(&*__TOOL)
-            }
-        }
-    }
+    built_once(target, &quote!(#facade::neutral::Tool), &tool_fn(t), &build)
 }
 
 pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
@@ -497,6 +488,31 @@ fn respanned(tokens: &TokenStream, span: Span) -> TokenStream {
         .collect()
 }
 
+/// The body of a hidden builder fn `f` that returns `Arc<#ty>` from
+/// `build`, an expression (or statements ending in one): built once and
+/// shared after, so that a lookup hands out the same `Arc` each time and the
+/// dispatcher's validator cache, keyed by pointer, holds. A concrete
+/// server keeps it in a `static`; a generic one can't (a `static` in a
+/// generic impl is one for every instantiation, and E0401 forbids naming the
+/// type parameters in it), so it keeps one per server type.
+fn built_once(target: &Target, ty: &TokenStream, f: &Ident, build: &TokenStream) -> TokenStream {
+    let facade = target.facade();
+    if target.is_generic() {
+        quote!({
+            #facade::__macros::built_once::<Self, #ty>(
+                ::core::stringify!(#f),
+                || { #build },
+            )
+        })
+    } else {
+        quote!({
+            static __BUILT: ::std::sync::LazyLock<::std::sync::Arc<#ty>> =
+                ::std::sync::LazyLock::new(|| { #build });
+            ::std::sync::Arc::clone(&*__BUILT)
+        })
+    }
+}
+
 // ---- codegen: resources ------------------------------------------------------
 
 pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> TokenStream {
@@ -523,15 +539,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         let meta = resource_metadata(r, facade);
         let build =
             quote!(::std::sync::Arc::new(#facade::neutral::Resource::new(#uri, #name) #meta));
-        let body = if target.is_generic() {
-            quote!({ #build })
-        } else {
-            quote!({
-                static __RES: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::Resource>> =
-                    ::std::sync::LazyLock::new(|| #build);
-                ::std::sync::Arc::clone(&*__RES)
-            })
-        };
+        let body = built_once(target, &quote!(#facade::neutral::Resource), &f, &build);
         quote! {
             #(#cfgs)*
             #[doc(hidden)]
@@ -548,15 +556,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         let meta = resource_metadata(r, facade);
         let build =
             quote!(::std::sync::Arc::new(#facade::neutral::ResourceTemplate::new(#uri, #name) #meta));
-        let body = if target.is_generic() {
-            quote!({ #build })
-        } else {
-            quote!({
-                static __TMPL: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::ResourceTemplate>> =
-                    ::std::sync::LazyLock::new(|| #build);
-                ::std::sync::Arc::clone(&*__TMPL)
-            })
-        };
+        let body = built_once(target, &quote!(#facade::neutral::ResourceTemplate), &f, &build);
         quote! {
             #(#cfgs)*
             #[doc(hidden)]
@@ -915,15 +915,12 @@ pub(super) fn gen_prompts_impl(target: &Target, prompts: &[Handler]) -> TokenStr
         let cfgs = &p.cfgs;
         let f = prompt_fn(p);
         let entry = gen_prompt_list_entry(p, facade);
-        let body = if target.is_generic() {
-            quote!({ ::std::sync::Arc::new(#entry) })
-        } else {
-            quote!({
-                static __PROMPT: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::Prompt>> =
-                    ::std::sync::LazyLock::new(|| ::std::sync::Arc::new(#entry));
-                ::std::sync::Arc::clone(&*__PROMPT)
-            })
-        };
+        let body = built_once(
+            target,
+            &quote!(#facade::neutral::Prompt),
+            &f,
+            &quote!(::std::sync::Arc::new(#entry)),
+        );
         quote! {
             #(#cfgs)*
             #[doc(hidden)]

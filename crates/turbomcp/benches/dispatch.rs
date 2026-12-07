@@ -15,10 +15,10 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use tower::{Service, ServiceExt};
-use turbomcp::{Codec, JsonRpcMessage, SerdeJsonCodec};
+use turbomcp::{Codec, Composite, Implementation, JsonRpcMessage, SerdeJsonCodec};
 
 mod support;
-use support::{BenchServer, bearer_identity, tools_call, wide_call};
+use support::{BenchServer, GenericBench, bearer_identity, tools_call, wide_call, wide_call_named};
 
 fn bench_dispatch(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
@@ -99,6 +99,48 @@ fn bench_dispatch_wide(c: &mut Criterion) {
     });
 }
 
+/// The wide call through a prefixed `Composite` mount, which renames the
+/// tool it looks up, and into a server generic over a type, whose macro
+/// can't keep its tools in a `static`: each call's tool should still be
+/// the one whose compiled schema the validator cache holds.
+fn bench_dispatch_wide_composed(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let mounted = Composite::new(Implementation::new("gateway", "1.0.0"))
+        .mount("b", BenchServer.into_server())
+        .expect("mount")
+        .into_server()
+        .build();
+    let generic = GenericBench::<u8>::new().into_server().build();
+    macro_rules! wide_through {
+        ($label:literal, $svc:expr, $name:literal) => {{
+            let svc = $svc;
+            let fixture = rt.block_on(svc.clone().oneshot(wide_call_named($name).into()));
+            assert!(
+                matches!(fixture, Ok(Some(JsonRpcMessage::Response(ref r))) if r.error.is_none()),
+                "{}: {fixture:?}",
+                $label
+            );
+            c.bench_function($label, |b| {
+                b.to_async(&rt).iter(|| {
+                    let mut svc = svc.clone();
+                    async move {
+                        let resp = svc
+                            .ready()
+                            .await
+                            .expect("ready")
+                            .call(black_box(wide_call_named($name)).into())
+                            .await
+                            .expect("dispatch");
+                        black_box(resp);
+                    }
+                });
+            });
+        }};
+    }
+    wide_through!("dispatch/tools_call_wide_mounted", mounted, "b__wide");
+    wide_through!("dispatch/tools_call_wide_generic", generic, "wide");
+}
+
 fn bench_codec(c: &mut Criterion) {
     let codec = SerdeJsonCodec;
     let frame: JsonRpcMessage = tools_call().into();
@@ -120,6 +162,7 @@ criterion_group!(
     bench_dispatch,
     bench_dispatch_authenticated,
     bench_dispatch_wide,
+    bench_dispatch_wide_composed,
     bench_codec
 );
 criterion_main!(benches);

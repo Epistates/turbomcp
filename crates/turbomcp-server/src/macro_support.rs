@@ -5,6 +5,11 @@ pub use schemars;
 pub use serde;
 pub use serde_json;
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::RwLock;
 use serde_json::Value;
 
 /// A prompt argument or template capture as a handler's parameter type:
@@ -22,6 +27,38 @@ where
     value
         .parse::<T>()
         .map_err(|e| turbomcp_core::McpError::invalid_params(format!("argument `{name}`: {e}")))
+}
+
+/// A tool, resource, template or prompt definition of a generic `#[server]`
+/// impl, built once per server type and shared after.
+///
+/// A concrete server keeps each definition in a `static`, but a `static`
+/// inside a generic impl is one for every instantiation, so it can't hold a
+/// definition whose schema depends on the type parameters. Without this,
+/// every `tools/call` on a generic server re-ran schemars for its tool, and
+/// the fresh `Arc` missed the validator cache, which is keyed by pointer.
+/// `key` names the definition within the server type (the macro passes the
+/// name of its hidden builder fn).
+pub fn built_once<S: 'static, T: Send + Sync + 'static>(
+    key: &'static str,
+    build: impl FnOnce() -> Arc<T>,
+) -> Arc<T> {
+    type Built = HashMap<(TypeId, TypeId, &'static str), Arc<dyn Any + Send + Sync>>;
+    static BUILT: LazyLock<RwLock<Built>> = LazyLock::new(Default::default);
+    let key = (TypeId::of::<S>(), TypeId::of::<T>(), key);
+    let found = BUILT.read().get(&key).cloned();
+    // The key holds `T`'s id, so the downcast can't fail; a miss builds.
+    if let Some(Ok(done)) = found.map(Arc::downcast::<T>) {
+        return done;
+    }
+    let made = build();
+    let kept = Arc::clone(
+        BUILT
+            .write()
+            .entry(key)
+            .or_insert_with(|| Arc::clone(&made) as Arc<dyn Any + Send + Sync>),
+    );
+    kept.downcast::<T>().unwrap_or(made)
 }
 
 /// Deserialize a JSON argument map into `T`, keeping the offending field
