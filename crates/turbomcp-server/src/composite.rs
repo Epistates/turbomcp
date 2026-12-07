@@ -995,6 +995,64 @@ fn resume_cursor(mount: &Mount, own: &str) -> String {
     cursor
 }
 
+/// The cache policy the dispatcher gives a list result whose handler set
+/// none, after any clamp (a visibility policy makes it private). The
+/// dispatcher puts it on the context of each list request, so a
+/// [`CompositeServer`] can fold it in for a mount that left its page's
+/// policy to the default.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListCacheDefault(pub(crate) neutral::CachePolicy);
+
+/// The cache policies of the pages one composed page is made of (SEP-2549).
+///
+/// A composed page may be cached only as its most restrictive part allows:
+/// the shortest lifetime, and private if any part is. A mount that set no
+/// policy is held to the default its page would have got on its own, so a
+/// mount whose catalogue differs per caller can't be published for shared
+/// caching on the strength of another mount's `public`. When no mount set
+/// one, the page sets none either, and the dispatcher's default applies as
+/// it would to any server's.
+#[derive(Default)]
+struct CacheFold {
+    set: Option<neutral::CachePolicy>,
+    unset: bool,
+}
+
+impl CacheFold {
+    fn add(&mut self, policy: Option<neutral::CachePolicy>) {
+        match policy {
+            Some(policy) => self.set = Some(strictest(self.set, policy)),
+            None => self.unset = true,
+        }
+    }
+
+    fn finish(self, request: &RequestContext) -> Option<neutral::CachePolicy> {
+        let set = self.set?;
+        if !self.unset {
+            return Some(set);
+        }
+        let default = request
+            .extensions
+            .get::<ListCacheDefault>()
+            .map_or(neutral::CachePolicy::NO_CACHE, |d| d.0);
+        Some(strictest(Some(set), default))
+    }
+}
+
+/// The policy that allows no more than either of `a` and `b`.
+fn strictest(a: Option<neutral::CachePolicy>, b: neutral::CachePolicy) -> neutral::CachePolicy {
+    let Some(a) = a else { return b };
+    let mut out = neutral::CachePolicy::NO_CACHE;
+    out.ttl_ms = a.ttl_ms.min(b.ttl_ms);
+    out.scope = if a.scope == neutral::CacheScope::Public && b.scope == neutral::CacheScope::Public
+    {
+        neutral::CacheScope::Public
+    } else {
+        neutral::CacheScope::Private
+    };
+    out
+}
+
 /// One page of a composed list.
 ///
 /// Walks the mounts from wherever `params.cursor` left off, handing the
@@ -1024,6 +1082,7 @@ macro_rules! page_through {
         let mut next = None;
         let mut meta = serde_json::Map::new();
         let mut extra = serde_json::Map::new();
+        let mut cache = CacheFold::default();
         let (mut answered, mut failed) = (false, None);
         for $mount in &mounts[start..] {
             let mut params = $params.clone();
@@ -1043,6 +1102,7 @@ macro_rules! page_through {
                 }
             };
             answered = true;
+            cache.add(page.cache);
             for (k, v) in page.meta {
                 meta.entry(k).or_insert(v);
             }
@@ -1066,6 +1126,7 @@ macro_rules! page_through {
         out.next_cursor = next;
         out.meta = meta;
         out.extra = extra;
+        out.cache = cache.finish(&$ctx.base);
         Ok(out)
     }};
 }

@@ -114,8 +114,6 @@ impl WithPrompts for Catalog {
 /// Run `frames` through a serve loop over a dispatcher built with `cache` and
 /// collect everything the server writes.
 async fn run(server: Catalog, cache: Option<CachePolicies>, frames: Vec<Value>) -> Vec<Value> {
-    let (in_tx, in_rx) = mpsc::channel(8);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let router = MethodRouter::new()
         .with_tools()
         .with_resources()
@@ -124,7 +122,20 @@ async fn run(server: Catalog, cache: Option<CachePolicies>, frames: Vec<Value>) 
     if let Some(cache) = cache {
         config = config.with_cache_policy(cache);
     }
-    let dispatcher = VersionDispatcher::with_config(server, router, config);
+    run_dispatcher(
+        VersionDispatcher::with_config(server, router, config),
+        frames,
+    )
+    .await
+}
+
+/// Run `frames` through a serve loop over `dispatcher`.
+async fn run_dispatcher<S: McpServerCore>(
+    dispatcher: VersionDispatcher<S>,
+    frames: Vec<Value>,
+) -> Vec<Value> {
+    let (in_tx, in_rx) = mpsc::channel(8);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let service = turbomcp_server::LegacySessionAdapter::new(dispatcher);
     let transport = MockTransport {
         inbound: in_rx,
@@ -323,4 +334,100 @@ async fn each_capability_setter_targets_its_own_method() {
         );
         assert_eq!(result["cacheScope"], json!("public"), "id {id}");
     }
+}
+
+/// A tools-only server whose one page carries `policy` (none: the default).
+#[derive(Clone)]
+struct Mount {
+    policy: Option<CachePolicy>,
+}
+
+impl McpServerCore for Mount {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("mount", "0.1.0")
+    }
+
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
+        router.with_tools()
+    }
+}
+
+impl WithTools for Mount {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        let result = neutral::ListToolsResult::new(vec![neutral::Tool::new(
+            "t",
+            json!({ "type": "object" }),
+        )]);
+        Ok(match self.policy {
+            Some(policy) => result.with_cache(policy),
+            None => result,
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        Ok(neutral::CallToolResult::text("ok"))
+    }
+}
+
+/// The `tools/list` a composite of `mounts` answers, under `default`.
+async fn composed(mounts: &[Option<CachePolicy>], default: CachePolicy) -> Value {
+    use turbomcp_server::{Composite, IntoServerBuilder};
+    let mut composite = Composite::new(Implementation::new("gateway", "1"));
+    for (i, policy) in mounts.iter().enumerate() {
+        composite = composite
+            .mount(format!("m{i}"), Mount { policy: *policy }.into_server())
+            .unwrap();
+    }
+    let dispatcher = composite
+        .into_server()
+        .with_cache_policy(CachePolicies::uniform(default))
+        .build();
+    let frames = run_dispatcher(dispatcher, vec![draft_request(1, "tools/list", json!({}))]).await;
+    result_of(&frames, 1).clone()
+}
+
+/// A composed page may be cached only as its most restrictive part allows.
+#[tokio::test]
+async fn a_composed_page_keeps_its_mounts_cache_policies() {
+    let public = |s| CachePolicy::public(Duration::from_secs(s));
+    let private = |s| CachePolicy::private(Duration::from_secs(s));
+
+    // A mount that varies per caller says `private`: a gateway whose own
+    // catalogue is static and `public` mustn't publish it.
+    let page = composed(&[None, Some(private(10))], public(60)).await;
+    assert_eq!(page["cacheScope"], json!("private"), "{page}");
+    assert_eq!(page["ttlMs"], json!(10_000), "{page}");
+
+    // The shortest lifetime of the parts, the default's included.
+    let page = composed(&[Some(public(300)), None], public(60)).await;
+    assert_eq!(page["cacheScope"], json!("public"), "{page}");
+    assert_eq!(page["ttlMs"], json!(60_000), "{page}");
+
+    // A mount that left it to the default (`no cache`) isn't published by
+    // another mount's `public`.
+    let page = composed(&[Some(public(300)), None], CachePolicy::NO_CACHE).await;
+    assert_eq!(page["cacheScope"], json!("private"), "{page}");
+    assert_eq!(page["ttlMs"], json!(0), "{page}");
+
+    // Every mount the same: kept, over the default.
+    let page = composed(
+        &[Some(public(300)), Some(public(300))],
+        CachePolicy::NO_CACHE,
+    )
+    .await;
+    assert_eq!(page["cacheScope"], json!("public"), "{page}");
+    assert_eq!(page["ttlMs"], json!(300_000), "{page}");
+
+    // No mount set one: the default, as for any server.
+    let page = composed(&[None, None], public(60)).await;
+    assert_eq!(page["cacheScope"], json!("public"), "{page}");
+    assert_eq!(page["ttlMs"], json!(60_000), "{page}");
 }

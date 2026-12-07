@@ -42,6 +42,24 @@ use super::params::{
 use super::{Shared, argument_at, collect_header_params, error_response_for, ok_value};
 use crate::subscriptions::Route;
 
+/// The context a list request's handler gets: `ctx`, carrying the cache
+/// policy the result will get if the handler sets none (see
+/// [`ListCacheDefault`](crate::composite::ListCacheDefault)).
+fn list_context(
+    ctx: &RequestContext,
+    policy: neutral::CachePolicy,
+    clamp_private: bool,
+) -> RequestContext {
+    let mut ctx = ctx.clone();
+    let mut policy = policy;
+    if clamp_private {
+        policy.scope = neutral::CacheScope::Private;
+    }
+    ctx.extensions
+        .insert(crate::composite::ListCacheDefault(policy));
+    ctx
+}
+
 /// Fill the server's configured default cache policy (SEP-2549) into a
 /// cacheable neutral result whose handler didn't set one. Applied on both wire
 /// families — the legacy conversion has no cache fields and ignores the value.
@@ -507,8 +525,10 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             // Core Tasks (`2025-11-25`) advertise each tool's `taskSupport`.
             let task_support = (W::VERSION.has_core_tasks() && shared.tasks.is_some())
                 .then_some(shared.undeclared_tasks);
+            let clamp = shared.visibility.is_some();
+            let list_ctx = list_context(&ctx, shared.cache.tools_list, clamp);
             let fut = router
-                .dispatch_list_tools(server, ListToolsContext::new(ctx.clone()), list_params)
+                .dispatch_list_tools(server, ListToolsContext::new(list_ctx), list_params)
                 .map(|fut| match task_support {
                     Some(undeclared) => fut
                         .map(move |r| {
@@ -518,7 +538,7 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     None => fut,
                 });
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_tools);
-            let fut = with_cache_default(fut, shared.cache.tools_list, shared.visibility.is_some());
+            let fut = with_cache_default(fut, shared.cache.tools_list, clamp);
             finish::<_, W::ListTools>(id, method, &W::VERSION, fut).await
         }
         methods::request::TOOLS_CALL => {
@@ -538,31 +558,29 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             .await
         }
         methods::request::RESOURCES_LIST => {
+            let clamp = shared.visibility.is_some();
             let fut = router.dispatch_list_resources(
                 server,
-                ListResourcesContext::new(ctx.clone()),
+                ListResourcesContext::new(list_context(&ctx, shared.cache.resources_list, clamp)),
                 list_params,
             );
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_resources);
-            let fut = with_cache_default(
-                fut,
-                shared.cache.resources_list,
-                shared.visibility.is_some(),
-            );
+            let fut = with_cache_default(fut, shared.cache.resources_list, clamp);
             finish::<_, W::ListResources>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_TEMPLATES_LIST => {
+            let clamp = shared.visibility.is_some();
             let fut = router.dispatch_list_resource_templates(
                 server,
-                ListResourceTemplatesContext::new(ctx.clone()),
+                ListResourceTemplatesContext::new(list_context(
+                    &ctx,
+                    shared.cache.resource_templates_list,
+                    clamp,
+                )),
                 list_params,
             );
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_resource_templates);
-            let fut = with_cache_default(
-                fut,
-                shared.cache.resource_templates_list,
-                shared.visibility.is_some(),
-            );
+            let fut = with_cache_default(fut, shared.cache.resource_templates_list, clamp);
             finish::<_, W::ListResourceTemplates>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_READ => {
@@ -649,17 +667,14 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             .await
         }
         methods::request::PROMPTS_LIST => {
+            let clamp = shared.visibility.is_some() || ctx.identity.is_authenticated();
             let fut = router.dispatch_list_prompts(
                 server,
-                ListPromptsContext::new(ctx.clone()),
+                ListPromptsContext::new(list_context(&ctx, shared.cache.prompts_list, clamp)),
                 list_params,
             );
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_prompts);
-            let fut = with_cache_default(
-                fut,
-                shared.cache.prompts_list,
-                shared.visibility.is_some() || ctx.identity.is_authenticated(),
-            );
+            let fut = with_cache_default(fut, shared.cache.prompts_list, clamp);
             finish::<_, W::ListPrompts>(id, method, &W::VERSION, fut).await
         }
         methods::request::PROMPTS_GET => {
