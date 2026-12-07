@@ -187,8 +187,10 @@ pub struct MethodRouter<S> {
     interceptors: Arc<[Arc<dyn Interceptor>]>,
 }
 
-/// Starts (`true`) or stops (`false`) watching a resource URI.
-type WatchHandler<S> = Arc<dyn Fn(S, String, bool) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Starts (`true`) or stops (`false`) watching a resource URI for a
+/// subscriber.
+type WatchHandler<S> =
+    Arc<dyn Fn(S, crate::Subscriber, String, bool) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Per capability, how to ask the server whether it announces changes.
 struct Flags<S> {
@@ -396,12 +398,12 @@ impl<S: McpServerCore> MethodRouter<S> {
         }));
         self.flags.resources_list_changed = Some(|server: &S| server.resources_list_changed());
         self.flags.resources_subscribe = Some(|server: &S| server.resources_subscribe());
-        self.watch = Some(Arc::new(|server: S, uri, start| {
+        self.watch = Some(Arc::new(|server: S, subscriber, uri, start| {
             Box::pin(async move {
                 if start {
-                    server.watch_resource(uri).await;
+                    server.watch_resource(&subscriber, uri).await;
                 } else {
-                    server.unwatch_resource(uri).await;
+                    server.unwatch_resource(&subscriber, uri).await;
                 }
             })
         }));
@@ -468,10 +470,13 @@ impl<S: McpServerCore> MethodRouter<S> {
     pub(crate) fn dispatch_watch(
         &self,
         server: S,
+        subscriber: crate::Subscriber,
         uri: String,
         start: bool,
     ) -> Option<BoxFuture<'static, ()>> {
-        self.watch.as_ref().map(|watch| watch(server, uri, start))
+        self.watch
+            .as_ref()
+            .map(|watch| watch(server, subscriber, uri, start))
     }
 
     /// Whether `tools/*` is served (drives capability advertisement).

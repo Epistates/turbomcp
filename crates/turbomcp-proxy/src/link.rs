@@ -54,9 +54,6 @@ pub(crate) struct Linker {
     pub(crate) serialize: bool,
     /// Where every link's change notifications go.
     pub(crate) changes: broadcast::Sender<Change>,
-    /// The resource URIs downstream clients watch, which every link
-    /// subscribes to upstream (see [`Link::sync_watches`]).
-    pub(crate) watched: Watched,
     /// What the upstream said about itself at the first handshake.
     pub(crate) profile: Arc<Mutex<Option<Profile>>>,
     /// Every connection opened, for a change one reports to reach the
@@ -65,7 +62,16 @@ pub(crate) struct Linker {
     /// Where a connection's `resources/updated` goes to be checked against
     /// what that upstream serves before anyone hears it.
     pub(crate) updates: Updates,
+    /// Brings a connection's upstream subscriptions in line with what
+    /// downstream clients watch and its upstream serves; set once the
+    /// remote exists (the startup connection, made first, watches nothing).
+    pub(crate) resync: Arc<std::sync::OnceLock<Resync>>,
 }
+
+/// Subscribe a connection upstream to the watched URIs its own upstream
+/// serves (`true`: a connection just opened).
+pub(crate) type Resync =
+    Arc<dyn Fn(Arc<Link>, bool) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// A `resources/updated` an upstream connection reported, to be checked.
 pub(crate) type Updates = tokio::sync::mpsc::Sender<(std::sync::Weak<Link>, String)>;
@@ -141,8 +147,10 @@ impl Inputs {
     }
 }
 
-/// The resource URIs downstream clients watch.
-pub(crate) type Watched = Arc<Mutex<std::collections::BTreeSet<String>>>;
+/// The resource URIs downstream clients watch, by the pool key of the
+/// connection that serves them, each with how many subscribers watch it.
+pub(crate) type Watched =
+    Arc<Mutex<std::collections::HashMap<String, std::collections::BTreeMap<String, usize>>>>;
 
 impl Linker {
     /// Hold a new connection's handshake against the first one's. A
@@ -190,8 +198,12 @@ impl Linker {
     }
 
     /// Open a link, for `subject` when it acts for a caller, and run the
-    /// handshake.
-    pub(crate) async fn link(&self, subject: Option<Subject>) -> Result<Arc<Link>, ProxyError> {
+    /// handshake. `key` is the pool key it serves, when it serves one yet.
+    pub(crate) async fn link(
+        &self,
+        subject: Option<Subject>,
+        key: Option<String>,
+    ) -> Result<Arc<Link>, ProxyError> {
         let (tap, _) = broadcast::channel(CHANGE_BUFFER);
         let completions = crate::bridge::completions();
         let mut client = self.client.clone().with_notifications(ChangeTap {
@@ -224,8 +236,10 @@ impl Linker {
             released: tokio::sync::Notify::new(),
             tasks: Mutex::new(Vec::new()),
             watching: tokio::sync::Mutex::new(Watching::default()),
+            subscribed: AtomicBool::new(false),
             tap: tap.clone(),
             label: self.label.clone(),
+            key: key.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             client,
         });
         {
@@ -238,11 +252,15 @@ impl Linker {
             self.changes.clone(),
             Arc::clone(&self.siblings),
             self.updates.clone(),
+            Arc::clone(&self.resync),
         );
         self.compare(&link.client);
-        // What downstream clients already watch, this link watches too.
-        let watched = self.watched.lock().clone();
-        link.sync_watches(watched, true).await;
+        // What downstream clients already watch, and this upstream serves,
+        // this link watches too.
+        match self.resync.get() {
+            Some(resync) => resync(Arc::clone(&link), true).await,
+            None => link.sync_watches(Default::default(), true).await,
+        }
         Ok(link)
     }
 }
@@ -269,9 +287,16 @@ pub(crate) struct Link {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// What this connection is subscribed to upstream.
     watching: tokio::sync::Mutex<Watching>,
+    /// Whether it is subscribed to any resource: a downstream client relies
+    /// on it for updates, so idleness doesn't close it.
+    subscribed: AtomicBool,
     /// Where its change notifications go first.
     tap: broadcast::Sender<Change>,
     label: String,
+    /// The pool key it serves: whose watches it subscribes to upstream, and
+    /// whose subscribers hear the updates it reports. Unset only on the
+    /// startup connection until a key adopts it.
+    key: std::sync::OnceLock<String>,
 }
 
 /// One connection's upstream subscriptions.
@@ -322,9 +347,26 @@ impl Drop for Link {
 }
 
 impl Link {
+    /// The pool key it serves, once one has adopted it.
+    pub(crate) fn key(&self) -> Option<&str> {
+        self.key.get().map(String::as_str)
+    }
+
+    /// Serve `key` (the startup connection, adopted). A link keeps the
+    /// first key it was given.
+    pub(crate) fn adopt(&self, key: &str) {
+        let _ = self.key.set(key.to_owned());
+    }
+
     /// Whether a call is using the connection.
     pub(crate) fn in_use(&self) -> bool {
         self.leases.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether it is subscribed upstream to a resource a downstream client
+    /// watches.
+    pub(crate) fn is_watching(&self) -> bool {
+        self.subscribed.load(Ordering::Acquire)
     }
 
     /// Whether the connection is still up.
@@ -369,7 +411,8 @@ impl Link {
     }
 
     /// Subscribe upstream to exactly `target` (the URIs downstream clients
-    /// watch), changing only what differs; `opening` for a new connection.
+    /// watch that this upstream serves), changing only what differs;
+    /// `opening` for a new connection.
     ///
     /// On the stateful revisions that is `resources/subscribe` and
     /// `resources/unsubscribe`. On `2026-07-28` change notifications come
@@ -409,6 +452,8 @@ impl Link {
                 }
                 watching.uris.remove(&uri);
             }
+            self.subscribed
+                .store(!watching.uris.is_empty(), Ordering::Release);
             return;
         }
         let listener_alive = watching.listener.as_ref().is_some_and(|h| !h.is_finished());
@@ -425,23 +470,14 @@ impl Link {
             || filter.resources_list_changed
             || !filter.resource_subscriptions.is_empty()
         {
-            match self.client.listen(filter).await {
-                Ok(mut subscription) => {
-                    let tap = self.tap.clone();
-                    Some(tokio::spawn(async move {
-                        use turbomcp_client::SubscriptionEvent as Event;
-                        while let Some(event) = subscription.next().await {
-                            let change = match event {
-                                Event::ToolsListChanged => Change::ToolsListChanged,
-                                Event::PromptsListChanged => Change::PromptsListChanged,
-                                Event::ResourcesListChanged => Change::ResourcesListChanged,
-                                Event::ResourceUpdated { uri, .. } => Change::resource_updated(uri),
-                                _ => continue,
-                            };
-                            let _ = tap.send(change);
-                        }
-                    }))
-                }
+            match self.client.listen(filter.clone()).await {
+                Ok(subscription) => Some(tokio::spawn(relay_listen(
+                    self.client.clone(),
+                    filter,
+                    subscription,
+                    self.tap.clone(),
+                    self.label.clone(),
+                ))),
                 Err(e) => {
                     tracing::warn!(
                         upstream = %self.label,
@@ -457,6 +493,7 @@ impl Link {
         if let Some(old) = std::mem::replace(&mut watching.listener, listener) {
             old.abort();
         }
+        self.subscribed.store(!target.is_empty(), Ordering::Release);
         watching.uris = target;
     }
 
@@ -465,12 +502,16 @@ impl Link {
     /// update goes to `updates` instead, to be relayed only for a resource
     /// this upstream serves: URIs aren't prefixed in a composite, and one
     /// upstream must not announce changes to another's resources.
+    ///
+    /// A changed resource list can change which watched URIs this upstream
+    /// serves, so the link's subscriptions are brought in line again.
     fn relay_changes(
         self: &Arc<Self>,
         mut rx: broadcast::Receiver<Change>,
         out: broadcast::Sender<Change>,
         siblings: Siblings,
         updates: Updates,
+        resync: Arc<std::sync::OnceLock<Resync>>,
     ) {
         let weak = Arc::downgrade(self);
         let task = tokio::spawn(async move {
@@ -484,6 +525,13 @@ impl Link {
                     return;
                 }
                 invalidate(&siblings, change.as_ref());
+                if matches!(change, None | Some(Change::ResourcesListChanged))
+                    && let (Some(resync), Some(link)) = (resync.get(), weak.upgrade())
+                {
+                    // Off this task: resyncing lists the upstream's
+                    // resources, whose answer this task may be what relays.
+                    tokio::spawn(resync(link, false));
+                }
                 match change {
                     Some(Change::ResourceUpdated { uri, .. }) => {
                         if updates.try_send((weak.clone(), uri)).is_err() {
@@ -504,6 +552,82 @@ impl Link {
             }
         });
         self.tasks.lock().push(task);
+    }
+}
+
+/// Pass a `subscriptions/listen` stream's notifications to `tap`, and open
+/// the stream again whenever it ends, until the connection closes or the
+/// stream is replaced (which aborts this task).
+///
+/// A stream ends under a live connection more often than it sounds: a load
+/// balancer or proxy closes an HTTP response it thinks idle, and a server
+/// may close it gracefully. Without a new one, nothing the upstream
+/// announces would reach the gateway's clients again. Whatever the
+/// upstream announced while no stream was open, or that fell out of a full
+/// queue, is unknown, so both count as everything having changed.
+async fn relay_listen(
+    client: Client,
+    filter: neutral::SubscriptionFilter,
+    mut subscription: turbomcp_client::Subscription,
+    tap: broadcast::Sender<Change>,
+    label: String,
+) {
+    use turbomcp_client::{SubscriptionEnd, SubscriptionEvent as Event};
+    let missed = |tap: &broadcast::Sender<Change>| {
+        let _ = tap.send(Change::ToolsListChanged);
+        let _ = tap.send(Change::PromptsListChanged);
+        let _ = tap.send(Change::ResourcesListChanged);
+        for uri in &filter.resource_subscriptions {
+            let _ = tap.send(Change::resource_updated(uri.clone()));
+        }
+    };
+    let mut failures = 0;
+    loop {
+        let opened = Instant::now();
+        while let Some(event) = subscription.next().await {
+            let change = match event {
+                Event::ToolsListChanged => Change::ToolsListChanged,
+                Event::PromptsListChanged => Change::PromptsListChanged,
+                Event::ResourcesListChanged => Change::ResourcesListChanged,
+                Event::ResourceUpdated { uri, .. } => Change::resource_updated(uri),
+                Event::Lagged { .. } => {
+                    missed(&tap);
+                    continue;
+                }
+                _ => continue,
+            };
+            let _ = tap.send(change);
+        }
+        if subscription.end() == Some(SubscriptionEnd::Cancelled) {
+            return;
+        }
+        // A stream that stayed open a while ended for its own reasons; one
+        // that ends as soon as it opens backs off further each time.
+        if opened.elapsed() > crate::pool::BACKOFF_MAX {
+            failures = 0;
+        }
+        loop {
+            failures += 1;
+            tokio::time::sleep(crate::pool::backoff(failures)).await;
+            if client.is_closed() {
+                return;
+            }
+            match client.listen(filter.clone()).await {
+                Ok(again) => {
+                    subscription = again;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        upstream = %label,
+                        error = %e,
+                        "could not reopen the upstream's change notifications"
+                    );
+                }
+            }
+        }
+        tracing::debug!(upstream = %label, "reopened the upstream's change notifications");
+        missed(&tap);
     }
 }
 

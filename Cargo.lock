@@ -781,6 +781,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotenvy"
+version = "0.15.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1598,6 +1604,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jsonc-parser"
+version = "0.34.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d02357f104f0cb7ef2b2d8c18b814af0350311618e8741ffb201d834fcc3f7"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -3979,8 +3994,10 @@ version = "4.0.0-beta.3"
 dependencies = [
  "anyhow",
  "clap",
+ "dotenvy",
  "futures",
  "http",
+ "jsonc-parser",
  "serde",
  "serde_json",
  "tokio",
@@ -4084,6 +4101,7 @@ version = "4.0.0-beta.3"
 dependencies = [
  "async-trait",
  "futures",
+ "getrandom 0.4.3",
  "http",
  "moka",
  "parking_lot 0.13.0",
@@ -4101,6 +4119,7 @@ dependencies = [
  "turbomcp-server",
  "turbomcp-service",
  "turbomcp-transport-http",
+ "which",
  "zeroize",
 ]
 
@@ -4536,6 +4555,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "which"
+version = "8.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

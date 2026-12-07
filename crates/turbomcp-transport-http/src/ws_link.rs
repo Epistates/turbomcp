@@ -149,6 +149,14 @@ pub(crate) struct Link<M, R> {
         all(feature = "server", feature = "websocket")
     ))]
     pending_inbound: Option<JsonRpcMessage>,
+    /// The refusal of a request over the rate limit, waiting for room in the
+    /// write queue: kept on `self` for the same reason, and so a busy writer
+    /// delays it rather than losing it.
+    #[cfg(any(
+        feature = "websocket-server",
+        all(feature = "server", feature = "websocket")
+    ))]
+    pending_outbound: Option<M>,
 }
 
 impl<M, R> Drop for Link<M, R> {
@@ -190,6 +198,11 @@ where
                 all(feature = "server", feature = "websocket")
             ))]
             pending_inbound: None,
+            #[cfg(any(
+                feature = "websocket-server",
+                all(feature = "server", feature = "websocket")
+            ))]
+            pending_outbound: None,
         }
     }
 }
@@ -290,6 +303,14 @@ async fn check_budget(
             RateCheck::Refuse(Box::new(
                 turbomcp_core::JsonRpcResponse::error(req.id.clone(), error).into(),
             ))
+        }
+        // What lets a client stop work or finish its handshake costs the
+        // server nothing to honor, and dropping it leaves a cancelled call
+        // running or a session never initialized.
+        JsonRpcMessage::Notification(n)
+            if n.method == "notifications/cancelled" || n.method == "notifications/initialized" =>
+        {
+            RateCheck::Allow
         }
         JsonRpcMessage::Notification(_) => {
             if limiter.charge(key).await.is_err() {
@@ -403,10 +424,26 @@ where
     }
 
     /// # Cancel safety
-    /// Safe to drop: a frame is either taken whole or left in the stream, and
-    /// the keepalive's deadline and count live in the link.
+    /// Safe to drop: a frame is either taken whole or left in the stream, the
+    /// keepalive's deadline and count live in the link, and so do a message
+    /// waiting on its rate-limit check and a refusal waiting for room.
     async fn recv(&mut self) -> Result<Option<JsonRpcMessage>, WsError> {
         loop {
+            // A refusal goes out before anything more is read: waiting for
+            // room in the queue is what holds a client sending faster than
+            // the server answers. Dropping it when the queue was full (when
+            // the server is busiest) left the client waiting on that id
+            // forever.
+            #[cfg(any(
+                feature = "websocket-server",
+                all(feature = "server", feature = "websocket")
+            ))]
+            if self.pending_outbound.is_some() {
+                let room = self.out.reserve().await.map_err(|_| WsError::Closed)?;
+                if let Some(refusal) = self.pending_outbound.take() {
+                    room.send(refusal);
+                }
+            }
             #[cfg(any(
                 feature = "websocket-server",
                 all(feature = "server", feature = "websocket")
@@ -416,7 +453,7 @@ where
                     RateCheck::Allow => return Ok(self.pending_inbound.take()),
                     RateCheck::Refuse(refusal) => {
                         self.pending_inbound = None;
-                        let _ = self.out.try_send(M::text(self.codec.encode(&*refusal)?)?);
+                        self.pending_outbound = Some(M::text(self.codec.encode(&*refusal)?)?);
                         continue;
                     }
                     RateCheck::Drop => {
@@ -486,5 +523,195 @@ where
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "websocket-server",
+        all(feature = "server", feature = "websocket")
+    )
+))]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures::channel::mpsc as fmpsc;
+
+    #[derive(Debug)]
+    enum TestFrame {
+        Text(Bytes),
+        Ping,
+        Close,
+    }
+
+    impl Frame for TestFrame {
+        fn text(frame: Bytes) -> Result<Self, WsError> {
+            Ok(Self::Text(frame))
+        }
+
+        fn ping() -> Self {
+            Self::Ping
+        }
+
+        fn close(_code: u16, _reason: &'static str) -> Self {
+            Self::Close
+        }
+
+        fn read(&self) -> Read<'_> {
+            match self {
+                Self::Text(bytes) => Read::Data(bytes),
+                Self::Close => Read::Close,
+                Self::Ping => Read::Skip,
+            }
+        }
+    }
+
+    /// A socket whose far end reads only when the test says.
+    struct Socket {
+        inbound: fmpsc::UnboundedReceiver<TestFrame>,
+        outbound: fmpsc::Sender<TestFrame>,
+    }
+
+    impl Stream for Socket {
+        type Item = Result<TestFrame, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.inbound.poll_next_unpin(cx).map(|frame| frame.map(Ok))
+        }
+    }
+
+    impl Sink<TestFrame> for Socket {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.outbound.poll_ready(cx).map_err(std::io::Error::other)
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: TestFrame) -> Result<(), Self::Error> {
+            self.outbound
+                .start_send(item)
+                .map_err(std::io::Error::other)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.outbound)
+                .poll_flush(cx)
+                .map_err(std::io::Error::other)
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.outbound)
+                .poll_close(cx)
+                .map_err(std::io::Error::other)
+        }
+    }
+
+    /// Refuses everything it is asked to charge.
+    struct Exhausted;
+
+    impl turbomcp_service::RateLimiter for Exhausted {
+        fn check(&self, _key: &turbomcp_service::RateKey) -> Result<(), Duration> {
+            Err(Duration::from_secs(1))
+        }
+    }
+
+    type Peer = (
+        fmpsc::UnboundedSender<TestFrame>,
+        fmpsc::Receiver<TestFrame>,
+    );
+
+    fn link() -> (Link<TestFrame, SplitStream<Socket>>, Peer) {
+        let (to_link, inbound) = fmpsc::unbounded();
+        let (outbound, from_link) = fmpsc::channel(0);
+        let link = Link::new(Socket { inbound, outbound }, None)
+            .rate_limited(Arc::new(Exhausted), turbomcp_service::RateKey::Global);
+        (link, (to_link, from_link))
+    }
+
+    fn text(msg: &serde_json::Value) -> TestFrame {
+        TestFrame::Text(Bytes::from(msg.to_string()))
+    }
+
+    /// A request over the rate limit is answered even when the write queue
+    /// is full, which is when the server is busiest: the refusal waits for
+    /// room. It was sent with `try_send` and dropped, and the client waited
+    /// on that id forever.
+    #[tokio::test]
+    async fn a_refusal_waits_for_room_rather_than_being_dropped() {
+        let (mut link, (to_link, mut from_link)) = link();
+        // The far end reads nothing yet: the writer takes what the socket
+        // will buffer and blocks, and the queue fills behind it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while link
+            .out
+            .try_send(TestFrame::Text(Bytes::from_static(b"{}")))
+            .is_ok()
+        {}
+        to_link
+            .unbounded_send(text(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "x" }
+            })))
+            .unwrap();
+
+        // Refused, with no room to say so: `recv` waits, and being dropped
+        // while it waits loses nothing.
+        let _ = tokio::time::timeout(Duration::from_millis(200), link.recv()).await;
+        to_link.unbounded_send(TestFrame::Close).unwrap();
+
+        let reader = tokio::spawn(async move {
+            while let Some(frame) = from_link.next().await {
+                if let TestFrame::Text(bytes) = frame
+                    && let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && msg["id"] == 7
+                {
+                    return Some(msg);
+                }
+            }
+            None
+        });
+        let closed = tokio::time::timeout(Duration::from_secs(10), link.recv())
+            .await
+            .expect("the link reads on once the refusal is out");
+        assert!(matches!(closed, Ok(None)), "then the close");
+        let refusal = tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("the refusal arrives")
+            .unwrap()
+            .expect("the refusal arrives");
+        assert_eq!(refusal["error"]["message"], "rate limit exceeded");
+    }
+
+    /// A client's `notifications/cancelled` and `notifications/initialized`
+    /// are never dropped for the rate limit: dropping them left a cancelled
+    /// call running and a session never initialized.
+    #[tokio::test]
+    async fn cancellation_and_initialized_are_not_rate_limited() {
+        let (mut link, (to_link, _from_link)) = link();
+        for method in ["notifications/cancelled", "notifications/initialized"] {
+            to_link
+                .unbounded_send(text(&serde_json::json!({
+                    "jsonrpc": "2.0", "method": method, "params": { "requestId": 1 }
+                })))
+                .unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(5), link.recv())
+                .await
+                .expect("delivered")
+                .unwrap()
+                .expect("delivered");
+            assert_eq!(msg.method(), Some(method));
+        }
     }
 }

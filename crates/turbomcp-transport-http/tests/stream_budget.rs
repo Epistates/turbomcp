@@ -2,6 +2,8 @@
 //! one client can't take them all, a session has one `GET` stream at a time,
 //! and a stream ends when its session or the server does.
 
+#![cfg(feature = "server")]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

@@ -38,6 +38,7 @@ turbomcp-transport-http = { workspace = true, optional = true }
 turbomcp-auth = { workspace = true, optional = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+getrandom = { workspace = true }
 http = { workspace = true, optional = true }
 moka = { workspace = true, features = ["sync"] }
 serde = { workspace = true, features = ["derive"] }
@@ -48,6 +49,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
 zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+which = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }

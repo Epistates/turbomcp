@@ -409,22 +409,50 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
                 .await?)
         })
     }
-    fn negotiated_version<'a>(
+    /// One ownership check and one read of the session, which the request
+    /// then carries (an `AdmittedSession`), where a separate ownership
+    /// check, version lookup and the request's own read took four.
+    fn admit<'a>(
         &'a self,
         session_id: &'a SessionId,
-    ) -> turbomcp_service::SessionVersionFuture<'a> {
-        // Best effort: a store that can't answer leaves the header as the
-        // signal, and the request's own session lookup reports the outage.
+        owner: Option<&'a str>,
+    ) -> turbomcp_service::SessionAdmitFuture<'a> {
         Box::pin(async move {
-            self.shared
+            // As `owns`: the owner read without refreshing, so a stranger's
+            // probe keeps nobody's session alive, and the owner's request
+            // refreshes it.
+            let Some((session_owner, _)) = self
+                .shared
                 .sessions
                 .peek_owner_and_version(session_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|(_, version)| version)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if session_owner.as_deref() != owner {
+                return Ok(None);
+            }
+            let Some(state) = self.shared.sessions.get(session_id).await? else {
+                return Ok(None);
+            };
+            let mut view = turbomcp_service::SessionView::new(Some(state.version.clone()));
+            view.extensions.insert(AdmittedSession {
+                id: session_id.clone(),
+                state,
+            });
+            Ok(Some(view))
         })
     }
+}
+
+/// A session as the transport's [`admit`](turbomcp_service::SessionTerminator::admit)
+/// read it, carried on the request so the request doesn't read it again.
+/// Only this crate can make one, so a request can't claim a session it
+/// wasn't admitted on.
+#[derive(Debug)]
+pub(crate) struct AdmittedSession {
+    pub(crate) id: SessionId,
+    pub(crate) state: Arc<crate::session::SessionState>,
 }
 
 /// Ends one connection's stateful session once the connection is gone: the
@@ -504,14 +532,17 @@ impl<S: McpServerCore> VersionDispatcher<S> {
         let supported: Arc<[ProtocolVersion]> = server.supported_versions().into();
         let pending = Arc::new(PendingRequests::with_timeout(config.inline_request_timeout));
         let router = Arc::new(router);
-        // The server hears when a resource gains its first subscriber and
-        // loses its last (`WithResources::watch_resource`), however many
-        // sessions and listen streams come and go in between.
+        // The server hears when a subscriber starts watching a resource and
+        // when it stops (`WithResources::watch_resource`), however many of
+        // its sessions' subscriptions and listen streams come and go in
+        // between.
         let subs = Arc::new(SubscriptionRegistry::default());
         if router.has_resources() {
             let (watching, hooks) = (server.clone(), Arc::clone(&router));
             subs.set_watcher(crate::subscriptions::Watcher::new(Arc::new(
-                move |uri, start| hooks.dispatch_watch(watching.clone(), uri, start),
+                move |subscriber, uri, start| {
+                    hooks.dispatch_watch(watching.clone(), subscriber, uri, start)
+                },
             )));
         }
         // A custom backend keeps its own eviction policy, so the idle timeout
@@ -1465,7 +1496,12 @@ async fn handle_request<S: McpServerCore>(
                         match resource_hidden(shared, router, &server, &ctx, &uri).await {
                             Ok(true) => {}
                             Ok(false) => {
-                                if let Err(e) = subs.legacy_subscribe(sid, ext, uri) {
+                                if let Err(e) = subs.legacy_subscribe(
+                                    sid,
+                                    ext,
+                                    uri,
+                                    ctx.identity.principal_key(),
+                                ) {
                                     return Ok(error_response_for(id, &version, &e));
                                 }
                             }

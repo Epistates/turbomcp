@@ -50,6 +50,7 @@ impl WithTools for Tools {
             neutral::Tool::new("slow", json!({"type": "object"})),
             neutral::Tool::new("boom", json!({"type": "object"})),
             neutral::Tool::new("held", json!({"type": "object"})),
+            neutral::Tool::new("lengthy", json!({"type": "object"})),
         ]))
     }
 
@@ -66,6 +67,10 @@ impl WithTools for Tools {
             }
             // A JSON-RPC protocol error during execution ⇒ `failed` task.
             "boom" => Err(McpError::internal("kaboom")),
+            "lengthy" => {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                Ok(neutral::CallToolResult::text("finished"))
+            }
             // Never returns and ignores its cancellation token: only dropping
             // its future ends it.
             "held" => {
@@ -83,13 +88,15 @@ fn dispatcher() -> VersionDispatcher<Tools> {
 }
 
 fn dispatcher_polled_every(poll_interval_ms: Option<i64>) -> VersionDispatcher<Tools> {
+    dispatcher_with(TasksExtension::new().with_poll_interval_ms(poll_interval_ms))
+}
+
+fn dispatcher_with(tasks: TasksExtension) -> VersionDispatcher<Tools> {
     VersionDispatcher::with_config(
         Tools,
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new().with_extension(Arc::new(
-            TasksExtension::new()
-                .with_task_tools(["echo", "slow", "boom", "held"])
-                .with_poll_interval_ms(poll_interval_ms),
+            tasks.with_task_tools(["echo", "slow", "boom", "held", "lengthy"]),
         )),
     )
 }
@@ -171,6 +178,52 @@ async fn tools_call_becomes_a_task_and_completes() {
     assert_eq!(terminal["result"]["status"], "completed");
     assert_eq!(terminal["result"]["result"]["content"][0]["text"], "echoed");
     assert_eq!(terminal["result"]["result"]["isError"], false);
+}
+
+/// The TTL is how long a finished task is kept: work that runs past it
+/// finishes, and the `ttlMs` it reports counts from creation. A task is
+/// stopped only by a time limit of its own.
+#[tokio::test]
+async fn a_task_runs_past_its_ttl_and_stops_only_at_its_time_limit() {
+    let mut svc = dispatcher_with(
+        TasksExtension::new()
+            .with_ttl_ms(Some(100))
+            .with_poll_interval_ms(Some(10)),
+    );
+    let created = call_tool(&mut svc, 1, "lengthy").await;
+    let task_id = created["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let running = get_task(&mut svc, 2, &task_id).await;
+    assert_eq!(running["result"]["status"], "working", "{running}");
+    assert!(
+        running["result"]["ttlMs"]
+            .as_i64()
+            .is_some_and(|ttl| ttl >= 400),
+        "{running}"
+    );
+    let terminal = poll_until_terminal(&mut svc, &task_id).await;
+    assert_eq!(terminal["result"]["status"], "completed", "{terminal}");
+    assert_eq!(
+        terminal["result"]["result"]["content"][0]["text"],
+        "finished"
+    );
+
+    let mut svc = dispatcher_with(
+        TasksExtension::new()
+            .with_max_run_ms(Some(50))
+            .with_poll_interval_ms(Some(10)),
+    );
+    let created = call_tool(&mut svc, 1, "slow").await;
+    let task_id = created["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    let terminal = poll_until_terminal(&mut svc, &task_id).await;
+    assert_eq!(terminal["result"]["status"], "failed", "{terminal}");
+    assert!(terminal.to_string().contains("time limit"), "{terminal}");
 }
 
 /// A polling interval that isn't positive is no interval: the backend's

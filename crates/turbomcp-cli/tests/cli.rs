@@ -158,6 +158,43 @@ fn a_bearer_in_the_environment_leaves_a_command_alone() {
     assert!(stdout(&output).contains("hello"));
 }
 
+/// `--env` gives a command server a variable `--inherit-env` doesn't pass;
+/// without it, a server that needs one fails, and the error says how to
+/// give it.
+#[cfg(unix)]
+#[test]
+fn env_gives_a_command_server_what_it_needs() {
+    let hello = hello();
+    let server = [
+        "sh",
+        "-c",
+        r#"[ "$SERVER_TOKEN" = s3cret ] && exec "$0""#,
+        &hello,
+    ];
+    let mut args = vec!["tools", "--timeout", "10", "--env", "SERVER_TOKEN"];
+    args.extend(server);
+    let given = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(&args)
+        .env("SERVER_TOKEN", "s3cret")
+        .output()
+        .expect("running turbomcp");
+    assert!(stdout(&given).contains("hello"));
+
+    let mut args = vec!["tools", "--timeout", "10"];
+    args.extend(server);
+    let missing = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(&args)
+        .env("SERVER_TOKEN", "s3cret")
+        .output()
+        .expect("running turbomcp");
+    assert_eq!(missing.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("\nhint: ") && stderr.contains("--env KEY"),
+        "{stderr}"
+    );
+}
+
 /// Options after a URL are refused, and the refusal repeats neither them
 /// (a `--bearer` token, most often) nor the URL (which can carry a key).
 #[test]
@@ -173,6 +210,21 @@ fn options_after_a_url_are_refused_without_echoing_them() {
     assert!(stderr.contains("before the URL"), "{stderr}");
     assert!(!stderr.contains("token-secret"), "{stderr}");
     assert!(!stderr.contains("url-secret"), "{stderr}");
+}
+
+/// An option this command doesn't know, before the server, is refused by
+/// name. It used to be taken for the command to run, which failed as a
+/// server that couldn't start.
+#[test]
+fn an_unknown_option_is_refused_by_name() {
+    let output = turbomcp(&["tools", "--no-such-option", &hello()]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--no-such-option"), "{stderr}");
+    assert!(!stderr.contains("could not start"), "{stderr}");
+    // A command's own flags still pass through to it.
+    let listed = stdout(&turbomcp(&["tools", "--json", &hello(), "--unused-flag"]));
+    assert!(listed.contains("hello"), "{listed}");
 }
 
 /// A token passed as `--header "Authorization: …"` is a usage error that
@@ -954,4 +1006,180 @@ fn a_strict_startup_failure_shuts_every_connected_server_down() {
     }
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_file(path);
+}
+
+/// An endpoint on loopback that answers every request `status`, until the
+/// test ends.
+fn answering(status: &'static str) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                // The request's head, then as much body as it declares.
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while seen.len() < head_end + length {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            });
+        }
+    });
+    addr
+}
+
+/// A server that refuses the gateway for want of credentials says so at
+/// once: waiting won't bring them. It used to be retried for the whole
+/// `--retry-for` and then reported as unreachable.
+#[test]
+fn a_server_that_needs_credentials_says_so_at_once() {
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let addr = answering(status);
+        let body = serde_json::json!({ "mcpServers": {
+            "locked": { "url": format!("http://{addr}/mcp") },
+        }});
+        let path = config(&format!("locked-{}", &status[..3]), &body.to_string());
+        let started = std::time::Instant::now();
+        let output = turbomcp(&[
+            "proxy",
+            "--config",
+            &path.to_string_lossy(),
+            "--strict",
+            "--retry-for",
+            "20",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{status}: {stderr}");
+        assert!(
+            stderr.contains("needs credentials") && stderr.contains(&status[..3]),
+            "{status}: {stderr}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{status}: retried for {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Ctrl-C during an operation stops its command server too, even one that
+/// ignores the signal and would outlive its closed stdin: the server is in
+/// a process group of its own, which the signal never reaches, and the
+/// signal used to end `turbomcp` without stopping it.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_the_command_server_too() {
+    use std::time::{Duration, Instant};
+    let alive = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let dir = std::env::temp_dir().join(format!("turbomcp-sigint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = dir.join("server.pid");
+    // A server that never answers and ignores the polite signals.
+    let script = format!(
+        "echo $$ > {}; trap '' INT TERM; exec sleep 1000",
+        pidfile.display()
+    );
+    let mut gateway = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(["tools", "sh", "-c", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("running turbomcp");
+    let started = Instant::now();
+    let server = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pidfile)
+            && !pid.trim().is_empty()
+        {
+            break pid.trim().to_owned();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the server never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Command::new("kill")
+        .args(["-INT", &gateway.id().to_string()])
+        .status()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = gateway.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = gateway.kill();
+            panic!("turbomcp ignored Ctrl-C");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Reaped by whoever adopted it, so give it a moment to go.
+    let stopped = Instant::now();
+    while alive(&server) && stopped.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let survived = alive(&server);
+    if survived {
+        let _ = Command::new("kill").args(["-KILL", &server]).status();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!survived, "the command server outlived Ctrl-C");
+    assert_eq!(status.code(), Some(130), "{status:?}");
+}
+
+/// A command named without its extension starts as Windows' own shell
+/// would start it, through `PATHEXT`: `npx` in a host's configuration is
+/// `npx.cmd`, which used to be reported as not found.
+#[cfg(windows)]
+#[test]
+fn a_cmd_shim_starts_by_its_bare_name() {
+    let dir = std::env::temp_dir().join(format!("turbomcp-shim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hello-shim.cmd"),
+        format!("@\"{}\" %*\r\n", hello()),
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .env("PATH", &path)
+        .args(["tools", "hello-shim"])
+        .output()
+        .expect("running turbomcp");
+    let _ = std::fs::remove_dir_all(&dir);
+    let listed = stdout(&output);
+    assert!(listed.contains("hello"), "{listed}");
 }

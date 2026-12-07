@@ -1201,3 +1201,163 @@ async fn a_call_through_a_composite_lists_nothing() {
         "no call may list a mount"
     );
 }
+
+/// A mounted server that can't answer anything: an upstream that is down.
+#[derive(Clone)]
+struct Down;
+
+fn down() -> McpError {
+    McpError::transport("upstream down unavailable")
+}
+
+impl McpServerCore for Down {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("down", "1.0.0")
+    }
+}
+
+impl WithTools for Down {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Err(down())
+    }
+
+    async fn lookup_tool(
+        &self,
+        _ctx: &ListToolsContext,
+        _name: String,
+    ) -> McpResult<Option<std::sync::Arc<neutral::Tool>>> {
+        Err(down())
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        Err(down())
+    }
+}
+
+impl WithResources for Down {
+    async fn list_resources(
+        &self,
+        _ctx: &ListResourcesContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListResourcesResult> {
+        Err(down())
+    }
+
+    async fn lookup_resource(
+        &self,
+        _ctx: &ListResourcesContext,
+        _uri: String,
+    ) -> McpResult<Option<neutral::Resource>> {
+        Err(down())
+    }
+
+    async fn lookup_resource_template(
+        &self,
+        _ctx: &ListResourceTemplatesContext,
+        _uri: String,
+    ) -> McpResult<Option<neutral::ResourceTemplate>> {
+        Err(down())
+    }
+
+    async fn read_resource(
+        &self,
+        _ctx: &ReadResourceContext,
+        _params: neutral::ReadResourceParams,
+    ) -> McpResult<neutral::ReadResourceResult> {
+        Err(down())
+    }
+}
+
+fn down_server() -> ServerBuilder<Down> {
+    ServerBuilder::new(Down).with_tools().with_resources()
+}
+
+/// One mount that can't answer (an upstream that is down) costs its own
+/// components, not the composite's: lists leave it out, and the names and
+/// URIs other mounts own still resolve, flat mount or not.
+#[tokio::test]
+async fn a_mount_that_fails_costs_only_its_own_components() {
+    for flat in [false, true] {
+        let composite = Composite::new(Implementation::new("gateway", "1.0.0"));
+        let composite = if flat {
+            composite.mount_flat(down_server()).unwrap()
+        } else {
+            composite.mount("down", down_server()).unwrap()
+        };
+        let mut svc =
+            connect_verbose(composite.mount("weather", Weather.into_server()).unwrap()).await;
+        let tools = list_page(&mut svc, 2, None).await;
+        assert_eq!(names(&tools, "tools"), ["weather__forecast"], "flat {flat}");
+        let resources = result(
+            &mut svc,
+            JsonRpcRequest::new(3, request::RESOURCES_LIST, Some(json!({}))),
+        )
+        .await;
+        assert_eq!(
+            resources["resources"][0]["uri"], "weather://today",
+            "flat {flat}"
+        );
+        let called = result(
+            &mut svc,
+            JsonRpcRequest::new(
+                4,
+                request::TOOLS_CALL,
+                Some(json!({ "name": "weather__forecast", "arguments": { "city": "Oslo" } })),
+            ),
+        )
+        .await;
+        assert_eq!(text(&called), "Oslo: sunny", "flat {flat}");
+        // The down mount comes first: a read of another mount's resource
+        // passes it over.
+        let read = result(
+            &mut svc,
+            JsonRpcRequest::new(
+                5,
+                request::RESOURCES_READ,
+                Some(json!({ "uri": "weather://today" })),
+            ),
+        )
+        .await;
+        assert_eq!(read["contents"][0]["text"], "sunny", "flat {flat}");
+        // What no other mount owns may be the down one's: its failure is
+        // the answer, not "unknown".
+        let unknown = error(
+            &mut svc,
+            JsonRpcRequest::new(
+                6,
+                request::RESOURCES_READ,
+                Some(json!({ "uri": "down://anything" })),
+            ),
+        )
+        .await;
+        assert!(
+            unknown.message.contains("unavailable"),
+            "flat {flat}: {unknown:?}"
+        );
+    }
+}
+
+/// A list every mount failed is the failure, not an empty catalogue.
+#[tokio::test]
+async fn a_list_no_mount_answered_fails() {
+    let mut svc = connect_verbose(
+        Composite::new(Implementation::new("gateway", "1.0.0"))
+            .mount("down", down_server())
+            .unwrap(),
+    )
+    .await;
+    let failed = error(
+        &mut svc,
+        JsonRpcRequest::new(2, request::TOOLS_LIST, Some(json!({}))),
+    )
+    .await;
+    assert!(failed.message.contains("unavailable"), "{failed:?}");
+}

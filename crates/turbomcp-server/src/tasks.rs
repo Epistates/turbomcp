@@ -12,12 +12,13 @@
 //!   and reaches `completed`, `failed` or `cancelled` once, never to move
 //!   again;
 //! - `createdAt`/`lastUpdatedAt` are RFC 3339, and the TTL reported is the one
-//!   in force (`None` is unlimited);
-//! - a task still running when its TTL runs out is cancelled and marked
-//!   `failed` with a status message, so its poller learns what happened; a
-//!   finished task is kept for one more TTL after finishing, then deleted
-//!   ("servers MAY mark a task as `failed` at any point after the TTL
-//!   elapses, and subsequently delete it");
+//!   in force, counted from creation (`None` is unlimited);
+//! - a task still running when its time runs out (its TTL, unless the
+//!   front-end gave it a [`max_run_ms`](NewTask::max_run_ms) of its own) is
+//!   cancelled and marked `failed` with a status message, so its poller
+//!   learns what happened; a finished task is kept for one more TTL after
+//!   finishing, then deleted ("servers MAY mark a task as `failed` at any
+//!   point after the TTL elapses, and subsequently delete it");
 //! - a full registry makes room by dropping the oldest finished task, never a
 //!   running one, and one owner can hold only so many running tasks.
 //!
@@ -76,8 +77,12 @@ impl TaskOwner {
 #[non_exhaustive]
 pub struct NewTask {
     /// The TTL in milliseconds; `None` is unlimited. The front-end has already
-    /// applied its own default and bounds.
+    /// applied its own default and bounds. A finished task is kept for this
+    /// long after it finishes.
     pub ttl_ms: Option<i64>,
+    /// How long the task may run before it is stopped and failed, in
+    /// milliseconds; `None` is unlimited. [`NewTask::new`] makes it the TTL.
+    pub max_run_ms: Option<i64>,
     /// The polling interval to suggest, in milliseconds; `None`, or one that
     /// isn't positive, leaves it to the backend.
     pub poll_interval_ms: Option<i64>,
@@ -88,15 +93,26 @@ pub struct NewTask {
 }
 
 impl NewTask {
-    /// A task with this TTL (`None`: unlimited) and the backend's polling
-    /// interval.
+    /// A task with this TTL (`None`: unlimited), stopped if it runs past
+    /// it, and the backend's polling interval.
     #[must_use]
     pub fn new(ttl_ms: Option<i64>) -> Self {
         Self {
             ttl_ms,
+            max_run_ms: ttl_ms,
             poll_interval_ms: None,
             quota_key: None,
         }
+    }
+
+    /// Let the task run for `max_run_ms` (`None`: as long as it takes)
+    /// rather than its TTL. Its TTL then counts how long it is kept once
+    /// finished, and the TTL it reports counts from its creation, as the
+    /// spec has it: the time it has run, plus that.
+    #[must_use]
+    pub fn with_max_run_ms(mut self, max_run_ms: Option<i64>) -> Self {
+        self.max_run_ms = max_run_ms;
+        self
     }
 
     /// Count this task's running slot against `key` rather than its owner.
@@ -189,17 +205,18 @@ impl TaskOutcome {
         Self::FailedResult { result, message }
     }
 
-    /// A task that ran out its TTL (`ttl_ms`) before it finished: `failed`.
+    /// A task that ran out its time (`max_run_ms`) before it finished:
+    /// `failed`.
     #[must_use]
-    pub fn expired(ttl_ms: i64) -> Self {
-        Self::Error(expired_error(ttl_ms))
+    pub fn expired(max_run_ms: i64) -> Self {
+        Self::Error(expired_error(max_run_ms))
     }
 }
 
-fn expired_error(ttl_ms: i64) -> JsonRpcError {
+fn expired_error(max_run_ms: i64) -> JsonRpcError {
     JsonRpcError {
         code: turbomcp_core::codes::INTERNAL_ERROR,
-        message: format!("the task did not finish within its TTL of {ttl_ms} ms"),
+        message: format!("the task did not finish within its time limit of {max_run_ms} ms"),
         data: None,
     }
 }
@@ -218,28 +235,29 @@ pub fn quota_key(ctx: &turbomcp_core::RequestContext) -> Option<String> {
         .and_then(turbomcp_service::NetworkFacts::client_key)
 }
 
-/// Resolves when a task created with `ttl_ms` runs out of it; never, for an
-/// unlimited one. A Tasks front-end races its work against this, so a task
-/// still running at its TTL is stopped and failed then, not whenever someone
-/// next happens to ask the store about it.
-pub async fn ttl_elapsed(ttl_ms: Option<i64>) {
-    match ttl_ms.and_then(|ms| u64::try_from(ms).ok()) {
+/// Resolves when a task allowed to run for `max_run_ms` runs out of it;
+/// never, for an unlimited one. A Tasks front-end races its work against
+/// this, so a task still running then is stopped and failed then, not
+/// whenever someone next happens to ask the store about it.
+pub async fn ttl_elapsed(max_run_ms: Option<i64>) {
+    match max_run_ms.and_then(|ms| u64::try_from(ms).ok()) {
         Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
         None => std::future::pending().await,
     }
 }
 
-/// Spawn background work for a task with unified cancellation, TTL expiry,
-/// panic catching, completion recording, and status notification.
+/// Spawn background work for a task with unified cancellation, a time limit
+/// (`max_run_ms`, `None` for none), panic catching, completion recording,
+/// and status notification.
 ///
 /// Both `2025-11-25` core Tasks and `2026-07-28` `turbomcp-ext-tasks` run
-/// detached tool calls through this helper so TTL enforcement, panic handling,
+/// detached tool calls through this helper so time limits, panic handling,
 /// `tracing` span parenting, and terminal notifications stay identical across
 /// protocol revisions.
 pub fn spawn_task_work<F, M, N, NFut>(
     store: Arc<dyn TaskBackend>,
     task_id: String,
-    ttl_ms: Option<i64>,
+    max_run_ms: Option<i64>,
     cancel: CancellationToken,
     work: F,
     map_result: M,
@@ -266,9 +284,9 @@ where
                 return;
             }
             // Out of time: stop the work and fail the task now.
-            () = ttl_elapsed(ttl_ms) => {
+            () = ttl_elapsed(max_run_ms) => {
                 cancel.cancel();
-                TaskOutcome::expired(ttl_ms.unwrap_or_default())
+                TaskOutcome::expired(max_run_ms.unwrap_or_default())
             }
             // Catch panics so a panicking handler never leaves the task
             // permanently `working`.
@@ -329,8 +347,10 @@ impl TaskUpdate {
 /// - a task begins `working`, moves between `working` and `input_required`,
 ///   and reaches a terminal status once; terminal statuses never transition
 ///   again, and a late [`complete`](Self::complete) is a no-op;
-/// - a task still running at its TTL fails, and a finished one may be deleted
-///   a TTL after it finished;
+/// - a task still running at its time limit
+///   ([`NewTask::max_run_ms`], which is its TTL unless set apart) fails, and
+///   a finished one may be deleted a TTL after it finished; the TTL a task
+///   reports counts from its creation;
 /// - every owner-taking method treats another owner's task as unknown
 ///   ([`TaskError::NotFound`]);
 /// - [`create`](Self::create) returns only once the task is durably stored
@@ -457,6 +477,7 @@ struct Entry {
     /// When it reached a terminal status.
     finished: Option<Instant>,
     ttl_ms: Option<i64>,
+    max_run_ms: Option<i64>,
     poll_interval_ms: Option<i64>,
     outcome: Option<Arc<Result<Value, JsonRpcError>>>,
     /// Serialized byte size of `outcome` (for global `max_total_bytes` budget).
@@ -473,13 +494,32 @@ impl Entry {
             .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
     }
 
-    /// When a running task runs out its TTL (`None` if unlimited or beyond
+    /// When a running task runs out its time (`None` if unlimited or beyond
     /// representable `Instant`).
     fn deadline(&self) -> Option<Instant> {
-        self.ttl().and_then(|ttl| self.created.checked_add(ttl))
+        self.max_run_ms
+            .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+            .and_then(|limit| self.created.checked_add(limit))
     }
 
-    /// Past its TTL while still running.
+    /// The TTL to report, which the spec counts from creation. A task that
+    /// must finish within its TTL reports it as it is. One that may run
+    /// longer is kept for its TTL once it finishes, so it reports the time
+    /// it has run (or ran) plus that, a value that grows while it runs ("This
+    /// value MAY change over the lifetime of a task").
+    fn reported_ttl_ms(&self) -> Option<i64> {
+        let ttl = self.ttl_ms?;
+        if self.max_run_ms == self.ttl_ms {
+            return Some(ttl);
+        }
+        let ran = self
+            .finished
+            .unwrap_or_else(Instant::now)
+            .duration_since(self.created);
+        Some(ttl.saturating_add(i64::try_from(ran.as_millis()).unwrap_or(i64::MAX)))
+    }
+
+    /// Past its time while still running.
     fn overdue(&self, now: Instant) -> bool {
         !self.status.is_terminal() && self.deadline().is_some_and(|deadline| now >= deadline)
     }
@@ -531,7 +571,7 @@ impl Entry {
             status_message: self.status_message.clone(),
             created_at: rfc3339(self.created_wall),
             last_updated_at: rfc3339(self.updated_wall),
-            ttl_ms: self.ttl_ms,
+            ttl_ms: self.reported_ttl_ms(),
             poll_interval_ms: self.poll_interval_ms,
             input_requests: self.inputs.outstanding.clone(),
             outcome: self.outcome.as_deref().cloned(),
@@ -547,7 +587,7 @@ impl Entry {
             status_message: self.status_message.clone(),
             created_at: rfc3339(self.created_wall),
             last_updated_at: rfc3339(self.updated_wall),
-            ttl_ms: self.ttl_ms,
+            ttl_ms: self.reported_ttl_ms(),
             poll_interval_ms: self.poll_interval_ms,
             input_requests: self.inputs.outstanding.clone(),
             outcome: None,
@@ -670,8 +710,14 @@ impl TaskStore {
 
     /// Mint task ids with `ids` instead of random UUIDs: to encode the
     /// replica in each id, say, so a load balancer can route a task's
-    /// requests to the replica running it. Each id must be new, and should
-    /// be unguessable; a duplicate fails the create.
+    /// requests to the replica running it. Each id must be new; a duplicate
+    /// fails the create. Each must also be unguessable: the spec requires
+    /// ids with enough entropy that no third party can enumerate or guess
+    /// them (`2025-11-25` where tasks aren't bound to a caller, and SEP-2663
+    /// always), and a task whose owner is [`TaskOwner::Anonymous`] is shared
+    /// by every caller without an identity, so its id is all that keeps one
+    /// such caller from another's task. Keep a random part (a UUID v4, say)
+    /// beside whatever the id encodes; never number tasks in sequence.
     #[must_use]
     pub fn with_id_generator<F>(mut self, ids: F) -> Self
     where
@@ -693,7 +739,7 @@ impl TaskStore {
         for entry in map.values_mut() {
             if entry.overdue(now) {
                 entry.cancel.cancel();
-                let error = expired_error(entry.ttl_ms.unwrap_or_default());
+                let error = expired_error(entry.max_run_ms.unwrap_or_default());
                 entry.finish(
                     TaskStatus::Failed,
                     Some(error.message.clone()),
@@ -838,6 +884,7 @@ impl TaskBackend for TaskStore {
             created: Instant::now(),
             finished: None,
             ttl_ms: task.ttl_ms,
+            max_run_ms: task.max_run_ms,
             // An interval that isn't positive suggests nothing a client can use.
             poll_interval_ms: task
                 .poll_interval_ms
@@ -1026,8 +1073,8 @@ impl TaskBackend for TaskStore {
                 (entry.notify.subscribe(), entry.deadline())
             }; // the lock is released before waiting
             let woke = match deadline {
-                // Nothing touches the store when a task runs out its TTL, so
-                // wake then and look again: the TTL fails it.
+                // Nothing touches the store when a task runs out its time,
+                // so wake then and look again: that fails it.
                 Some(deadline) => {
                     let deadline = tokio::time::Instant::from_std(deadline);
                     tokio::time::timeout_at(deadline, changed.changed())
@@ -1257,7 +1304,7 @@ mod tests {
         .await
         .expect("woke at the deadline")
         .unwrap();
-        assert!(outcome.unwrap_err().message.contains("TTL"));
+        assert!(outcome.unwrap_err().message.contains("time limit"));
     }
 
     #[tokio::test]
@@ -1455,6 +1502,51 @@ mod tests {
         );
     }
 
+    /// A task given a time limit apart from its TTL (none, here) runs past
+    /// the TTL; the TTL it reports counts from creation, so it grows while
+    /// the task runs, and the task is kept for a full TTL once it finishes.
+    #[tokio::test]
+    async fn a_task_free_of_a_time_limit_outlives_its_ttl() {
+        let s = TaskStore::default();
+        let cancel = CancellationToken::new();
+        let task = s
+            .create(
+                &sess(),
+                NewTask::new(Some(200)).with_max_run_ms(None),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let running = s.get(&sess(), &task.task_id).await.unwrap();
+        assert_eq!(running.status, TaskStatus::Working);
+        assert!(!cancel.is_cancelled());
+        assert!(
+            running.ttl_ms.is_some_and(|ttl| ttl >= 450),
+            "counted from creation: {:?}",
+            running.ttl_ms
+        );
+
+        s.complete(&task.task_id, TaskOutcome::Completed(json!("done")))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let done = s.get(&sess(), &task.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Completed);
+        let reported = done.ttl_ms.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            s.get(&sess(), &task.task_id).await.unwrap().ttl_ms,
+            Some(reported),
+            "fixed once finished"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            s.get(&sess(), &task.task_id).await,
+            Err(TaskError::NotFound),
+            "collected a TTL after finishing"
+        );
+    }
+
     /// "servers MAY mark a task as `failed` at any point after the TTL
     /// elapses, and subsequently delete it". Deleting it outright would leave
     /// the poller with an unknown task and no idea what happened.
@@ -1475,7 +1567,7 @@ mod tests {
             overdue
                 .status_message
                 .as_deref()
-                .is_some_and(|m| m.contains("TTL")),
+                .is_some_and(|m| m.contains("time limit")),
             "{:?}",
             overdue.status_message
         );

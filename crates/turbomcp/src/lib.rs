@@ -284,9 +284,9 @@ pub use turbomcp_server::{
     LocalBus, LocalRedeemer, LogSender, McpServerCore, MethodRouter, NewTask, NotificationBus,
     Params, ProgressReporter, ReadResourceContext, RequestStateRedeemer, RootsChangedHandler,
     Server, ServerBuilder, ServerConfig, ServerNotifier, SessionBackend, SessionError,
-    SessionState, SessionStore, TaskBackend, TaskError, TaskHandle, TaskLink, TaskOutcome,
-    TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate, UriTemplateError,
-    VersionDispatcher, WithCompletions, WithPrompts, WithResources, WithTools,
+    SessionState, SessionStore, Subscriber, TaskBackend, TaskError, TaskHandle, TaskLink,
+    TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate,
+    UriTemplateError, VersionDispatcher, WithCompletions, WithPrompts, WithResources, WithTools,
 };
 
 /// Re-export of [`schemars`] for deriving `JsonSchema` on `#[tool]` argument

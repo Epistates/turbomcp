@@ -2,6 +2,8 @@
 //! endpoint, 401 on unauthenticated requests, and a valid bearer token both
 //! passing AND reaching the handler as `ctx.base.identity`.
 
+#![cfg(feature = "server")]
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -466,6 +468,51 @@ async fn metadata_is_served_at_the_path_inserted_location_too() {
         let resp = app().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
         assert_eq!(body_json(resp).await["resource"], RESOURCE, "{uri}");
+    }
+}
+
+/// Mounted in an app of your own at a path under a prefix, the endpoint
+/// still serves its metadata where RFC 9728 clients look: given its full
+/// path and mounted at the root (what `HttpService` documents), not nested
+/// under the prefix, which moved the well-known routes under it too.
+#[tokio::test]
+async fn an_endpoint_mounted_at_a_prefixed_path_serves_discovery_at_the_root() {
+    let k = URL_SAFE_NO_PAD.encode(SECRET);
+    let jwks = StaticJwks::from_json(
+        &json!({ "keys": [ { "kty": "oct", "k": k, "alg": "HS256", "kid": KID } ]}).to_string(),
+    )
+    .unwrap();
+    let validator = JwtValidator::new(jwks, RESOURCE, ISSUER)
+        .with_algorithms(vec![turbomcp_auth::Algorithm::HS256]);
+    let metadata = ResourceMetadata::new(RESOURCE, [ISSUER]);
+    let rs = ResourceServer::new(validator, metadata, METADATA_URL);
+    let mcp = service(
+        VersionDispatcher::new(Whoami, MethodRouter::new().with_tools()),
+        HttpConfig::new()
+            .with_path("/api/mcp")
+            .with_authenticator(Arc::new(rs)),
+    );
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { "home" }))
+        .fallback_service(mcp);
+    for (uri, status) in [
+        ("/", StatusCode::OK),
+        (
+            "/.well-known/oauth-protected-resource/api/mcp",
+            StatusCode::OK,
+        ),
+        ("/api/mcp", StatusCode::UNAUTHORIZED),
+    ] {
+        let method = if uri == "/api/mcp" { "POST" } else { "GET" };
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("accept", "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status, "{uri}");
     }
 }
 

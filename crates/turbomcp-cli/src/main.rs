@@ -17,7 +17,7 @@ use target::Target;
 
 /// What ended a command, for its exit status: `1` a tool that reported an
 /// error, `2` a usage error, `3` a server that couldn't be reached or
-/// started, `4` a server that answered with an error, and
+/// started, `4` a server that answered with an error, `130` a signal, and
 /// [`UNCLASSIFIED`] anything else. Attached as context, so the message keeps
 /// its detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,19 @@ pub enum Failure {
     Protocol,
     /// The tool ran and reported an error.
     Tool,
+    /// `SIGINT` (Ctrl-C) or `SIGTERM` stopped the command.
+    Interrupted,
+}
+
+/// A suggestion for what to do about a failure, attached as its outermost
+/// context: printed on its own line after the error, not as part of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Hint(pub &'static str);
+
+impl std::fmt::Display for Hint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
 }
 
 /// The exit status of a failure none of [`Failure`] names: `EX_SOFTWARE`
@@ -44,6 +57,8 @@ impl Failure {
             Self::Usage => 2,
             Self::Connect => 3,
             Self::Protocol => 4,
+            // 128 + SIGINT, as a shell reports a command Ctrl-C stopped.
+            Self::Interrupted => 130,
         }
     }
 }
@@ -55,6 +70,7 @@ impl std::fmt::Display for Failure {
             Self::Connect => "could not connect",
             Self::Protocol => "the server answered with an error",
             Self::Tool => "the tool reported an error",
+            Self::Interrupted => "interrupted",
         })
     }
 }
@@ -175,7 +191,26 @@ fn prompt_arguments(pairs: &[String]) -> Result<BTreeMap<String, String>> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+    // `proxy` handles signals itself, draining what it serves.
+    if matches!(cli.command, Command::Proxy(_)) {
+        return operate(cli.command).await;
+    }
+    // A signal's default action ends this process without running
+    // destructors, and a command server runs in a process group of its own,
+    // which the signal doesn't reach: one that doesn't exit when its stdin
+    // closes (a browser it holds, say) would outlive us. Handled, the signal
+    // drops the operation instead, and the server with it.
+    let interrupted = proxy::terminated();
+    tokio::select! {
+        result = operate(cli.command) => result,
+        () = interrupted => {
+            Err(anyhow::anyhow!("stopped by a signal").context(Failure::Interrupted))
+        }
+    }
+}
+
+async fn operate(command: Command) -> Result<()> {
+    match command {
         Command::Proxy(args) => proxy::run(args).await,
         Command::Tools { json, target } => ops::tools(&target, json).await,
         Command::Resources { json, target } => ops::resources(&target, json).await,
@@ -220,7 +255,17 @@ async fn main() -> ExitCode {
         Err(e) => {
             // Server text can reach the message; a terminal escape in it
             // must not reach the terminal as one.
-            eprintln!("error: {}", ops::shown(&format!("{e:#}")));
+            let hint = e.downcast_ref::<Hint>();
+            let message = e
+                .chain()
+                .skip(usize::from(hint.is_some()))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(": ");
+            eprintln!("error: {}", ops::shown(&message));
+            if let Some(hint) = hint {
+                eprintln!("hint: {hint}");
+            }
             // anyhow finds a context value through every layer above it.
             ExitCode::from(
                 e.downcast_ref::<Failure>()

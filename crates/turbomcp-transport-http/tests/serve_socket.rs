@@ -4,6 +4,8 @@
 //! stack; this covers the bind + accept loop + shutdown glue, and the limits the
 //! accept loop enforces before any request exists.
 
+#![cfg(feature = "server")]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -225,4 +227,218 @@ async fn a_trusted_proxy_is_not_held_to_the_per_ip_connection_cap() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(served(addr).await, "a proxy's connections aren't capped");
     shutdown.cancel();
+}
+
+/// An HTTP/2 peer that sends the preface and its settings, then nothing,
+/// is closed once it has had no request open for the header-read timeout.
+/// hyper has no HTTP/2 idle timeout, and such a peer held its connection
+/// slot forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_http2_connection_is_closed() {
+    use tokio::io::AsyncWriteExt as _;
+    let (addr, shutdown) =
+        serve(HttpConfig::new().with_header_read_timeout(Duration::from_millis(300))).await;
+
+    let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+    idle.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    // An empty SETTINGS frame: length 0, type 0x4, no flags, stream 0.
+    idle.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+    assert!(
+        closed_within(&mut idle, Duration::from_secs(10)).await,
+        "an HTTP/2 connection with nothing open is closed"
+    );
+    shutdown.cancel();
+}
+
+/// The idle bound counts only time with no request open: an HTTP/2
+/// response streaming for longer than it keeps its connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http2_connection_with_a_stream_open_is_not_idle() {
+    use futures::StreamExt as _;
+    let (addr, shutdown) = serve(
+        HttpConfig::new()
+            .with_header_read_timeout(Duration::from_millis(300))
+            .with_sse_keepalive(Duration::from_millis(100)),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
+    let listen = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "notifications": { "toolsListChanged": true },
+        }
+    });
+    let resp = client
+        .post(format!("http://{addr}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "subscriptions/listen")
+        .json(&listen)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.version(), reqwest::Version::HTTP_2);
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.bytes_stream();
+    // Well past the idle bound, the stream still delivers keep-alives.
+    let until = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < until {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("the stream stays open");
+        assert!(matches!(chunk, Some(Ok(_))), "the stream ended: {chunk:?}");
+    }
+    shutdown.cancel();
+}
+
+/// A tool that never answers, for calls still running at shutdown.
+#[derive(Clone)]
+struct Hangs;
+
+impl McpServerCore for Hangs {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("hangs", "0.1.0")
+    }
+}
+
+impl WithTools for Hangs {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![neutral::Tool::new(
+            "hang",
+            json!({"type": "object"}),
+        )]))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        std::future::pending().await
+    }
+}
+
+/// `Hangs`, whose listen streams take forever to close at shutdown.
+#[derive(Clone)]
+struct SlowToClose(turbomcp_server::Server<Hangs>);
+
+impl turbomcp_service::ServerHandle for SlowToClose {
+    type Service = <turbomcp_server::Server<Hangs> as turbomcp_service::ServerHandle>::Service;
+    type Connection =
+        <turbomcp_server::Server<Hangs> as turbomcp_service::ServerHandle>::Connection;
+
+    fn service(&self) -> Self::Service {
+        self.0.service()
+    }
+
+    fn connection(&self) -> Self::Connection {
+        self.0.connection()
+    }
+
+    fn supported_versions(&self) -> Vec<turbomcp_core::ProtocolVersion> {
+        self.0.supported_versions()
+    }
+
+    fn session_terminator(
+        &self,
+    ) -> Option<std::sync::Arc<dyn turbomcp_service::SessionTerminator>> {
+        self.0.session_terminator()
+    }
+
+    fn close_subscriptions(&self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The drain timeout bounds the whole shutdown. Closing the listen streams,
+/// draining connections, waiting for calls and waiting for WebSocket
+/// connections each got the full timeout, one after another, so a server
+/// asked to drain in 2 s took 4 here, and up to four times the timeout in
+/// all: past an orchestrator's grace period, it was killed mid-drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_takes_the_drain_timeout_in_all() {
+    use turbomcp_service::ServerHandle as _;
+    const DRAIN: Duration = Duration::from_secs(2);
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let server = SlowToClose(turbomcp_server::Server::new(VersionDispatcher::new(
+        Hangs,
+        MethodRouter::new().with_tools(),
+    )));
+    assert!(server.session_terminator().is_some());
+    let serving = tokio::spawn(
+        Http::listener(listener)
+            .with_config(
+                HttpConfig::new()
+                    .with_shutdown(shutdown.clone())
+                    .with_drain_timeout(DRAIN),
+            )
+            .serve(server),
+    );
+
+    // A session, and a call on it that will still be running at shutdown:
+    // its client gives up, and a session's call runs on.
+    let url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::new();
+    let init = client
+        .post(&url)
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), 200);
+    let sid = init.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let call = client
+        .post(&url)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", "2025-11-25")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "hang", "arguments": {} }
+        }))
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(call.is_err(), "the call never answers");
+
+    let started = std::time::Instant::now();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(30), serving)
+        .await
+        .expect("the server stops")
+        .unwrap()
+        .expect("and exits Ok");
+    let took = started.elapsed();
+    // Two phases here wait out the timeout: closing the listen streams, and
+    // the call. Generous on top, for a loaded machine.
+    assert!(took >= DRAIN - Duration::from_millis(200), "{took:?}");
+    assert!(took < DRAIN + Duration::from_millis(1500), "{took:?}");
 }

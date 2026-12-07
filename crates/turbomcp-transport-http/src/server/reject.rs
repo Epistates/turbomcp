@@ -177,12 +177,13 @@ pub(super) fn deadline_passed() -> Response {
     )
 }
 
-/// `429` for a caller already holding as many open streams as one caller may.
-pub(super) fn too_many_streams() -> Response {
+/// `429` for a caller already holding as many of `what` (open streams,
+/// requests in flight) as one caller may.
+pub(super) fn too_many_for_client(what: &str) -> Response {
     retry_later(
         StatusCode::TOO_MANY_REQUESTS,
         Duration::from_secs(1),
-        "too many open streams for this client",
+        &format!("too many {what} for this client"),
     )
 }
 
