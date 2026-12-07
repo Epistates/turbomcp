@@ -12,31 +12,95 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::Router;
 use axum::extract::ConnectInfo;
 use bytes::Bytes;
+use futures::future::BoxFuture;
+use turbomcp_service::{CancellationToken, ServerHandle};
+
+use super::{HttpConfig, Remaining};
 
 /// The error a request or response body may fail with.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The MCP endpoint as a [`tower::Service`] over [`http::Request`]s, from
-/// [`service`](crate::service). Mount it in an axum app with
-/// `Router::fallback_service`, or under a path prefix with
-/// `Router::nest_service`.
+/// [`service`](crate::service). Mount it at the root of an axum app with
+/// `Router::fallback_service`, and give it its full path with
+/// [`HttpConfig::with_path`](crate::HttpConfig::with_path)
+/// (`"/api/mcp"`, say).
+///
+/// Don't mount it under a prefix with `Router::nest_service`: the endpoint
+/// serves its RFC 9728 metadata (with an authenticator) at the origin's root,
+/// where clients look for it (`/.well-known/oauth-protected-resource/api/mcp`),
+/// and nested, those routes move under the prefix too, so every client fails
+/// discovery.
 ///
 /// Per-client rate limits and trusted-proxy resolution need the client's
 /// address: insert it into each request's extensions as a
 /// [`SocketAddr`](std::net::SocketAddr) (a one-line middleware), or serve the
 /// app with axum's `into_make_service_with_connect_info::<SocketAddr>()` on
 /// the same axum version this crate uses.
+///
+/// When your server shuts down, call [`shutdown`](Self::shutdown), which does
+/// what [`Http`](crate::Http) does for its own listener.
 #[derive(Clone)]
 pub struct HttpService {
     router: Router,
+    closing: Arc<Closing>,
+}
+
+/// How an [`HttpService`] winds its own work down.
+pub(super) struct Closing {
+    /// Answers every live `subscriptions/listen` with its closing response.
+    close_subscriptions: Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+    /// The configured shutdown token.
+    shutdown: CancellationToken,
+    /// The configured drain timeout.
+    drain: Duration,
+    remaining: Remaining,
+}
+
+impl Closing {
+    /// How to wind down the endpoint `config` sets up for `server`.
+    pub(super) fn new<H: ServerHandle>(server: H, config: &HttpConfig) -> Self {
+        Self {
+            close_subscriptions: Box::new(move || server.close_subscriptions()),
+            shutdown: config.shutdown.clone(),
+            drain: config.shutdown_timeout,
+            remaining: Remaining::of(config),
+        }
+    }
 }
 
 impl HttpService {
-    pub(super) fn new(router: Router) -> Self {
-        Self { router }
+    pub(super) fn new(router: Router, closing: Closing) -> Self {
+        Self {
+            router,
+            closing: Arc::new(closing),
+        }
+    }
+
+    /// Shut the endpoint down: answer every `subscriptions/listen` with its
+    /// closing response, fire the configured shutdown token (which ends the
+    /// endpoint's other long-lived streams), then wait for the calls that
+    /// outlived their responses and for WebSocket connections to finish.
+    /// All of it within the [drain timeout](crate::HttpConfig::with_drain_timeout).
+    ///
+    /// Call it when your server begins its graceful shutdown (in axum, from
+    /// `with_graceful_shutdown`'s signal), before connections are drained:
+    /// a listen stream's closing response needs its connection, and a
+    /// stream the token doesn't end holds its connection open.
+    pub fn shutdown(&self) -> impl Future<Output = ()> + Send + 'static {
+        let closing = Arc::clone(&self.closing);
+        async move {
+            let deadline = tokio::time::Instant::now() + closing.drain;
+            let _ = tokio::time::timeout_at(deadline, (closing.close_subscriptions)()).await;
+            closing.shutdown.cancel();
+            closing.remaining.finish_by(deadline).await;
+        }
     }
 }
 

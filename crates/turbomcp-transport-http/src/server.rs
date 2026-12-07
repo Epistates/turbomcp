@@ -188,12 +188,11 @@ impl<S> HttpShared<S> {
 /// `.layer(…)`), which brings its supported revisions and its `DELETE`
 /// handler. A bare service works too and brings neither.
 ///
-/// Closing `subscriptions/listen` streams at shutdown is the listener's job,
-/// not the service's: [`Http`] does it. When you serve this yourself, call
-/// `ServerHandle::close_subscriptions` before firing the configured shutdown
-/// token.
+/// When you serve this yourself, shut it down with
+/// [`HttpService::shutdown`], as [`Http`] does for its own listener.
 pub fn service<H: ServerHandle>(server: H, config: HttpConfig) -> HttpService {
-    HttpService::new(router(server, config))
+    let closing = service::Closing::new(server.clone(), &config);
+    HttpService::new(router(server, config), closing)
 }
 
 /// The axum [`Router`] [`service`] wraps and the listener serves.

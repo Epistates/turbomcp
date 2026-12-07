@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **At-most-once MRTR `requestState`, opt-in** (`turbomcp-server`). `ServerBuilder::with_request_state_redeemer` (and `ServerConfig::with_request_state_redeemer`) takes a `RequestStateRedeemer`, whose one method, `redeem(id, expires)`, records a state's id and says whether it is the first time. A state that comes back a second time is then refused with `-32602`, as an invalid one is. `LocalRedeemer` keeps the record in this process only; replicas need one they share (Redis `SET NX`, say). Without one, a state is accepted as often as it comes back until it expires, as in beta.3, so a client can retry with the same state after a lost answer or a failed call. Sealed states now carry a random id for this.
+- **`HttpService::shutdown`** (`turbomcp-transport-http`). An endpoint mounted with `turbomcp::http::service` can now be shut down as `Http` shuts down its own: `shutdown()` answers every `subscriptions/listen` with its closing result, fires the configured shutdown token, and waits for calls that outlived their responses and for WebSocket connections, all within the drain timeout. Before, the calls had no public handle to wait on, so an app's deploy cut them off. The `HttpService` docs also stop recommending `Router::nest_service`: nested under a prefix, the RFC 9728 metadata moved under it too, where no client looks. Give the endpoint its full path with `with_path("/api/mcp")` and mount it at the root with `Router::fallback_service`.
 
 ### Changed
 
