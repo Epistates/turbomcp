@@ -49,7 +49,7 @@
 //! Their names are flat, short, and chosen without knowing what else the process
 //! will serve, so collisions are likely; prefixing makes them impossible. The
 //! separator is [`Composite::DEFAULT_SEPARATOR`] (`__`), configurable with
-//! [`separator`](Composite::separator). Not `.`: the spec's name charset allows
+//! [`with_separator`](Composite::with_separator). Not `.`: the spec's name charset allows
 //! it, but the Anthropic and OpenAI tool APIs accept only
 //! `[a-zA-Z0-9_-]{1,64}`, so a dotted name breaks the moment a host hands the
 //! catalogue to a model. A mount prefix may not contain the separator (or end
