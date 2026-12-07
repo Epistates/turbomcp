@@ -458,17 +458,11 @@ impl RemoteServerBuilder {
         let (updates_tx, updates) = tokio::sync::mpsc::channel(crate::link::UPDATES_BUFFER);
         let watched = crate::link::Watched::default();
         let resync = Arc::new(std::sync::OnceLock::new());
-        let key = self.key.unwrap_or(if for_callers {
-            UpstreamKey::Principal
-        } else {
-            UpstreamKey::Global
-        });
-        // Prevent cross-tenant cache bleed on shared or per-caller-exchanged links.
-        let client = if key == UpstreamKey::Global || for_callers {
-            self.client.with_response_cache(false)
-        } else {
-            self.client
-        };
+        // Each connection keeps its own response cache, and a connection has
+        // one identity upstream: the gateway's for every caller it serves,
+        // or, under token exchange, one caller's. What it caches is what
+        // that identity would be answered again, so no caller is served
+        // another's view and the cache stays as `client` configured it.
         let linker = Linker {
             resync: Arc::clone(&resync),
             profile: Arc::default(),
@@ -476,7 +470,7 @@ impl RemoteServerBuilder {
             updates: updates_tx,
             label: label.clone(),
             dial,
-            client,
+            client: self.client,
             catalog_ttl: self.catalog_ttl,
             inputs: crate::link::Inputs {
                 elicitation: self.forward_input,

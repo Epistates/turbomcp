@@ -1473,3 +1473,46 @@ async fn a_result_breaking_its_output_schema_is_a_tool_error_that_says_why() {
         );
     }
 }
+
+/// A gateway keeps the response cache its upstream client was given: a
+/// repeat read of a resource the upstream says may be cached is answered
+/// from it. The cache used to be turned off on any connection every caller
+/// shares, although such a connection has one identity upstream, so what
+/// it caches is what any of its callers would be answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_connection_keeps_its_response_cache() {
+    use std::sync::atomic::AtomicUsize;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let upstream = Upstairs
+        .into_server()
+        .with_cache_policy(neutral::CachePolicy::public(Duration::from_secs(60)))
+        .layer(tower::util::MapRequestLayer::new(
+            move |req: turbomcp::McpRequest| {
+                if let turbomcp::JsonRpcMessage::Request(r) = &req.message
+                    && r.method == "resources/read"
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                req
+            },
+        ));
+    let remote = remote(upstream, ConnectMode::Stateless).await;
+    assert_eq!(remote.key(), turbomcp::proxy::UpstreamKey::Global);
+    // The caller's own cache off: only the gateway's may answer.
+    let client = turbomcp::testing::connect(
+        remote.into_server(),
+        ClientBuilder::new("a", "1").with_response_cache(false),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let read = client.read_resource("config://app").await.unwrap();
+        assert!(format!("{read:?}").contains("debug"));
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "the repeat read reached the upstream"
+    );
+}
