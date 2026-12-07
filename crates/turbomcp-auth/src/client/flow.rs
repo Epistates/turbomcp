@@ -832,8 +832,9 @@ impl OAuthClient {
 
 /// Constant-time byte-slice equality: no early return on the first differing
 /// byte, so comparing a secret-ish token (here the CSRF `state`) leaks no
-/// timing signal about how much of it matched. Length still differs fast — the
-/// `state` length is fixed by `CsrfToken::new_random`, so that is not sensitive.
+/// timing signal about how much of it matched. Length still differs fast, but
+/// every `state` is 32 characters (24 random bytes, base64url, from
+/// [`begin`](OAuthClient::begin)), so that reveals nothing.
 pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     bool::from(a.ct_eq(b))
