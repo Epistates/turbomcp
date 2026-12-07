@@ -23,8 +23,11 @@ turbomcp proxy --config servers.json --http 127.0.0.1:8080
 ```
 
 The configuration is the one MCP hosts already share: Claude Desktop's,
-Cursor's and Windsurf's `mcpServers`, VS Code's `servers` (`mcp.json`), or
-its `mcp.servers` (`settings.json`).
+Cursor's, Windsurf's and Gemini CLI's `mcpServers`, VS Code's `servers`
+(`mcp.json`), or its `mcp.servers` (`settings.json`), comments and trailing
+commas included. Windsurf's `serverUrl` and Gemini CLI's `httpUrl` are read
+as `url`. Gemini CLI's own `url` means the retired HTTP+SSE transport, so
+point such an entry at the server's Streamable HTTP endpoint.
 
 ```json
 {
@@ -60,7 +63,8 @@ servers whose entry allows them.
   is an error, not an empty string. `$${…}` is a literal `${…}`.
 - A command server inherits only what a program needs of the gateway's
   environment (`HOME`, `PATH`, `USER`, …, the official SDKs' list); give it
-  more under `env`, or set `"turbomcp": {"inherit": "all"}`.
+  more under `env` or in a `.env` file named by `envFile` (`env` wins), or
+  set `"turbomcp": {"inherit": "all"}`.
 - Each entry is read on its own: one the gateway can't use (`type: "sse"`,
   the 2024-11-05 transport the current revisions replaced with Streamable
   HTTP; a typo) is skipped with its reason, and `--only a,b` never reads the

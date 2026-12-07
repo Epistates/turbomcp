@@ -1,10 +1,16 @@
 //! The server list MCP hosts already share: `{"mcpServers": {name: entry}}`
-//! (Claude Desktop, Cursor, Windsurf), `{"servers": …}` (VS Code's
-//! `mcp.json`), or `{"mcp": {"servers": …}}` (VS Code's `settings.json`).
+//! (Claude Desktop, Cursor, Windsurf, Gemini CLI), `{"servers": …}` (VS
+//! Code's `mcp.json`), or `{"mcp": {"servers": …}}` (VS Code's
+//! `settings.json`). Comments and trailing commas are allowed, as VS Code
+//! writes them.
 //!
-//! An entry is a command (`command`, `args`, `env`, `cwd`) or an endpoint
-//! (`url`, `headers`, and a `type` of `http`/`streamable-http` or
-//! `ws`/`websocket`, inferred from the URL when absent). In any string,
+//! An entry is a command (`command`, `args`, `env`, `envFile`, `cwd`) or an
+//! endpoint (`url`, `headers`, and a `type` of `http`/`streamable-http` or
+//! `ws`/`websocket`, inferred from the URL when absent). Windsurf's
+//! `serverUrl` and Gemini CLI's `httpUrl` are read as `url`; Gemini CLI's
+//! own `url` names an HTTP+SSE server, which this command doesn't speak, so
+//! give such a server's Streamable HTTP endpoint instead. `envFile` is a
+//! `.env` file whose variables the command gets, under those in `env`. In any string,
 //! `${VAR}` and `${env:VAR}` are replaced from the environment (`${VAR:-x}`
 //! falls back to `x`), `${workspaceFolder}` by the directory the command
 //! runs in, `${userHome}` by the home directory, and `${pathSeparator}` (or
@@ -75,7 +81,9 @@ struct Entry {
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    env_file: Option<String>,
     cwd: Option<String>,
+    #[serde(alias = "serverUrl", alias = "httpUrl")]
     url: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
@@ -167,7 +175,22 @@ pub fn load(path: &Path, only: &[String]) -> Result<Loaded> {
 /// When `text` isn't a server list, or a server named in `only` is missing,
 /// disabled, or unusable. Any other unusable entry is skipped instead.
 pub fn parse(text: &str, only: &[String]) -> Result<Loaded> {
-    let file: File = serde_json::from_str(text).context("not an mcpServers configuration")?;
+    // JSON with comments and trailing commas (VS Code's JSONC), and nothing
+    // looser: a file another host reads as JSON should mean the same here.
+    let jsonc = jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
+    };
+    let file: File = jsonc_parser::parse_to_serde_value(text, &jsonc)
+        .context("not an mcpServers configuration")?;
     let Some(mut entries) = file.servers.or(file.mcp.map(|section| section.servers)) else {
         bail!("not an mcpServers configuration: no `mcpServers`, `servers` or `mcp.servers`");
     };
@@ -299,6 +322,11 @@ impl Entry {
                 };
                 let mut upstream =
                     Upstream::stdio(interpolate(&command)?, args).with_inherited_env(inherit);
+                if let Some(path) = &self.env_file {
+                    for (key, value) in env_file(&PathBuf::from(interpolate(path)?))? {
+                        upstream = upstream.with_env(key, value);
+                    }
+                }
                 for (key, value) in &self.env {
                     upstream = upstream.with_env(key, interpolate(value)?);
                 }
@@ -309,12 +337,14 @@ impl Entry {
             }
             (None, Some(url)) => {
                 if !self.env.is_empty()
+                    || self.env_file.is_some()
                     || self.turbomcp.inherit.is_some()
                     || !self.args.is_empty()
                     || self.cwd.is_some()
                 {
                     bail!(
-                        "has `env`, `inherit`, `args` or `cwd`, which only a command server takes"
+                        "has `env`, `envFile`, `inherit`, `args` or `cwd`, which only a command \
+                         server takes"
                     );
                 }
                 let url = interpolate(&url)?;
@@ -348,6 +378,24 @@ impl Entry {
             }
         }
     }
+}
+
+/// The variables in the `.env` file at `path`. Errors never quote a line:
+/// the file holds secrets.
+fn env_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let read = |e: dotenvy::Error| match e {
+        dotenvy::Error::LineParse(_, at) => {
+            anyhow::anyhow!("`envFile` {} can't be read at byte {at}", path.display())
+        }
+        dotenvy::Error::Io(e) => {
+            anyhow::Error::new(e).context(format!("reading `envFile` {}", path.display()))
+        }
+        _ => anyhow::anyhow!("`envFile` {} can't be read", path.display()),
+    };
+    dotenvy::from_path_iter(path)
+        .map_err(read)?
+        .map(|item| item.map_err(read))
+        .collect()
 }
 
 fn is_authorization(name: &str) -> bool {
@@ -524,6 +572,65 @@ mod tests {
         ] {
             assert_eq!(names(&parse(file, &[]).unwrap()), ["a"]);
         }
+    }
+
+    /// VS Code's JSONC (comments, trailing commas), the URL keys Windsurf
+    /// and Gemini CLI write, and VS Code's `envFile`, under `env`.
+    #[test]
+    fn what_other_hosts_write_parses() {
+        let env = std::env::temp_dir().join(format!("turbomcp-cli-env-{}", std::process::id()));
+        std::fs::write(&env, "# secrets\nTOKEN=from-file\nMODE=file\n").unwrap();
+        let file = format!(
+            r#"{{
+                // VS Code's settings.json
+                "editor.fontSize": 12,
+                "mcp": {{
+                    "servers": {{
+                        /* a command */
+                        "files": {{
+                            "command": "npx",
+                            "envFile": {env},
+                            "env": {{ "MODE": "env" }},
+                        }},
+                        "windsurf": {{ "serverUrl": "https://a.example.com/mcp" }},
+                        "gemini": {{ "httpUrl": "https://b.example.com/mcp" }},
+                    }},
+                }},
+            }}"#,
+            env = serde_json::to_string(&env.to_string_lossy()).unwrap()
+        );
+        let loaded = parse(&file, &[]).unwrap();
+        let _ = std::fs::remove_file(&env);
+        assert!(loaded.skipped.is_empty(), "{:?}", loaded.skipped);
+        assert_eq!(names(&loaded), ["files", "gemini", "windsurf"]);
+        let Upstream::Stdio { env, .. } = &loaded.servers[0].upstream else {
+            panic!("not a command");
+        };
+        assert_eq!(env.get("TOKEN").map(String::as_str), Some("from-file"));
+        assert_eq!(env.get("MODE").map(String::as_str), Some("env"));
+        for server in &loaded.servers[1..] {
+            assert!(
+                matches!(server.upstream, Upstream::Http { .. }),
+                "{}",
+                server.name
+            );
+        }
+
+        // Looser than JSONC is still refused.
+        assert!(parse(r#"{"mcpServers": {'a': {"command": "x"}}}"#, &[]).is_err());
+        // A line the file can't read is named by where, never quoted.
+        let bad = std::env::temp_dir().join(format!("turbomcp-cli-bad-{}", std::process::id()));
+        std::fs::write(&bad, "SECRET=x y z'\n").unwrap();
+        let file = format!(
+            r#"{{"mcpServers": {{"a": {{"command": "x", "envFile": {}}}}}}}"#,
+            serde_json::to_string(&bad.to_string_lossy()).unwrap()
+        );
+        let error = format!("{:#}", parse(&file, &["a".into()]).err().unwrap());
+        let _ = std::fs::remove_file(&bad);
+        assert!(
+            error.contains("envFile") && !error.contains("SECRET"),
+            "{error}"
+        );
     }
 
     #[test]
