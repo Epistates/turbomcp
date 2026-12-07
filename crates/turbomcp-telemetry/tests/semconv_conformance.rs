@@ -598,11 +598,33 @@ impl turbomcp_client::SamplingHandler for Answers {
         _ctx: &turbomcp_client::HandlerContext,
         _params: neutral::CreateMessageParams,
     ) -> turbomcp_client::ClientResult<neutral::CreateMessageResult> {
+        Ok(neutral::CreateMessageResult::text("model", "ok"))
+    }
+}
+
+/// A sampling handler that records the trace it ran in. Each test that
+/// checks it holds its own: tests run in parallel, and another client's
+/// handler, running in no trace at all, would overwrite a shared record.
+#[derive(Clone, Default)]
+struct SampledIn(Arc<std::sync::Mutex<Option<String>>>);
+
+impl SampledIn {
+    fn trace(&self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[turbomcp_client::async_trait]
+impl turbomcp_client::SamplingHandler for SampledIn {
+    async fn create_message(
+        &self,
+        _ctx: &turbomcp_client::HandlerContext,
+        _params: neutral::CreateMessageParams,
+    ) -> turbomcp_client::ClientResult<neutral::CreateMessageResult> {
         use opentelemetry::trace::TraceContextExt as _;
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
         let context = tracing::Span::current().context();
-        let trace = context.span().span_context().trace_id().to_string();
-        *SAMPLED_IN.lock().unwrap() = Some(trace);
+        *self.0.lock().unwrap() = Some(context.span().span_context().trace_id().to_string());
         Ok(neutral::CreateMessageResult::text("model", "ok"))
     }
 }
@@ -640,9 +662,6 @@ impl turbomcp_client::NotificationHandler for Answers {}
 
 /// The trace the server's sampling request continues.
 const SERVER_TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
-
-/// The trace the sampling handler ran in.
-static SAMPLED_IN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The server→client requests the scripted server sends during a tool call,
 /// and the notifications it sends after them.
@@ -788,9 +807,10 @@ async fn a_client_traces_what_it_sends_and_what_the_server_sends_it() {
         DefaultCodec,
     )));
     let (c_rd, c_wr) = split(client_io);
+    let sampled_in = SampledIn::default();
     let client = ClientBuilder::new("agent", "1.0.0")
         .with_connect_mode(ConnectMode::Stateful)
-        .with_sampling(Answers)
+        .with_sampling(sampled_in.clone())
         .with_elicitation(Answers)
         .with_roots(Answers)
         .with_notifications(Answers)
@@ -860,7 +880,7 @@ async fn a_client_traces_what_it_sends_and_what_the_server_sends_it() {
         "continues the server's trace"
     );
     assert_eq!(
-        SAMPLED_IN.lock().unwrap().as_deref(),
+        sampled_in.trace().as_deref(),
         Some(SERVER_TRACE),
         "the sampling handler runs in the span"
     );
