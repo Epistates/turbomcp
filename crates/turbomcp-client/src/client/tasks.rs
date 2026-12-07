@@ -52,9 +52,17 @@ impl Client {
             )
             .await?;
         let accepted = match ack.get("notifications") {
-            Some(filter) => {
-                crate::error::decode::<v0728::SubscriptionFilter>(filter.clone())?.into()
-            }
+            Some(filter) => match crate::error::decode::<v0728::SubscriptionFilter>(filter.clone())
+            {
+                Ok(filter) => filter.into(),
+                // The acknowledgement opened the subscription on the server,
+                // and no handle will exist to end it: end it here.
+                Err(e) => {
+                    self.conn
+                        .cancel_on_wire(&id, "the acknowledgement did not decode");
+                    return Err(e);
+                }
+            },
             None => neutral::SubscriptionFilter::default(),
         };
         Ok(Subscription::new(id, accepted, route, self.conn.clone()))
@@ -378,7 +386,12 @@ impl Client {
                         }
                     }
                     if !responses.is_empty() {
-                        self.task_update(&task_id, responses).await?;
+                        // Answering a key twice is harmless (the server
+                        // ignores answered keys), so a hiccup is retried.
+                        self.retrying(ttl, first_seen, || {
+                            self.task_update(&task_id, responses.clone())
+                        })
+                        .await?;
                     }
                 }
                 // `working` (or a status from a newer revision) → keep polling.
@@ -394,7 +407,9 @@ impl Client {
                 .unwrap_or(DEFAULT_TASK_POLL_MS)
                 .max(MIN_TASK_POLL_MS);
             tokio::time::sleep(until_next_poll(interval, ttl, first_seen)).await;
-            current = self.task_get_raw(&task_id).await?;
+            current = self
+                .retrying(ttl, first_seen, || self.task_get_raw(&task_id))
+                .await?;
         }
     }
 
@@ -470,9 +485,10 @@ impl Client {
             if let Some(pending) = early.as_mut() {
                 tokio::select! {
                     outcome = pending => match outcome {
-                        // Our own request timeout, not the task's: ask again
-                        // on the next `input_required`.
-                        Err(ClientError::Timeout) => early = None,
+                        // Our own request timeout, or the stream carrying it
+                        // dropped, not the task failing: ask again on the
+                        // next `input_required`.
+                        Err(e) if transient(&e) => early = None,
                         outcome => {
                             guard.disarm();
                             return outcome;
@@ -483,7 +499,47 @@ impl Client {
             } else {
                 nap.await;
             }
-            current = self.task_get_raw(&task_id).await?;
+            current = self
+                .retrying(ttl, first_seen, || self.task_get_raw(&task_id))
+                .await?;
+        }
+    }
+
+    /// Run a task request (`tasks/get`, `tasks/update`), trying again after a
+    /// failure that says nothing about the task: our own request timeout, a
+    /// dropped response stream, an HTTP `5xx` or `429`. One slow poll used to
+    /// end the drive, and cancel a task that was doing fine. Retries back off
+    /// from half a second, stop at the task's TTL, and give up after
+    /// [`MAX_TASK_RETRIES`] in a row.
+    pub(super) async fn retrying<F, Fut>(
+        &self,
+        ttl: Option<Duration>,
+        first_seen: std::time::Instant,
+        mut op: F,
+    ) -> ClientResult<Value>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ClientResult<Value>>,
+    {
+        let mut failures = 0u32;
+        loop {
+            match op().await {
+                Err(e)
+                    if transient(&e)
+                        && failures < MAX_TASK_RETRIES
+                        && ttl.is_none_or(|ttl| first_seen.elapsed() < ttl) =>
+                {
+                    failures += 1;
+                    let backoff = Duration::from_millis(250 << failures.min(7));
+                    tracing::debug!(error = %e, failures, "task request failed; trying again");
+                    let backoff = match ttl {
+                        Some(ttl) => backoff.min(ttl.saturating_sub(first_seen.elapsed())),
+                        None => backoff,
+                    };
+                    tokio::time::sleep(backoff).await;
+                }
+                other => return other,
+            }
         }
     }
 
@@ -541,6 +597,14 @@ impl Client {
         per: &Prepared,
     ) -> ClientResult<(Value, bool)> {
         per.stamp(&mut original);
+        // Only `2026-07-28` asks for input by answering `input_required`,
+        // so only there can a round need the original again.
+        if self.version.is_stateful() {
+            let result = self
+                .versioned_request_waiting(method, original, facts, per.wait())
+                .await?;
+            return Ok((self.settle_claimed(method, result).await?, false));
+        }
         let mut params = original.clone();
         let mut state_only_rounds = 0u32;
         for round in 0..MAX_MRTR_ROUNDS {
@@ -729,16 +793,21 @@ impl Client {
     ) -> ClientResult<Value> {
         self.stamp_version(&mut params, &mut facts);
         let params = Value::Object(params);
+        // A copy for the re-issue, kept only for the methods that get one:
+        // a `tools/call`'s arguments can be megabytes.
+        let again = REISSUABLE
+            .contains(&method)
+            .then(|| (params.clone(), facts.clone(), wait.clone()));
         let result = match self
             .conn
-            .request_waiting(method, Some(params.clone()), facts.clone(), wait.clone())
+            .request_waiting(method, Some(params), facts, wait)
             .await
         {
             // The stream carrying the response broke first. `Connection` mints
             // a fresh id per request, which is what "re-issue it as a new
             // request with a new request ID" asks for; once is enough to ride
             // out a proxy or load balancer dropping one stream.
-            Err(ClientError::StreamLost) if REISSUABLE.contains(&method) => {
+            Err(ClientError::StreamLost) if let Some((params, facts, wait)) = again => {
                 tracing::debug!(method, "response stream lost; re-issuing once");
                 self.conn
                     .request_waiting(method, Some(params), facts, wait)
@@ -910,6 +979,19 @@ impl Client {
         } else {
             crate::error::decode::<L>(value).map(Into::into)
         }
+    }
+}
+
+/// How many task requests in a row [`Client::retrying`] tries again.
+const MAX_TASK_RETRIES: u32 = 8;
+
+/// Whether a failed request says nothing about what it asked for: it may
+/// well succeed if sent again.
+fn transient(error: &ClientError) -> bool {
+    match error {
+        ClientError::Timeout | ClientError::StreamLost => true,
+        ClientError::Http(failure) => failure.status >= 500 || failure.status == 429,
+        _ => false,
     }
 }
 

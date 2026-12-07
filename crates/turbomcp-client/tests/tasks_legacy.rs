@@ -683,3 +683,122 @@ async fn dropping_a_task_call_cancels_the_task() {
         .expect("recorded");
     assert_eq!(task_id, "t-1");
 }
+
+/// [`connect_scripted`] with a short request timeout.
+async fn connect_impatient<F>(respond: F) -> Client
+where
+    F: FnMut(&str, &Value) -> Option<Value> + Send + 'static,
+{
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    spawn_scripted(server_io, respond);
+    let (rd, wr) = split(client_io);
+    let transport = CheckedTransport::new(LineTransport::new(BufReader::new(rd), wr, DefaultCodec));
+    ClientBuilder::new("tasks-scripted", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_timeout(std::time::Duration::from_millis(300))
+        .connect(transport)
+        .await
+        .expect("scripted handshake succeeds")
+}
+
+/// One `tasks/get` that times out is a hiccup, not the end of the task: the
+/// client polls again and the task finishes. It used to give up with
+/// `Timeout` and send `tasks/cancel` for a task that was doing fine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_that_times_out_does_not_cancel_the_task() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let (gets_in, cancels_in) = (Arc::clone(&gets), Arc::clone(&cancels));
+    let client = connect_impatient(move |method, _frame| match method {
+        "initialize" => Some(initialize_ok()),
+        "tools/list" => Some(tools_list(Some("optional"))),
+        "tools/call" => Some(task_handle("working", 60000)),
+        "tasks/get" => match gets_in.fetch_add(1, SeqCst) {
+            // Silent: the client's request timeout runs out.
+            0 => None,
+            _ => Some(task_state("completed")),
+        },
+        "tasks/result" => Some(json!({ "result": {
+            "content": [ { "type": "text", "text": "task-done" } ]
+        }})),
+        "tasks/cancel" => {
+            cancels_in.fetch_add(1, SeqCst);
+            Some(task_state("cancelled"))
+        }
+        other => panic!("unexpected method: {other}"),
+    })
+    .await;
+
+    let result = client
+        .call_tool_task("nap", Map::new(), None)
+        .await
+        .expect("the task finishes despite one slow poll");
+    assert_eq!(text_of(&result), "task-done");
+    assert_eq!(gets.load(SeqCst), 2, "the timed-out poll was tried again");
+    assert_eq!(cancels.load(SeqCst), 0, "the task was never cancelled");
+}
+
+/// A caller that gives up after its task-augmented `tools/call` went out,
+/// but before the answer naming the task arrived, still cancels the task:
+/// `notifications/cancelled` is forbidden for such a request, so the client
+/// waits for the task's id and sends `tasks/cancel`. It used to cancel
+/// nothing, and the task ran to its TTL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_dropped_before_its_task_is_named_still_cancels_it() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let cancelled = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&cancelled);
+    tokio::spawn(async move {
+        let (rd, mut wr) = split(server_io);
+        let mut lines = BufReader::new(rd).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).expect("valid json");
+            let body = match frame.get("method").and_then(Value::as_str) {
+                Some("initialize") => initialize_ok(),
+                Some("tools/list") => tools_list(Some("optional")),
+                Some("tools/call") => {
+                    // Slower than the caller's patience.
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    task_handle("working", 60000)
+                }
+                Some("tasks/cancel") => {
+                    seen.lock().unwrap().push(frame["params"]["taskId"].clone());
+                    task_state("cancelled")
+                }
+                _ => continue,
+            };
+            let Some(id) = frame.get("id").cloned() else {
+                continue;
+            };
+            let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+            reply
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        }
+    });
+    let (rd, wr) = split(client_io);
+    let client = ClientBuilder::new("tasks-scripted", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .connect(CheckedTransport::new(LineTransport::new(
+            BufReader::new(rd),
+            wr,
+            DefaultCodec,
+        )))
+        .await
+        .expect("scripted handshake succeeds");
+    client.list_all_tools().await.unwrap();
+
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        client.call_tool_task("nap", Map::new(), None),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the caller gave up first");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cancelled.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(*cancelled.lock().unwrap(), vec![json!("t-1")]);
+}

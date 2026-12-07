@@ -9,8 +9,16 @@ pub(super) struct ToolCatalog {
     /// hasn't changed keeps.
     pub(super) previous: HashMap<String, ToolFacts>,
     pub(super) generation: u64,
-    /// The generation a complete listing (every page) last finished at.
+    /// The generation `facts` were completely listed at (every page), or
+    /// `None` while they hold only what a caller paging by hand fetched.
     pub(super) listed: Option<u64>,
+    /// The generation a listing this client ran on its own failed at: not
+    /// tried again on its own until the server says its tools changed.
+    pub(super) failed: Option<u64>,
+    /// Bumped each time a listing changes `facts`, or one this client ran on
+    /// its own fails, so a caller can tell whether the catalog was tried
+    /// again since it last looked.
+    pub(super) epoch: u64,
 }
 
 impl Client {
@@ -25,6 +33,16 @@ impl Client {
             .flatten()
     }
 
+    /// [`tool_facts`](Self::tool_facts), with the catalog's epoch when read.
+    #[cfg(feature = "schema-validation")]
+    pub(super) fn tool_facts_at(&self, name: &str) -> Option<(ToolFacts, u64)> {
+        let catalog = self.tools.lock();
+        (catalog.generation == self.conn.tools_generation())
+            .then(|| catalog.facts.get(name).cloned())
+            .flatten()
+            .map(|facts| (facts, catalog.epoch))
+    }
+
     /// Whether a complete listing finished since the server last said its
     /// tools changed.
     pub(super) fn listed_completely(&self) -> bool {
@@ -32,15 +50,49 @@ impl Client {
     }
 
     /// Learn the tools again before a call, when what this client knew is out
-    /// of date (and it knew something: a client that never listed doesn't
-    /// start now). A failed listing leaves the facts unknown.
+    /// of date. Only a catalog that was listed completely is relisted: a
+    /// client that never listed doesn't start now, and one paging by hand
+    /// isn't made to fetch every page behind its back. Until the listing
+    /// succeeds, the facts are unknown (no mirrors, no validation).
     pub(super) async fn refresh_stale_tools(&self) {
-        let stale = {
-            let catalog = self.tools.lock();
-            !catalog.facts.is_empty() && catalog.generation != self.conn.tools_generation()
+        let stale = |catalog: &ToolCatalog, generation: u64| {
+            catalog.listed.is_some_and(|listed| listed != generation)
+                && catalog.failed != Some(generation)
         };
-        if stale && let Err(e) = self.list_all_tools().await {
-            tracing::debug!(error = %e, "could not re-learn the tools after list_changed");
+        if stale(&self.tools.lock(), self.conn.tools_generation()) {
+            self.relist_tools(stale).await;
+        }
+    }
+
+    /// List every tool on behalf of whoever needs it now. A caller arriving
+    /// while a listing runs waits for it rather than starting its own, then
+    /// asks `needed` (with the catalog and the current generation) whether a
+    /// listing is still called for. Cached `tools/list` pages are dropped
+    /// first: whatever sent the caller here says they may be out of date. A
+    /// failure is logged and remembered for its generation, so the calls
+    /// after it don't each pay for another. Returns whether a listing ran
+    /// and succeeded.
+    pub(super) async fn relist_tools(
+        &self,
+        needed: impl FnOnce(&ToolCatalog, u64) -> bool,
+    ) -> bool {
+        let _turn = self.relisting.lock().await;
+        let generation = self.conn.tools_generation();
+        if !needed(&self.tools.lock(), generation) {
+            return false;
+        }
+        if let Some(cache) = &self.cache {
+            cache.forget(request::TOOLS_LIST);
+        }
+        match self.list_all_tools().await {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "could not learn the server's tools; calls go ahead without them");
+                let mut catalog = self.tools.lock();
+                catalog.failed = Some(generation);
+                catalog.epoch += 1;
+                false
+            }
         }
     }
 }
@@ -59,6 +111,10 @@ pub(super) struct ToolFacts {
     /// The schema `output` was compiled from.
     #[cfg(feature = "schema-validation")]
     pub(super) output_schema: Option<Value>,
+    /// A result broke `output`, and listing again found the same schema:
+    /// another violation is the server's, with no listing to try first.
+    #[cfg(feature = "schema-validation")]
+    pub(super) rechecked: bool,
 }
 
 impl ToolFacts {
@@ -73,9 +129,12 @@ impl ToolFacts {
         #[cfg(not(feature = "schema-validation"))]
         let _ = previous;
         #[cfg(feature = "schema-validation")]
-        let unchanged = previous
-            .filter(|p| p.output_schema.is_some() && p.output_schema == tool.output_schema)
-            .and_then(|p| p.output.clone());
+        let unchanged =
+            previous.filter(|p| p.output_schema.is_some() && p.output_schema == tool.output_schema);
+        #[cfg(feature = "schema-validation")]
+        let rechecked = unchanged.is_some_and(|p| p.rechecked);
+        #[cfg(feature = "schema-validation")]
+        let unchanged = unchanged.and_then(|p| p.output.clone());
         // A schema that doesn't compile, or is over the budget every compile
         // site shares, can't be checked. That's the server's bug, and dropping
         // the tool over it would punish the caller for it, so the tool stays
@@ -110,6 +169,8 @@ impl ToolFacts {
             output_schema: output.as_ref().and(tool.output_schema.clone()),
             #[cfg(feature = "schema-validation")]
             output,
+            #[cfg(feature = "schema-validation")]
+            rechecked,
         }
     }
 }
@@ -409,6 +470,7 @@ impl Prepared {
 mod tool_facts_tests {
     use super::*;
 
+    #[cfg(feature = "schema-validation")]
     fn with_output(schema: Value) -> neutral::Tool {
         neutral::Tool::new("t", json!({ "type": "object" })).with_output_schema(schema)
     }
@@ -416,6 +478,7 @@ mod tool_facts_tests {
     /// A server that re-lists on every change doesn't make each listing
     /// compile every schema again.
     #[test]
+    #[cfg(feature = "schema-validation")]
     fn an_unchanged_output_schema_is_compiled_once() {
         let tool =
             with_output(json!({ "type": "object", "properties": { "n": { "type": "integer" } } }));
@@ -439,6 +502,7 @@ mod tool_facts_tests {
     /// A server's `outputSchema` gets the budget every compile site shares;
     /// over it, the tool stays callable and its results go unvalidated.
     #[test]
+    #[cfg(feature = "schema-validation")]
     fn an_output_schema_over_the_budget_is_not_compiled() {
         let mut deep = json!({ "type": "object" });
         for _ in 0..turbomcp_core::budget::MAX_SCHEMA_DEPTH {

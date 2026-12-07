@@ -60,6 +60,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// The waiting side of in-flight requests: id → the oneshot its caller awaits.
 type Pending = Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, ClientError>>>>;
 
+/// Where one request's answer arrives.
+type Reply = oneshot::Receiver<Result<Value, ClientError>>;
+
 /// One outbound frame and the facts meant for the transport alone (the
 /// revision it goes out under, `Mcp-Param-*` mirrors).
 type Frame = (JsonRpcMessage, Extensions);
@@ -235,6 +238,7 @@ impl Connection {
                 inbound: inbound_tx,
                 input: Arc::clone(&input),
                 tools_generation: Arc::clone(&tools_generation),
+                input_timeout,
             },
             (shutdown.clone(), done.clone()),
         ));
@@ -441,6 +445,8 @@ impl Connection {
             id: id.clone(),
             reason: Some("the caller dropped the request"),
             notify: false,
+            reply: Some(reply_rx),
+            task_augmented: task_augmented(params.as_ref()),
         };
         let notify_on_abandon = cancellable(&method, params.as_ref());
         let msg = JsonRpcMessage::Request(JsonRpcRequest::new(id.clone(), method, params));
@@ -455,12 +461,12 @@ impl Connection {
             // The actor dropped the sender (connection closed) before replying.
             Err(_recv) => Err(ClientError::Closed),
         };
-        let mut reply_rx = reply_rx;
+        let reply_rx = abandon.reply.as_mut().expect("held until the guard drops");
         let mut inbound = self.inner.inbound.clone();
         let mut ticks = wait.progress;
         let outcome = loop {
             tokio::select! {
-                r = &mut reply_rx => break reply(r),
+                r = &mut *reply_rx => break reply(r),
                 () = tokio::time::sleep_until(deadline) => {
                     if inbound.borrow().pauses(&id) {
                         // Paused: wait for the client to finish answering this
@@ -468,7 +474,7 @@ impl Connection {
                         // the request its full timeout again.
                         let cap = self.inner.input_timeout;
                         tokio::select! {
-                            r = &mut reply_rx => break reply(r),
+                            r = &mut *reply_rx => break reply(r),
                             answered = tokio::time::timeout(cap, inbound.wait_for(|a| !a.pauses(&id))) => {
                                 match answered {
                                     Ok(Ok(_)) => {
@@ -554,6 +560,42 @@ impl Connection {
         self.inner.pending.lock().remove(id);
     }
 
+    /// Request `id` asked to run as a task and was abandoned before its
+    /// answer named the task. `notifications/cancelled` is forbidden for it,
+    /// so wait (for up to the request timeout) for the answer, and cancel the
+    /// task it names with `tasks/cancel`. Holds the connection only weakly:
+    /// a connection dropped meanwhile has no task left to cancel.
+    fn cancel_task_when_named(&self, id: RequestId, reply: Reply) {
+        let inner = Arc::downgrade(&self.inner);
+        let wait = self.inner.request_timeout;
+        self.inner.runtime.spawn(async move {
+            let answer = tokio::time::timeout(wait, reply).await;
+            let Some(inner) = inner.upgrade() else { return };
+            let conn = Connection { inner };
+            conn.forget(&id);
+            let Ok(Ok(Ok(answer))) = answer else { return };
+            let Some(task_id) = answer
+                .get("task")
+                .filter(|_| answer.get("content").is_none())
+                .and_then(|task| task.get("taskId"))
+                .and_then(Value::as_str)
+            else {
+                return;
+            };
+            let version = conn.inner.negotiated.lock().clone();
+            let cancelled = conn
+                .request_with(
+                    request::TASKS_CANCEL,
+                    Some(serde_json::json!({ "taskId": task_id })),
+                    Extensions::new().with(turbomcp_service::WireVersion(version)),
+                )
+                .await;
+            if let Err(error) = cancelled {
+                tracing::debug!(%task_id, %error, "tasks/cancel for an abandoned call's task failed");
+            }
+        });
+    }
+
     /// Tell the server to stop working on `id` (cancellation spec: receivers
     /// SHOULD stop processing, free resources, and send no response).
     ///
@@ -602,7 +644,12 @@ fn cancellable(method: &str, params: Option<&Value>) -> bool {
     // is what augments the request, so its presence is the test. A draft task
     // is server-initiated and has no such field: until the server hands back a
     // handle there is no task to cancel, and the notification is all we have.
-    !params.is_some_and(|p| p.get("task").is_some())
+    !task_augmented(params)
+}
+
+/// Whether a request asks to run as a task (`2025-11-25`): its `task` field.
+fn task_augmented(params: Option<&Value>) -> bool {
+    params.is_some_and(|p| p.get("task").is_some())
 }
 
 /// Retracts an abandoned request unless disarmed, covering both ways a caller
@@ -618,11 +665,22 @@ struct AbandonGuard<'a> {
     /// Cleared for the requests [`cancellable`] rules out. The pending entry is
     /// still retracted; only the notification is withheld.
     notify: bool,
+    /// Where the answer arrives, held here so an abandoned task-augmented
+    /// request can still learn which task to cancel.
+    reply: Option<Reply>,
+    /// Whether the request asked to run as a task.
+    task_augmented: bool,
 }
 
 impl Drop for AbandonGuard<'_> {
     fn drop(&mut self) {
         let Some(reason) = self.reason else { return };
+        if self.task_augmented
+            && let Some(reply) = self.reply.take()
+        {
+            self.conn.cancel_task_when_named(self.id.clone(), reply);
+            return;
+        }
         self.conn.forget(&self.id);
         if self.notify {
             self.conn.cancel_on_wire(&self.id, reason);
@@ -667,6 +725,8 @@ struct SessionState {
     input: Arc<InputRoutes>,
     /// See `Inner::tools_generation`.
     tools_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The longest a handler may take to answer one server→client request.
+    input_timeout: Duration,
 }
 
 async fn actor<T>(
@@ -705,6 +765,7 @@ async fn actor<T>(
             );
             dispatch.replaying = false;
             if let Some(reply) = reply {
+                dispatch.last_written = None;
                 let sent = tokio::select! {
                     () = shutdown.cancelled() => false,
                     result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
@@ -781,6 +842,10 @@ async fn actor<T>(
                     // wait out a stalled peer for the write timeout below.
                     Some((msg, facts)) => {
                         abort_related_if_cancelled(&msg, &mut dispatch);
+                        dispatch.last_written = match &msg {
+                            JsonRpcMessage::Request(request) => Some(request.id.clone()),
+                            _ => None,
+                        };
                         tokio::select! {
                             () = shutdown.cancelled() => break,
                             result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
@@ -813,6 +878,7 @@ async fn actor<T>(
                         if let Some(reply) =
                             route_inbound(msg, failure, related.as_ref(), &state, &mut dispatch)
                         {
+                            dispatch.last_written = None;
                             tokio::select! {
                                 () = shutdown.cancelled() => break,
                                 result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
@@ -825,6 +891,7 @@ async fn actor<T>(
                     Err(e) => match T::invalid_frame(e) {
                         Ok(bad) => {
                             if let Some(reply) = invalid_from_server(&bad, &state.pending) {
+                                dispatch.last_written = None;
                                 tokio::select! {
                                     () = shutdown.cancelled() => break,
                                     result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
@@ -963,6 +1030,9 @@ struct Dispatch {
     /// Whether the transport is Streamable HTTP, where on 2026-07-28 "The
     /// client MUST NOT send JSON-RPC responses".
     http: bool,
+    /// The request the last frame written to the server was, if it was one:
+    /// what an error the server sends without an id can be about.
+    last_written: Option<RequestId>,
 }
 
 impl Dispatch {
@@ -1040,6 +1110,7 @@ impl Dispatch {
             replaying: false,
             cancel_root,
             http,
+            last_written: None,
         }
     }
 }
@@ -1111,6 +1182,7 @@ fn route_inbound(
         inbound: _,
         input,
         tools_generation,
+        input_timeout,
     } = state;
     match msg {
         JsonRpcMessage::Response(resp) => {
@@ -1134,7 +1206,13 @@ fn route_inbound(
                         .extend(parked.into_iter().map(|p| (p.request, p.related)));
                 }
             }
-            complete_pending(resp, pending, subscriptions, failure);
+            complete_pending(
+                resp,
+                pending,
+                subscriptions,
+                failure,
+                dispatch.last_written.as_ref(),
+            );
             None
         }
         // Progress for a call that asked for it goes to that call, in order.
@@ -1147,9 +1225,12 @@ fn route_inbound(
             // `subscriptions/listen` is answered by its acknowledgement, not by
             // a JSON-RPC response (only failures answer in band), so the ack is
             // what completes the waiting request. It still reaches the handler
-            // below like any other notification.
+            // below like any other notification. Only a listen request is
+            // answered this way: an ack naming any other request of ours (a
+            // server echoing the wrong id) would resolve it with the ack.
             if n.method == notification::SUBSCRIPTIONS_ACKNOWLEDGED
                 && let Some(id) = acknowledged_subscription_id(n.params.as_ref())
+                && subscriptions.contains(&id)
             {
                 complete_pending_ok(&id, n.params.clone().unwrap_or(Value::Null), pending);
             }
@@ -1297,7 +1378,12 @@ fn route_inbound(
         JsonRpcMessage::Request(req) => {
             // SEP-2260: a request that belongs to a call made with its own
             // handlers goes to them (see `crate::input`).
-            let in_flight = pending.lock().len();
+            let only_pending = {
+                let pending = pending.lock();
+                (pending.len() == 1)
+                    .then(|| pending.keys().next().cloned())
+                    .flatten()
+            };
             // The task a `2025-11-25` task's request names says whose it is
             // where no stream does (stdio, WebSocket).
             let task = req
@@ -1314,7 +1400,7 @@ fn route_inbound(
                 .into_iter()
                 .chain(task)
                 .collect();
-            let handler = match input.answerer(&keys, handler, in_flight) {
+            let handler = match input.answerer(&keys, handler, only_pending.as_ref()) {
                 Answerer::Handlers(handlers) => handlers,
                 Answerer::Ambiguous if handler.answers(&req.method) => handler.clone(),
                 Answerer::Ambiguous => {
@@ -1363,27 +1449,33 @@ fn route_inbound(
                     let ctx =
                         HandlerContext::new(version.clone(), req.params.as_ref(), cancel.clone())
                             .with_request_id(req.id.clone());
+                    let input_timeout = *input_timeout;
                     let task =
                         dispatch.requests.spawn(async move {
                             let id = req.id.clone();
-                            // A user handler that panics used to take the reply down
-                            // with it: the task unwound before the send below, and the
-                            // server sat out its own 120s timeout with no way to tell a
-                            // buggy client from a slow human. Every request gets an
-                            // answer, even a `-32603` one.
-                            let outcome = turbomcp_service::spi::catch_panic(
+                            // `dispatch_server_request` answers a panicking
+                            // handler with `-32603` itself. A handler that never
+                            // answers (a dialog nobody sees) held one of the
+                            // `MAX_INBOUND_REQUESTS` slots until the server
+                            // thought to cancel, which it only SHOULD: past the
+                            // input timeout it is stopped and the server told.
+                            let outcome = tokio::time::timeout(
+                                input_timeout,
                                 dispatch_server_request(&handlers, &ctx, &req.method, req.params),
                             )
                             .await
-                            .unwrap_or_else(|detail| {
-                                tracing::error!(
-                                    panic = detail,
+                            .unwrap_or_else(|_elapsed| {
+                                ctx.cancellation.cancel();
+                                tracing::warn!(
                                     method = %req.method,
-                                    "client handler panicked; answering -32603"
+                                    "client handler did not answer within the input timeout; answering -32603"
                                 );
                                 Err(JsonRpcError {
                                     code: turbomcp_core::codes::INTERNAL_ERROR,
-                                    message: "client handler panicked".to_owned(),
+                                    message: format!(
+                                        "the client did not answer {} within {input_timeout:?}",
+                                        req.method
+                                    ),
                                     data: None,
                                 })
                             });
@@ -1484,24 +1576,30 @@ fn invalid_from_server(bad: &InvalidFrame, pending: &Arc<Pending>) -> Option<Jso
 }
 
 /// Deliver a response to the request waiting on its id, if any.
+/// `last_written` is the request the last frame written was, if it was one.
 fn complete_pending(
     resp: JsonRpcResponse,
     pending: &Arc<Pending>,
     subscriptions: &SubscriptionRoutes,
     failure: Option<turbomcp_service::TransportFailure>,
+    last_written: Option<&RequestId>,
 ) {
     let waiter = {
         let mut pending = pending.lock();
         match &resp.id {
             // An error with no id: the server couldn't read a frame of ours
-            // well enough to find one. With a single request outstanding it
-            // can only be that one's; failing it now beats letting it wait
-            // out its timeout (a legacy server answering `server/discover`
-            // with `id: null` cost the probe five seconds). With several, it
-            // names none of them.
-            None if resp.error.is_some() && pending.len() == 1 => {
-                let only = pending.keys().next().cloned();
-                only.and_then(|id| pending.remove(&id))
+            // well enough to find one. With a single request outstanding,
+            // and that request the last frame written, it is that one's;
+            // failing it now beats letting it wait out its timeout (a legacy
+            // server answering `server/discover` with `id: null` cost the
+            // probe five seconds). After a reply or a notification of ours
+            // it may be about that frame instead, and with several requests
+            // outstanding it names none of them.
+            None if resp.error.is_some()
+                && pending.len() == 1
+                && last_written.is_some_and(|id| pending.contains_key(id)) =>
+            {
+                last_written.and_then(|id| pending.remove(id))
             }
             None => {
                 tracing::warn!(error = ?resp.error, "server answered an unreadable frame");
@@ -1582,12 +1680,12 @@ mod tests {
     fn a_numeric_id_echoed_as_a_string_answers_its_request() {
         let (pending, mut rx) = waiting(1);
         let resp = JsonRpcResponse::success(RequestId::String("1".into()), json!({ "ok": true }));
-        complete_pending(resp, &pending, &SubscriptionRoutes::default(), None);
+        complete_pending(resp, &pending, &SubscriptionRoutes::default(), None, None);
         assert_eq!(rx.try_recv().unwrap().unwrap(), json!({ "ok": true }));
     }
 
-    /// An id-less error answers the only request outstanding, and none of
-    /// several.
+    /// An id-less error answers the only request outstanding when it was
+    /// the last frame written, and none of several.
     #[test]
     fn an_id_less_error_answers_the_only_request_in_flight() {
         let error = || JsonRpcError {
@@ -1595,12 +1693,23 @@ mod tests {
             message: "unreadable".into(),
             data: None,
         };
+        let one = RequestId::Number(1);
+        // After some other frame (a reply of ours), it may be about that.
         let (pending, mut rx) = waiting(1);
         complete_pending(
             JsonRpcResponse::error_without_id(error()),
             &pending,
             &SubscriptionRoutes::default(),
             None,
+            None,
+        );
+        assert!(rx.try_recv().is_err());
+        complete_pending(
+            JsonRpcResponse::error_without_id(error()),
+            &pending,
+            &SubscriptionRoutes::default(),
+            None,
+            Some(&one),
         );
         assert!(
             matches!(rx.try_recv().unwrap(), Err(ClientError::Rpc(e)) if e.code == turbomcp_core::codes::INVALID_REQUEST)
@@ -1614,6 +1723,7 @@ mod tests {
             &pending,
             &SubscriptionRoutes::default(),
             None,
+            Some(&RequestId::Number(2)),
         );
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
         assert_eq!(pending.lock().len(), 2);

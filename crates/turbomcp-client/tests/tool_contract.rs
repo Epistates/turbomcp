@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, split};
-use turbomcp_client::{Client, ClientBuilder, ClientError, ConnectMode};
+use turbomcp_client::{Client, ClientBuilder, ConnectMode};
 use turbomcp_core::codec::DefaultCodec;
 use turbomcp_service::io::LineTransport;
 use turbomcp_wire_check::CheckedTransport;
@@ -109,6 +109,7 @@ async fn structured_content_matching_the_output_schema_passes() {
 /// "Clients SHOULD validate structured results against this schema": a
 /// result that breaks it is refused instead of handed on as if it held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "schema-validation")]
 async fn structured_content_violating_the_output_schema_is_refused() {
     for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
         let client = connect(mode, stats_server(Some(json!({ "n": "three" })), false)).await;
@@ -118,7 +119,7 @@ async fn structured_content_violating_the_output_schema_is_refused() {
             .await
             .expect_err("violates the schema");
         assert!(
-            matches!(&err, ClientError::OutputSchema { tool, .. } if tool == "stats"),
+            matches!(&err, turbomcp_client::ClientError::OutputSchema { tool, .. } if tool == "stats"),
             "{err}"
         );
     }
@@ -127,6 +128,7 @@ async fn structured_content_violating_the_output_schema_is_refused() {
 /// "Servers MUST provide structured results that conform to this schema", so
 /// a successful result with none at all breaks the contract too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "schema-validation")]
 async fn a_missing_structured_result_is_refused() {
     let client = connect(ConnectMode::Stateless, stats_server(None, false)).await;
     client.list_tools(None).await.expect("list");
@@ -134,7 +136,10 @@ async fn a_missing_structured_result_is_refused() {
         .call_tool("stats", Map::new())
         .await
         .expect_err("schema promised structuredContent");
-    assert!(matches!(err, ClientError::OutputSchema { .. }), "{err}");
+    assert!(
+        matches!(err, turbomcp_client::ClientError::OutputSchema { .. }),
+        "{err}"
+    );
 }
 
 /// A tool-level error carries no structured result, and that's not a
