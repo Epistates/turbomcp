@@ -293,9 +293,40 @@ impl Outcome {
         Self::of_for(result, true, true)
     }
 
-    /// A JSON-RPC error response with `code`.
+    /// A JSON-RPC error response with `code`, as the server that sent it
+    /// classifies it: the caller's mistakes are not its failures.
     pub(crate) fn rpc_error(code: i32, message: &str) -> Self {
-        let failed = counts_as_failure(code);
+        Self::error_response(code, message, counts_as_failure(code))
+    }
+
+    /// A JSON-RPC error response with `code`, as the client that received it
+    /// classifies it: "All JSON-RPC error codes SHOULD be considered errors."
+    /// A tool name the model made up is the caller's mistake to a server,
+    /// and a call that failed to the client.
+    #[cfg(feature = "client")]
+    pub(crate) fn client_rpc_error(code: i32, message: &str) -> Self {
+        Self::error_response(code, message, true)
+    }
+
+    /// An HTTP response that ended the request with no JSON-RPC error to
+    /// name it: "`error.type` SHOULD be set to the string representation of
+    /// the HTTP status code". A status outside HTTP's range is `_OTHER`, so
+    /// a server can't mint labels.
+    #[cfg(feature = "client")]
+    pub(crate) fn http_status(status: u16) -> Self {
+        let error_type = if (100..=599).contains(&status) {
+            Cow::Owned(status.to_string())
+        } else {
+            Cow::Borrowed(OTHER)
+        };
+        Self {
+            error_type: Some(error_type),
+            unknown_target: true,
+            ..Self::default()
+        }
+    }
+
+    fn error_response(code: i32, message: &str, failed: bool) -> Self {
         Self {
             error_type: failed.then(|| status_code_label(code)),
             status_code: Some(code),

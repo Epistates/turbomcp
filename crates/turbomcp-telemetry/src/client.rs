@@ -310,19 +310,19 @@ impl ClientScope {
     }
 }
 
-/// How a client-side failure is classified when there is no JSON-RPC error
-/// to name it.
+/// How a client-side failure is classified: by its JSON-RPC error when it
+/// has one, else by the HTTP status that ended it, else by what went wrong.
 fn client_outcome(error: &ClientError) -> Outcome {
     if let Some(rpc) = error.as_rpc() {
-        return Outcome::rpc_error(rpc.code, &rpc.message);
+        return Outcome::client_rpc_error(rpc.code, &rpc.message);
     }
-    let error_type: &'static str = match error {
-        ClientError::Timeout => "timeout",
-        ClientError::Cancelled => "cancelled",
-        ClientError::Closed | ClientError::StreamLost => "connection_lost",
-        _ => semconv::OTHER,
+    let mut outcome = match error {
+        ClientError::Http(failure) => Outcome::http_status(failure.status),
+        ClientError::Timeout => Outcome::unanswered("timeout"),
+        ClientError::Cancelled => Outcome::unanswered("cancelled"),
+        ClientError::Closed | ClientError::StreamLost => Outcome::unanswered("connection_lost"),
+        _ => Outcome::unanswered(semconv::OTHER),
     };
-    let mut outcome = Outcome::unanswered(error_type);
     // Cut as the server's are: a client error can carry an authorization
     // server's `error_description`, or a whole body.
     outcome.message = Some(
@@ -378,6 +378,69 @@ mod tests {
             message.len() <= semconv::MAX_STATUS_DESCRIPTION + 3,
             "{} bytes",
             message.len()
+        );
+    }
+
+    /// "All JSON-RPC error codes SHOULD be considered errors" on a client
+    /// span: the codes a server doesn't count against itself (a tool name
+    /// the model made up is `-32602`) are still calls that failed.
+    #[test]
+    fn every_json_rpc_error_is_a_failed_call() {
+        use turbomcp_core::{JsonRpcError, codes};
+        for code in [
+            codes::PARSE_ERROR,
+            codes::INVALID_REQUEST,
+            codes::METHOD_NOT_FOUND,
+            codes::INVALID_PARAMS,
+            codes::LEGACY_RESOURCE_NOT_FOUND,
+            codes::INTERNAL_ERROR,
+            42,
+        ] {
+            let error = ClientError::Rpc(JsonRpcError {
+                code,
+                message: "no".into(),
+                data: None,
+            });
+            let outcome = outcome_of(None, Err(&error));
+            assert_eq!(outcome.status_code, Some(code));
+            assert_eq!(
+                outcome.error_type.as_deref(),
+                Some(semconv::status_code_label(code).as_ref()),
+                "{code}"
+            );
+            assert_eq!(outcome.message.as_deref(), Some("no"));
+        }
+    }
+
+    /// "When an HTTP response ends the operation in error without a JSON-RPC
+    /// error code, `error.type` SHOULD be set to the string representation
+    /// of the HTTP status code."
+    #[test]
+    fn an_http_failure_without_a_json_rpc_error_is_its_status() {
+        use turbomcp_core::{JsonRpcError, codes};
+        use turbomcp_service::HttpFailure;
+        let bare = ClientError::Http(Box::new(HttpFailure::new(503, "unavailable")));
+        let outcome = outcome_of(None, Err(&bare));
+        assert_eq!(outcome.error_type.as_deref(), Some("503"));
+        assert_eq!(outcome.status_code, None);
+
+        let rpc = ClientError::Http(Box::new(HttpFailure::new(400, "bad").with_rpc(
+            JsonRpcError {
+                code: codes::INVALID_PARAMS,
+                message: "unknown tool".into(),
+                data: None,
+            },
+        )));
+        let outcome = outcome_of(None, Err(&rpc));
+        assert_eq!(outcome.error_type.as_deref(), Some("-32602"));
+        assert_eq!(outcome.status_code, Some(codes::INVALID_PARAMS));
+
+        // A status outside HTTP's range is the server's to make up, so it
+        // shares one label.
+        let odd = ClientError::Http(Box::new(HttpFailure::new(1234, "odd")));
+        assert_eq!(
+            outcome_of(None, Err(&odd)).error_type.as_deref(),
+            Some("_OTHER")
         );
     }
 
