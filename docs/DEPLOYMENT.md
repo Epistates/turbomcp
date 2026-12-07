@@ -15,7 +15,10 @@ middleware with `.layer(…)`, and `.serve(stdio())` or (feature `http`)
 ownership backend, its supported revisions and graceful listen close on
 every transport. `turbomcp::http::service(server, config)` does the same for
 an endpoint you mount yourself: a `tower` service over `http` types, which an
-axum app takes with `Router::fallback_service`. Pass it the `Server` (or the
+axum app takes with `Router::fallback_service` (give the endpoint its full path
+with `HttpConfig::with_path`; nested under a prefix, its RFC 9728 metadata moves
+off the origin's root), and which it shuts down with `HttpService::shutdown`.
+Pass it the `Server` (or the
 builder's `.layer(…)`), not a bare dispatcher, or authenticated legacy
 sessions are refused for want of a session terminator. Put TLS at the server or a trusted
 reverse proxy; configure allowed hosts/origins and trusted proxies explicitly.

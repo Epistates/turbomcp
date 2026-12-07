@@ -49,9 +49,14 @@ pub struct Target {
 
     /// What a command server inherits of this environment: the variables
     /// a program needs to run (`safe`, the default, as MCP hosts do), all of
-    /// it, or nothing. Set more with the command's own environment.
+    /// it, or nothing. Pass more with `--env`.
     #[arg(long, value_enum, default_value_t = InheritEnv::Safe)]
     pub inherit_env: InheritEnv,
+
+    /// Set a variable in a command server's environment: `KEY=VALUE`, or
+    /// `KEY` to pass this environment's value (repeatable).
+    #[arg(short = 'e', long = "env", value_name = "KEY[=VALUE]")]
+    pub env: Vec<String>,
 
     /// Give up on a request after this many seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = 30)]
@@ -59,11 +64,11 @@ pub struct Target {
 
     /// The server: an `http(s)://` or `ws(s)://` URL, or a command and its
     /// arguments (put options before it).
-    #[arg(
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        value_name = "SERVER"
-    )]
+    ///
+    /// Everything from the server on is its own, flags included, but an
+    /// option before it must be one of this command's: one it doesn't know
+    /// is refused by name, where it used to be taken for the command to run.
+    #[arg(trailing_var_arg = true, value_name = "SERVER")]
     pub words: Vec<String>,
 }
 
@@ -158,11 +163,16 @@ impl Target {
     /// Reads `--bearer-stdin` or `--bearer-file`, so call it once per
     /// command and pass the result to [`connect_as`](Self::connect_as).
     pub fn upstream(&self) -> Result<(Upstream, OutboundAuth)> {
-        self.upstream_with(std::env::var(BEARER_ENV).ok())
+        self.upstream_with(std::env::var(BEARER_ENV).ok(), |key| std::env::var_os(key))
     }
 
-    /// [`upstream`](Self::upstream), with `TURBOMCP_BEARER`'s value given.
-    fn upstream_with(&self, env_bearer: Option<String>) -> Result<(Upstream, OutboundAuth)> {
+    /// [`upstream`](Self::upstream), with `TURBOMCP_BEARER`'s value given,
+    /// and `lookup` reading this environment for `--env KEY`.
+    fn upstream_with(
+        &self,
+        env_bearer: Option<String>,
+        lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<(Upstream, OutboundAuth)> {
         let by_url = self.server.is_none()
             && self
                 .words
@@ -209,8 +219,28 @@ impl Target {
         if stdio && (has_bearer || !self.headers.is_empty()) {
             bail!(
                 "`--bearer`, `--bearer-stdin`, `--bearer-file`, and `--header` are for HTTP \
-                 and WebSocket servers; a command gets credentials from its environment"
+                 and WebSocket servers; a command gets credentials from its environment: pass \
+                 them with `--env`"
             );
+        }
+        if !stdio && !self.env.is_empty() {
+            bail!("`--env` is for a command server; an HTTP or WebSocket server has its own");
+        }
+        for var in &self.env {
+            let (key, value) = match var.split_once('=') {
+                Some((key, value)) => (key, value.to_owned()),
+                None => {
+                    let value = lookup(var)
+                        .with_context(|| format!("`--env {var}`: `{var}` is not set here"))?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("`--env {var}`: its value isn't UTF-8"))?;
+                    (var.as_str(), value)
+                }
+            };
+            if key.is_empty() {
+                bail!("invalid `--env`: expected `KEY=VALUE` or `KEY`");
+            }
+            upstream = upstream.with_env(key, value);
         }
         for header in &self.headers {
             let (name, value) = header
@@ -309,8 +339,29 @@ impl Target {
                 anyhow::anyhow!("timed out connecting after {timeout:?}")
                     .context(crate::Failure::Connect)
             })?
-            .map_err(|e| anyhow::Error::new(e).context(crate::Failure::Connect))?;
+            .map_err(|e| {
+                let spawned = !matches!(e, turbomcp::proxy::ProxyError::Spawn { .. });
+                let e = anyhow::Error::new(e).context(crate::Failure::Connect);
+                match self.env_hint(upstream) {
+                    Some(hint) if spawned => e.context(hint),
+                    _ => e,
+                }
+            })?;
         Ok(Connected { client, child })
+    }
+
+    /// What to suggest when a command server started but didn't complete
+    /// the handshake: it most often exited for want of a token this
+    /// environment has and `--inherit-env` didn't pass.
+    fn env_hint(&self, upstream: &Upstream) -> Option<crate::Hint> {
+        match upstream {
+            Upstream::Stdio { inherit, .. } if *inherit != Inherit::All => Some(crate::Hint(
+                "a command server inherits only the variables a program needs to run \
+                 (`--inherit-env`); if it needs a token or other setting from this \
+                 environment, pass it with `--env KEY`",
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -332,6 +383,10 @@ mod tests {
             .target
     }
 
+    fn none(_: &str) -> Option<std::ffi::OsString> {
+        None
+    }
+
     fn token(auth: &OutboundAuth) -> Option<&str> {
         match auth {
             OutboundAuth::Static(token) => Some(token.as_str()),
@@ -348,21 +403,23 @@ mod tests {
         let env = || Some("from-env".to_owned());
         let url = "https://mcp.example.com/mcp";
 
-        let (_, auth) = target(&[url]).upstream_with(env()).unwrap();
+        let (_, auth) = target(&[url]).upstream_with(env(), none).unwrap();
         assert_eq!(token(&auth), Some("from-env"));
         let (_, auth) = target(&["wss://mcp.example.com/ws"])
-            .upstream_with(env())
+            .upstream_with(env(), none)
             .unwrap();
         assert_eq!(token(&auth), Some("from-env"));
         let (_, auth) = target(&["--bearer", "flag", url])
-            .upstream_with(env())
+            .upstream_with(env(), none)
             .unwrap();
         assert_eq!(token(&auth), Some("flag"));
-        let (_, auth) = target(&[url]).upstream_with(Some("  ".to_owned())).unwrap();
+        let (_, auth) = target(&[url])
+            .upstream_with(Some("  ".to_owned()), none)
+            .unwrap();
         assert_eq!(token(&auth), None);
 
         let (upstream, auth) = target(&["./server", "--verbose"])
-            .upstream_with(env())
+            .upstream_with(env(), none)
             .unwrap();
         assert!(matches!(upstream, Upstream::Stdio { .. }));
         assert_eq!(token(&auth), None);
@@ -379,13 +436,47 @@ mod tests {
         .unwrap();
         let config = path.to_string_lossy();
         let (_, auth) = target(&["--config", &config, "--server", "own"])
-            .upstream_with(env())
+            .upstream_with(env(), none)
             .unwrap();
         assert_eq!(token(&auth), Some("configured"));
         let (_, auth) = target(&["--config", &config, "--server", "none"])
-            .upstream_with(env())
+            .upstream_with(env(), none)
             .unwrap();
         assert_eq!(token(&auth), None);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// `--env` sets a command server's variables, as given or from this
+    /// environment, on top of what `--inherit-env` passes; a variable that
+    /// isn't set here, or a URL server, is refused.
+    #[test]
+    fn env_reaches_a_command_server() {
+        let here = |key: &str| (key == "GITHUB_TOKEN").then(|| "from-here".into());
+        let (upstream, _) = target(&["-e", "GITHUB_TOKEN", "--env", "MODE=a=b", "npx", "server"])
+            .upstream_with(None, here)
+            .unwrap();
+        let Upstream::Stdio { env, .. } = upstream else {
+            panic!("not stdio: {upstream:?}");
+        };
+        assert_eq!(
+            env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("from-here")
+        );
+        assert_eq!(env.get("MODE").map(String::as_str), Some("a=b"));
+
+        let unset = target(&["--env", "MISSING", "npx", "server"])
+            .upstream_with(None, here)
+            .unwrap_err();
+        assert!(format!("{unset:#}").contains("MISSING"), "{unset:#}");
+        assert!(
+            target(&["--env", "=x", "npx"])
+                .upstream_with(None, here)
+                .is_err()
+        );
+        assert!(
+            target(&["--env", "A=b", "https://mcp.example.com/mcp"])
+                .upstream_with(None, here)
+                .is_err()
+        );
     }
 }

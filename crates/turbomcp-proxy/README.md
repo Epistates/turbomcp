@@ -47,7 +47,9 @@ own authorization server (`OutboundAuth`, feature `oauth`), stepping up
 there when the upstream asks for more scope. Or it acts for each caller
 by token exchange (RFC 8693): the caller's token, retained by the
 gateway's authenticator, is exchanged for one issued for the upstream, so
-the upstream sees who is calling without ever seeing the caller's token. A stdio upstream inherits only
+the upstream sees who is calling without ever seeing the caller's token.
+Both OAuth grants are for HTTP upstreams; a WebSocket upstream takes a
+static token. A stdio upstream inherits only
 what a program needs of the proxy's environment, and HTTP and WebSocket
 upstreams can be held to a `NetworkPolicy` (SSRF and DNS rebinding checked
 at every connect). Cancellation, progress and trace context cross the hop, and a stdio
@@ -67,11 +69,16 @@ send another's subscribers to re-read.
 
 Which upstream connection serves a call is its `UpstreamKey`: one shared
 connection, one per authenticated caller, or one per downstream session.
-The default follows the upstream. A `2026-07-28` or Streamable HTTP upstream
-says whose each request for input is, so one connection serves everyone; a
-`2025-*` stdio upstream doesn't, so each caller gets its own (and its own
-child process, which also keeps per-user upstream state apart). Idle
-connections close, and a dead one is replaced on the next call. Connections
+The default follows the revision the upstream speaks. A `2026-07-28`
+upstream says whose each request for input is, so one connection serves
+everyone; a `2025-*` upstream may ask where nothing says whose call caused
+it (on its standalone HTTP stream, or anywhere on stdio and WebSocket), so
+each caller gets its own (and, for stdio, its own child process, which
+also keeps per-user upstream state apart). A
+connection kept for one authenticated caller or one session closes once
+idle, unless it holds a resource subscription; the one every caller shares
+never does, so a stateful upstream behind it (a browser, a terminal) keeps
+its state. A dead connection is replaced on the next call. Connections
 are capped in all (`with_max_connections`) and per caller
 (`with_max_connections_per_caller`); past a cap a call is refused, never another
 caller's connection closed.

@@ -14,8 +14,8 @@ use turbomcp_server::bus::Change;
 use turbomcp_server::{
     CallToolContext, CompleteContext, GetPromptContext, ListPromptsContext,
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, McpServerCore,
-    MethodRouter, ReadResourceContext, ServerBuilder, ServerNotifier, UriTemplate, WithCompletions,
-    WithPrompts, WithResources, WithTools,
+    MethodRouter, ReadResourceContext, ServerBuilder, ServerNotifier, Subscriber, UriTemplate,
+    WithCompletions, WithPrompts, WithResources, WithTools,
 };
 use turbomcp_service::{EndedSession, SessionObserver, Transport};
 
@@ -38,6 +38,9 @@ const DEFAULT_MAX_CALL: Duration = Duration::from_secs(60 * 60);
 /// How many changes a slow [`RemoteServer::changes`] receiver may fall
 /// behind before it skips the oldest.
 const CHANGE_BUFFER: usize = 64;
+
+/// The pool key of the one connection [`UpstreamKey::Global`] keeps.
+pub(crate) const GLOBAL_KEY: &str = "global";
 
 /// An upstream MCP server, served as if it were local.
 ///
@@ -72,6 +75,9 @@ struct Shared {
     capabilities: neutral::ServerCapabilities,
     version: ProtocolVersion,
     changes: broadcast::Sender<Change>,
+    /// The `resources/updated` a connection kept for some callers heard:
+    /// the URI, for the subscribers of that connection's pool key only.
+    keyed_updates: broadcast::Sender<(String, String)>,
     /// Which of the upstream's requests for input reach downstream callers.
     inputs: crate::link::Inputs,
     /// Name the upstream in the elicitations it forwards.
@@ -168,9 +174,11 @@ impl RemoteServerBuilder {
         Self {
             target,
             auth: OutboundAuth::None,
-            // One malformed item upstream costs that item, not the catalogue.
+            // One malformed item upstream costs that item, not the catalogue,
+            // and one malformed block of a tool result costs that block.
             client: ClientBuilder::new("turbomcp-proxy", env!("CARGO_PKG_VERSION"))
-                .with_lenient_lists(true),
+                .with_lenient_lists(true)
+                .with_lenient_tool_results(true),
             catalog_ttl: DEFAULT_CATALOG_TTL,
             shutdown_grace: Duration::from_secs(2),
             forward_input: true,
@@ -349,10 +357,12 @@ impl RemoteServerBuilder {
     }
 
     /// Which upstream connection serves a call. The default follows the
-    /// upstream: [`UpstreamKey::Global`] where it attributes its requests
-    /// for input itself (a `2026-07-28` upstream, or Streamable HTTP), and
-    /// [`UpstreamKey::Principal`] otherwise (a `2025-*` stdio or WebSocket
-    /// upstream, one connection per caller).
+    /// revision the upstream speaks: [`UpstreamKey::Global`] for a
+    /// `2026-07-28` upstream, which ties every request for input to its
+    /// call, and [`UpstreamKey::Principal`] for a `2025-*` one, one
+    /// connection per caller, over any transport (a `2025-*` HTTP upstream
+    /// may ask on its standalone stream, where nothing says whose call
+    /// caused it).
     pub fn with_key(mut self, key: UpstreamKey) -> Self {
         self.key = Some(key);
         self
@@ -368,8 +378,17 @@ impl RemoteServerBuilder {
         self
     }
 
-    /// Close a keyed upstream connection no call has used for `idle`
-    /// (default ten minutes).
+    /// Close an upstream connection that serves one authenticated caller,
+    /// or one session, once no call has used it for `idle` (default ten
+    /// minutes) and it holds no resource subscription a downstream client
+    /// relies on. [`Duration::ZERO`] keeps them open until
+    /// [`shutdown`](RemoteServer::shutdown).
+    ///
+    /// The connection every caller shares ([`UpstreamKey::Global`], or the
+    /// one anonymous callers share under [`UpstreamKey::Principal`]) is
+    /// never closed for idleness: closing it would make no room, and would
+    /// end whatever the upstream keeps per connection (a browser session, a
+    /// terminal) for every caller at once.
     pub fn with_idle_timeout(mut self, idle: Duration) -> Self {
         self.idle = idle;
         self
@@ -418,14 +437,10 @@ impl RemoteServerBuilder {
                     .into(),
             ));
         }
-        let (label, dial, by_stream) = match self.target {
+        let (label, dial) = match self.target {
             Target::Upstream(upstream) => {
                 let label = upstream.label();
                 crate::connect::check_auth(&upstream, &self.auth)?;
-                #[cfg(feature = "http")]
-                let by_stream = matches!(upstream, Upstream::Http { .. });
-                #[cfg(not(feature = "http"))]
-                let by_stream = false;
                 #[cfg(feature = "http")]
                 let credential =
                     crate::connect::Credential::of(&upstream, &self.auth, self.network.as_ref())?;
@@ -443,32 +458,27 @@ impl RemoteServerBuilder {
                             .await
                     })
                 });
-                (label, dial, by_stream)
+                (label, dial)
             }
-            Target::Dial { label, dial } => (label, dial, false),
+            Target::Dial { label, dial } => (label, dial),
         };
         let (changes, _) = broadcast::channel(CHANGE_BUFFER);
         let (updates_tx, updates) = tokio::sync::mpsc::channel(crate::link::UPDATES_BUFFER);
         let watched = crate::link::Watched::default();
-        let key = self.key.unwrap_or(if for_callers {
-            UpstreamKey::Principal
-        } else {
-            UpstreamKey::Global
-        });
-        // Prevent cross-tenant cache bleed on shared or per-caller-exchanged links.
-        let client = if key == UpstreamKey::Global || for_callers {
-            self.client.with_response_cache(false)
-        } else {
-            self.client
-        };
+        let resync = Arc::new(std::sync::OnceLock::new());
+        // Each connection keeps its own response cache, and a connection has
+        // one identity upstream: the gateway's for every caller it serves,
+        // or, under token exchange, one caller's. What it caches is what
+        // that identity would be answered again, so no caller is served
+        // another's view and the cache stays as `client` configured it.
         let linker = Linker {
-            watched: Arc::clone(&watched),
+            resync: Arc::clone(&resync),
             profile: Arc::default(),
             siblings: Arc::default(),
             updates: updates_tx,
             label: label.clone(),
             dial,
-            client,
+            client: self.client,
             catalog_ttl: self.catalog_ttl,
             inputs: crate::link::Inputs {
                 elicitation: self.forward_input,
@@ -478,17 +488,24 @@ impl RemoteServerBuilder {
             serialize: self.serialize,
             changes: changes.clone(),
         };
-        let probe = linker.link(None).await?;
+        let probe = linker.link(None, None).await?;
         let client = &probe.client;
         let version = client.protocol_version().clone();
         let key = self.key.unwrap_or(if for_callers {
             UpstreamKey::Principal
-        } else if by_stream || !version.is_stateful() {
+        } else if !version.is_stateful() {
             UpstreamKey::Global
         } else {
             UpstreamKey::Principal
         });
+        // One connection serves every caller under `Global`, so the startup
+        // connection is that key's from the start: what a client watches
+        // before the first call reaches it.
+        if key == UpstreamKey::Global {
+            probe.adopt(GLOBAL_KEY);
+        }
         let shared = Shared {
+            keyed_updates: broadcast::channel(CHANGE_BUFFER).0,
             info: client
                 .server_info()
                 .cloned()
@@ -527,7 +544,11 @@ impl RemoteServerBuilder {
                     key,
                     linker,
                     spare,
-                    (self.idle, self.max, self.max_per_caller),
+                    (
+                        (!self.idle.is_zero()).then_some(self.idle),
+                        self.max,
+                        self.max_per_caller,
+                    ),
                     for_callers,
                 )
             },
@@ -535,6 +556,15 @@ impl RemoteServerBuilder {
         let remote = RemoteServer {
             inner: Arc::new(shared),
         };
+        let weak = Arc::downgrade(&remote.inner);
+        let _ = resync.set(Arc::new(move |link: Arc<Link>, opening: bool| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(inner) = weak.upgrade() {
+                    RemoteServer { inner }.resync(&link, opening).await;
+                }
+            }) as futures::future::BoxFuture<'static, ()>
+        }) as crate::link::Resync);
         remote.relay_owned_updates(updates);
         Ok(remote)
     }
@@ -588,13 +618,16 @@ impl RemoteServer {
     }
 
     /// Connect over one transport of your own, as `client` configures: one
-    /// connection for every caller ([`UpstreamKey::Global`]), not reopened if
-    /// it closes. The upstream's requests for input are bridged to
+    /// connection for every caller ([`UpstreamKey::Global`]), never closed
+    /// for idleness and not reopened if it closes. The upstream's requests for input are bridged to
     /// downstream callers; handlers set on `client` for them are replaced.
     /// A gateway usually wants
     /// [`with_lenient_lists`](turbomcp_client::ClientBuilder::with_lenient_lists)
-    /// on `client`, as the builder's default client has it: one malformed
-    /// item upstream then costs that item, not the whole catalogue.
+    /// and
+    /// [`with_lenient_tool_results`](turbomcp_client::ClientBuilder::with_lenient_tool_results)
+    /// on `client`, as the builder's default client has them: one malformed
+    /// item upstream then costs that item, not the whole catalogue, and one
+    /// malformed block of a tool result costs that block, not the call.
     ///
     /// # Errors
     /// The handshake failing.
@@ -639,6 +672,12 @@ impl RemoteServer {
     /// The upstream's change notifications (`*/list_changed`,
     /// `resources/updated`), from every connection, for wiring to a
     /// downstream server; see [`forward_changes_to`](Self::forward_changes_to).
+    ///
+    /// A `resources/updated` is here only under [`UpstreamKey::Global`].
+    /// Under a per-caller key it is heard on one caller's connection and is
+    /// that caller's alone (and whoever shares the key), so only
+    /// [`forward_changes_to`](Self::forward_changes_to) delivers it, to
+    /// them.
     #[must_use]
     pub fn changes(&self) -> broadcast::Receiver<Change> {
         self.inner.changes.subscribe()
@@ -653,8 +692,16 @@ impl RemoteServer {
     /// connection per caller, one upstream change arrives once per
     /// connection, and every downstream client would otherwise re-list that
     /// many times.
+    ///
+    /// A `resources/updated` heard on a connection kept for some callers
+    /// (under [`UpstreamKey::Principal`] or [`UpstreamKey::Session`]) goes
+    /// only to the subscribers that connection serves
+    /// ([`ServerNotifier::resource_updated_to`]); under
+    /// [`UpstreamKey::Global`] it goes to every subscriber of the URI.
     pub fn forward_changes_to(&self, notifier: ServerNotifier) -> tokio::task::JoinHandle<()> {
         let mut rx = self.changes();
+        let mut keyed = self.inner.keyed_updates.subscribe();
+        let key = self.inner.key;
         let shutdown = self.inner.shutdown.clone();
         tokio::spawn(async move {
             loop {
@@ -662,9 +709,10 @@ impl RemoteServer {
                 let first = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return,
-                    msg = rx.recv() => msg,
+                    msg = rx.recv() => pending.add(msg),
+                    msg = keyed.recv() => pending.add_keyed(msg),
                 };
-                if !pending.add(first) {
+                if !first {
                     return;
                 }
                 let window = tokio::time::sleep(COALESCE_CHANGES);
@@ -675,9 +723,10 @@ impl RemoteServer {
                         () = shutdown.cancelled() => return,
                         () = &mut window => break true,
                         next = rx.recv() => if !pending.add(next) { break false },
+                        next = keyed.recv() => if !pending.add_keyed(next) { break false },
                     }
                 };
-                pending.announce(&notifier).await;
+                pending.announce(&notifier, key).await;
                 if !open {
                     return;
                 }
@@ -864,18 +913,28 @@ impl RemoteServer {
                 let owned = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return,
-                    res = async {
-                        matches!(remote.find_resource(&link, &uri).await, Ok(Some(_)))
-                            || matches!(remote.find_template(&link, &uri).await, Ok(Some(_)))
-                    } => res,
+                    res = remote.serves(&link, &uri) => res,
                 };
-                if owned {
-                    let _ = remote.inner.changes.send(Change::resource_updated(uri));
-                } else {
+                if !owned {
                     tracing::debug!(
                         upstream = %remote.inner.label,
                         "dropped an update for a resource the upstream doesn't serve"
                     );
+                    continue;
+                }
+                // What one caller's connection heard is that caller's: its
+                // upstream may answer each caller differently, and the URI
+                // alone can say what another caller is working on.
+                match (remote.inner.key, link.key()) {
+                    (UpstreamKey::Global, _) => {
+                        let _ = remote.inner.changes.send(Change::resource_updated(uri));
+                    }
+                    (_, Some(key)) => {
+                        let _ = remote.inner.keyed_updates.send((key.to_owned(), uri));
+                    }
+                    // The startup connection before a key adopted it: it
+                    // watches nothing, so no one subscribed.
+                    (_, None) => {}
                 }
             }
         });
@@ -992,7 +1051,7 @@ impl RemoteServer {
 /// Ends a [`UpstreamKey::Session`] remote's upstream connection when its
 /// downstream session ends: register it with
 /// `ServerBuilder::with_session_observer`. (Unregistered, the connection closes
-/// once idle.)
+/// once idle; see [`RemoteServerBuilder::with_idle_timeout`].)
 impl SessionObserver for RemoteServer {
     fn session_ended(&self, session: &EndedSession<'_>) {
         self.inner.pool.end_session(session.id);
@@ -1039,6 +1098,9 @@ struct Pending {
     prompts: bool,
     resources: bool,
     updated: std::collections::BTreeSet<String>,
+    /// Updates for some subscribers only: each URI, with the pool keys
+    /// whose subscribers hear it.
+    updated_for: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl Pending {
@@ -1063,7 +1125,30 @@ impl Pending {
         true
     }
 
-    async fn announce(self, notifier: &ServerNotifier) {
+    /// Gather one update for the subscribers of a pool key; `false` once
+    /// the channel closed.
+    fn add_keyed(
+        &mut self,
+        received: Result<(String, String), broadcast::error::RecvError>,
+    ) -> bool {
+        match received {
+            Ok((key, uri)) => {
+                self.updated_for.entry(uri).or_default().insert(key);
+            }
+            // Missed some, and whose they were is lost with them: telling
+            // every subscriber would tell each of the others' URIs.
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                tracing::warn!(
+                    missed,
+                    "resource updates for callers' connections were dropped"
+                );
+            }
+            Err(broadcast::error::RecvError::Closed) => return false,
+        }
+        true
+    }
+
+    async fn announce(self, notifier: &ServerNotifier, key: UpstreamKey) {
         if self.tools {
             notifier.tools_list_changed();
         }
@@ -1075,6 +1160,11 @@ impl Pending {
         }
         for uri in &self.updated {
             notifier.resource_updated(uri).await;
+        }
+        for (uri, keys) in &self.updated_for {
+            notifier
+                .resource_updated_to(uri, |subscriber| keys.contains(&key.key_for(subscriber)))
+                .await;
         }
     }
 }
@@ -1132,17 +1222,52 @@ impl McpServerCore for RemoteServer {
 }
 
 impl RemoteServer {
-    /// Bring every open connection's upstream subscriptions in line with
-    /// what downstream clients watch now.
-    async fn sync_watches(&self) {
-        let target = self.inner.watched.lock().clone();
-        let links = self.inner.pool.live_links();
-        futures::future::join_all(
-            links
-                .iter()
-                .map(|link| link.sync_watches(target.clone(), false)),
-        )
-        .await;
+    /// Bring the upstream subscriptions of `key`'s open connections in line
+    /// with what its subscribers watch now.
+    async fn sync_watches(&self, key: &str) {
+        let links: Vec<_> = self
+            .inner
+            .pool
+            .live_links()
+            .into_iter()
+            .filter(|link| link.key() == Some(key))
+            .collect();
+        futures::future::join_all(links.iter().map(|link| self.resync(link, false))).await;
+    }
+
+    /// Subscribe `link` upstream to the watched URIs its upstream serves,
+    /// and to no others.
+    ///
+    /// URIs aren't prefixed in a composite, which asks every mount to watch
+    /// every URI a client subscribes to. Passed on as is, a URI one client
+    /// watches on one upstream (`file:///Users/alice/…`, a document id)
+    /// would go to every other upstream too, third parties included. The
+    /// check is the one inbound updates get ([`relay_owned_updates`]), on
+    /// this connection's own view of its upstream.
+    ///
+    /// [`relay_owned_updates`]: Self::relay_owned_updates
+    async fn resync(&self, link: &Link, opening: bool) {
+        // Only what the subscribers it serves watch: one caller's watch on
+        // another's connection would reach the upstream as that caller, and
+        // its updates would come back to the wrong subscriber.
+        let watched: Vec<String> = link
+            .key()
+            .and_then(|key| self.inner.watched.lock().get(key).cloned())
+            .map(|uris| uris.into_keys().collect())
+            .unwrap_or_default();
+        let mut owned = std::collections::BTreeSet::new();
+        for uri in watched {
+            if self.serves(link, &uri).await {
+                owned.insert(uri);
+            }
+        }
+        link.sync_watches(owned, opening).await;
+    }
+
+    /// Whether `link`'s upstream lists `uri`, or has a template matching it.
+    async fn serves(&self, link: &Link, uri: &str) -> bool {
+        matches!(self.find_resource(link, uri).await, Ok(Some(_)))
+            || matches!(self.find_template(link, uri).await, Ok(Some(_)))
     }
 }
 
@@ -1210,9 +1335,35 @@ impl WithTools for RemoteServer {
     ) -> McpResult<neutral::CallToolResult> {
         let link = self.link(&ctx.base).await?;
         let forwarded = self.forwarded(&link, &ctx.base, &ctx.progress, &ctx.client);
+        let name = params.name.clone();
         let call = link
             .client
             .call_tool_with(params.name, params.arguments, &forwarded.options);
+        // A result the upstream's own outputSchema refuses, or one the
+        // gateway can't read, is that call's failure. The caller is told so
+        // as a tool error it can read (exempt from the schema, which the
+        // gateway, as a server, must otherwise honor), not as a masked
+        // internal error that says nothing.
+        let call = async {
+            let failed = |what: String| {
+                tracing::warn!(upstream = %self.inner.label, tool = %name, "{what}");
+                Ok(neutral::CallToolResult::error(format!(
+                    "upstream {}: {what}",
+                    self.inner.label
+                )))
+            };
+            match call.await {
+                Err(turbomcp_client::ClientError::OutputSchema { tool, reason }) => {
+                    failed(format!(
+                        "tool `{tool}` returned a result that breaks its outputSchema: {reason}"
+                    ))
+                }
+                Err(turbomcp_client::ClientError::Decode(why)) => failed(format!(
+                    "tool `{name}` returned a result that isn't a valid tool result: {why}"
+                )),
+                other => other,
+            }
+        };
         self.forward(&link, &forwarded, call).await
     }
 }
@@ -1237,15 +1388,53 @@ impl WithResources for RemoteServer {
             .is_some_and(|r| r.subscribe)
     }
 
-    async fn watch_resource(&self, uri: String) {
-        if self.inner.watched.lock().insert(uri) {
-            self.sync_watches().await;
+    /// Each subscriber's watches go upstream on the connection that serves
+    /// it, and only there: one caller's on its own connection under
+    /// [`Principal`](UpstreamKey::Principal) or
+    /// [`Session`](UpstreamKey::Session), everyone's on the one connection
+    /// under [`Global`](UpstreamKey::Global).
+    async fn watch_resource(&self, subscriber: &Subscriber, uri: String) {
+        let key = self.inner.key.key_for(subscriber);
+        let first = {
+            let mut watched = self.inner.watched.lock();
+            let count = watched
+                .entry(key.clone())
+                .or_default()
+                .entry(uri)
+                .or_default();
+            *count += 1;
+            *count == 1
+        };
+        if first {
+            self.sync_watches(&key).await;
         }
     }
 
-    async fn unwatch_resource(&self, uri: String) {
-        if self.inner.watched.lock().remove(&uri) {
-            self.sync_watches().await;
+    async fn unwatch_resource(&self, subscriber: &Subscriber, uri: String) {
+        let key = self.inner.key.key_for(subscriber);
+        let last = {
+            let mut watched = self.inner.watched.lock();
+            let Some(uris) = watched.get_mut(&key) else {
+                return;
+            };
+            let last = match uris.get_mut(&uri) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    uris.remove(&uri);
+                    true
+                }
+                None => false,
+            };
+            if uris.is_empty() {
+                watched.remove(&key);
+            }
+            last
+        };
+        if last {
+            self.sync_watches(&key).await;
         }
     }
 

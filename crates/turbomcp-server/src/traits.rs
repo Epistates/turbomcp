@@ -15,6 +15,7 @@ use std::sync::Arc;
 use turbomcp_core::{Implementation, McpResult, ProtocolVersion};
 use turbomcp_protocol::neutral;
 
+use crate::Subscriber;
 use crate::context::{
     CallToolContext, CompleteContext, GetPromptContext, ListPromptsContext,
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, ReadResourceContext,
@@ -173,20 +174,33 @@ pub trait WithResources: McpServerCore {
         true
     }
 
-    /// The first subscriber to `uri` arrived. Called once per URI however
-    /// many sessions and listen streams watch it, until
-    /// [`unwatch_resource`](Self::unwatch_resource): the place to start
-    /// watching the source (a file watcher, an upstream subscription). The
-    /// default does nothing.
-    fn watch_resource(&self, uri: String) -> impl Future<Output = ()> + Send {
-        let _ = uri;
+    /// `subscriber` started watching `uri`: the place to start watching the
+    /// source (a file watcher, an upstream subscription). Called once per
+    /// URI and subscriber, however many of its sessions' subscriptions and
+    /// listen streams name the URI, until
+    /// [`unwatch_resource`](Self::unwatch_resource). Several subscribers
+    /// watching one URI each call it: a server that watches a source once
+    /// for all of them counts them. The subscriber is what
+    /// [`ServerNotifier::resource_updated_to`](crate::ServerNotifier::resource_updated_to)
+    /// picks by, for a change only some subscribers may hear. The default
+    /// does nothing.
+    fn watch_resource(
+        &self,
+        subscriber: &Subscriber,
+        uri: String,
+    ) -> impl Future<Output = ()> + Send {
+        let _ = (subscriber, uri);
         core::future::ready(())
     }
 
-    /// The last subscriber to `uri` left (unsubscribed, or its session or
-    /// stream ended). The default does nothing.
-    fn unwatch_resource(&self, uri: String) -> impl Future<Output = ()> + Send {
-        let _ = uri;
+    /// `subscriber` stopped watching `uri` (it unsubscribed, or its session
+    /// or last stream naming the URI ended). The default does nothing.
+    fn unwatch_resource(
+        &self,
+        subscriber: &Subscriber,
+        uri: String,
+    ) -> impl Future<Output = ()> + Send {
+        let _ = (subscriber, uri);
         core::future::ready(())
     }
 

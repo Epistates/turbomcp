@@ -289,3 +289,64 @@ async fn without_a_retained_token_the_call_fails_and_says_why() {
     );
     shutdown.cancel();
 }
+
+/// A caller the gateway's authenticator kept a token for but named no
+/// subject for is refused: every such caller would share one connection,
+/// whose exchanged identity is whichever of them called last, so one could
+/// reach the upstream as another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_without_a_subject_is_refused() {
+    let shutdown = CancellationToken::new();
+    let forms = Forms::default();
+    let authority = spawn_authority(Arc::clone(&forms)).await;
+    let upstream_seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = serve_protected(
+        Upstairs.into_server(),
+        Table {
+            tokens: &[("gateway-own", "gateway"), ("upstream-alice", "alice")],
+            seen: Arc::clone(&upstream_seen),
+        },
+        &authority,
+        false,
+        &shutdown,
+    )
+    .await;
+    let remote = RemoteServer::builder(Upstream::http(upstream))
+        .with_auth(OutboundAuth::TokenExchange(ServiceAccount::new(
+            authority.clone(),
+            "gateway",
+            "s3cret",
+        )))
+        .with_network_policy(NetworkPolicy::default())
+        .connect()
+        .await
+        .unwrap();
+    // As an authenticator that keeps the token but names nobody would.
+    let gateway = remote.into_server().with_verbose_internal_errors().layer(
+        tower::util::MapRequestLayer::new(|req: turbomcp::McpRequest| {
+            req.with(turbomcp::SubjectToken::new("alice-token"))
+                .with(turbomcp::Identity::Anonymous)
+        }),
+    );
+    let client = turbomcp::testing::connect(gateway, ClientBuilder::new("agent", "1.0.0"))
+        .await
+        .unwrap();
+    let failed = client.call_tool("whoami", Map::new()).await;
+    let message = match failed {
+        Ok(result) => {
+            assert!(result.is_error, "{result:?}");
+            result.text_content().unwrap_or_default()
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(message.contains("tell this caller apart"), "{message}");
+    assert!(
+        !upstream_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t == "upstream-alice"),
+        "the upstream was reached as alice"
+    );
+    shutdown.cancel();
+}

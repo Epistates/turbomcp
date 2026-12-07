@@ -32,6 +32,7 @@ pub struct ClientBuilder {
     handler: ClientHandlers,
     response_cache: bool,
     lenient_lists: bool,
+    lenient_tool_results: bool,
     log_level: Option<LogLevel>,
     observer: Option<Arc<dyn crate::RequestObserver>>,
 }
@@ -48,6 +49,7 @@ impl fmt::Debug for ClientBuilder {
             .field("handler", &self.handler)
             .field("response_cache", &self.response_cache)
             .field("lenient_lists", &self.lenient_lists)
+            .field("lenient_tool_results", &self.lenient_tool_results)
             .field("log_level", &self.log_level)
             .field("observer", &self.observer.is_some())
             .finish()
@@ -67,6 +69,7 @@ impl ClientBuilder {
             handler: ClientHandlers::default(),
             response_cache: true,
             lenient_lists: false,
+            lenient_tool_results: false,
             log_level: None,
             observer: None,
         }
@@ -285,6 +288,22 @@ impl ClientBuilder {
         self
     }
 
+    /// Leave out a content block of a tool result that this client can't
+    /// decode instead of failing the call (default: off).
+    ///
+    /// Strict is the default, as for lists: a server that sends an image
+    /// without its `mimeType`, or a block of a type this client doesn't
+    /// know, is broken. A gateway relays tools that work from hosts that
+    /// don't check, and wants the rest of such a result rather than none of
+    /// it; with this on, each block of `content` that doesn't decode is left
+    /// out and logged at `warn` with its index and the reason. A result
+    /// whose fault isn't one block's still fails the call.
+    #[must_use]
+    pub fn with_lenient_tool_results(mut self, enabled: bool) -> Self {
+        self.lenient_tool_results = enabled;
+        self
+    }
+
     /// Watch every request and notification this client sends, and every
     /// one the server sends it, with `observer`: client-side tracing and
     /// metrics (`turbomcp_telemetry::ClientTelemetry`), or your own logging.
@@ -396,6 +415,7 @@ impl ClientBuilder {
             abandoned: Arc::new(tokio::sync::Semaphore::new(MAX_ABANDONED_CANCELS)),
             cache,
             lenient_lists: self.lenient_lists,
+            lenient_tool_results: self.lenient_tool_results,
         };
         // Log messages are a nicety: a server that refuses the level is
         // still a server to talk to, just without them.

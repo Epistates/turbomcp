@@ -166,6 +166,30 @@ async fn a_public_only_policy_refuses_an_internal_upstream() {
     }
 }
 
+/// A `2025-*` HTTP upstream may ask for input on its standalone stream,
+/// where nothing says whose call caused the question, so by default each
+/// caller gets its own connection; a `2026-07-28` one ties every question
+/// to its call, so one connection serves everyone.
+#[cfg(feature = "websocket")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_key_for_an_http_upstream_follows_its_revision() {
+    use turbomcp::client::ConnectMode;
+    use turbomcp::proxy::UpstreamKey;
+    let addr = served().await;
+    for (mode, key) in [
+        (ConnectMode::Stateful, UpstreamKey::Principal),
+        (ConnectMode::Stateless, UpstreamKey::Global),
+    ] {
+        let remote = RemoteServer::builder(Upstream::http(format!("http://{addr}/mcp")))
+            .with_connect_mode(mode)
+            .connect()
+            .await
+            .unwrap();
+        assert_eq!(remote.key(), key, "{mode:?}");
+        assert_eq!(hello_through(remote).await, "Hello, Ada!", "{mode:?}");
+    }
+}
+
 /// Lets in only `Authorization: Bearer let-me-in`.
 #[cfg(feature = "websocket")]
 struct KeyCheck;

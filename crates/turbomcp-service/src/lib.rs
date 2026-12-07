@@ -63,7 +63,7 @@ pub use peer::{Delivery, Peer, PeerClosed, Reserved, Unsent};
 pub use ratelimit::GovernorRateLimiter;
 pub use ratelimit::{AsyncRateLimiter, RateKey, RateLimitFuture, RateLimiter};
 pub use serve::{ServeConfig, serve, serve_with};
-pub use session::{SessionTerminator, SessionVersionFuture, TerminateFuture};
+pub use session::{SessionAdmitFuture, SessionTerminator, SessionView, TerminateFuture};
 pub use session_observer::{EndedSession, SessionEndReason, SessionObserver, StartedSession};
 pub use transport::{
     HttpFailure, ParamHeaders, RelatedRequest, Transport, TransportCapabilities, TransportFailure,
@@ -80,7 +80,7 @@ pub use turbomcp_core::CancellationToken;
 /// exact same admission, panic-containment, stream-registry, and mirrored-header
 /// helpers.
 pub mod spi {
-    pub use crate::admission::{Admission, ReleaseOnDrop};
+    pub use crate::admission::{Admission, AdmissionSlot, ReleaseOnDrop};
     pub use crate::host::close_then_shut_down;
     /// `Mcp-Param-*` / `x-mcp-header` mirror encoding and validation (SEP-2243).
     pub mod mcp_headers {

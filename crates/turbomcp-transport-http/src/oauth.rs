@@ -409,37 +409,103 @@ fn fingerprint(secret: &str) -> [u8; 32] {
 /// A bearer source over a repeatable [`Grant`]: an expiring token is
 /// replaced outright rather than refreshed, a `401` re-grants, and a
 /// `403 insufficient_scope` re-grants with the scopes the server named.
+///
+/// A grant that fails is not tried again until a backoff has passed (one
+/// second, doubling to a minute), unless what it is made from changes:
+/// during an authorization server outage, every request otherwise waited,
+/// one at a time, for a full failing exchange.
 struct Regranting<G> {
     grant: G,
+    state: tokio::sync::Mutex<Granted>,
+}
+
+/// What [`Regranting`] holds between requests.
+#[derive(Default)]
+struct Granted {
     /// The token set, and the [basis](Grant::basis) it was granted from.
-    tokens: tokio::sync::Mutex<Option<(TokenSet, Option<[u8; 32]>)>>,
+    tokens: Option<(TokenSet, Option<[u8; 32]>)>,
+    /// The last grant's failure, while it stands.
+    failed: Option<Failed>,
+}
+
+/// A failed grant: no new one before `until`, unless the basis changes.
+struct Failed {
+    basis: Option<[u8; 32]>,
+    until: tokio::time::Instant,
+    backoff: Duration,
+    error: String,
+}
+
+/// The first wait after a failed grant, and the longest.
+const GRANT_BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+
+impl Granted {
+    /// The failure a grant from `basis` would repeat now, if one stands.
+    fn backing_off(&self, basis: Option<[u8; 32]>) -> Option<&str> {
+        self.failed
+            .as_ref()
+            .filter(|f| f.basis == basis && tokio::time::Instant::now() < f.until)
+            .map(|f| f.error.as_str())
+    }
+
+    /// Record a grant's outcome.
+    fn record(
+        &mut self,
+        basis: Option<[u8; 32]>,
+        outcome: Result<(TokenSet, Option<[u8; 32]>), String>,
+    ) -> Result<(), String> {
+        match outcome {
+            Ok(granted) => {
+                self.tokens = Some(granted);
+                self.failed = None;
+                Ok(())
+            }
+            Err(error) => {
+                let backoff = self
+                    .failed
+                    .as_ref()
+                    .filter(|f| f.basis == basis)
+                    .map_or(GRANT_BACKOFF.0, |f| (f.backoff * 2).min(GRANT_BACKOFF.1));
+                self.failed = Some(Failed {
+                    basis,
+                    until: tokio::time::Instant::now() + backoff,
+                    backoff,
+                    error: error.clone(),
+                });
+                Err(error)
+            }
+        }
+    }
 }
 
 impl<G: Grant> Regranting<G> {
     fn new(grant: G) -> Self {
         Self {
             grant,
-            tokens: tokio::sync::Mutex::new(None),
+            state: tokio::sync::Mutex::new(Granted::default()),
         }
     }
 
     async fn bearer(&self) -> Option<Zeroizing<String>> {
-        let mut tokens = self.tokens.lock().await;
+        let mut state = self.state.lock().await;
         let basis = self.grant.basis().await;
-        let live = tokens
+        let live = state
+            .tokens
             .as_ref()
             .is_some_and(|(t, from)| !t.expires_within(EXPIRY_SKEW) && *from == basis);
         if !live {
-            let previous = tokens.as_ref().map(|(t, _)| t);
-            match self.grant.grant(None, previous).await {
-                Ok((fresh, actual_basis)) => *tokens = Some((fresh, actual_basis)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not obtain an access token");
-                    *tokens = None;
-                }
+            if state.backing_off(basis).is_some() {
+                state.tokens = None;
+                return None;
+            }
+            let previous = state.tokens.as_ref().map(|(t, _)| t);
+            let outcome = self.grant.grant(None, previous).await;
+            if let Err(e) = state.record(basis, outcome) {
+                tracing::warn!(error = %e, "could not obtain an access token");
+                state.tokens = None;
             }
         }
-        tokens.as_ref().map(|(t, _)| t.access_token.clone())
+        state.tokens.as_ref().map(|(t, _)| t.access_token.clone())
     }
 
     async fn on_challenge(
@@ -457,10 +523,10 @@ impl<G: Grant> Regranting<G> {
         {
             return Ok(false);
         }
-        let mut tokens = self.tokens.lock().await;
+        let mut state = self.state.lock().await;
         // Another request already replaced the rejected token, with every
         // scope this challenge names.
-        if let Some((current, _)) = tokens.as_ref()
+        if let Some((current, _)) = state.tokens.as_ref()
             && Some(current.access_token.as_str()) != rejected
             && !current.expires_within(EXPIRY_SKEW)
             && challenge
@@ -469,11 +535,13 @@ impl<G: Grant> Regranting<G> {
         {
             return Ok(true);
         }
-        let (fresh, actual_basis) = self
-            .grant
-            .grant(challenge.as_ref(), tokens.as_ref().map(|(t, _)| t))
-            .await?;
-        *tokens = Some((fresh, actual_basis));
+        let basis = self.grant.basis().await;
+        if let Some(error) = state.backing_off(basis) {
+            return Err(error.to_owned());
+        }
+        let previous = state.tokens.as_ref().map(|(t, _)| t);
+        let outcome = self.grant.grant(challenge.as_ref(), previous).await;
+        state.record(basis, outcome)?;
         Ok(true)
     }
 }
@@ -717,5 +785,71 @@ impl crate::BearerSource for MachineSession {
         rejected: Option<&str>,
     ) -> Result<bool, String> {
         self.inner.on_challenge(status, header, rejected).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A grant whose authorization server is down: every attempt fails.
+    #[derive(Default)]
+    struct Down {
+        attempts: AtomicUsize,
+        basis: Mutex<Option<[u8; 32]>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Grant for Arc<Down> {
+        async fn grant(
+            &self,
+            _: Option<&BearerChallenge>,
+            _: Option<&TokenSet>,
+        ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err("authorization server unavailable".into())
+        }
+
+        async fn basis(&self) -> Option<[u8; 32]> {
+            *self.basis.lock().unwrap()
+        }
+    }
+
+    /// A failing grant is not repeated by every request: it backs off,
+    /// doubling, and a changed basis (the user signed in again) retries at
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_grant_backs_off() {
+        let down = Arc::new(Down::default());
+        let source = Regranting::new(Arc::clone(&down));
+        let attempts = || down.attempts.load(Ordering::SeqCst);
+
+        for _ in 0..10 {
+            assert!(source.bearer().await.is_none());
+        }
+        assert_eq!(attempts(), 1, "requests during the backoff re-granted");
+        assert!(
+            source.on_challenge(401, None, None).await.is_err(),
+            "a challenge during the backoff succeeded"
+        );
+        assert_eq!(attempts(), 1, "a challenge during the backoff re-granted");
+
+        tokio::time::advance(GRANT_BACKOFF.0).await;
+        assert!(source.bearer().await.is_none());
+        assert_eq!(attempts(), 2, "the backoff never ended");
+
+        // The second failure waits twice as long.
+        tokio::time::advance(GRANT_BACKOFF.0).await;
+        assert!(source.bearer().await.is_none());
+        assert_eq!(attempts(), 2, "the backoff did not grow");
+        tokio::time::advance(GRANT_BACKOFF.0).await;
+        assert!(source.bearer().await.is_none());
+        assert_eq!(attempts(), 3);
+
+        *down.basis.lock().unwrap() = Some([7; 32]);
+        assert!(source.bearer().await.is_none());
+        assert_eq!(attempts(), 4, "a new basis waited out the old backoff");
     }
 }

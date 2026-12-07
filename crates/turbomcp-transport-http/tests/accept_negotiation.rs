@@ -3,6 +3,8 @@
 //! `text/event-stream`. Violations answer `406` with a JSON-RPC error body;
 //! matching follows RFC 9110 media ranges (wildcards and `q=` parameters).
 
+#![cfg(feature = "server")]
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
