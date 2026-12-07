@@ -41,6 +41,8 @@ mod server_limits;
 mod tasks_input_legacy;
 #[path = "client/testing_harness.rs"]
 mod testing_harness;
+#[path = "client/tool_call_ergonomics.rs"]
+mod tool_call_ergonomics;
 #[path = "client/tool_metadata.rs"]
 mod tool_metadata;
 #[path = "client/tool_protocol_errors.rs"]

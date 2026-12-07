@@ -639,18 +639,71 @@ impl Client {
         Ok(tools)
     }
 
-    /// Call a tool by name with an arguments object.
+    /// Call a tool by name. `arguments` is anything that serializes to a
+    /// JSON object: a `json!({...})` value, a `Map`, or a struct deriving
+    /// `Serialize`. `()` (or anything else that serializes to `null`) calls
+    /// the tool with no arguments.
+    ///
+    /// ```no_run
+    /// # async fn run(client: turbomcp_client::Client) -> turbomcp_client::ClientResult<()> {
+    /// let sum = client.call_tool("add", serde_json::json!({ "a": 2, "b": 3 })).await?;
+    /// # Ok(()) }
+    /// ```
     ///
     /// # Errors
-    /// Propagates RPC and decode failures. A *tool-level* failure is not an
-    /// error here — it surfaces as `CallToolResult { is_error: true }`.
+    /// [`ClientError::InvalidArguments`] when `arguments` doesn't serialize
+    /// to an object, before anything is sent; otherwise RPC and decode
+    /// failures. A *tool-level* failure is not an error here: it surfaces as
+    /// `CallToolResult { is_error: true }` (see
+    /// [`call_tool_as`](Self::call_tool_as) for one that is).
     pub async fn call_tool(
         &self,
         name: impl Into<String>,
-        arguments: Map<String, Value>,
+        arguments: impl serde::Serialize,
     ) -> ClientResult<neutral::CallToolResult> {
         self.call_tool_with(name, arguments, &CallOptions::default())
             .await
+    }
+
+    /// Call a tool and read its structured result as `T`: the typed half of
+    /// a tool that returns `Json<T>` and declares an `outputSchema`.
+    ///
+    /// ```no_run
+    /// # async fn run(client: turbomcp_client::Client) -> turbomcp_client::ClientResult<()> {
+    /// #[derive(serde::Deserialize)]
+    /// struct Stats { count: u64 }
+    ///
+    /// let stats: Stats = client.call_tool_as("stats", ()).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// As [`call_tool`](Self::call_tool), and also
+    /// [`ClientError::ToolError`] when the tool reports a failure
+    /// (`isError`), carrying the result, and [`ClientError::Decode`] when the
+    /// result has no `structuredContent` or it doesn't decode as `T`.
+    pub async fn call_tool_as<T: DeserializeOwned>(
+        &self,
+        name: impl Into<String>,
+        arguments: impl serde::Serialize,
+    ) -> ClientResult<T> {
+        let name = name.into();
+        let result = self.call_tool(name.as_str(), arguments).await?;
+        if result.is_error {
+            return Err(ClientError::ToolError {
+                tool: name,
+                result: Box::new(result),
+            });
+        }
+        match result.structured::<T>() {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(ClientError::Decode(format!(
+                "tool `{name}` returned no structuredContent"
+            ))),
+            Err(e) => Err(ClientError::Decode(format!(
+                "tool `{name}`'s structuredContent: {e}"
+            ))),
+        }
     }
 
     /// [`call_tool`](Self::call_tool) with per-call [`CallOptions`]: a
@@ -664,10 +717,11 @@ impl Client {
     pub async fn call_tool_with(
         &self,
         name: impl Into<String>,
-        arguments: Map<String, Value>,
+        arguments: impl serde::Serialize,
         options: &CallOptions,
     ) -> ClientResult<neutral::CallToolResult> {
         let name = name.into();
+        let arguments = tool_arguments(arguments)?;
         self.run(options, self.call_tool_inner(&name, arguments, options))
             .await
     }
@@ -711,7 +765,7 @@ impl Client {
     pub async fn call_tool_task(
         &self,
         name: impl Into<String>,
-        arguments: Map<String, Value>,
+        arguments: impl serde::Serialize,
         ttl_ms: Option<i64>,
     ) -> ClientResult<neutral::CallToolResult> {
         self.call_tool_with(name, arguments, &CallOptions::new().with_task(ttl_ms))
@@ -733,10 +787,11 @@ impl Client {
     pub async fn call_tool_detached(
         &self,
         name: impl Into<String>,
-        arguments: Map<String, Value>,
+        arguments: impl serde::Serialize,
         options: &CallOptions,
     ) -> ClientResult<Detached> {
         let name = name.into();
+        let arguments = tool_arguments(arguments)?;
         self.run(options, async {
             let task = Some(options.task.flatten());
             let v = self
@@ -1460,4 +1515,30 @@ fn conforms(
     validator
         .validate(structured)
         .map_err(|e| violation(e.to_string()))
+}
+
+/// A `tools/call`'s `arguments`: what `arguments` serializes to, which must
+/// be an object (`null` is no arguments).
+fn tool_arguments(arguments: impl serde::Serialize) -> ClientResult<Map<String, Value>> {
+    match serde_json::to_value(arguments) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(Value::Null) => Ok(Map::new()),
+        Ok(other) => Err(ClientError::InvalidArguments(format!(
+            "tool arguments must be a JSON object, not {}",
+            json_kind(&other)
+        ))),
+        Err(e) => Err(ClientError::InvalidArguments(e.to_string())),
+    }
+}
+
+/// The JSON type of `value`, for an error message.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
