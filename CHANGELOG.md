@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool with no `#[tool(task)]` is `forbidden` as a task. Mark the tools that
   may run detached, or restore the beta.3 default with
   `.with_undeclared_task_support(TaskSupport::Optional)`.
+- **TurboMCP no longer turns on `serde_json`'s `raw_value` feature.** If
+  your code uses `serde_json::value::RawValue` and relied on TurboMCP to
+  enable it, add `features = ["raw_value"]` to your own `serde_json`
+  dependency.
 - **Features moved behind defaults.** The facade's default is
   `["server", "schema-validation"]`. With `default-features = false`, add
   `schema-validation` to keep checking tool arguments (server) and
@@ -195,7 +199,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-proxy` prevents upstream `insufficient_scope` scope widening past configured scopes, binds URL `elicitationId` exclusively, blocks `Authorization` and hop-by-hop/framing headers in `Upstream::with_header` consistently across HTTP and WebSocket upstreams, fails closed on WebSocket + dynamic OAuth, adds `RemoteServerBuilder::with_name` and `connect_with_policy`.
   - `turbomcp-cli` adds `ping` (a `server/discover` round trip on `2026-07-28`, which removed `ping`), `--bearer-stdin`, `--bearer-file`, `--network-policy`, config size cap, nested `${FOO:-${BAR}}` / `$$${VAR}` interpolation, Unicode BiDi escaping, and `-32601` tolerance on `resources/templates/list`.
   - `turbomcp-cli` server entries keep working with the `"Authorization": "Bearer …"` header hosts write: it becomes that server's bearer token, as `"turbomcp": {"auth": {"bearer": …}}` does, so it gets the gateway's cleartext and redaction guards. An entry with both, two spellings of the header, or another scheme (`Basic`, which beta.3 sent as is) is skipped with its reason. `--header "Authorization: …"` on the one-shot commands is a usage error pointing at `--bearer`, and `turbomcp proxy` logs a server whose entry it can't use as misconfigured rather than unreachable.
-- **`serde_json` 1.0.157 or later** (`turbomcp-core` and the workspace). Versions 1.0.131 to 1.0.156 let a `RawValue` deserialized from a `Map` hold more than one JSON value, which can inject fields into the document it is written into ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)). TurboMCP enables `serde_json`'s `raw_value` feature, so the minimum it accepts is now the fixed release.
+- **`serde_json` 1.0.157 or later** (`turbomcp-core` and the workspace). Before 1.0.157, one crafted message could abort a TurboMCP server on any transport: nested `$serde_json::private::RawValue` wrappers each restarted the 128-level nesting limit, so parsing it overflowed the stack ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)). Versions 1.0.131 to 1.0.156 also let a `RawValue` deserialized from a `Map` hold more than one JSON value ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)). Both need `serde_json`'s `raw_value` feature, which every 4.0 prerelease through beta.3 turned on. TurboMCP no longer enables it (nothing in TurboMCP uses `RawValue`), and the minimum it accepts is now the fixed release, so an application that enables `raw_value` itself is covered too.
 
 ### Added
 
