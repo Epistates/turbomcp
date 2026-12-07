@@ -212,6 +212,21 @@ fn options_after_a_url_are_refused_without_echoing_them() {
     assert!(!stderr.contains("url-secret"), "{stderr}");
 }
 
+/// An option this command doesn't know, before the server, is refused by
+/// name. It used to be taken for the command to run, which failed as a
+/// server that couldn't start.
+#[test]
+fn an_unknown_option_is_refused_by_name() {
+    let output = turbomcp(&["tools", "--no-such-option", &hello()]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--no-such-option"), "{stderr}");
+    assert!(!stderr.contains("could not start"), "{stderr}");
+    // A command's own flags still pass through to it.
+    let listed = stdout(&turbomcp(&["tools", "--json", &hello(), "--unused-flag"]));
+    assert!(listed.contains("hello"), "{listed}");
+}
+
 /// A token passed as `--header "Authorization: …"` is a usage error that
 /// names the options for it, without repeating the token.
 #[test]

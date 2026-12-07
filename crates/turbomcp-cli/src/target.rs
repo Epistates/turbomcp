@@ -64,11 +64,11 @@ pub struct Target {
 
     /// The server: an `http(s)://` or `ws(s)://` URL, or a command and its
     /// arguments (put options before it).
-    #[arg(
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        value_name = "SERVER"
-    )]
+    ///
+    /// Everything from the server on is its own, flags included, but an
+    /// option before it must be one of this command's: one it doesn't know
+    /// is refused by name, where it used to be taken for the command to run.
+    #[arg(trailing_var_arg = true, value_name = "SERVER")]
     pub words: Vec<String>,
 }
 
