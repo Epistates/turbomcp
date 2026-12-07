@@ -196,44 +196,57 @@ pub fn service<H: ServerHandle>(server: H, config: HttpConfig) -> HttpService {
 
 /// The axum [`Router`] [`service`] wraps and the listener serves.
 fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
-    let supported_versions = config
-        .supported_versions
-        .clone()
-        .unwrap_or_else(|| server.supported_versions());
+    let state = HttpState::new(&server, &config);
+    routes(server, state, &config)
+}
+
+impl<S> HttpState<S> {
+    /// What every request on the endpoint for `server`, configured by
+    /// `config`, shares.
+    fn new<H: ServerHandle<Service = S>>(server: &H, config: &HttpConfig) -> Self {
+        let supported_versions = config
+            .supported_versions
+            .clone()
+            .unwrap_or_else(|| server.supported_versions());
+        let session_terminator = config
+            .session_terminator
+            .clone()
+            .or_else(|| server.session_terminator());
+        Self(Arc::new(HttpShared {
+            service: server.service(),
+            codec: DefaultCodec,
+            origins: config.origins.clone(),
+            hosts: config.hosts.clone(),
+            sse_keepalive: config.sse_keepalive,
+            sse_upgrade_after: config.sse_upgrade_after,
+            authenticator: config.authenticator.clone(),
+            rate_limiter: config.rate_limiter.clone(),
+            session_terminator,
+            trusted_proxies: config.trusted_proxies.clone().into(),
+            streams: SessionStreams::new(),
+            supported_versions: supported_versions.into(),
+            shutdown: config.shutdown.clone(),
+            stream_budget: StreamBudget::new(config.max_streams, config.max_streams_per_client),
+            calls: config.calls.clone(),
+            event_store: config.event_store.clone(),
+            resumable: resume::ResumableStreams::default(),
+            sse_polling: config.sse_polling,
+            detached_stream_ttl: config.detached_stream_ttl,
+            detached_budget: Arc::new(tokio::sync::Semaphore::new(config.max_detached_streams)),
+            max_body_bytes: config.max_body_bytes,
+        }))
+    }
+}
+
+/// The endpoint's routes for `server`, sharing `state`.
+fn routes<H: ServerHandle>(server: H, state: HttpState<H::Service>, config: &HttpConfig) -> Router {
     let server_info = server.server_info();
-    let supported_for_card = supported_versions.clone();
-    let session_terminator = config
-        .session_terminator
-        .clone()
-        .or_else(|| server.session_terminator());
+    let supported_for_card = Arc::clone(&state.supported_versions);
     let admission = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_requests));
     let request_timeout = config.request_timeout;
     let ip_rate_limiter = config.ip_rate_limiter.clone();
     let health_path = config.health_path.clone();
     let gate_proxies: Arc<[IpNet]> = config.trusted_proxies.clone().into();
-    let state = HttpState(Arc::new(HttpShared {
-        service: server.service(),
-        codec: DefaultCodec,
-        origins: config.origins.clone(),
-        hosts: config.hosts.clone(),
-        sse_keepalive: config.sse_keepalive,
-        sse_upgrade_after: config.sse_upgrade_after,
-        authenticator: config.authenticator.clone(),
-        rate_limiter: config.rate_limiter.clone(),
-        session_terminator,
-        trusted_proxies: config.trusted_proxies.clone().into(),
-        streams: SessionStreams::new(),
-        supported_versions: supported_versions.into(),
-        shutdown: config.shutdown.clone(),
-        stream_budget: StreamBudget::new(config.max_streams, config.max_streams_per_client),
-        calls: config.calls.clone(),
-        event_store: config.event_store.clone(),
-        resumable: resume::ResumableStreams::default(),
-        sse_polling: config.sse_polling,
-        detached_stream_ttl: config.detached_stream_ttl,
-        detached_budget: Arc::new(tokio::sync::Semaphore::new(config.max_detached_streams)),
-        max_body_bytes: config.max_body_bytes,
-    }));
     let mut app = Router::new().route(
         &config.path,
         post(mcp_post::<H::Service>)
@@ -268,7 +281,7 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
     let mut app = app.with_state(state.clone());
     #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     if let Some(ws) = &config.websocket {
-        app = app.merge(websocket::routes(server, state, &config, ws));
+        app = app.merge(websocket::routes(server, state, config, ws));
     }
     #[cfg(not(any(feature = "websocket", feature = "websocket-server")))]
     drop((server, state));
@@ -278,7 +291,7 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
     };
     // Outside the endpoint's CORS policy (a card is for every origin), inside
     // the per-IP gate and the admission pool.
-    let app = match card_routes(server_info.as_ref(), &supported_for_card, &config) {
+    let app = match card_routes(server_info.as_ref(), &supported_for_card, config) {
         Some(card) => app.merge(card),
         None => app,
     };
