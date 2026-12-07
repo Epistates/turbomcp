@@ -708,6 +708,7 @@ async fn actor<T>(
             );
             dispatch.replaying = false;
             if let Some(reply) = reply {
+                dispatch.last_written = None;
                 let sent = tokio::select! {
                     () = shutdown.cancelled() => false,
                     result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
@@ -784,6 +785,10 @@ async fn actor<T>(
                     // wait out a stalled peer for the write timeout below.
                     Some((msg, facts)) => {
                         abort_related_if_cancelled(&msg, &mut dispatch);
+                        dispatch.last_written = match &msg {
+                            JsonRpcMessage::Request(request) => Some(request.id.clone()),
+                            _ => None,
+                        };
                         tokio::select! {
                             () = shutdown.cancelled() => break,
                             result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
@@ -816,6 +821,7 @@ async fn actor<T>(
                         if let Some(reply) =
                             route_inbound(msg, failure, related.as_ref(), &state, &mut dispatch)
                         {
+                            dispatch.last_written = None;
                             tokio::select! {
                                 () = shutdown.cancelled() => break,
                                 result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
@@ -828,6 +834,7 @@ async fn actor<T>(
                     Err(e) => match T::invalid_frame(e) {
                         Ok(bad) => {
                             if let Some(reply) = invalid_from_server(&bad, &state.pending) {
+                                dispatch.last_written = None;
                                 tokio::select! {
                                     () = shutdown.cancelled() => break,
                                     result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
@@ -966,6 +973,9 @@ struct Dispatch {
     /// Whether the transport is Streamable HTTP, where on 2026-07-28 "The
     /// client MUST NOT send JSON-RPC responses".
     http: bool,
+    /// The request the last frame written to the server was, if it was one:
+    /// what an error the server sends without an id can be about.
+    last_written: Option<RequestId>,
 }
 
 impl Dispatch {
@@ -1043,6 +1053,7 @@ impl Dispatch {
             replaying: false,
             cancel_root,
             http,
+            last_written: None,
         }
     }
 }
@@ -1138,7 +1149,13 @@ fn route_inbound(
                         .extend(parked.into_iter().map(|p| (p.request, p.related)));
                 }
             }
-            complete_pending(resp, pending, subscriptions, failure);
+            complete_pending(
+                resp,
+                pending,
+                subscriptions,
+                failure,
+                dispatch.last_written.as_ref(),
+            );
             None
         }
         // Progress for a call that asked for it goes to that call, in order.
@@ -1502,24 +1519,30 @@ fn invalid_from_server(bad: &InvalidFrame, pending: &Arc<Pending>) -> Option<Jso
 }
 
 /// Deliver a response to the request waiting on its id, if any.
+/// `last_written` is the request the last frame written was, if it was one.
 fn complete_pending(
     resp: JsonRpcResponse,
     pending: &Arc<Pending>,
     subscriptions: &SubscriptionRoutes,
     failure: Option<turbomcp_service::TransportFailure>,
+    last_written: Option<&RequestId>,
 ) {
     let waiter = {
         let mut pending = pending.lock();
         match &resp.id {
             // An error with no id: the server couldn't read a frame of ours
-            // well enough to find one. With a single request outstanding it
-            // can only be that one's; failing it now beats letting it wait
-            // out its timeout (a legacy server answering `server/discover`
-            // with `id: null` cost the probe five seconds). With several, it
-            // names none of them.
-            None if resp.error.is_some() && pending.len() == 1 => {
-                let only = pending.keys().next().cloned();
-                only.and_then(|id| pending.remove(&id))
+            // well enough to find one. With a single request outstanding,
+            // and that request the last frame written, it is that one's;
+            // failing it now beats letting it wait out its timeout (a legacy
+            // server answering `server/discover` with `id: null` cost the
+            // probe five seconds). After a reply or a notification of ours
+            // it may be about that frame instead, and with several requests
+            // outstanding it names none of them.
+            None if resp.error.is_some()
+                && pending.len() == 1
+                && last_written.is_some_and(|id| pending.contains_key(id)) =>
+            {
+                last_written.and_then(|id| pending.remove(id))
             }
             None => {
                 tracing::warn!(error = ?resp.error, "server answered an unreadable frame");
@@ -1600,12 +1623,12 @@ mod tests {
     fn a_numeric_id_echoed_as_a_string_answers_its_request() {
         let (pending, mut rx) = waiting(1);
         let resp = JsonRpcResponse::success(RequestId::String("1".into()), json!({ "ok": true }));
-        complete_pending(resp, &pending, &SubscriptionRoutes::default(), None);
+        complete_pending(resp, &pending, &SubscriptionRoutes::default(), None, None);
         assert_eq!(rx.try_recv().unwrap().unwrap(), json!({ "ok": true }));
     }
 
-    /// An id-less error answers the only request outstanding, and none of
-    /// several.
+    /// An id-less error answers the only request outstanding when it was
+    /// the last frame written, and none of several.
     #[test]
     fn an_id_less_error_answers_the_only_request_in_flight() {
         let error = || JsonRpcError {
@@ -1613,12 +1636,23 @@ mod tests {
             message: "unreadable".into(),
             data: None,
         };
+        let one = RequestId::Number(1);
+        // After some other frame (a reply of ours), it may be about that.
         let (pending, mut rx) = waiting(1);
         complete_pending(
             JsonRpcResponse::error_without_id(error()),
             &pending,
             &SubscriptionRoutes::default(),
             None,
+            None,
+        );
+        assert!(rx.try_recv().is_err());
+        complete_pending(
+            JsonRpcResponse::error_without_id(error()),
+            &pending,
+            &SubscriptionRoutes::default(),
+            None,
+            Some(&one),
         );
         assert!(
             matches!(rx.try_recv().unwrap(), Err(ClientError::Rpc(e)) if e.code == turbomcp_core::codes::INVALID_REQUEST)
@@ -1632,6 +1666,7 @@ mod tests {
             &pending,
             &SubscriptionRoutes::default(),
             None,
+            Some(&RequestId::Number(2)),
         );
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
         assert_eq!(pending.lock().len(), 2);

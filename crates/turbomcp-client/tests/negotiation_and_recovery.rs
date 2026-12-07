@@ -1440,3 +1440,72 @@ async fn a_server_request_unanswered_past_the_input_timeout_is_refused() {
     assert_eq!(hangs.started.load(SeqCst), 1, "the handler ran");
     assert_eq!(hangs.finished.load(SeqCst), 0, "and was stopped");
 }
+
+/// No roots, answered at once.
+struct NoRoots;
+
+#[async_trait]
+impl RootsHandler for NoRoots {
+    async fn list_roots(
+        &self,
+        _ctx: &turbomcp_client::HandlerContext,
+    ) -> Result<neutral::ListRootsResult, ClientError> {
+        Ok(neutral::ListRootsResult::default())
+    }
+}
+
+/// An error with no id answers a frame the server couldn't read. When the
+/// last frame the client wrote was its reply to a server request, the error
+/// is about that reply, not about the one call in flight: the call waits for
+/// its own answer. It used to fail with the reply's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_less_error_after_a_reply_does_not_fail_the_call_in_flight() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (rd, mut wr) = split(server_io);
+        let mut lines = BufReader::new(rd).lines();
+        let mut call: Option<Value> = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).expect("valid json");
+            let out = match frame.get("method").and_then(Value::as_str) {
+                Some("initialize") => {
+                    vec![json!({ "jsonrpc": "2.0", "id": frame["id"], "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "picky", "version": "1.0" }
+                    }})]
+                }
+                Some("tools/call") => {
+                    call = Some(frame["id"].clone());
+                    vec![json!({ "jsonrpc": "2.0", "id": "r-1", "method": "roots/list" })]
+                }
+                Some(_) => continue,
+                // The client's reply to `r-1`, which this server "can't read".
+                None => {
+                    let Some(id) = call.take() else { continue };
+                    vec![
+                        json!({ "jsonrpc": "2.0", "id": null,
+                            "error": { "code": -32700, "message": "Parse error" } }),
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {
+                            "content": [{ "type": "text", "text": "done" }],
+                        }}),
+                    ]
+                }
+            };
+            for frame in out {
+                wr.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let client = ClientBuilder::new("picky", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_roots(NoRoots)
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), client.call_tool("slow", Map::new()))
+        .await
+        .expect("the call is answered")
+        .expect("by its own answer");
+    assert_eq!(result.text_content().as_deref(), Some("done"));
+}
