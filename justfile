@@ -374,10 +374,10 @@ test:
   cargo test --workspace --all-features
   echo "Step 2/9: Running clippy on all crates, targets, and examples..."
   cargo clippy {{workspace_flags}} --all-targets --all-features -- -D warnings
-  echo "Step 3/9: Verifying the default-features facade lints, its doc examples compile, and its features link what they promise..."
+  echo "Step 3/9: Verifying the default-features facade lints, its doc examples compile, it builds without the server, and its features link what they promise..."
   cargo clippy -p turbomcp -- -D warnings
   cargo test -p turbomcp --doc
-  cargo test -p turbomcp --doc --no-default-features --features client
+  cargo test -p turbomcp --no-default-features --features client
   just feature-contract
   echo "Step 4/9: Testing non-default foundation configs (no_std core/protocol, serde_json codec)..."
   cargo test -p turbomcp-core -p turbomcp-protocol --no-default-features

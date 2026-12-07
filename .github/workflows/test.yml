@@ -113,8 +113,10 @@ jobs:
     - name: Doc tests (default features on facade)
       run: cargo test -p turbomcp --doc
 
-    - name: Doc tests (client-only facade)
-      run: cargo test -p turbomcp --doc --no-default-features --features client
+    # Every target of the facade (tests, examples, bench, doc examples)
+    # builds without the server: a client-only user runs these too.
+    - name: Tests (client-only facade)
+      run: cargo test -p turbomcp --no-default-features --features client
 
     - name: Rustdoc warnings check
       env:

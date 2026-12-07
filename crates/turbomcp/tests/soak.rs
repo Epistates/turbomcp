@@ -31,7 +31,7 @@
 //! warm-up: allocator pools, caches, the session table), the median memory
 //! of the last quarter may exceed the second quarter's by at most 20% or
 //! 32 MiB, whichever is larger, and open descriptors by at most 64.
-#![cfg(all(feature = "client", feature = "http"))]
+#![cfg(all(feature = "server", feature = "client", feature = "http"))]
 
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};

@@ -150,82 +150,93 @@ tokio-tungstenite = { workspace = true, features = ["connect"] }
 
 [[example]]
 name = "hello_world"
+required-features = ["server"]
 
 [[example]]
 name = "graceful_shutdown"
+required-features = ["server"]
 
 [[example]]
 name = "calculator"
+required-features = ["server"]
 
 [[example]]
 name = "stateful"
+required-features = ["server"]
 
 [[example]]
 name = "validation"
+required-features = ["server"]
 
 [[example]]
 name = "resources_prompts"
+required-features = ["server"]
 
 [[example]]
 name = "structured_output"
+required-features = ["server"]
 
 [[example]]
 name = "dual_transport"
-required-features = ["http"]
+required-features = ["server", "http"]
 
 [[example]]
 name = "elicitation"
+required-features = ["server"]
 
 [[example]]
 name = "middleware"
+required-features = ["server"]
 
 [[example]]
 name = "composition"
+required-features = ["server"]
 
 [[example]]
 name = "gateway"
-required-features = ["proxy", "http"]
+required-features = ["server", "proxy", "http"]
 
 [[example]]
 name = "tasks"
-required-features = ["ext-tasks"]
+required-features = ["server", "ext-tasks"]
 
 [[example]]
 name = "client"
-required-features = ["client"]
+required-features = ["server", "client"]
 
 [[example]]
 name = "http_client"
-required-features = ["client", "http"]
+required-features = ["server", "client", "http"]
 
 [[example]]
 name = "http_auth"
-required-features = ["http", "auth-jwks"]
+required-features = ["server", "http", "auth-jwks"]
 
 [[example]]
 name = "testing"
-required-features = ["client"]
+required-features = ["server", "client"]
 test = true
 
 [[example]]
 name = "axum_embed"
-required-features = ["http"]
+required-features = ["server", "http"]
 
 [[example]]
 name = "telemetry"
-required-features = ["otlp"]
+required-features = ["server", "otlp"]
 
 [[example]]
 name = "sampling_progress"
-required-features = ["client"]
+required-features = ["server", "client"]
 
 [[example]]
 name = "runtime_tools"
-required-features = ["client"]
+required-features = ["server", "client"]
 
 [[bench]]
 name = "dispatch"
 harness = false
+required-features = ["server"]
 
 [package.metadata.docs.rs]
 all-features = true

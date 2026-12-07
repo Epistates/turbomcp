@@ -1,5 +1,5 @@
 //! Consolidated `client` integration test suite.
-#![cfg(feature = "client")]
+#![cfg(all(feature = "server", feature = "client"))]
 
 mod support;
 
