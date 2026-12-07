@@ -433,6 +433,23 @@ fn check(
         let allowed = match span.span_kind {
             SpanKind::Client => &client_span,
             SpanKind::Server => &server_span,
+            // Work spans (a task's, the application's own) are outside the
+            // conventions, but none of them may speak in their namespace.
+            SpanKind::Internal => {
+                if span.name.starts_with("mcp.") {
+                    problems.push(format!(
+                        "internal span `{}` takes an `mcp.` name",
+                        span.name
+                    ));
+                }
+                problems.extend(
+                    span.attributes
+                        .iter()
+                        .filter(|kv| kv.key.as_str().starts_with("mcp."))
+                        .map(|kv| format!("internal span `{}` carries `{}`", span.name, kv.key)),
+                );
+                continue;
+            }
             ref other => {
                 problems.push(format!("span `{}` is a {other:?} span", span.name));
                 continue;
@@ -1180,13 +1197,6 @@ async fn a_server_traces_its_broadcasts_under_the_negotiated_revision() {
     drop(client);
     serving.await.unwrap().unwrap();
     let (spans, snapshot) = capture.finish();
-
-    // The task's work runs in the server's own `tracing` span, which a
-    // subscriber exports as it would any other; it isn't this crate's.
-    let spans: Vec<SpanData> = spans
-        .into_iter()
-        .filter(|span| span.name != "mcp.task")
-        .collect();
     let (_, _, problems) = check(&conventions, &spans, &snapshot);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     let broadcasts = [
