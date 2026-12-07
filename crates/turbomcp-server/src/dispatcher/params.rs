@@ -108,17 +108,19 @@ pub(super) fn build_context(req: &JsonRpcRequest, ext: &Extensions) -> RequestCo
         .and_then(Value::as_object)
     {
         ctx.trace_context = turbomcp_core::meta::extract_trace_context(meta);
-        let (consumed, propagated) = turbomcp_core::meta::partition(meta.clone());
+        // One copy of the request's `_meta`, whose parts then move to where
+        // they go.
+        let (mut consumed, propagated) = turbomcp_core::meta::partition(meta.clone());
         // Everything the client said about itself, `description`, `icons`
         // and `websiteUrl` included.
         if let Some(info) = consumed
-            .get(meta::keys::CLIENT_INFO)
-            .and_then(|v| serde_json::from_value::<Implementation>(v.clone()).ok())
+            .remove(meta::keys::CLIENT_INFO)
+            .and_then(|v| serde_json::from_value::<Implementation>(v).ok())
         {
             ctx = ctx.with_client_info(info);
         }
-        if let Some(caps) = consumed.get(meta::keys::CLIENT_CAPABILITIES) {
-            ctx.client_capabilities = Some(Arc::new(caps.clone()));
+        if let Some(caps) = consumed.remove(meta::keys::CLIENT_CAPABILITIES) {
+            ctx.client_capabilities = Some(Arc::new(caps));
         }
         ctx = ctx.with_propagated_meta(propagated);
     }
