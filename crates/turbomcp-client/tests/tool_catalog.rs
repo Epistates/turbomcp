@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, split};
-use turbomcp_client::{Client, ClientBuilder, ClientError, ConnectMode};
+use turbomcp_client::{Client, ClientBuilder, ConnectMode};
 use turbomcp_core::codec::DefaultCodec;
 use turbomcp_service::io::LineTransport;
 use turbomcp_wire_check::CheckedTransport;
@@ -176,83 +176,90 @@ async fn a_caller_paging_by_hand_gets_no_hidden_listing() {
     );
 }
 
-fn search_with_output(schema: Value) -> Value {
-    json!({ "name": "search", "inputSchema": { "type": "object" }, "outputSchema": schema })
-}
+/// Holding results to their tool's `outputSchema` (`schema-validation`).
+#[cfg(feature = "schema-validation")]
+mod output_schema {
+    use super::*;
+    use turbomcp_client::ClientError;
 
-fn requires(field: &str, kind: &str) -> Value {
-    json!({
-        "type": "object",
-        "properties": { field: { "type": kind } },
-        "required": [field]
-    })
-}
+    fn search_with_output(schema: Value) -> Value {
+        json!({ "name": "search", "inputSchema": { "type": "object" }, "outputSchema": schema })
+    }
 
-fn structured(frame: &Value) -> Value {
-    result(
-        frame,
+    fn requires(field: &str, kind: &str) -> Value {
         json!({
-            "content": [{ "type": "text", "text": "{\"s\":\"x\"}" }],
-            "structuredContent": { "s": "x" }
-        }),
-    )
-}
-
-/// A server redeployed with a new `outputSchema`, and no notification to
-/// say so: the result that breaks the old schema is checked against the
-/// new one, after one listing, and accepted. Every call used to fail until
-/// someone listed the tools again by hand.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_result_breaking_a_stale_output_schema_is_checked_against_the_fresh_one() {
-    let lists = Arc::new(AtomicUsize::new(0));
-    let client = connect(Arc::clone(&lists), |method, frame, n| match method {
-        "tools/list" if n == 1 => vec![result(
-            frame,
-            json!({ "tools": [search_with_output(requires("n", "integer"))] }),
-        )],
-        "tools/list" => vec![result(
-            frame,
-            json!({ "tools": [search_with_output(requires("s", "string"))] }),
-        )],
-        "tools/call" => vec![structured(frame)],
-        other => panic!("unexpected method {other}"),
-    })
-    .await;
-    client.list_all_tools().await.unwrap();
-
-    for _ in 0..3 {
-        let result = client
-            .call_tool("search", Map::new())
-            .await
-            .expect("the result fits the server's current schema");
-        assert_eq!(result.structured_content, Some(json!({ "s": "x" })));
+            "type": "object",
+            "properties": { field: { "type": kind } },
+            "required": [field]
+        })
     }
-    assert_eq!(lists.load(SeqCst), 2, "one listing found the new schema");
-}
 
-/// A result that breaks a schema the server still lists is refused, and
-/// the schema is checked again only once: a server that keeps breaking its
-/// own schema doesn't cost a listing per call.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_result_breaking_a_current_output_schema_is_refused() {
-    let lists = Arc::new(AtomicUsize::new(0));
-    let client = connect(Arc::clone(&lists), |method, frame, _| match method {
-        "tools/list" => vec![result(
+    fn structured(frame: &Value) -> Value {
+        result(
             frame,
-            json!({ "tools": [search_with_output(requires("n", "integer"))] }),
-        )],
-        "tools/call" => vec![structured(frame)],
-        other => panic!("unexpected method {other}"),
-    })
-    .await;
-    client.list_all_tools().await.unwrap();
-
-    for _ in 0..3 {
-        let err = client
-            .call_tool("search", Map::new())
-            .await
-            .expect_err("the result breaks the schema");
-        assert!(matches!(err, ClientError::OutputSchema { .. }), "{err:?}");
+            json!({
+                "content": [{ "type": "text", "text": "{\"s\":\"x\"}" }],
+                "structuredContent": { "s": "x" }
+            }),
+        )
     }
-    assert_eq!(lists.load(SeqCst), 2, "the schema was checked again once");
+
+    /// A server redeployed with a new `outputSchema`, and no notification to
+    /// say so: the result that breaks the old schema is checked against the
+    /// new one, after one listing, and accepted. Every call used to fail until
+    /// someone listed the tools again by hand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_result_breaking_a_stale_output_schema_is_checked_against_the_fresh_one() {
+        let lists = Arc::new(AtomicUsize::new(0));
+        let client = connect(Arc::clone(&lists), |method, frame, n| match method {
+            "tools/list" if n == 1 => vec![result(
+                frame,
+                json!({ "tools": [search_with_output(requires("n", "integer"))] }),
+            )],
+            "tools/list" => vec![result(
+                frame,
+                json!({ "tools": [search_with_output(requires("s", "string"))] }),
+            )],
+            "tools/call" => vec![structured(frame)],
+            other => panic!("unexpected method {other}"),
+        })
+        .await;
+        client.list_all_tools().await.unwrap();
+
+        for _ in 0..3 {
+            let result = client
+                .call_tool("search", Map::new())
+                .await
+                .expect("the result fits the server's current schema");
+            assert_eq!(result.structured_content, Some(json!({ "s": "x" })));
+        }
+        assert_eq!(lists.load(SeqCst), 2, "one listing found the new schema");
+    }
+
+    /// A result that breaks a schema the server still lists is refused, and
+    /// the schema is checked again only once: a server that keeps breaking its
+    /// own schema doesn't cost a listing per call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_result_breaking_a_current_output_schema_is_refused() {
+        let lists = Arc::new(AtomicUsize::new(0));
+        let client = connect(Arc::clone(&lists), |method, frame, _| match method {
+            "tools/list" => vec![result(
+                frame,
+                json!({ "tools": [search_with_output(requires("n", "integer"))] }),
+            )],
+            "tools/call" => vec![structured(frame)],
+            other => panic!("unexpected method {other}"),
+        })
+        .await;
+        client.list_all_tools().await.unwrap();
+
+        for _ in 0..3 {
+            let err = client
+                .call_tool("search", Map::new())
+                .await
+                .expect_err("the result breaks the schema");
+            assert!(matches!(err, ClientError::OutputSchema { .. }), "{err:?}");
+        }
+        assert_eq!(lists.load(SeqCst), 2, "the schema was checked again once");
+    }
 }

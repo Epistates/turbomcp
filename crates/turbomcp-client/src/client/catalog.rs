@@ -470,6 +470,7 @@ impl Prepared {
 mod tool_facts_tests {
     use super::*;
 
+    #[cfg(feature = "schema-validation")]
     fn with_output(schema: Value) -> neutral::Tool {
         neutral::Tool::new("t", json!({ "type": "object" })).with_output_schema(schema)
     }
@@ -477,6 +478,7 @@ mod tool_facts_tests {
     /// A server that re-lists on every change doesn't make each listing
     /// compile every schema again.
     #[test]
+    #[cfg(feature = "schema-validation")]
     fn an_unchanged_output_schema_is_compiled_once() {
         let tool =
             with_output(json!({ "type": "object", "properties": { "n": { "type": "integer" } } }));
@@ -500,6 +502,7 @@ mod tool_facts_tests {
     /// A server's `outputSchema` gets the budget every compile site shares;
     /// over it, the tool stays callable and its results go unvalidated.
     #[test]
+    #[cfg(feature = "schema-validation")]
     fn an_output_schema_over_the_budget_is_not_compiled() {
         let mut deep = json!({ "type": "object" });
         for _ in 0..turbomcp_core::budget::MAX_SCHEMA_DEPTH {

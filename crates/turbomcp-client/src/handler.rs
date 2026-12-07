@@ -1515,6 +1515,7 @@ mod must_tests {
 
     /// A form answer that breaks the schema it was asked for is not sent.
     #[tokio::test]
+    #[cfg(feature = "schema-validation")]
     async fn a_form_answer_must_match_its_schema() {
         struct Sloppy;
         #[async_trait]
