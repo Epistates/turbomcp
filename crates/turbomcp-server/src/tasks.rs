@@ -20,7 +20,9 @@
 //!   finishing, then deleted ("servers MAY mark a task as `failed` at any
 //!   point after the TTL elapses, and subsequently delete it");
 //! - a full registry makes room by dropping the oldest finished task, never a
-//!   running one, and one owner can hold only so many running tasks.
+//!   running one, and one owner can hold only so many running tasks. A task
+//!   whose work goes on after it was cancelled still runs until the work
+//!   stops, for both.
 //!
 //! Every read and write but [`complete`](TaskBackend::complete) and
 //! [`request_input`](TaskBackend::request_input), which come from the task's
@@ -322,31 +324,37 @@ impl TaskWork {
         } = self;
         let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
         let fut = async move {
-            let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
-            let outcome = tokio::select! {
-                // `tasks/cancel`, expiry purge in `TaskStore::live()`, or
-                // session teardown already transitioned the record; notify
-                // subscribers immediately and give the handler a short
-                // cooperative grace window to unwind cleanly before dropping
-                // it.
-                () = cancel.cancelled() => {
-                    on_terminal(task_id).await;
-                    let _ = tokio::time::timeout(Duration::from_millis(250), work).await;
-                    return;
+            store.work_started(&task_id).await;
+            {
+                let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
+                let outcome = tokio::select! {
+                    // `tasks/cancel`, expiry purge in `TaskStore::live()`, or
+                    // session teardown already transitioned the record.
+                    () = cancel.cancelled() => None,
+                    // Out of time: stop the work and fail the task now.
+                    () = ttl_elapsed(max_run_ms) => {
+                        cancel.cancel();
+                        Some(TaskOutcome::expired(max_run_ms.unwrap_or_default()))
+                    }
+                    // Catch panics so a panicking handler never leaves the
+                    // task permanently `working`.
+                    out = &mut work => Some(map_result(out)),
+                };
+                match outcome {
+                    Some(outcome) => {
+                        store.complete(&task_id, outcome).await;
+                        on_terminal(task_id.clone()).await;
+                    }
+                    // Notify subscribers at once, then give the handler a
+                    // short cooperative grace window to unwind cleanly before
+                    // dropping it.
+                    None => {
+                        on_terminal(task_id.clone()).await;
+                        let _ = tokio::time::timeout(Duration::from_millis(250), work).await;
+                    }
                 }
-                // Out of time: stop the work and fail the task now.
-                () = ttl_elapsed(max_run_ms) => {
-                    cancel.cancel();
-                    TaskOutcome::expired(max_run_ms.unwrap_or_default())
-                }
-                // Catch panics so a panicking handler never leaves the task
-                // permanently `working`.
-                out = &mut work => {
-                    map_result(out)
-                }
-            };
-            store.complete(&task_id, outcome).await;
-            on_terminal(task_id).await;
+            }
+            store.work_ended(&task_id).await;
         };
         tokio::spawn(tracing::Instrument::instrument(fut, span))
     }
@@ -493,6 +501,19 @@ pub trait TaskBackend: Send + Sync {
     /// of them. The default does nothing, which suits a backend whose tasks
     /// outlive sessions by design.
     async fn end_session(&self, _session_id: &SessionId) {}
+
+    /// The task's work has started ([`TaskWork`] says so first thing). A
+    /// backend that limits how many tasks an owner runs counts the task
+    /// against that limit until [`work_ended`](Self::work_ended), even once
+    /// it is terminal: a handler that goes on after `tasks/cancel`, while it
+    /// unwinds, still runs, and a client that cancels a task to start
+    /// another mustn't run more at once than the limit. The default does
+    /// nothing.
+    async fn work_started(&self, _task_id: &str) {}
+
+    /// The task's work has ended: it returned, or it was dropped once it ran
+    /// out of time or past its cancellation grace. The default does nothing.
+    async fn work_ended(&self, _task_id: &str) {}
 }
 
 /// A task's in-execution input state: what its work is waiting on.
@@ -535,6 +556,13 @@ struct Entry {
     /// Serialized byte size of `outcome` (for global `max_total_bytes` budget).
     outcome_bytes: usize,
     cancel: CancellationToken,
+    /// Its work has started and not yet ended (see
+    /// [`TaskBackend::work_started`]): the task holds its running slot, and
+    /// stays, however it finished.
+    work_running: bool,
+    /// Its session ended while its work ran: kept only to hold its slot,
+    /// and gone when the work ends.
+    forgotten: bool,
     /// Wakes `wait_result` on every transition; dropped with the entry.
     notify: watch::Sender<()>,
     inputs: Inputs,
@@ -576,9 +604,21 @@ impl Entry {
         !self.status.is_terminal() && self.deadline().is_some_and(|deadline| now >= deadline)
     }
 
+    /// Counts against its owner's running limit: not yet finished, or its
+    /// work still unwinding after it was.
+    fn holds_slot(&self) -> bool {
+        !self.status.is_terminal() || self.work_running
+    }
+
+    /// When it finished, if it did and its work is over, so only a stored
+    /// result is left of it.
+    fn settled_at(&self) -> Option<Instant> {
+        self.finished.filter(|_| !self.work_running)
+    }
+
     /// Finished, and kept for a full TTL since.
     fn collectable(&self, now: Instant) -> bool {
-        match (self.finished, self.ttl()) {
+        match (self.settled_at(), self.ttl()) {
             (Some(finished), Some(ttl)) => now.duration_since(finished) > ttl,
             _ => false,
         }
@@ -745,7 +785,9 @@ impl TaskStore {
     }
 
     /// Let one owner have at most `limit` tasks running at once ("Enforce
-    /// limits on concurrent tasks per requestor").
+    /// limits on concurrent tasks per requestor"). A cancelled task whose
+    /// handler is still unwinding counts until it stops (see
+    /// [`TaskBackend::work_started`]).
     #[must_use]
     pub fn with_owner_limit(mut self, limit: usize) -> Self {
         self.owner_limit = limit.max(1);
@@ -877,7 +919,7 @@ fn owned<'a>(
     id: &str,
 ) -> Result<&'a mut Entry, TaskError> {
     match map.get_mut(id) {
-        Some(entry) if &entry.owner == owner => Ok(entry),
+        Some(entry) if &entry.owner == owner && !entry.forgotten => Ok(entry),
         _ => Err(TaskError::NotFound),
     }
 }
@@ -893,7 +935,7 @@ impl TaskBackend for TaskStore {
         let mut map = self.live();
         let running = map
             .values()
-            .filter(|e| !e.status.is_terminal())
+            .filter(|e| e.holds_slot())
             .filter(|e| match &task.quota_key {
                 Some(key) => e.quota_key.as_ref() == Some(key),
                 None => &e.owner == owner,
@@ -907,7 +949,7 @@ impl TaskBackend for TaskStore {
             // makes room. Running tasks are never evicted.
             let oldest_finished = map
                 .iter()
-                .filter_map(|(id, e)| e.finished.map(|at| (at, id.clone())))
+                .filter_map(|(id, e)| e.settled_at().map(|at| (at, id.clone())))
                 .min()
                 .map(|(_, id)| id);
             match oldest_finished {
@@ -947,6 +989,8 @@ impl TaskBackend for TaskStore {
             cancel,
             notify: watch::channel(()).0,
             inputs: Inputs::default(),
+            work_running: false,
+            forgotten: false,
         };
         let snapshot = entry.snapshot(&id);
         map.insert(id, entry);
@@ -996,7 +1040,7 @@ impl TaskBackend for TaskStore {
         while total.saturating_add(outcome_bytes) > self.max_total_bytes {
             let oldest = map
                 .iter()
-                .filter(|(id, e)| id.as_str() != task_id && e.finished.is_some())
+                .filter(|(id, e)| id.as_str() != task_id && e.settled_at().is_some())
                 .min_by_key(|(_, e)| e.finished)
                 .map(|(id, e)| (id.clone(), e.outcome_bytes));
             match oldest {
@@ -1062,7 +1106,7 @@ impl TaskBackend for TaskStore {
         let key = |id: &String, e: &Entry| (e.seq, id.clone());
         let mut all: Vec<((u64, String), &Entry)> = map
             .iter()
-            .filter(|(_, e)| &e.owner == owner)
+            .filter(|(_, e)| &e.owner == owner && !e.forgotten)
             .map(|(id, e)| (key(id, e), e))
             .filter(|(k, _)| after.as_ref().is_none_or(|after| k > after))
             .collect();
@@ -1217,8 +1261,26 @@ impl TaskBackend for TaskStore {
             if !e.status.is_terminal() {
                 e.cancel.cancel();
             }
-            false
+            // Work still unwinding keeps its slot (see `work_started`).
+            e.forgotten = true;
+            e.work_running
         });
+    }
+
+    async fn work_started(&self, task_id: &str) {
+        if let Some(entry) = self.lock().get_mut(task_id) {
+            entry.work_running = true;
+        }
+    }
+
+    async fn work_ended(&self, task_id: &str) {
+        let mut map = self.lock();
+        if let Some(entry) = map.get_mut(task_id) {
+            entry.work_running = false;
+            if entry.forgotten {
+                map.remove(task_id);
+            }
+        }
     }
 }
 
@@ -1239,6 +1301,80 @@ mod tests {
         s.create(owner, NewTask::new(ttl_ms), CancellationToken::new())
             .await
             .unwrap()
+    }
+
+    /// Spawn work for `task_id` that has started when this returns, ignores
+    /// its token, and ends when the returned sender fires.
+    async fn stubborn_work(
+        s: &Arc<TaskStore>,
+        task_id: &str,
+        cancel: CancellationToken,
+    ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (started_tx, started) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let store: Arc<dyn TaskBackend> = s.clone();
+        let work = TaskWork::new(store, task_id, cancel).spawn(
+            async move {
+                let _ = started_tx.send(());
+                let _ = released.await;
+            },
+            |_| TaskOutcome::Completed(json!({})),
+            |_| async {},
+        );
+        started.await.unwrap();
+        (release, work)
+    }
+
+    /// A handler going on after `tasks/cancel` still runs, so its task keeps
+    /// its owner's running slot until it stops: cancelling a task to start
+    /// another can't run more at once than the limit.
+    #[tokio::test]
+    async fn a_cancelled_task_holds_its_slot_while_its_work_unwinds() {
+        let s = Arc::new(TaskStore::default().with_owner_limit(1));
+        let cancel = CancellationToken::new();
+        let task = s
+            .create(&sess(), NewTask::new(None), cancel.clone())
+            .await
+            .unwrap();
+        let (release, work) = stubborn_work(&s, &task.task_id, cancel).await;
+        s.cancel(&sess(), &task.task_id).await.unwrap();
+        assert!(matches!(
+            s.create(&sess(), NewTask::new(None), CancellationToken::new())
+                .await,
+            Err(TaskError::OwnerLimitReached)
+        ));
+        release.send(()).unwrap();
+        work.await.unwrap();
+        create(&s, &sess(), None).await;
+    }
+
+    /// A session that ends while a task's work unwinds leaves nothing anyone
+    /// can read, but the task keeps its slot under its caller's quota key
+    /// until the work stops, and is gone then.
+    #[tokio::test]
+    async fn an_ended_sessions_unwinding_task_holds_its_quota_slot() {
+        let s = Arc::new(TaskStore::default().with_owner_limit(1));
+        let at = || NewTask::new(None).with_quota_key(Some("192.0.2.1".to_owned()));
+        let cancel = CancellationToken::new();
+        let task = s.create(&session("a"), at(), cancel.clone()).await.unwrap();
+        let (release, work) = stubborn_work(&s, &task.task_id, cancel).await;
+        s.end_session(&"a".into()).await;
+        assert!(matches!(
+            s.get(&session("a"), &task.task_id).await,
+            Err(TaskError::NotFound)
+        ));
+        assert!(s.list(&session("a"), None, 10).await.unwrap().0.is_empty());
+        assert!(matches!(
+            s.create(&session("b"), at(), CancellationToken::new())
+                .await,
+            Err(TaskError::OwnerLimitReached)
+        ));
+        release.send(()).unwrap();
+        work.await.unwrap();
+        s.create(&session("b"), at(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(s.lock().len(), 1);
     }
 
     /// A result over the byte bound fails its task with an error saying so,
