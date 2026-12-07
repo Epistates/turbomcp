@@ -64,13 +64,13 @@ let jwk = public_key_to_jwk(&key_pair.public_key)?;
 
 ```toml
 [dependencies]
-turbomcp-dpop = "3.7.2"
+turbomcp-dpop = "3.7.3"
 
 # With Redis storage
-turbomcp-dpop = { version = "3.7.2", features = ["redis-storage"] }
+turbomcp-dpop = { version = "3.7.3", features = ["redis-storage"] }
 
 # With HSM support
-turbomcp-dpop = { version = "3.7.2", features = ["hsm"] }
+turbomcp-dpop = { version = "3.7.3", features = ["hsm"] }
 ```
 
 ## Feature Flags

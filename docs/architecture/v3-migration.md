@@ -12,7 +12,7 @@ TurboMCP 3.0 introduces a **Zero Boilerplate** architecture using procedural mac
 
 ```toml
 [dependencies]
-turbomcp = "3.7.2"
+turbomcp = "3.7.3"
 tokio = { version = "1", features = ["full"] }
 ```
 

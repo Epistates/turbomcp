@@ -518,7 +518,7 @@ Examples:
 
 ## Development Status
 
-**Current Version:** 3.7.2 (tracks the TurboMCP workspace)
+**Current Version:** 3.7.3 (tracks the TurboMCP workspace)
 **Transport Coverage:**
 - [x] **Backends:** STDIO, Streamable HTTP, TCP, Unix domain sockets, WebSocket
 - [x] **Frontends:** Streamable HTTP, STDIO, WebSocket (`RuntimeProxy`)

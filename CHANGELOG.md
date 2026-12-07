@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.3] - 2026-12-07
+
+A security patch: one crafted message could abort a TurboMCP server.
+TurboMCP now requires the `serde_json` release that fixes it
+(RUSTSEC-2026-0650) and RUSTSEC-2026-0649.
+
 ### Security
 
 - **One message could abort a server.** `serde_json` before 1.0.157 let

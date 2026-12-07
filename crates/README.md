@@ -322,29 +322,29 @@ Additional crates rounding out the v3 ecosystem:
 ### Complete Framework (Recommended)
 ```toml
 [dependencies]
-turbomcp = "3.7.2"
+turbomcp = "3.7.3"
 ```
 
 ### Specific Layers Only
 ```toml
 [dependencies]
 # For building custom servers
-turbomcp-server = "3.7.2"
-turbomcp-transport = "3.7.2"
+turbomcp-server = "3.7.3"
+turbomcp-transport = "3.7.3"
 
 # For building custom clients
-turbomcp-client = "3.7.2"
-turbomcp-protocol = "3.7.2"
+turbomcp-client = "3.7.3"
+turbomcp-protocol = "3.7.3"
 
 # For low-level protocol work
-turbomcp-protocol = "3.7.2"
+turbomcp-protocol = "3.7.3"
 
 # For a single transport (minimal deps)
-turbomcp-stdio = "3.7.2"
-turbomcp-transport-traits = "3.7.2"
+turbomcp-stdio = "3.7.3"
+turbomcp-transport-traits = "3.7.3"
 
 # For no_std / WASM targets
-turbomcp-core = "3.7.2"
+turbomcp-core = "3.7.3"
 ```
 
 ### Development Tools
