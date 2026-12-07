@@ -17,6 +17,13 @@
 //!   and this time the bridge answers it at once. Questions are keyed by
 //!   their content and order, so the retry finds its answer.
 //!
+//!   Replaying the call is correct only for an upstream that asks the same
+//!   question each time and whose work before asking is safe to repeat. A
+//!   question that changes between runs (a URL with a fresh state token, a
+//!   message with a timestamp) is a new question, put to the caller again,
+//!   never answered with what they said to another; past
+//!   [`MAX_QUESTIONS`] in one call the bridge gives up.
+//!
 //! A request the upstream client can't attribute (several calls in flight
 //! on a transport that doesn't say whose it is) is refused, never shown to
 //! a caller it may not belong to.
@@ -41,9 +48,8 @@ use turbomcp_server::ClientHandle;
 /// [`Bridge::key`]).
 const MAX_QUESTIONS: usize = 16;
 
-/// The most questions one proxied call may ask in all, counting repeats: a
-/// URL elicitation is keyed by order alone, so an upstream asking it over
-/// and over is one distinct question.
+/// The most questions one proxied call may ask in all, counting repeats: an
+/// upstream asking one question over and over is one distinct question.
 const MAX_ASKS: u32 = 4 * MAX_QUESTIONS as u32;
 
 /// Bounded grace for an MRTR-aborted inbound handler to observe cancellation
@@ -252,10 +258,15 @@ impl Bridge {
         ctx: &HandlerContext,
         mut request: neutral::ElicitUrlParams,
     ) -> ClientResult<neutral::ElicitOutcome> {
-        // Keyed by order alone: an upstream may mint a fresh elicitation id
-        // (or URL token) every time it runs, and the answer carries no
-        // content a mismatch could misplace.
-        let key = self.key("elicit_url", &serde_json::Value::Null)?;
+        // Keyed by the URL and the message: the caller's answer is consent to
+        // visit that URL, and a retry that brings a different one (a fresh
+        // state token, another page) asks the caller again rather than
+        // replaying their consent onto a URL they never saw. The id is left
+        // out: an upstream may mint a new one each run for the same URL.
+        let key = self.key(
+            "elicit_url",
+            &serde_json::json!({ "url": &request.url, "message": &request.message }),
+        )?;
         let elicitation_id = request.elicitation_id.clone();
         if let Some(id) = &elicitation_id {
             // Bind `elicitation_id` exclusively to this caller: refuse if an
@@ -273,10 +284,12 @@ impl Bridge {
         }
         request.message = self.attributed(request.message);
         let asked = self.inner.handle.elicit_url(&key, request).await;
-        if let Err(ref e) = asked
-            && !matches!(e, McpError::InputRequired)
-            && let Some(id) = &elicitation_id
-        {
+        // Only an accepted URL flow goes on to finish out of band. Anything
+        // else frees the id at once; that includes asking a `2026-07-28`
+        // caller, which ends this run: the retry runs the call again, and an
+        // upstream that reuses its id must not find it taken by this one.
+        let accepted = matches!(&asked, Ok(o) if o.action == neutral::ElicitAction::Accept);
+        if !accepted && let Some(id) = &elicitation_id {
             self.inner.completions.invalidate(id);
         }
         self.settle(ctx, asked)
@@ -434,6 +447,36 @@ mod tests {
             next_key(&mut asked, "elicit_url", &serde_json::Value::Null).unwrap();
         }
         assert!(next_key(&mut asked, "elicit_url", &serde_json::Value::Null).is_err());
+    }
+
+    /// A URL elicitation's answer is consent to that URL: another URL is
+    /// another question, whatever its order.
+    #[test]
+    fn a_url_question_is_keyed_by_its_url() {
+        let url = |u: &str| json!({ "url": u, "message": "Sign in" });
+        let mut first = HashMap::new();
+        let mut retry = HashMap::new();
+        let a = next_key(
+            &mut first,
+            "elicit_url",
+            &url("https://a.example/x?state=1"),
+        )
+        .unwrap();
+        let same = next_key(
+            &mut retry,
+            "elicit_url",
+            &url("https://a.example/x?state=1"),
+        )
+        .unwrap();
+        let mut other = HashMap::new();
+        let b = next_key(
+            &mut other,
+            "elicit_url",
+            &url("https://a.example/x?state=2"),
+        )
+        .unwrap();
+        assert_eq!(a, same);
+        assert_ne!(a, b);
     }
 
     /// RFC 8785 canonical JSON + SHA-256 produces identical digests regardless

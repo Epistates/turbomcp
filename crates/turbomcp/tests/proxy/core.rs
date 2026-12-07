@@ -1136,3 +1136,134 @@ async fn a_subscription_reaches_only_an_upstream_that_serves_it() {
         );
     }
 }
+
+/// Sends the caller to a sign-in page, under a fixed elicitation id. With
+/// `fresh`, each run's URL carries a new state token, as an OAuth-style
+/// flow's does.
+#[derive(Clone)]
+struct SignIn {
+    fresh: bool,
+    runs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[server(name = "sign-in", version = "1.0.0")]
+impl SignIn {
+    /// Asks the caller to sign in.
+    #[tool]
+    async fn sign_in(&self, ctx: &CallToolContext) -> McpResult<String> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let url = if self.fresh {
+            format!("https://auth.example/sign-in?state={run}")
+        } else {
+            "https://auth.example/sign-in".to_owned()
+        };
+        let outcome = ctx
+            .client
+            .elicit_url(
+                "sign-in",
+                neutral::ElicitUrlParams::new("Sign in", url).with_elicitation_id("fixed-id"),
+            )
+            .await?;
+        Ok(format!("{:?}", outcome.action))
+    }
+}
+
+/// Accepts every URL it is sent to, keeping them.
+#[derive(Clone, Default)]
+struct Visits(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl ElicitationHandler for Visits {
+    async fn elicit(
+        &self,
+        _ctx: &turbomcp::client::HandlerContext,
+        _request: neutral::ElicitParams,
+    ) -> ClientResult<neutral::ElicitOutcome> {
+        Ok(neutral::ElicitOutcome::new(
+            neutral::ElicitAction::Decline,
+            Map::new(),
+        ))
+    }
+
+    fn supports_url_mode(&self) -> bool {
+        true
+    }
+
+    async fn elicit_url(
+        &self,
+        _ctx: &turbomcp::client::HandlerContext,
+        request: neutral::ElicitUrlParams,
+    ) -> ClientResult<neutral::ElicitOutcome> {
+        self.0.lock().unwrap().push(request.url);
+        Ok(neutral::ElicitOutcome::new(
+            neutral::ElicitAction::Accept,
+            Map::new(),
+        ))
+    }
+}
+
+/// A `2026-07-28` caller answers a bridged URL elicitation on its retry,
+/// which runs the upstream call again: an upstream that keeps its
+/// elicitation id finds it free, and the call completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_url_elicitation_may_reuse_its_id() {
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remote = remote(
+        SignIn {
+            fresh: false,
+            runs: Arc::clone(&runs),
+        }
+        .into_server(),
+        ConnectMode::Stateful,
+    )
+    .await;
+    let visits = Visits::default();
+    let client = turbomcp::testing::connect(
+        remote.into_server().with_verbose_internal_errors(),
+        ClientBuilder::new("ada", "1.0.0")
+            .with_connect_mode(ConnectMode::Stateless)
+            .with_elicitation(visits.clone()),
+    )
+    .await
+    .unwrap();
+    let result = client.call_tool("sign_in", Map::new()).await.unwrap();
+    assert_eq!(
+        result.text_content().as_deref(),
+        Some("Accept"),
+        "{result:?}"
+    );
+    assert_eq!(visits.0.lock().unwrap().len(), 1);
+}
+
+/// The caller's consent to one URL is never replayed as consent to another:
+/// a retry whose URL changed puts the new URL to the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_to_one_url_is_not_consent_to_another() {
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remote = remote(
+        SignIn {
+            fresh: true,
+            runs: Arc::clone(&runs),
+        }
+        .into_server(),
+        ConnectMode::Stateful,
+    )
+    .await;
+    let visits = Visits::default();
+    let client = turbomcp::testing::connect(
+        remote.into_server().with_verbose_internal_errors(),
+        ClientBuilder::new("ada", "1.0.0")
+            .with_connect_mode(ConnectMode::Stateless)
+            .with_elicitation(visits.clone()),
+    )
+    .await
+    .unwrap();
+    // An upstream that asks something new every run never settles; what
+    // matters is who was asked what.
+    let _ = client.call_tool("sign_in", Map::new()).await;
+    let visits = visits.0.lock().unwrap();
+    assert!(
+        visits.contains(&"https://auth.example/sign-in?state=2".to_owned()),
+        "the second run's URL was answered without the caller seeing it: {visits:?}"
+    );
+}
