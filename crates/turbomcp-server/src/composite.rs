@@ -1393,7 +1393,7 @@ impl WithResources for CompositeServer {
                 continue;
             };
             match fut.await {
-                Err(McpError::ResourceNotFound(_)) => continue,
+                Err(e) if matches!(e.without_data(), McpError::ResourceNotFound(_)) => continue,
                 other => return other,
             }
         }

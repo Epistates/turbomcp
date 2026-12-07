@@ -46,7 +46,7 @@ pub mod scopes;
 pub use cancellation::{CancellationToken, DropGuard};
 pub use context::{Extensions, Implementation, LogLevel, RequestContext, TraceContext};
 pub use envelope::{ConnectionClosed, ConnectionId, McpRequest, ObservedHeaders, SessionId};
-pub use error::{McpError, McpResult, codes};
+pub use error::{McpError, McpErrorWithData, McpResult, codes};
 pub use icon::{Icon, IconTheme};
 pub use identity::{Claims, Identity, IdentityClaims};
 pub use jsonrpc::{

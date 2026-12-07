@@ -535,9 +535,12 @@ impl<S: McpServerCore> MethodRouter<S> {
                 Err(e @ McpError::ToolExecutionFailed { .. }) => {
                     Ok(neutral::CallToolResult::error(e.to_string()))
                 }
-                Err(McpError::InsufficientScope(scopes)) => {
-                    Ok(scope_refusal(challenge.as_ref(), scopes))
-                }
+                Err(e) => match e.without_data() {
+                    McpError::InsufficientScope(scopes) => {
+                        Ok(scope_refusal(challenge.as_ref(), scopes.clone()))
+                    }
+                    _ => Err(e),
+                },
                 other => other,
             }
         }))

@@ -232,15 +232,17 @@ impl<T: Serialize> IntoCallToolResult for Json<T> {
 /// A fallible tool: an error becomes an `is_error` result (spec convention) —
 /// its text is the tool-failure message.
 ///
-/// Four errors keep propagating instead, because they say the call could not
+/// These errors keep propagating instead, because they say the call could not
 /// be made rather than that the tool ran and failed: the MRTR abort sentinel
 /// (the dispatcher answers an `InputRequiredResult`), a missing client
 /// capability (SEP-2575 requires `MissingRequiredClientCapabilityError`,
 /// which a `CallToolResult` cannot express — a client that saw `isError`
 /// would have no way to learn it needs to re-declare and retry), insufficient
 /// scope, which the router turns into a tool error *and* a step-up challenge
-/// for the HTTP transport, and [`McpError::Rpc`], the explicit way to answer
-/// with a protocol error (`McpError::url_elicitation_required`, say).
+/// for the HTTP transport, and [`McpError::Rpc`] or an error with data
+/// attached ([`McpError::with_data`]), the explicit ways to answer with a
+/// protocol error (`McpError::url_elicitation_required`, say): a
+/// `CallToolResult` has nowhere to carry `data`.
 impl<T> IntoCallToolResult for McpResult<T>
 where
     T: IntoCallToolResult,
@@ -252,7 +254,8 @@ where
                 e @ (McpError::InputRequired
                 | McpError::MissingRequiredCapability(_)
                 | McpError::InsufficientScope(_)
-                | McpError::Rpc { .. }),
+                | McpError::Rpc { .. }
+                | McpError::WithData(_)),
             ) => Err(e),
             Err(e) => Ok(neutral::CallToolResult::error(e.to_string())),
         }

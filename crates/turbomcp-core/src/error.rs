@@ -8,6 +8,7 @@
 //! `no_std`: errors impl [`core::error::Error`] (stable since Rust 1.81), so no
 //! `thiserror` dependency is needed and the type works on `wasm32`.
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -189,6 +190,32 @@ pub enum McpError {
     /// error. The codes below are defensive fallbacks only.
     #[doc(hidden)]
     InputRequired,
+    /// A named error with `data` of your own, from
+    /// [`with_data`](Self::with_data). It answers with the named error's
+    /// code, message and HTTP status on each revision, so attaching data
+    /// changes only the `data` member.
+    WithData(Box<McpErrorWithData>),
+}
+
+/// An [`McpError`] carrying `data` attached by [`McpError::with_data`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpErrorWithData {
+    error: McpError,
+    data: serde_json::Value,
+}
+
+impl McpErrorWithData {
+    /// The error the data is attached to.
+    #[must_use]
+    pub const fn error(&self) -> &McpError {
+        &self.error
+    }
+
+    /// The attached data.
+    #[must_use]
+    pub const fn data(&self) -> &serde_json::Value {
+        &self.data
+    }
 }
 
 impl McpError {
@@ -292,17 +319,23 @@ impl McpError {
     /// for operator logs.
     #[must_use]
     pub fn internal_detail(&self) -> Option<&str> {
-        match self {
+        match self.without_data() {
             Self::Internal(detail) => Some(detail),
             _ => None,
         }
     }
 
-    /// Attach `data`. An [`McpError::Rpc`] takes it as is. Any other variant
-    /// carries the `data` the spec defines for its code, so attaching your
-    /// own makes it an `Rpc` with the code it has on the current revision and
-    /// the same message: the same in debug and release builds, where this
-    /// used to panic in one and silently do nothing in the other.
+    /// Attach `data`, the JSON-RPC error's `data` member.
+    ///
+    /// An [`McpError::Rpc`] takes it as is. Any other error keeps its
+    /// variant inside [`McpError::WithData`], so it still answers each
+    /// revision with that revision's code (`resource_not_found` is `-32002`
+    /// on `2025-11-25` and `-32602` on `2026-07-28`) and an internal error is
+    /// still redacted. Where the spec defines `data` for the code
+    /// (`requiredScopes`, `requiredCapabilities`, `supported`, `uri`), an
+    /// object's members are added beside the spec's, which win on a clash,
+    /// and data that isn't an object is not sent. Attaching data again
+    /// replaces it. The MRTR input-required sentinel takes no data.
     #[must_use]
     pub fn with_data(self, value: serde_json::Value) -> Self {
         match self {
@@ -311,11 +344,22 @@ impl McpError {
                 message,
                 data: Some(value),
             },
-            other => Self::Rpc {
-                code: other.jsonrpc_code(&crate::ProtocolVersion::LATEST),
-                message: other.to_string(),
-                data: Some(value),
-            },
+            Self::InputRequired => Self::InputRequired,
+            Self::WithData(attached) => Self::WithData(Box::new(McpErrorWithData {
+                error: attached.error,
+                data: value,
+            })),
+            error => Self::WithData(Box::new(McpErrorWithData { error, data: value })),
+        }
+    }
+
+    /// This error without data attached by [`with_data`](Self::with_data):
+    /// what to match on to ask which error it is.
+    #[must_use]
+    pub fn without_data(&self) -> &Self {
+        match self {
+            Self::WithData(attached) => &attached.error,
+            other => other,
         }
     }
 
@@ -475,6 +519,7 @@ impl McpError {
                 c => c,
             },
             Self::Rpc { code, .. } => *code,
+            Self::WithData(attached) => attached.error.jsonrpc_code(version),
         }
     }
 
@@ -489,7 +534,7 @@ impl McpError {
     /// development diagnostics.
     #[must_use]
     pub fn to_jsonrpc_error(&self, version: &crate::ProtocolVersion) -> crate::JsonRpcError {
-        let message = match self {
+        let message = match self.without_data() {
             Self::Internal(_) => alloc::string::String::from("Internal error"),
             other => other.to_string(),
         };
@@ -551,6 +596,16 @@ impl McpError {
             })),
             Self::InsufficientScope(scopes) => Some(json!({ "requiredScopes": scopes })),
             Self::Rpc { data, .. } => data.clone(),
+            Self::WithData(attached) => Some(match (attached.error.data(), &attached.data) {
+                (Some(serde_json::Value::Object(mut spec)), serde_json::Value::Object(own)) => {
+                    for (key, value) in own {
+                        spec.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                    serde_json::Value::Object(spec)
+                }
+                (Some(spec), _) => spec,
+                (None, own) => own.clone(),
+            }),
             _ => None,
         }
     }
@@ -587,13 +642,14 @@ impl McpError {
             Self::PermissionDenied(_) | Self::InsufficientScope(_) => 403,
             Self::Timeout(_) => 504,
             Self::Transport(_) => 503,
+            Self::WithData(attached) => attached.error.http_status(),
         }
     }
 
     /// Whether a caller may reasonably retry after this error.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Timeout(_) | Self::Transport(_))
+        matches!(self.without_data(), Self::Timeout(_) | Self::Transport(_))
     }
 }
 
@@ -633,6 +689,7 @@ impl fmt::Display for McpError {
             }
             Self::HeaderMismatch(m) => write!(f, "header mismatch: {m}"),
             Self::InputRequired => write!(f, "input required (unintercepted MRTR abort)"),
+            Self::WithData(attached) => attached.error.fmt(f),
         }
     }
 }
@@ -1108,5 +1165,84 @@ mod tests {
         assert!(McpError::timeout("x").is_retryable());
         assert!(McpError::transport("x").is_retryable());
         assert!(!McpError::internal("x").is_retryable());
+    }
+
+    /// Data attached to a named error rides beside it: every revision still
+    /// gets that error's own code, message and status, an internal error is
+    /// still redacted, and the spec's own `data` survives.
+    #[test]
+    fn attached_data_keeps_the_error_it_is_attached_to() {
+        use crate::ProtocolVersion as V;
+        use serde_json::json;
+        let extra = json!({ "hint": "check the spelling" });
+
+        // An `Rpc` takes data as is; every named error keeps its variant.
+        for error in samples()
+            .into_iter()
+            .filter(|e| !matches!(e, McpError::Rpc { .. }))
+        {
+            let with = error.clone().with_data(extra.clone());
+            assert_eq!(with.without_data(), error.without_data(), "{error:?}");
+            assert_eq!(with.http_status(), error.http_status(), "{error:?}");
+            assert_eq!(with.is_retryable(), error.is_retryable(), "{error:?}");
+            assert_eq!(with.to_string(), error.to_string(), "{error:?}");
+            for v in [V::V2025_06_18, V::V2025_11_25, V::V2026_07_28] {
+                let (bare, wire) = (error.to_jsonrpc_error(&v), with.to_jsonrpc_error(&v));
+                assert_eq!(wire.code, bare.code, "{error:?} on {v:?}");
+                assert_eq!(wire.message, bare.message, "{error:?} on {v:?}");
+                let data = wire.data.expect("attached data is sent");
+                assert_eq!(data["hint"], extra["hint"], "{error:?} on {v:?}");
+                if let Some(serde_json::Value::Object(spec)) = bare.data {
+                    for (key, value) in spec {
+                        assert_eq!(data[&key], value, "{error:?} on {v:?} lost {key}");
+                    }
+                }
+            }
+        }
+
+        let gone = McpError::resource_not_found("mem://gone").with_data(extra.clone());
+        assert_eq!(
+            gone.jsonrpc_code(&V::V2025_11_25),
+            codes::LEGACY_RESOURCE_NOT_FOUND
+        );
+        assert_eq!(gone.jsonrpc_code(&V::V2026_07_28), codes::INVALID_PARAMS);
+
+        let internal = McpError::internal("db password rejected").with_data(extra.clone());
+        assert_eq!(internal.internal_detail(), Some("db password rejected"));
+        assert_eq!(
+            internal.to_jsonrpc_error(&V::V2026_07_28).message,
+            "Internal error"
+        );
+
+        // The spec's members win a clash; data that isn't an object can't
+        // sit beside them, and an error with no spec data sends it as is.
+        let clash = McpError::insufficient_scope(["admin"])
+            .with_data(json!({ "requiredScopes": ["nothing"], "realm": "ops" }));
+        assert_eq!(
+            clash.to_jsonrpc_error(&V::V2026_07_28).data,
+            Some(json!({ "requiredScopes": ["admin"], "realm": "ops" }))
+        );
+        let scalar = McpError::resource_not_found("mem://gone").with_data(json!(7));
+        assert_eq!(
+            scalar.to_jsonrpc_error(&V::V2026_07_28).data,
+            Some(json!({ "uri": "mem://gone" }))
+        );
+        assert_eq!(
+            McpError::permission_denied("no")
+                .with_data(json!(7))
+                .to_jsonrpc_error(&V::V2026_07_28)
+                .data,
+            Some(json!(7))
+        );
+
+        // Attaching again replaces; the sentinel takes none.
+        let twice = McpError::timeout("slow")
+            .with_data(json!(1))
+            .with_data(json!(2));
+        assert_eq!(twice.to_jsonrpc_error(&V::V2026_07_28).data, Some(json!(2)));
+        assert_eq!(
+            McpError::InputRequired.with_data(json!(1)),
+            McpError::InputRequired
+        );
     }
 }
