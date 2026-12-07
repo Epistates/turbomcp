@@ -420,7 +420,9 @@ impl HttpConfig {
 
     /// Add an allowed `Host`: a host (`mcp.example.com`, `localhost`), which
     /// matches it on any port, or a host and port (`localhost:8080`), which
-    /// matches only that port. By default any `Host` is accepted; once at least one
+    /// matches only that port. By default, an endpoint that [`Http`](crate::Http)
+    /// serves on a loopback address accepts only `localhost`, `127.0.0.1` and
+    /// `[::1]`, and any other endpoint accepts any `Host`. Once at least one
     /// host is allow-listed, a request whose `Host` isn't listed is rejected
     /// with `403`. Combined with [`with_allowed_origin`](Self::with_allowed_origin) this
     /// hardens the server against DNS-rebinding (a spoofed `Host`/`Origin` from
@@ -567,8 +569,11 @@ impl HttpConfig {
     /// `{"status":"draining"}` once shutdown begins, so a load balancer stops
     /// sending new traffic before connections are closed. It needs no
     /// authentication and passes the Origin and Host checks untouched (a load
-    /// balancer sends neither), but it is still subject to the request
-    /// limit, so an endpoint too busy to admit it reads as unhealthy.
+    /// balancer sends neither). It also skips the per-IP rate limit, the
+    /// request pool and the request timeout, so an orchestrator's probes
+    /// still answer when the endpoint is saturated. A connection that carries
+    /// it still counts toward
+    /// [`with_max_connections_per_ip`](Self::with_max_connections_per_ip).
     #[must_use]
     pub fn with_health_check(mut self, path: impl Into<String>) -> Self {
         self.health_path = Some(path.into());
