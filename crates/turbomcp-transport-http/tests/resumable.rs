@@ -630,3 +630,121 @@ async fn the_get_stream_keeps_what_it_missed() {
     );
     assert_ne!(missed.id, first.id);
 }
+
+/// An endpoint that polls, with an event store, and a `2025-06-18` session
+/// on it: the app, its notifier and the session.
+async fn polled_2025_06_18_session() -> (
+    turbomcp_transport_http::HttpService,
+    turbomcp_server::ServerNotifier,
+    String,
+) {
+    let dispatcher = VersionDispatcher::new(Stepped, MethodRouter::new().with_tools());
+    let terminator = dispatcher.session_terminator();
+    let notifier = dispatcher.notifier();
+    let app = service(
+        dispatcher,
+        HttpConfig::new()
+            .with_session_terminator(Arc::new(terminator))
+            .with_event_store(Arc::new(InMemoryEventStore::new()))
+            .with_sse_polling(turbomcp_transport_http::SsePolling::new(
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )),
+    );
+    let init = json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "resume", "version": "1" },
+        }
+    });
+    let opened = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("accept", "application/json, text/event-stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(init.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sid = opened.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    (app, notifier, sid)
+}
+
+/// A `2025-06-18` session's `GET` stream takes its version from the
+/// session, not from a header its client may not send: it opens with no
+/// priming event (whose empty `data` a strict client may parse as JSON),
+/// and polling doesn't cut it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_2025_06_18_get_stream_is_neither_primed_nor_polled() {
+    let (app, notifier, sid) = polled_2025_06_18_session().await;
+    let get = Request::builder()
+        .method("GET")
+        .uri("/mcp")
+        .header(header::ACCEPT, "text/event-stream")
+        .header("mcp-session-id", &sid)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(get).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut buffer = String::new();
+    // Well past the polling cut.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    notifier.tools_list_changed();
+    let first = next_event(&mut body, &mut buffer)
+        .await
+        .expect("the stream is still open");
+    assert_eq!(
+        json_of(&first)["method"],
+        "notifications/tools/list_changed",
+        "the first event is the notification, not a primer or a close: {first:?}"
+    );
+}
+
+/// A resumed `2025-06-18` stream runs to its response too: polling was
+/// filtered on the first connection, but not on a resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_2025_06_18_stream_is_not_polled() {
+    let (app, _notifier, sid) = polled_2025_06_18_session().await;
+    let mut call = call(&sid);
+    call.headers_mut()
+        .insert("MCP-Protocol-Version", "2025-06-18".parse().unwrap());
+    let resp = app.clone().oneshot(call).await.unwrap();
+    let mut body = resp.into_body();
+    let mut buffer = String::new();
+    let first = next_event(&mut body, &mut buffer).await.unwrap();
+    assert_eq!(json_of(&first)["method"], "notifications/progress");
+    drop(body);
+
+    let mut resume = resume(&sid, first.id.as_deref().unwrap());
+    resume
+        .headers_mut()
+        .insert("MCP-Protocol-Version", "2025-06-18".parse().unwrap());
+    let resumed = app.clone().oneshot(resume).await.unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        tokio::time::timeout(Duration::from_secs(5), resumed.into_body().collect())
+            .await
+            .expect("the stream ends")
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        events_of(&text)
+            .iter()
+            .any(|(_, v)| v.get("result").is_some()),
+        "the resumed stream carries the response: {text:?}"
+    );
+    assert!(!text.contains("retry:"), "and isn't polled: {text:?}");
+}

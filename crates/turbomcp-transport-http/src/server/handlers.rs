@@ -771,11 +771,13 @@ where
 /// `GET` with `Last-Event-ID` on a session with an event store: replay the
 /// named stream after that event, then follow it live while its call (or,
 /// for the session's `GET` stream, the stream itself) runs. `slot` is the
-/// connection's place in the stream budget.
+/// connection's place in the stream budget. Polling cuts the connection only
+/// when `pollable`: a `2025-06-18` stream runs to its response.
 pub(super) async fn resume_stream<S>(
     state: &HttpState<S>,
     session: &str,
     last_event_id: &str,
+    pollable: bool,
     slot: StreamSlot,
 ) -> Response {
     let Some(store) = state.event_store.as_deref() else {
@@ -791,7 +793,7 @@ pub(super) async fn resume_stream<S>(
             false,
             events.into_iter().map(|e| (e.seq, e.message)).collect(),
             live,
-            (state.sse_keepalive, state.sse_polling),
+            (state.sse_keepalive, state.sse_polling.filter(|_| pollable)),
             Some(Box::new(slot)),
         ),
         Ok(None) => unknown_event_rejection(last_event_id),
@@ -866,16 +868,28 @@ where
     if state.authenticator.is_some() && state.session_terminator.is_none() {
         return sessions_need_an_owner();
     }
-    if let Some(terminator) = &state.session_terminator {
-        match terminator
-            .owns(&SessionId::new(sid), subject.as_deref())
+    let stored = match &state.session_terminator {
+        Some(terminator) => match terminator
+            .admit(&SessionId::new(sid), subject.as_deref())
             .await
         {
-            Ok(true) => {}
-            Ok(false) => return session_not_found(None),
+            Ok(Some(view)) => view.version,
+            Ok(None) => return session_not_found(None),
             Err(e) => return protocol_error_response(&e, None),
-        }
-    }
+        },
+        None => None,
+    };
+    // A `2025-06-18` stream is neither primed (its client may parse the
+    // empty `data` as JSON) nor cut for polling (that revision's streams run
+    // to their responses), by what the session negotiated, or failing that,
+    // what the header says.
+    let session_version = stored.or_else(|| {
+        version_header(&headers)
+            .ok()
+            .flatten()
+            .map(ProtocolVersion::from_wire)
+    });
+    let unprimed = session_version == Some(ProtocolVersion::V2025_06_18);
     let client = client_key(subject.as_deref(), client_ip);
     let slot = match state.stream_budget.admit(client.clone()) {
         Ok(slot) => slot,
@@ -896,18 +910,12 @@ where
             None => None,
         };
         admission.release();
+        let prime = !unprimed;
         return until(
             expiry,
             match last_event {
-                Some(last) => resume_stream(&state, sid, last, slot).await,
+                Some(last) => resume_stream(&state, sid, last, prime, slot).await,
                 None => {
-                    // Primed on `2025-11-25` only, as a POST's stream is.
-                    let prime = headers
-                        .get(&headers::PROTOCOL_VERSION)
-                        .and_then(|v| v.to_str().ok())
-                        .is_none_or(|v| {
-                            ProtocolVersion::from_wire(v) != ProtocolVersion::V2025_06_18
-                        });
                     resumable_get(&state, store, sid, subject.as_deref(), prime, slot, client).await
                 }
             },
@@ -1073,7 +1081,7 @@ pub(super) async fn resumable_get<S>(
         prime,
         Vec::new(),
         Some(events),
-        (state.sse_keepalive, state.sse_polling),
+        (state.sse_keepalive, state.sse_polling.filter(|_| prime)),
         Some(Box::new(slot)),
     )
 }
