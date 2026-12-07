@@ -10,8 +10,10 @@
 //! `turbomcp-server` are expressed in these types, a new wire revision adds
 //! conversions here without changing any handler.
 //!
-//! Conversions are intentionally one-directional (neutral → wire) and total
-//! (`From`, never failing): a handler can always be serialized to the wire.
+//! Conversions go both ways. Neutral to wire is total (`From`, never
+//! failing), so a handler's result can always be serialized; wire to neutral
+//! is the client's inbound path, narrowing a decoded result to these types.
+//! [`WireType`] wraps both for one chosen revision.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
