@@ -56,8 +56,8 @@ use guards::{
     expires_at, is_json, token_lapsed,
 };
 use reject::{
-    body_read_rejection, deadline_passed, envelope_rejection, insufficient_scope,
-    invalid_frame_response, lapsed_token_rejection, method_not_allowed,
+    body_read_rejection, deadline_passed, envelope_rejection, header_mismatch_rejection,
+    insufficient_scope, invalid_frame_response, lapsed_token_rejection, method_not_allowed,
     method_not_allowed_with_allow, not_acceptable_rejection, protocol_error_response,
     response_on_stateless_wire_rejection, service_unavailable, session_header_rejection,
     session_not_found, session_required_rejection, sessions_need_an_owner, too_many_requests,

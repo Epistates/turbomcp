@@ -295,6 +295,17 @@ where
         // gateway counts as a working call. `server/discover`, like
         // `initialize`, is how a client finds out which of the two it is
         // talking to, so it needs neither.
+        //
+        // An endpoint with no sessions to offer names what is actually
+        // missing: the header 2026-07-28 requires, a header-validation
+        // failure ("initialize a session" points a client at a handshake
+        // this server refuses).
+        if !state.serves_sessions() {
+            return header_mismatch_rejection(
+                request_id(&msg).as_ref(),
+                "missing required MCP-Protocol-Version header",
+            );
+        }
         return session_required_rejection(request_id(&msg).as_ref());
     }
 

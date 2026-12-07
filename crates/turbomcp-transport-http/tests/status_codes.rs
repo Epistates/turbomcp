@@ -215,6 +215,26 @@ async fn a_message_with_neither_a_session_nor_the_envelope_is_400() {
     assert_eq!(v["error"]["code"], codes::NO_ACTIVE_SESSION);
 }
 
+/// On an endpoint with no sessions, a request with neither the header nor
+/// the envelope is missing the header 2026-07-28 requires: `400` with
+/// `-32020`, as Server Validation says, not "initialize a session first",
+/// which sends a client to a handshake this server refuses.
+#[tokio::test]
+async fn a_bare_request_to_a_modern_only_endpoint_is_a_header_mismatch() {
+    let bare = json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {} });
+    let resp = modern_only_app().oneshot(post(bare, &[])).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], 6);
+    assert_eq!(v["error"]["code"], codes::HEADER_MISMATCH, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("MCP-Protocol-Version")),
+        "{v}"
+    );
+}
+
 /// `server/discover` is how a client finds out which wire it is on, so it
 /// needs no session.
 #[tokio::test]
