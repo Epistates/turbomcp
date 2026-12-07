@@ -295,6 +295,7 @@ async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Conne
                 }
             }
         };
+        let outcome = outcome.map_err(refused_credentials);
         let retryable = matches!(
             outcome,
             Err(ProxyError::Connect { .. } | ProxyError::Dial { .. })
@@ -312,6 +313,24 @@ async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Conne
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(5));
     }
+}
+
+/// An upstream that answered the handshake `401` or `403` needs
+/// credentials, which waiting won't bring: a configuration error, reported
+/// as one, where it was retried for `--retry-for` and then called
+/// unreachable.
+fn refused_credentials(error: ProxyError) -> ProxyError {
+    if let ProxyError::Connect { upstream, source } = &error
+        && let turbomcp::client::ClientError::Http(failure) = source.as_ref()
+        && matches!(failure.status, 401 | 403)
+    {
+        return ProxyError::Config(format!(
+            "{upstream} refused the gateway (HTTP {}): it needs credentials; set \
+             `turbomcp.auth` or an `Authorization` header in its entry",
+            failure.status
+        ));
+    }
+    error
 }
 
 /// Resolves on `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` (what `docker stop`

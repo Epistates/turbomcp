@@ -992,3 +992,82 @@ fn a_strict_startup_failure_shuts_every_connected_server_down() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_file(path);
 }
+
+/// An endpoint on loopback that answers every request `status`, until the
+/// test ends.
+fn answering(status: &'static str) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                // The request's head, then as much body as it declares.
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while seen.len() < head_end + length {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            });
+        }
+    });
+    addr
+}
+
+/// A server that refuses the gateway for want of credentials says so at
+/// once: waiting won't bring them. It used to be retried for the whole
+/// `--retry-for` and then reported as unreachable.
+#[test]
+fn a_server_that_needs_credentials_says_so_at_once() {
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let addr = answering(status);
+        let body = serde_json::json!({ "mcpServers": {
+            "locked": { "url": format!("http://{addr}/mcp") },
+        }});
+        let path = config(&format!("locked-{}", &status[..3]), &body.to_string());
+        let started = std::time::Instant::now();
+        let output = turbomcp(&[
+            "proxy",
+            "--config",
+            &path.to_string_lossy(),
+            "--strict",
+            "--retry-for",
+            "20",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{status}: {stderr}");
+        assert!(
+            stderr.contains("needs credentials") && stderr.contains(&status[..3]),
+            "{status}: {stderr}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{status}: retried for {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_file(path);
+    }
+}
