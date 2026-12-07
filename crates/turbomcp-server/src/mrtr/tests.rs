@@ -449,13 +449,24 @@ fn an_expired_state_is_rejected_and_a_live_one_is_not() {
         sealer.open("tools/call", None, &crafted(&sealer, &payload(1))),
         "expired in 1970",
     );
+    // A century from now: far, and on every platform's clock.
+    let far = u64::try_from(
+        (std::time::SystemTime::now() + std::time::Duration::from_secs(100 * 365 * 86_400))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
     assert_eq!(
         sealer
-            .open("tools/call", None, &crafted(&sealer, &payload(u64::MAX)))
+            .open("tools/call", None, &crafted(&sealer, &payload(far)))
             .expect("an unexpired crafted token verifies"),
         json!({ "n": 7 }),
         "the control proves the rejection above was the expiry, not the shape"
     );
+    // An expiry at the edge of `u64` opens or is refused, depending on the
+    // platform's clock range (Windows' is narrower), and never panics.
+    let _ = sealer.open("tools/call", None, &crafted(&sealer, &payload(u64::MAX)));
     // A payload with no `exp` at all is treated as expired, not as
     // "unbounded" — the absent field must not become a forever token.
     assert_uniform_rejection(

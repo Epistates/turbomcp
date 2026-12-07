@@ -301,10 +301,15 @@ impl StateSealer {
                 Some(jti.to_owned())
             }
         };
+        // An expiry this platform's clock can't hold (Windows' range is far
+        // narrower than Unix's) is not one this server issued.
+        let expires = UNIX_EPOCH
+            .checked_add(Duration::from_millis(expires_ms))
+            .ok_or_else(rejected)?;
         Ok(OpenedState {
             data: parsed.get("d").cloned().unwrap_or(Value::Null),
             id,
-            expires: UNIX_EPOCH + Duration::from_millis(expires_ms),
+            expires,
         })
     }
 }
