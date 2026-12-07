@@ -50,7 +50,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`connect_child` failures have their own errors.** A command that can't
   be started is `ClientError::Spawn` (it was `ClientError::Protocol`), and a
   server that exits during the handshake is `ClientError::ServerExited`
-  (it was `ClientError::Closed`).
+  (it was `ClientError::Closed`). Because `Spawn` carries the
+  `std::io::Error`, `ClientError` is no longer `UnwindSafe` or
+  `RefUnwindSafe`.
+- **`McpServerCore::register` takes `&self`.** A hand-written server that
+  overrides it writes `fn register(&self, router: MethodRouter<Self>)`, and
+  code that called `MyServer::register(router)` calls it on a value.
+- **`with_http_client` is gone from `HttpJwks`, `IntrospectionValidator` and
+  `OAuthClient`.** A client handed in whole skipped the network policy (no
+  redirects, the address checks). Customize the one they build with
+  `with_customized_http_client(|builder| builder…)`, or set the policy with
+  `with_network_policy`.
 - **`ProtocolVersion::STATEFUL` is `ProtocolVersion::SUPPORTED_STATEFUL`.**
   `STATELESS` and `is_recognized()` are gone: use `is_stateless()`, and
   `!matches!(version, ProtocolVersion::Unknown(_))`.
