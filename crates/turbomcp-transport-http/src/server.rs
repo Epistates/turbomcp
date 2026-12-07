@@ -740,3 +740,89 @@ async fn accept(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+    use turbomcp_server::{McpServerCore, MethodRouter, VersionDispatcher};
+
+    #[derive(Clone)]
+    struct Empty;
+
+    impl McpServerCore for Empty {
+        fn server_info(&self) -> turbomcp_core::Implementation {
+            turbomcp_core::Implementation::new("empty", "0.1.0")
+        }
+    }
+
+    fn post(session: Option<&str>, body: &serde_json::Value) -> axum::extract::Request {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(session) = session {
+            request = request
+                .header("mcp-session-id", session)
+                .header("mcp-protocol-version", "2025-11-25");
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// Ending a session is the dispatcher's to signal, and it does: it
+    /// cancels the session's calls and closes its `GET` stream. The endpoint
+    /// also kept a cancellation token of its own for every session id a
+    /// request carried, real or made up, and only `DELETE` removed one, so
+    /// the map grew with every session that idled out and every id a client
+    /// invented, and past 4,096 entries it scanned itself on each new one.
+    #[tokio::test]
+    async fn the_endpoint_keeps_only_sessions_with_something_running() {
+        let dispatcher = VersionDispatcher::new(Empty, MethodRouter::new());
+        let config = HttpConfig::new();
+        let state = HttpState::new(&dispatcher, &config);
+        let app = routes(dispatcher, state.clone(), &config);
+
+        let init = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            }
+        });
+        let resp = app.clone().oneshot(post(None, &init)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sid = resp.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        let resp = app.clone().oneshot(post(Some(&sid), &ping)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let get = axum::http::Request::builder()
+            .method("GET")
+            .uri("/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .header("mcp-session-id", &sid)
+            .body(Body::empty())
+            .unwrap();
+        let stream = app.clone().oneshot(get).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        drop(stream);
+
+        // Ids a client made up, on a service with no terminator to vouch
+        // for them.
+        for n in 0..100 {
+            let made_up = format!("made-up-{n}");
+            let _ = app
+                .clone()
+                .oneshot(post(Some(&made_up), &ping))
+                .await
+                .unwrap();
+        }
+        // The one session with something running: its `GET` stream, which
+        // (with the default event store) waits to be resumed.
+        assert_eq!(state.resumable.sessions_held(), 1);
+    }
+}

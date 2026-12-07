@@ -592,20 +592,9 @@ where
     // outlet holds its only strong sender), after the outcome is sent: drain
     // the channel, then read the outcome, and nothing is out of order.
     let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
-    let session_cancel = session
-        .as_deref()
-        .map(|sid| state.resumable.session_token(sid, &state.shutdown));
     let task = state.calls.spawn(async move {
         let _slot = slot;
-        let res = match session_cancel {
-            Some(tok) => tokio::select! {
-                biased;
-                () = tok.cancelled() => Ok(None),
-                res = call => res,
-            },
-            None => call.await,
-        };
-        let _ = outcome_tx.send(res);
+        let _ = outcome_tx.send(call.await);
         drop(outlet);
     });
     let abort = (!detach).then(|| AbortOnDrop(task.abort_handle()));
@@ -683,15 +672,10 @@ where
     let stream = publisher.id().to_owned();
     let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
     let id = request_id.clone();
-    let session_cancel = state.resumable.session_token(&session, &state.shutdown);
     state.calls.spawn(async move {
         let _slot = slot;
         let run = async {
-            let outcome = tokio::select! {
-                biased;
-                () = session_cancel.cancelled() => Ok(None),
-                res = call => res,
-            };
+            let outcome = call.await;
             drop(outlet);
             outcome
         };
@@ -917,10 +901,10 @@ where
     // One stream per session: a newer GET replaces this one in the registry
     // the dispatcher publishes through, and ends it.
     let peer = Peer::new(format!("http-get-{}", uuid::Uuid::new_v4()), &tx);
-    let close = state
-        .resumable
-        .session_token(sid, &state.shutdown)
-        .child_token();
+    // Ended by a newer `GET`, by the session ending (`DELETE` here, or the
+    // dispatcher's idle sweep, through `SessionStreams::close`), or at
+    // shutdown.
+    let close = state.shutdown.child_token();
     let guard = state.streams.register(sid, peer, close.clone());
     let outlet = Outlet {
         _tx: tx,
@@ -987,10 +971,7 @@ pub(super) fn resumable_get<S>(
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<JsonRpcMessage>(SSE_CHANNEL_CAPACITY);
     let peer = Peer::new(format!("http-get-{}", uuid::Uuid::new_v4()), &tx);
-    let close = state
-        .resumable
-        .session_token(session, &state.shutdown)
-        .child_token();
+    let close = state.shutdown.child_token();
     let guard = state.streams.register(session, peer, close.clone());
     let (attached, events) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
     let recorder = state.resumable.open(store, session, attached);

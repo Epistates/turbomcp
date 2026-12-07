@@ -593,12 +593,16 @@ impl DeletedSessions {
 }
 
 /// The streams whose calls are still running, by `(session, stream)`, plus
-/// per-session cancellation tokens and a tombstoned-session set so `DELETE`
-/// stops in-flight work and blocks post-delete replay writes.
+/// the recently deleted sessions, so a call still winding down after `DELETE`
+/// can't write its session's events back into the store.
+///
+/// Nothing here is kept per session beyond its running streams. A session's
+/// end is the dispatcher's to signal, and it reaches every stream from there:
+/// it cancels the session's calls, which ends their streams, and closes its
+/// `GET` stream through `SessionStreams`, on `DELETE` and idle expiry alike.
 #[derive(Clone, Default)]
 pub(super) struct ResumableStreams {
     live: Arc<Mutex<HashMap<(String, String), LiveStream>>>,
-    session_tokens: Arc<Mutex<HashMap<String, turbomcp_service::CancellationToken>>>,
     deleted: Arc<Mutex<DeletedSessions>>,
 }
 
@@ -619,36 +623,18 @@ struct Handle {
 }
 
 impl ResumableStreams {
-    /// Return (or create) the cancellation token for `session`, parented to
-    /// `shutdown`. Cancelled on `DELETE /mcp` or server shutdown.
-    pub(super) fn session_token(
-        &self,
-        session: &str,
-        shutdown: &turbomcp_service::CancellationToken,
-    ) -> turbomcp_service::CancellationToken {
-        let mut tokens = self.session_tokens.lock();
-        if let Some(tok) = tokens.get(session) {
-            return tok.clone();
-        }
-        // Bound the map against unbounded session growth by pruning cancelled
-        // entries if it grows large.
-        if tokens.len() >= MAX_DELETED_SESSIONS {
-            tokens.retain(|_, t| !t.is_cancelled());
-        }
-        let tok = shutdown.child_token();
-        tokens.insert(session.to_owned(), tok.clone());
-        tok
-    }
-
-    /// Terminate `session`: cancel its token (stopping in-flight POSTs and GET
-    /// tasks), tombstone it against post-delete `EventStore` writes, and drop
-    /// its live streams.
+    /// `session` was deleted: tombstone it against `EventStore` writes from
+    /// calls still winding down, and stop following its streams.
     pub(super) fn terminate_session(&self, session: &str) {
         self.deleted.lock().mark(session);
-        if let Some(tok) = self.session_tokens.lock().remove(session) {
-            tok.cancel();
-        }
         self.live.lock().retain(|(s, _), _| s != session);
+    }
+
+    /// How many sessions the endpoint keeps anything for here.
+    #[cfg(test)]
+    pub(super) fn sessions_held(&self) -> usize {
+        let sessions: HashSet<String> = self.live.lock().keys().map(|(s, _)| s.clone()).collect();
+        sessions.len()
     }
 
     pub(super) fn is_deleted(&self, session: &str) -> bool {
