@@ -224,6 +224,7 @@ impl Linker {
             released: tokio::sync::Notify::new(),
             tasks: Mutex::new(Vec::new()),
             watching: tokio::sync::Mutex::new(Watching::default()),
+            subscribed: AtomicBool::new(false),
             tap: tap.clone(),
             label: self.label.clone(),
             client,
@@ -269,6 +270,9 @@ pub(crate) struct Link {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// What this connection is subscribed to upstream.
     watching: tokio::sync::Mutex<Watching>,
+    /// Whether it is subscribed to any resource: a downstream client relies
+    /// on it for updates, so idleness doesn't close it.
+    subscribed: AtomicBool,
     /// Where its change notifications go first.
     tap: broadcast::Sender<Change>,
     label: String,
@@ -325,6 +329,12 @@ impl Link {
     /// Whether a call is using the connection.
     pub(crate) fn in_use(&self) -> bool {
         self.leases.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether it is subscribed upstream to a resource a downstream client
+    /// watches.
+    pub(crate) fn is_watching(&self) -> bool {
+        self.subscribed.load(Ordering::Acquire)
     }
 
     /// Whether the connection is still up.
@@ -409,6 +419,8 @@ impl Link {
                 }
                 watching.uris.remove(&uri);
             }
+            self.subscribed
+                .store(!watching.uris.is_empty(), Ordering::Release);
             return;
         }
         let listener_alive = watching.listener.as_ref().is_some_and(|h| !h.is_finished());
@@ -457,6 +469,7 @@ impl Link {
         if let Some(old) = std::mem::replace(&mut watching.listener, listener) {
             old.abort();
         }
+        self.subscribed.store(!target.is_empty(), Ordering::Release);
         watching.uris = target;
     }
 

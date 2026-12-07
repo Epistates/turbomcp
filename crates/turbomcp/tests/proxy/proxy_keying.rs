@@ -59,6 +59,12 @@ impl Numbered {
         tokio::time::sleep(Duration::from_millis(50)).await;
         ask(ctx).await
     }
+
+    /// Something a caller can subscribe to.
+    #[resource("note://watched")]
+    async fn watched(&self) -> String {
+        "watched".into()
+    }
 }
 
 /// Opens a fresh in-process upstream server for each connection.
@@ -435,4 +441,119 @@ async fn a_dead_upstream_is_replaced() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// How long the idle tests let a connection sit unused: many sweeps of the
+/// idle timeout they set.
+const WELL_PAST_IDLE: Duration = Duration::from_millis(1_500);
+
+/// Waits until `n` upstream connections have ended, or fails.
+async fn until_ended(farm: &Farm, n: usize, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while farm.ended.load(Ordering::SeqCst) < n {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The connection every caller shares is never closed for idleness: a
+/// stateful stdio server behind it (a browser, a terminal) would lose its
+/// state for everyone, and closing it makes room for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idleness_never_closes_the_shared_upstream() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Global)
+        .with_idle_timeout(Duration::from_millis(150))
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+    tokio::time::sleep(WELL_PAST_IDLE).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+    assert_eq!(farm.ended.load(Ordering::SeqCst), 0);
+    assert_eq!(farm.opened(), 1);
+}
+
+/// Anonymous callers share one connection under `Principal` keying (every
+/// caller of a stdio front door is anonymous): it stays open as the shared
+/// one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idleness_never_closes_the_anonymous_callers_upstream() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .with_idle_timeout(Duration::from_millis(150))
+        .connect()
+        .await
+        .unwrap();
+    let anon = caller(&remote, "anon", false).await;
+    assert_eq!(call(&anon, "whoami").await, "1");
+    tokio::time::sleep(WELL_PAST_IDLE).await;
+    assert_eq!(call(&anon, "whoami").await, "1");
+    assert_eq!(farm.ended.load(Ordering::SeqCst), 0);
+}
+
+/// One authenticated caller's own connection closes once idle, and the next
+/// call opens another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idleness_closes_one_callers_upstream() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .with_idle_timeout(Duration::from_millis(150))
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+    until_ended(&farm, 1, "the idle connection was never closed").await;
+    assert_eq!(call(&ada, "whoami").await, "2");
+}
+
+/// An idle timeout of zero keeps every connection open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_idle_timeout_keeps_connections_open() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .with_idle_timeout(Duration::ZERO)
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+    tokio::time::sleep(WELL_PAST_IDLE).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+    assert_eq!(farm.ended.load(Ordering::SeqCst), 0);
+}
+
+/// A connection subscribed to a resource a downstream client watches stays
+/// open while the subscription lasts, though no call uses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idleness_spares_a_subscribed_upstream() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Principal)
+        .with_idle_timeout(Duration::from_millis(150))
+        .connect()
+        .await
+        .unwrap();
+    let ada = caller(&remote, "ada", true).await;
+    assert_eq!(call(&ada, "whoami").await, "1");
+    ada.subscribe_resource("note://watched").await.unwrap();
+    tokio::time::sleep(WELL_PAST_IDLE).await;
+    assert_eq!(
+        farm.ended.load(Ordering::SeqCst),
+        0,
+        "a subscribed connection was closed for idleness"
+    );
+    ada.unsubscribe_resource("note://watched").await.unwrap();
+    until_ended(&farm, 1, "the connection outlived its subscription").await;
 }

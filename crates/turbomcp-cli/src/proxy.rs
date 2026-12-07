@@ -106,7 +106,10 @@ pub struct ProxyArgs {
     #[arg(long, value_name = "N", default_value_t = 32)]
     pub max_connections_per_caller: u64,
 
-    /// Seconds an unused per-caller upstream connection stays open.
+    /// Seconds an unused upstream connection kept for one authenticated
+    /// caller, or one session, stays open (0: until shutdown). The
+    /// connection every caller shares, which is the only one over stdio,
+    /// and one holding a resource subscription stay open.
     #[arg(long, value_name = "SECONDS", default_value_t = 600)]
     pub idle_timeout: u64,
 

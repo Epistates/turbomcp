@@ -368,8 +368,17 @@ impl RemoteServerBuilder {
         self
     }
 
-    /// Close a keyed upstream connection no call has used for `idle`
-    /// (default ten minutes).
+    /// Close an upstream connection that serves one authenticated caller,
+    /// or one session, once no call has used it for `idle` (default ten
+    /// minutes) and it holds no resource subscription a downstream client
+    /// relies on. [`Duration::ZERO`] keeps them open until
+    /// [`shutdown`](RemoteServer::shutdown).
+    ///
+    /// The connection every caller shares ([`UpstreamKey::Global`], or the
+    /// one anonymous callers share under [`UpstreamKey::Principal`]) is
+    /// never closed for idleness: closing it would make no room, and would
+    /// end whatever the upstream keeps per connection (a browser session, a
+    /// terminal) for every caller at once.
     pub fn with_idle_timeout(mut self, idle: Duration) -> Self {
         self.idle = idle;
         self
@@ -527,7 +536,11 @@ impl RemoteServerBuilder {
                     key,
                     linker,
                     spare,
-                    (self.idle, self.max, self.max_per_caller),
+                    (
+                        (!self.idle.is_zero()).then_some(self.idle),
+                        self.max,
+                        self.max_per_caller,
+                    ),
                     for_callers,
                 )
             },
@@ -588,8 +601,8 @@ impl RemoteServer {
     }
 
     /// Connect over one transport of your own, as `client` configures: one
-    /// connection for every caller ([`UpstreamKey::Global`]), not reopened if
-    /// it closes. The upstream's requests for input are bridged to
+    /// connection for every caller ([`UpstreamKey::Global`]), never closed
+    /// for idleness and not reopened if it closes. The upstream's requests for input are bridged to
     /// downstream callers; handlers set on `client` for them are replaced.
     /// A gateway usually wants
     /// [`with_lenient_lists`](turbomcp_client::ClientBuilder::with_lenient_lists)
@@ -992,7 +1005,7 @@ impl RemoteServer {
 /// Ends a [`UpstreamKey::Session`] remote's upstream connection when its
 /// downstream session ends: register it with
 /// `ServerBuilder::with_session_observer`. (Unregistered, the connection closes
-/// once idle.)
+/// once idle; see [`RemoteServerBuilder::with_idle_timeout`].)
 impl SessionObserver for RemoteServer {
     fn session_ended(&self, session: &EndedSession<'_>) {
         self.inner.pool.end_session(session.id);
