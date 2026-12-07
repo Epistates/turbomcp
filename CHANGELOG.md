@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ProtocolVersion::STATEFUL` is `ProtocolVersion::SUPPORTED_STATEFUL`.**
   `STATELESS` and `is_recognized()` are gone: use `is_stateless()`, and
   `!matches!(version, ProtocolVersion::Unknown(_))`.
+- **`JsonRpcMessage::from_value` and `InvalidFrame::invalid` are gone.**
+  Decode a frame from its bytes with `turbomcp_core::codec::decode_message`,
+  or with `serde_json::from_slice::<JsonRpcMessage>` when you don't need the
+  error response a bad frame is owed.
 
 ### Breaking Changes & Security Hardening
 
@@ -85,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - **Contradictory `ProtocolVersion` constants** (`turbomcp-core`). `STATEFUL` listed the two stateful revisions this build supports, while `is_stateful()` is also true of `2024-11-05` and `2025-03-26`, so the two answered "is this version stateful?" differently. The constant is now `SUPPORTED_STATEFUL`, which says what it lists. `STATELESS` (always `[V2026_07_28]`, the same as `is_stateless()`) and `is_recognized()` (nothing read it) are removed.
+- **`JsonRpcMessage::from_value` and `InvalidFrame::invalid`** (`turbomcp-core`). They decoded a frame that was already a `serde_json::Value`, where a key given twice has already collapsed into one, so they accepted frames that `decode_message` and every transport refuse. Decode from bytes with `codec::decode_message`, which says which error a bad frame is owed.
 
 ### Fixed
 

@@ -472,115 +472,6 @@ impl<'de> serde::Deserialize<'de> for ValidatedIgnored {
 }
 
 impl JsonRpcMessage {
-    /// Decode a message from an already-parsed JSON value, or say why it isn't
-    /// one in a form that can be answered: the salvaged id and an Invalid
-    /// Request (`-32600`) error.
-    ///
-    /// # Errors
-    /// An [`InvalidFrame`] when `value` is JSON but not a valid message.
-    pub fn from_value(value: Value) -> Result<Self, InvalidFrame> {
-        // Salvage id/response classification before consuming `value`, so the
-        // happy path moves payloads out of `value` with zero deep-cloning.
-        let salvaged = salvage_invalid(&value);
-        let Value::Object(mut map) = value else {
-            return Err(salvaged.into_frame("JSON-RPC frame must be an object"));
-        };
-        let Some(Value::String(jsonrpc)) = map.remove("jsonrpc") else {
-            return Err(salvaged.into_frame("JSON-RPC version is required"));
-        };
-        if !is_jsonrpc_version(&jsonrpc) {
-            return Err(salvaged.into_frame("jsonrpc version must be \"2.0\""));
-        }
-        if let Some(method_val) = map.remove("method") {
-            let Value::String(method) = method_val else {
-                return Err(salvaged.into_frame("method must be a string"));
-            };
-            if map.contains_key("result") || map.contains_key("error") {
-                return Err(salvaged.into_frame("request cannot contain response fields"));
-            }
-            let params = map.remove("params");
-            if params.as_ref().is_some_and(|p| !p.is_object()) {
-                return Err(salvaged.into_frame("params must be an object"));
-            }
-            if let Some(id_val) = map.remove("id") {
-                let id = match id_val {
-                    Value::String(s) => RequestId::String(s),
-                    Value::Number(n) => match n.as_i64() {
-                        Some(i) => RequestId::Number(i),
-                        None => {
-                            return Err(
-                                salvaged.into_frame("request id must be a string or integer")
-                            );
-                        }
-                    },
-                    _ => {
-                        return Err(salvaged.into_frame("request id must be a string or integer"));
-                    }
-                };
-                Ok(Self::Request(JsonRpcRequest {
-                    jsonrpc,
-                    id,
-                    method,
-                    params,
-                }))
-            } else {
-                Ok(Self::Notification(JsonRpcNotification {
-                    jsonrpc,
-                    method,
-                    params,
-                }))
-            }
-        } else {
-            if map.contains_key("params") {
-                return Err(salvaged.into_frame("response cannot contain params"));
-            }
-            let result = map.remove("result");
-            let error_val = map.remove("error");
-            if result.is_some() == error_val.is_some() {
-                return Err(salvaged.into_frame("response requires exactly one of result or error"));
-            }
-            let id = match map.remove("id") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(RequestId::String(s)),
-                Some(Value::Number(n)) => match n.as_i64() {
-                    Some(i) => Some(RequestId::Number(i)),
-                    None => {
-                        return Err(salvaged.into_frame("response id must be a string or integer"));
-                    }
-                },
-                Some(_) => {
-                    return Err(salvaged.into_frame("response id must be a string or integer"));
-                }
-            };
-            if result.is_some() {
-                if id.is_none() {
-                    return Err(salvaged.into_frame("a result response requires an id"));
-                }
-                Ok(Self::Response(JsonRpcResponse {
-                    jsonrpc,
-                    id,
-                    result,
-                    error: None,
-                }))
-            } else {
-                let Some(err_val) = error_val else {
-                    return Err(salvaged.into_frame("error must be an error object"));
-                };
-                if err_val.is_null() {
-                    return Err(salvaged.into_frame("error must be an error object"));
-                }
-                let error: JsonRpcError =
-                    serde_json::from_value(err_val).map_err(|e| salvaged.into_frame(e))?;
-                Ok(Self::Response(JsonRpcResponse {
-                    jsonrpc,
-                    id,
-                    result: None,
-                    error: Some(error),
-                }))
-            }
-        }
-    }
-
     /// Validate the `jsonrpc` version field, if present.
     #[must_use]
     pub fn has_valid_version(&self) -> bool {
@@ -625,35 +516,6 @@ pub struct InvalidFrame {
     pub message: String,
 }
 
-struct SalvagedMeta {
-    id: Option<RequestId>,
-    is_response: bool,
-}
-
-impl SalvagedMeta {
-    fn into_frame(self, detail: impl core::fmt::Display) -> InvalidFrame {
-        InvalidFrame {
-            id: self.id,
-            is_response: self.is_response,
-            code: crate::codes::INVALID_REQUEST,
-            message: alloc::format!("Invalid Request: {detail}"),
-        }
-    }
-}
-
-fn salvage_invalid(value: &Value) -> SalvagedMeta {
-    let map = value.as_object();
-    let field = |key: &str| map.and_then(|m| m.get(key));
-    let id = field("id").and_then(|id| match id {
-        Value::String(s) => Some(RequestId::String(s.clone())),
-        Value::Number(n) => n.as_i64().map(RequestId::Number),
-        _ => None,
-    });
-    let is_response =
-        field("method").is_none() && (field("result").is_some() || field("error").is_some());
-    SalvagedMeta { id, is_response }
-}
-
 impl InvalidFrame {
     /// Bytes that aren't JSON at all: Parse error (`-32700`), no id.
     #[must_use]
@@ -664,13 +526,6 @@ impl InvalidFrame {
             code: crate::codes::PARSE_ERROR,
             message: alloc::format!("Parse error: {detail}"),
         }
-    }
-
-    /// JSON that isn't a valid message: Invalid Request (`-32600`), echoing
-    /// the id when one can be read.
-    #[must_use]
-    pub fn invalid(value: &Value, detail: impl core::fmt::Display) -> Self {
-        salvage_invalid(value).into_frame(detail)
     }
 
     /// A frame longer than the transport accepts: Invalid Request, no id
@@ -881,68 +736,110 @@ mod tests {
         }
     }
 
-    /// The two decoders, one from bytes and one from a parsed value, are
-    /// the same rules written twice. They agree on every frame: which kind
-    /// of message it is, or that it is refused, with the same id and the
-    /// same verdict on whether it was a response.
+    /// Every frame is either one kind of message or refused as an Invalid
+    /// Request, with the id echoed when it can be read and a response-shaped
+    /// frame marked so that nothing answers it.
     #[test]
-    fn bytes_and_values_decode_every_frame_alike() {
+    fn decode_message_accepts_or_classifies_every_frame() {
         use crate::codec::{SerdeJsonCodec, decode_message};
-        const ACCEPTED: [&str; 8] = [
-            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
-            r#"{"jsonrpc":"2.0","id":"a","method":"tools/list","params":{"cursor":"c"}}"#,
-            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#,
-            r#"{"jsonrpc":"2.0","id":-1,"result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"result":null}"#,
-            r#"{"jsonrpc":"2.0","id":"x","error":{"code":-1,"message":"m","data":null}}"#,
-            r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}"#,
-            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"m"}}"#,
+        const ACCEPTED: [(&str, &str); 8] = [
+            (r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, "request"),
+            (
+                r#"{"jsonrpc":"2.0","id":"a","method":"tools/list","params":{"cursor":"c"}}"#,
+                "request",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#,
+                "notification",
+            ),
+            (r#"{"jsonrpc":"2.0","id":-1,"result":{}}"#, "response"),
+            (r#"{"jsonrpc":"2.0","id":2,"result":null}"#, "response"),
+            (
+                r#"{"jsonrpc":"2.0","id":"x","error":{"code":-1,"message":"m","data":null}}"#,
+                "response",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}"#,
+                "response",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"m"}}"#,
+                "response",
+            ),
         ];
-        const REFUSED: [&str; 20] = [
-            r#"{"id":1,"method":"ping"}"#,
-            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
-            r#"{"jsonrpc":2,"id":1,"method":"ping"}"#,
-            r#"{"jsonrpc":"2.0","id":1,"method":5}"#,
-            r#"{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":1,"message":"m"}}"#,
-            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
-            r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"ping"}"#,
-            r#"{"jsonrpc":"2.0","id":1,"result":{},"params":{}}"#,
-            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"m"}}"#,
-            r#"{"jsonrpc":"2.0","id":1}"#,
-            r#"{"jsonrpc":"2.0","id":1.5,"result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":[1],"result":{}}"#,
-            r#"{"jsonrpc":"2.0","result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":4,"error":null}"#,
-            r#"{"jsonrpc":"2.0","id":4,"error":"x"}"#,
-            r#"{"jsonrpc":"2.0","id":4,"error":{"code":"x","message":"m"}}"#,
-            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
-            r#""ping""#,
+        // The frame, the id it echoes, and whether it is response-shaped.
+        const REFUSED: [(&str, Option<i64>, bool); 20] = [
+            (r#"{"id":1,"method":"ping"}"#, Some(1), false),
+            (
+                r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                Some(1),
+                false,
+            ),
+            (r#"{"jsonrpc":2,"id":1,"method":"ping"}"#, Some(1), false),
+            (r#"{"jsonrpc":"2.0","id":1,"method":5}"#, Some(1), false),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}"#,
+                Some(1),
+                false,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":1,"message":"m"}}"#,
+                Some(1),
+                false,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+                None,
+                false,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"ping"}"#,
+                None,
+                false,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{},"params":{}}"#,
+                Some(1),
+                true,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"m"}}"#,
+                Some(1),
+                true,
+            ),
+            (r#"{"jsonrpc":"2.0","id":1}"#, Some(1), false),
+            (r#"{"jsonrpc":"2.0","id":1.5,"result":{}}"#, None, true),
+            (r#"{"jsonrpc":"2.0","id":[1],"result":{}}"#, None, true),
+            (r#"{"jsonrpc":"2.0","result":{}}"#, None, true),
+            (r#"{"jsonrpc":"2.0","id":null,"result":{}}"#, None, true),
+            (r#"{"jsonrpc":"2.0","id":4,"error":null}"#, Some(4), true),
+            (r#"{"jsonrpc":"2.0","id":4,"error":"x"}"#, Some(4), true),
+            (
+                r#"{"jsonrpc":"2.0","id":4,"error":{"code":"x","message":"m"}}"#,
+                Some(4),
+                true,
+            ),
+            (r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, None, false),
+            (r#""ping""#, None, false),
         ];
-        for frame in ACCEPTED {
-            let from_bytes = decode_message(&SerdeJsonCodec, frame.as_bytes())
-                .unwrap_or_else(|e| panic!("bytes refused {frame}: {e}"));
-            let value: Value = serde_json::from_str(frame).unwrap();
-            let from_value = JsonRpcMessage::from_value(value)
-                .unwrap_or_else(|e| panic!("value refused {frame}: {e}"));
-            assert_eq!(from_bytes, from_value, "{frame}");
+        for (frame, kind) in ACCEPTED {
+            let message = decode_message(&SerdeJsonCodec, frame.as_bytes())
+                .unwrap_or_else(|e| panic!("refused {frame}: {e}"));
+            let decoded = match message {
+                JsonRpcMessage::Request(_) => "request",
+                JsonRpcMessage::Notification(_) => "notification",
+                JsonRpcMessage::Response(_) => "response",
+            };
+            assert_eq!(decoded, kind, "{frame}");
         }
-        for frame in REFUSED {
-            let from_bytes = decode_message(&SerdeJsonCodec, frame.as_bytes())
+        for (frame, id, is_response) in REFUSED {
+            let refused = decode_message(&SerdeJsonCodec, frame.as_bytes())
                 .err()
-                .unwrap_or_else(|| panic!("bytes accepted {frame}"));
-            let value: Value = serde_json::from_str(frame).unwrap();
-            let from_value = JsonRpcMessage::from_value(value.clone())
-                .err()
-                .unwrap_or_else(|| panic!("value accepted {frame}"));
-            assert_eq!(from_bytes.code, crate::codes::INVALID_REQUEST, "{frame}");
-            assert_eq!(from_value.code, crate::codes::INVALID_REQUEST, "{frame}");
-            assert_eq!(from_bytes.id, from_value.id, "{frame}");
-            assert_eq!(from_bytes.is_response, from_value.is_response, "{frame}");
-            let invalid = InvalidFrame::invalid(&value, "refused");
-            assert_eq!(invalid.id, from_value.id, "{frame}");
-            assert_eq!(invalid.is_response, from_value.is_response, "{frame}");
+                .unwrap_or_else(|| panic!("accepted {frame}"));
+            assert_eq!(refused.code, crate::codes::INVALID_REQUEST, "{frame}");
+            assert_eq!(refused.id, id.map(RequestId::Number), "{frame}");
+            assert_eq!(refused.is_response, is_response, "{frame}");
+            assert_eq!(refused.response().is_none(), is_response, "{frame}");
         }
     }
 
@@ -968,30 +865,30 @@ mod tests {
 
     #[test]
     fn an_invalid_frame_keeps_what_it_can() {
-        let bad = JsonRpcMessage::from_value(
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":"x"}),
-        )
-        .unwrap_err();
+        use crate::codec::{SerdeJsonCodec, decode_message};
+        let decode = |frame: Value| {
+            decode_message(&SerdeJsonCodec, frame.to_string().as_bytes()).unwrap_err()
+        };
+        let bad = decode(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":"x"}));
         assert_eq!(bad.id, Some(RequestId::Number(7)));
         assert_eq!(bad.code, crate::codes::INVALID_REQUEST);
         assert_eq!(bad.response().unwrap().id, Some(RequestId::Number(7)));
 
         // A batch is JSON, just not a message.
-        let batch = JsonRpcMessage::from_value(json!([{"jsonrpc":"2.0","id":1,"method":"ping"}]))
-            .unwrap_err();
+        let batch = decode(json!([{"jsonrpc":"2.0","id":1,"method":"ping"}]));
         assert!(batch.id.is_none() && !batch.is_response);
 
         // A fractional id can't be echoed.
-        let frac = JsonRpcMessage::from_value(json!({"jsonrpc":"2.0","id":1.5,"method":"ping"}))
-            .unwrap_err();
+        let frac = decode(json!({"jsonrpc":"2.0","id":1.5,"method":"ping"}));
         assert!(frac.id.is_none() && frac.response().unwrap().id.is_none());
 
         // A broken response is never answered.
-        let resp =
-            JsonRpcMessage::from_value(json!({"jsonrpc":"2.0","id":3,"error":null})).unwrap_err();
+        let resp = decode(json!({"jsonrpc":"2.0","id":3,"error":null}));
         assert!(resp.is_response && resp.response().is_none());
         assert_eq!(resp.id, Some(RequestId::Number(3)));
 
+        let unparseable = decode_message(&SerdeJsonCodec, b"{").unwrap_err();
+        assert_eq!(unparseable.code, crate::codes::PARSE_ERROR);
         assert_eq!(
             InvalidFrame::unparseable("eof").code,
             crate::codes::PARSE_ERROR
