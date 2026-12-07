@@ -115,6 +115,8 @@ pub struct TasksExtension {
     owner_limit: usize,
     max_result_bytes: usize,
     max_total_bytes: usize,
+    owner_retention: Option<usize>,
+    owner_max_bytes: Option<usize>,
     id_generator: Option<IdGenerator>,
     /// `store` is a caller's backend, with its own limits: the bundled
     /// store's knobs leave it alone.
@@ -147,6 +149,8 @@ impl Default for TasksExtension {
             owner_limit: TaskStore::DEFAULT_OWNER_LIMIT,
             max_result_bytes: TaskStore::DEFAULT_MAX_RESULT_BYTES,
             max_total_bytes: TaskStore::DEFAULT_MAX_TOTAL_BYTES,
+            owner_retention: None,
+            owner_max_bytes: None,
             id_generator: None,
             custom_backend: false,
         }
@@ -242,9 +246,10 @@ impl TasksExtension {
     }
 
     /// Bound the number of tasks the bundled registry holds (default: 1024).
-    /// When it is full the oldest finished task makes room; when every task
-    /// is still running, taskification degrades gracefully — the next
-    /// eligible `tools/call` runs synchronously instead of failing. A
+    /// When it is full the caller's oldest finished task makes room; when
+    /// the caller has none, taskification degrades gracefully: the next
+    /// eligible `tools/call` runs synchronously instead of failing, and
+    /// another caller's result is kept until its TTL lapses. A
     /// [`with_backend`](Self::with_backend), set before or after, keeps its own limits.
     #[must_use]
     pub fn with_capacity(mut self, capacity: usize) -> Self {
@@ -291,6 +296,35 @@ impl TasksExtension {
         self
     }
 
+    /// Bound how many finished tasks one principal keeps in the bundled
+    /// registry (default: an eighth of the capacity); starting another drops
+    /// its oldest. See
+    /// [`TaskStore::with_owner_retention`](turbomcp_server::TaskStore::with_owner_retention).
+    /// A [`with_backend`](Self::with_backend), set before or after, keeps its
+    /// own limits.
+    #[must_use]
+    pub fn with_owner_retention(mut self, tasks: usize) -> Self {
+        self.owner_retention = Some(tasks);
+        if !self.custom_backend {
+            self.store = Arc::new(self.bundled_store());
+        }
+        self
+    }
+
+    /// Cap the serialized result bytes one principal's finished tasks keep in
+    /// the bundled registry (default: an eighth of the total). See
+    /// [`TaskStore::with_owner_max_bytes`](turbomcp_server::TaskStore::with_owner_max_bytes).
+    /// A [`with_backend`](Self::with_backend), set before or after, keeps its
+    /// own limits.
+    #[must_use]
+    pub fn with_owner_max_bytes(mut self, bytes: usize) -> Self {
+        self.owner_max_bytes = Some(bytes);
+        if !self.custom_backend {
+            self.store = Arc::new(self.bundled_store());
+        }
+        self
+    }
+
     /// Mint task ids with `ids` instead of random UUIDs in the bundled store.
     /// A [`with_backend`](Self::with_backend), set before or after, keeps its own generator.
     ///
@@ -325,11 +359,17 @@ impl TasksExtension {
     }
 
     fn bundled_store(&self) -> TaskStore {
-        let store = TaskStore::default()
+        let mut store = TaskStore::default()
             .with_capacity(self.capacity)
             .with_owner_limit(self.owner_limit)
             .with_max_result_bytes(self.max_result_bytes)
             .with_max_total_bytes(self.max_total_bytes);
+        if let Some(tasks) = self.owner_retention {
+            store = store.with_owner_retention(tasks);
+        }
+        if let Some(bytes) = self.owner_max_bytes {
+            store = store.with_owner_max_bytes(bytes);
+        }
         if let Some(ids) = &self.id_generator {
             let ids = Arc::clone(ids);
             store.with_id_generator(move || ids())

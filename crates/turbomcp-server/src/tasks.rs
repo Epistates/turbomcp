@@ -19,10 +19,12 @@
 //!   learns what happened; a finished task is kept for one more TTL after
 //!   finishing, then deleted ("servers MAY mark a task as `failed` at any
 //!   point after the TTL elapses, and subsequently delete it");
-//! - a full registry makes room by dropping the oldest finished task, never a
-//!   running one, and one owner can hold only so many running tasks. A task
-//!   whose work goes on after it was cancelled still runs until the work
-//!   stops, for both.
+//! - one owner can hold only so many running tasks, and keeps only so many
+//!   finished ones and so many bytes of their results: past those, its own
+//!   oldest finished task makes room. A full registry makes room the same
+//!   way, and refuses a new task rather than drop another owner's result
+//!   before its TTL lapses. A task whose work goes on after it was cancelled
+//!   still runs until the work stops.
 //!
 //! Every read and write but [`complete`](TaskBackend::complete) and
 //! [`request_input`](TaskBackend::request_input), which come from the task's
@@ -732,6 +734,10 @@ pub struct TaskStore {
     poll_interval_ms: Option<i64>,
     max_result_bytes: usize,
     max_total_bytes: usize,
+    /// Finished tasks one owner keeps; `None`: an eighth of the capacity.
+    owner_retention: Option<usize>,
+    /// Result bytes one owner keeps; `None`: an eighth of the total.
+    owner_max_bytes: Option<usize>,
     ids: IdGenerator,
 }
 
@@ -743,6 +749,8 @@ impl core::fmt::Debug for TaskStore {
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("max_result_bytes", &self.max_result_bytes)
             .field("max_total_bytes", &self.max_total_bytes)
+            .field("owner_retention", &self.owner_retention())
+            .field("owner_max_bytes", &self.owner_max_bytes())
             .field("live", &self.inner.lock().len())
             .finish_non_exhaustive()
     }
@@ -761,6 +769,8 @@ impl Default for TaskStore {
             poll_interval_ms: Some(Self::DEFAULT_POLL_INTERVAL_MS),
             max_result_bytes: Self::DEFAULT_MAX_RESULT_BYTES,
             max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
+            owner_retention: None,
+            owner_max_bytes: None,
             ids: Arc::new(|| uuid::Uuid::new_v4().to_string()),
         }
     }
@@ -793,20 +803,53 @@ impl TaskStore {
 
     /// Cap the cumulative serialized result bytes retained across all finished
     /// tasks in this store (default: [`Self::DEFAULT_MAX_TOTAL_BYTES`]). When a
-    /// newly completed task would push the store over this budget, the oldest
-    /// finished tasks are evicted first to make room.
+    /// newly completed task would push the store over this budget, its
+    /// owner's oldest finished tasks make room; if they can't, the task fails
+    /// with an error saying so rather than drop another owner's result.
     #[must_use]
     pub fn with_max_total_bytes(mut self, bytes: usize) -> Self {
         self.max_total_bytes = bytes;
         self
     }
 
-    /// Hold at most `capacity` tasks. When full, the oldest finished task makes
-    /// room; a store full of running tasks refuses new ones.
+    /// Hold at most `capacity` tasks. When full, the oldest finished task of
+    /// the owner starting a new one makes room; one with none finished is
+    /// refused, and so another owner's result is kept until its TTL lapses.
     #[must_use]
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity.max(1);
         self
+    }
+
+    /// Let one owner keep at most `tasks` finished tasks (default: an eighth
+    /// of the [capacity](Self::with_capacity), at least one): starting
+    /// another past that drops its oldest finished one. An owner's results
+    /// wait for it to fetch them, so this is what keeps one owner that never
+    /// does from filling the store and leaving no room for everyone else.
+    #[must_use]
+    pub fn with_owner_retention(mut self, tasks: usize) -> Self {
+        self.owner_retention = Some(tasks.max(1));
+        self
+    }
+
+    /// Let one owner's finished tasks keep at most `bytes` of serialized
+    /// result between them (default: an eighth of
+    /// [`with_max_total_bytes`](Self::with_max_total_bytes)). A result that
+    /// would take it over drops the owner's oldest finished tasks to make
+    /// room, and one larger than `bytes` on its own fails its task, as one
+    /// over [`with_max_result_bytes`](Self::with_max_result_bytes) does.
+    #[must_use]
+    pub fn with_owner_max_bytes(mut self, bytes: usize) -> Self {
+        self.owner_max_bytes = Some(bytes);
+        self
+    }
+
+    fn owner_retention(&self) -> usize {
+        self.owner_retention.unwrap_or(self.capacity / 8).max(1)
+    }
+
+    fn owner_max_bytes(&self) -> usize {
+        self.owner_max_bytes.unwrap_or(self.max_total_bytes / 8)
     }
 
     /// Let one owner have at most `limit` tasks running at once ("Enforce
@@ -937,6 +980,40 @@ fn serialized_size_capped(value: &Value, limit: usize) -> Option<usize> {
         .map(|()| sink.written)
 }
 
+/// Whose limits a task counts against: its quota key when it has one (an
+/// anonymous caller's address), else its owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Account<'a> {
+    Key(&'a str),
+    Owner(&'a TaskOwner),
+}
+
+impl<'a> Account<'a> {
+    fn of(quota_key: Option<&'a str>, owner: &'a TaskOwner) -> Self {
+        quota_key.map_or(Self::Owner(owner), Self::Key)
+    }
+}
+
+impl Entry {
+    fn account(&self) -> Account<'_> {
+        Account::of(self.quota_key.as_deref(), &self.owner)
+    }
+}
+
+/// `account`'s oldest settled task, other than `except`, and its result's
+/// size.
+fn oldest_settled(
+    map: &HashMap<String, Entry>,
+    account: Account<'_>,
+    except: Option<&str>,
+) -> Option<(String, usize)> {
+    map.iter()
+        .filter(|(id, e)| Some(id.as_str()) != except && e.account() == account)
+        .filter_map(|(id, e)| e.settled_at().map(|at| (at, id, e.outcome_bytes)))
+        .min()
+        .map(|(_, id, bytes)| (id.clone(), bytes))
+}
+
 /// `id`'s entry, if `owner` holds it.
 fn owned<'a>(
     map: &'a mut HashMap<String, Entry>,
@@ -958,31 +1035,27 @@ impl TaskBackend for TaskStore {
         cancel: CancellationToken,
     ) -> Result<TaskSnapshot, TaskError> {
         let mut map = self.live();
-        let running = map
-            .values()
-            .filter(|e| e.holds_slot())
-            .filter(|e| match &task.quota_key {
-                Some(key) => e.quota_key.as_ref() == Some(key),
-                None => &e.owner == owner,
-            })
-            .count();
+        let account = Account::of(task.quota_key.as_deref(), owner);
+        let (mut running, mut settled) = (0, 0);
+        for entry in map.values().filter(|e| e.account() == account) {
+            running += usize::from(entry.holds_slot());
+            settled += usize::from(entry.settled_at().is_some());
+        }
         if running >= self.owner_limit {
             return Err(TaskError::OwnerLimitReached);
         }
+        // The account's oldest finished tasks make room, for its retention
+        // budget and in a full store. Running tasks, and other accounts'
+        // results, are never evicted.
+        while settled >= self.owner_retention() || map.len() >= self.capacity {
+            let Some((id, _)) = oldest_settled(&map, account, None) else {
+                break;
+            };
+            map.remove(&id);
+            settled -= 1;
+        }
         if map.len() >= self.capacity {
-            // A finished task is only waiting to be collected; the oldest one
-            // makes room. Running tasks are never evicted.
-            let oldest_finished = map
-                .iter()
-                .filter_map(|(id, e)| e.settled_at().map(|at| (at, id.clone())))
-                .min()
-                .map(|(_, id)| id);
-            match oldest_finished {
-                Some(id) => {
-                    map.remove(&id);
-                }
-                None => return Err(TaskError::CapacityExhausted),
-            }
+            return Err(TaskError::CapacityExhausted);
         }
         let id = (self.ids)();
         if map.contains_key(&id) {
@@ -1026,7 +1099,10 @@ impl TaskBackend for TaskStore {
         // Measure serialized result size *before* acquiring the global mutex
         // using a zero-allocation counting sink that aborts immediately past
         // the effective limit.
-        let single_cap = self.max_result_bytes.min(self.max_total_bytes);
+        let single_cap = self
+            .max_result_bytes
+            .min(self.max_total_bytes)
+            .min(self.owner_max_bytes());
         let measured = match &outcome {
             TaskOutcome::Completed(v) | TaskOutcome::FailedResult { result: v, .. } => {
                 serialized_size_capped(v, single_cap)
@@ -1060,22 +1136,48 @@ impl TaskBackend for TaskStore {
         if map.get(task_id).is_none_or(|e| e.status.is_terminal()) {
             return;
         }
-        // Evict oldest finished tasks to stay within `max_total_bytes`.
-        let mut total: usize = map.values().map(|e| e.outcome_bytes).sum();
-        while total.saturating_add(outcome_bytes) > self.max_total_bytes {
-            let oldest = map
-                .iter()
-                .filter(|(id, e)| id.as_str() != task_id && e.settled_at().is_some())
-                .min_by_key(|(_, e)| e.finished)
-                .map(|(id, e)| (id.clone(), e.outcome_bytes));
-            match oldest {
-                Some((evict_id, freed)) => {
-                    map.remove(&evict_id);
-                    total = total.saturating_sub(freed);
-                }
-                None => break,
+        // The account's oldest finished tasks make room, for its share of
+        // the bytes and then for the store's; another account's results are
+        // never evicted, so a result there is no room for fails its task.
+        let (quota_key, owner) = match map.get(task_id) {
+            Some(entry) => (entry.quota_key.clone(), entry.owner.clone()),
+            None => return,
+        };
+        let account = Account::of(quota_key.as_deref(), &owner);
+        let mut total = 0usize;
+        let mut own = 0usize;
+        for entry in map.values() {
+            total = total.saturating_add(entry.outcome_bytes);
+            if entry.account() == account {
+                own = own.saturating_add(entry.outcome_bytes);
             }
         }
+        while own.saturating_add(outcome_bytes) > self.owner_max_bytes()
+            || total.saturating_add(outcome_bytes) > self.max_total_bytes
+        {
+            let Some((id, freed)) = oldest_settled(&map, account, Some(task_id)) else {
+                break;
+            };
+            map.remove(&id);
+            own = own.saturating_sub(freed);
+            total = total.saturating_sub(freed);
+        }
+        let (status, message, outcome, outcome_bytes) =
+            if total.saturating_add(outcome_bytes) > self.max_total_bytes {
+                let error = JsonRpcError {
+                    code: turbomcp_core::codes::INTERNAL_ERROR,
+                    message: "the task store has no room left for the task's result".to_owned(),
+                    data: None,
+                };
+                (
+                    TaskStatus::Failed,
+                    Some(error.message.clone()),
+                    Err(error),
+                    0,
+                )
+            } else {
+                (status, message, outcome, outcome_bytes)
+            };
         if let Some(entry) = map.get_mut(task_id) {
             entry.finish(status, message, outcome, outcome_bytes);
         }
@@ -1705,14 +1807,91 @@ mod tests {
                 .await,
             Err(TaskError::CapacityExhausted)
         );
-        // Once one finishes, it makes room.
+        // Once one finishes, it makes room for its owner, not another.
         s.complete(&a1.task_id, TaskOutcome::Completed(json!(1)))
             .await;
-        create(&s, &session("c"), None).await;
+        assert_eq!(
+            s.create(&session("c"), NewTask::new(None), CancellationToken::new())
+                .await,
+            Err(TaskError::CapacityExhausted)
+        );
+        create(&s, &session("a"), None).await;
         assert_eq!(
             s.get(&session("a"), &a1.task_id).await,
             Err(TaskError::NotFound)
         );
+    }
+
+    /// A result is its owner's until its TTL lapses: one owner finishing
+    /// task after task, and never fetching them, makes room among its own
+    /// results, not by dropping another owner's.
+    #[tokio::test]
+    async fn one_owners_results_never_push_out_anothers() {
+        let s = TaskStore::default().with_capacity(8).with_owner_limit(2);
+        let b = TaskOwner::Principal("b".into());
+        let kept = create(&s, &b, None).await;
+        s.complete(&kept.task_id, TaskOutcome::Completed(json!("b's")))
+            .await;
+        for _ in 0..20 {
+            let task = create(&s, &session("a"), None).await;
+            s.complete(&task.task_id, TaskOutcome::Completed(json!("a's")))
+                .await;
+        }
+        let got = s.get(&b, &kept.task_id).await.unwrap();
+        assert_eq!(got.outcome, Some(Ok(json!("b's"))));
+    }
+
+    /// The same holds for the bytes the store keeps: one owner's results go
+    /// over its share by dropping its own oldest ones.
+    #[tokio::test]
+    async fn one_owners_bytes_never_push_out_anothers_results() {
+        let s = TaskStore::default().with_max_total_bytes(1600);
+        let big = || json!("x".repeat(90));
+        let b = TaskOwner::Principal("b".into());
+        let kept = create(&s, &b, None).await;
+        s.complete(&kept.task_id, TaskOutcome::Completed(big()))
+            .await;
+        let mut last = None;
+        for _ in 0..40 {
+            let task = create(&s, &session("a"), None).await;
+            s.complete(&task.task_id, TaskOutcome::Completed(big()))
+                .await;
+            last = Some(task.task_id);
+        }
+        let got = s.get(&b, &kept.task_id).await.unwrap();
+        assert_eq!(got.outcome, Some(Ok(big())));
+        // The newest of the other owner's results is the one it keeps.
+        let newest = s.get(&session("a"), &last.unwrap()).await.unwrap();
+        assert_eq!(newest.outcome, Some(Ok(big())));
+    }
+
+    /// A result the store has no room for, once its owner's own results
+    /// have made what room they can, fails its task rather than drop another
+    /// owner's.
+    #[tokio::test]
+    async fn a_result_with_no_room_left_fails_its_task() {
+        let s = TaskStore::default()
+            .with_max_total_bytes(200)
+            .with_owner_max_bytes(200);
+        let big = || json!("x".repeat(90));
+        let mut kept = Vec::new();
+        for owner in ["b", "c"] {
+            let owner = TaskOwner::Principal(owner.into());
+            let task = create(&s, &owner, None).await;
+            s.complete(&task.task_id, TaskOutcome::Completed(big()))
+                .await;
+            kept.push((owner, task.task_id));
+        }
+        let task = create(&s, &session("a"), None).await;
+        s.complete(&task.task_id, TaskOutcome::Completed(big()))
+            .await;
+        let got = s.get(&session("a"), &task.task_id).await.unwrap();
+        assert_eq!(got.status, TaskStatus::Failed);
+        assert!(matches!(got.outcome, Some(Err(e)) if e.message.contains("no room")));
+        for (owner, id) in kept {
+            let got = s.get(&owner, &id).await.unwrap();
+            assert_eq!(got.outcome, Some(Ok(big())));
+        }
     }
 
     /// A task given a time limit apart from its TTL (none, here) runs past
