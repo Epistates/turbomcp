@@ -402,13 +402,18 @@ impl EventStore for InMemoryEventStore {
             let mut logs = self.lock();
             let logs = &mut *logs;
             if logs.get(session, stream).is_none() {
-                // Enforce per-session stream cap before global eviction.
+                // At the session's own cap, it makes room from its own
+                // streams, as the store does from all of them: the one that
+                // finished first, else the oldest still running.
                 if let Some(session_streams) = logs.sessions.get(session)
                     && session_streams.len() >= self.max_streams_per_session
                 {
                     let victim = session_streams
                         .iter()
-                        .min_by_key(|(_, log)| log.finished.map_or(u64::MAX, |(_, ord)| ord))
+                        .min_by_key(|(_, log)| match log.finished {
+                            Some((_, finished)) => (false, finished),
+                            None => (true, log.created),
+                        })
                         .map(|(s, _)| s.clone());
                     if let Some(victim) = victim {
                         logs.remove(session, &victim);
@@ -1195,6 +1200,38 @@ mod tests {
         let logs = store.lock();
         assert!(logs.streams <= 4);
         assert!(logs.created.len() <= 4, "{} entries", logs.created.len());
+    }
+
+    /// A session at its stream cap gives up a finished stream first, the
+    /// one that finished first, and only then its oldest running one. The
+    /// victim used to be whichever running stream the map yielded first.
+    #[tokio::test]
+    async fn a_session_at_its_cap_gives_up_its_oldest_stream() {
+        let store = InMemoryEventStore::new().with_max_streams_per_session(8);
+        let kept = |store: &InMemoryEventStore, session: &str, stream: &str| {
+            store.lock().get(session, stream).is_some()
+        };
+        for round in 0..20 {
+            let session = format!("s{round}");
+            for n in 0..8 {
+                store
+                    .append(&session, &format!("r{n}"), 1, &note(1))
+                    .await
+                    .unwrap();
+            }
+            store.append(&session, "new", 1, &note(1)).await.unwrap();
+            assert!(
+                !kept(&store, &session, "r0"),
+                "the oldest running stream went"
+            );
+            assert!(kept(&store, &session, "r1"));
+
+            store.complete(&session, "r5").await.unwrap();
+            store.complete(&session, "r3").await.unwrap();
+            store.append(&session, "newer", 1, &note(1)).await.unwrap();
+            assert!(!kept(&store, &session, "r5"), "the first to finish went");
+            assert!(kept(&store, &session, "r3") && kept(&store, &session, "r1"));
+        }
     }
 
     /// A held stream reaches the store only once published, whether that
