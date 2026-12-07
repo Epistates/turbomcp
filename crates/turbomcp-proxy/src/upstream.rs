@@ -250,34 +250,13 @@ pub enum Inherit {
     /// `PROCESSOR_ARCHITECTURE`, `SYSTEMDRIVE`, `SYSTEMROOT`, `TEMP`,
     /// `USERNAME`, `USERPROFILE` and `PROGRAMFILES`): the official SDKs'
     /// list. A value that is an exported shell function is never passed on.
+    /// This is [`turbomcp_client::inherit_safe_environment`].
     #[default]
     Safe,
     /// Everything (the operator vouches for the upstream).
     All,
     /// Nothing but what [`Upstream::with_env`] sets.
     Nothing,
-}
-
-impl Inherit {
-    /// The variables [`Inherit::Safe`] passes on.
-    pub(crate) const SAFE: &'static [&'static str] = if cfg!(windows) {
-        &[
-            "APPDATA",
-            "HOMEDRIVE",
-            "HOMEPATH",
-            "LOCALAPPDATA",
-            "PATH",
-            "PROCESSOR_ARCHITECTURE",
-            "SYSTEMDRIVE",
-            "SYSTEMROOT",
-            "TEMP",
-            "USERNAME",
-            "USERPROFILE",
-            "PROGRAMFILES",
-        ]
-    } else {
-        &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
-    };
 }
 
 /// How the proxy authenticates to an upstream, as itself.
