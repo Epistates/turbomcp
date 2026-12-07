@@ -72,13 +72,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TasksExtension::with_max_run_ms(Some(ms))`. A custom `TaskBackend` reads
   the run limit from the new `NewTask::max_run_ms`, which `NewTask::new`
   sets to the TTL.
-- **`WithResources::watch_resource` and `unwatch_resource` take the
-  subscriber** (`turbomcp-server`). They are now
-  `watch_resource(&self, subscriber: &Subscriber, uri: String)`, and are
+- **`WithResources::watch_resource` and `unwatch_resource` hear who
+  watches** (`turbomcp-server`). They are now
+  `watch_resource(&self, ctx: &WatchContext, uri: String)` and
+  `unwatch_resource(&self, subscriber: &Subscriber, uri: String)`, and are
   called once per URI and subscriber (a caller's principal and, on
-  `2025-*`, its session) rather than once per URI. A server that watches a
-  source once for everyone counts its subscribers per URI. To tell only
-  some subscribers of a change, use `ServerNotifier::resource_updated_to`.
+  `2025-*`, its session) rather than once per URI. `ctx.subscriber` is the
+  subscriber, and `ctx.base` the request that subscribed. A server that
+  watches a source once for everyone counts its subscribers per URI. To
+  tell only some subscribers of a change, use
+  `ServerNotifier::resource_updated_to`.
+- **A `Composite` passes a watch only to the mount that declares the URI**
+  (`turbomcp-server`). A mounted server that serves URIs it doesn't list
+  hears their watches through a `Composite` only if its `lookup_resource`
+  finds them, as a visibility policy already required.
 - **`RemoteServer::changes` carries `resources/updated` only under
   `UpstreamKey::Global`** (`turbomcp-proxy`). Under a per-caller key, an
   update is its own caller's, and `forward_changes_to` delivers it to that
@@ -167,6 +174,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `{+path}` before a query or fragment no longer swallows it** (`turbomcp-server`). In a template such as `file:///{+path}{?rev}`, the reserved variable took everything to the end, so `file:///src/lib.rs?rev=abc` was read with `path = "src/lib.rs?rev=abc"` and no `rev`. A reserved variable followed by a `{?…}`, `{&…}` or `{#…}` expression now leaves the query or fragment to it. A `?` that starts no declared query parameter is still part of the path.
 - **A composed list keeps its mounts' cache policies** (`turbomcp-server`, on `2026-07-28`). A `Composite` page dropped the `ttlMs` and `cacheScope` each mount set, so the gateway's own default went out instead: a gateway configured `public` for its static catalogue published a mount's `private`, per-user list for shared caches. A composed page now carries the most restrictive policy of the pages it is made of (the shortest lifetime, and `private` if any is), counting a mount that set none at the gateway's default. When no mount sets one, the default applies as before.
 - **A resource completion through a `Composite` goes only to the mount that declares the template** (`turbomcp-server`). A `ref/resource` completion was offered to the mounts in turn, and the first non-empty answer won, so a mount that doesn't declare the template, including one a visibility policy hides from the caller, could answer with its own values, and the declaring mount was never asked. The composite now finds the mount that lists the resource URI, or a template whose `uriTemplate` is the reference exactly, as the dispatcher does when it checks the reference, and asks that mount alone.
+- **A `Composite` tells only the mount that serves a URI that someone watches it** (`turbomcp-server`). URIs aren't prefixed, so a `resources/subscribe` or a `subscriptions/listen` filter through a `Composite` started a watch on every mount, and each mount's `watch_resource` heard every subscribed URI, including mounts that don't serve it, mounts the subscriber can't see, and a third party's server behind a gateway. The watch now goes to the mount a read of the URI would go to, found on behalf of the request that subscribed, and the unwatch goes to the same mount. A URI no mount lists or matches a template of is watched by none.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

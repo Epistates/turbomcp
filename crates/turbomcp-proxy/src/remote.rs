@@ -15,7 +15,7 @@ use turbomcp_server::{
     CallToolContext, CompleteContext, GetPromptContext, ListPromptsContext,
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, McpServerCore,
     MethodRouter, ReadResourceContext, ServerBuilder, ServerNotifier, Subscriber, UriTemplate,
-    WithCompletions, WithPrompts, WithResources, WithTools,
+    WatchContext, WithCompletions, WithPrompts, WithResources, WithTools,
 };
 use turbomcp_service::{EndedSession, SessionObserver, Transport};
 
@@ -1393,8 +1393,8 @@ impl WithResources for RemoteServer {
     /// [`Principal`](UpstreamKey::Principal) or
     /// [`Session`](UpstreamKey::Session), everyone's on the one connection
     /// under [`Global`](UpstreamKey::Global).
-    async fn watch_resource(&self, subscriber: &Subscriber, uri: String) {
-        let key = self.inner.key.key_for(subscriber);
+    async fn watch_resource(&self, ctx: &WatchContext, uri: String) {
+        let key = self.inner.key.key_for(&ctx.subscriber);
         let first = {
             let mut watched = self.inner.watched.lock();
             let count = watched

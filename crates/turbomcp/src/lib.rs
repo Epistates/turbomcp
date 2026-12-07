@@ -283,7 +283,8 @@ pub use turbomcp_server::{
     Server, ServerBuilder, ServerConfig, ServerNotifier, SessionBackend, SessionError,
     SessionState, SessionStore, Subscriber, TaskBackend, TaskError, TaskHandle, TaskLink,
     TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate,
-    UriTemplateError, VersionDispatcher, WithCompletions, WithPrompts, WithResources, WithTools,
+    UriTemplateError, VersionDispatcher, WatchContext, WithCompletions, WithPrompts, WithResources,
+    WithTools,
 };
 
 /// Re-export of [`schemars`] for deriving `JsonSchema` on `#[tool]` argument

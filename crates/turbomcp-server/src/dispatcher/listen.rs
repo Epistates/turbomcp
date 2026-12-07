@@ -223,7 +223,7 @@ pub(super) async fn handle_subscriptions_listen<S: McpServerCore>(
         &peer,
         &id,
         agreed,
-        crate::Subscriber::of(&ctx),
+        crate::WatchContext::of(&ctx),
         slot,
         ack.into(),
     ) {

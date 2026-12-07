@@ -539,11 +539,9 @@ impl<S: McpServerCore> VersionDispatcher<S> {
         let subs = Arc::new(SubscriptionRegistry::default());
         if router.has_resources() {
             let (watching, hooks) = (server.clone(), Arc::clone(&router));
-            subs.set_watcher(crate::subscriptions::Watcher::new(Arc::new(
-                move |subscriber, uri, start| {
-                    hooks.dispatch_watch(watching.clone(), subscriber, uri, start)
-                },
-            )));
+            subs.set_watcher(crate::subscriptions::Watcher::new(Arc::new(move |event| {
+                hooks.dispatch_watch(watching.clone(), event)
+            })));
         }
         // A custom backend keeps its own eviction policy, so the idle timeout
         // configures only the bundled store.
@@ -1496,12 +1494,7 @@ async fn handle_request<S: McpServerCore>(
                         match resource_hidden(shared, router, &server, &ctx, &uri).await {
                             Ok(true) => {}
                             Ok(false) => {
-                                if let Err(e) = subs.legacy_subscribe(
-                                    sid,
-                                    ext,
-                                    uri,
-                                    ctx.identity.principal_key(),
-                                ) {
+                                if let Err(e) = subs.legacy_subscribe(sid, ext, uri, &ctx) {
                                     return Ok(error_response_for(id, &version, &e));
                                 }
                             }

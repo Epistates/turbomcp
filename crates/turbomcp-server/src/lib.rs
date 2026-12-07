@@ -71,7 +71,7 @@ pub use config::ServerConfig;
 pub use context::{
     CallToolContext, CancelledContext, CompleteContext, GetPromptContext, InitializeContext,
     ListPromptsContext, ListResourceTemplatesContext, ListResourcesContext, ListToolsContext,
-    ReadResourceContext,
+    ReadResourceContext, WatchContext,
 };
 pub use dispatcher::{
     CachePolicies, Cancellation, DispatcherSessionTerminator, RootsChangedHandler,

@@ -32,6 +32,7 @@ use crate::context::{
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, ReadResourceContext,
 };
 use crate::intercept::{Interceptor, hooks};
+use crate::subscriptions::WatchEvent;
 use crate::traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 
 /// The answer to a call whose caller lacks `scopes`: a tool error the model
@@ -187,10 +188,8 @@ pub struct MethodRouter<S> {
     interceptors: Arc<[Arc<dyn Interceptor>]>,
 }
 
-/// Starts (`true`) or stops (`false`) watching a resource URI for a
-/// subscriber.
-type WatchHandler<S> =
-    Arc<dyn Fn(S, crate::Subscriber, String, bool) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Starts or stops watching a resource URI for a subscriber.
+type WatchHandler<S> = Arc<dyn Fn(S, WatchEvent) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Per capability, how to ask the server whether it announces changes.
 struct Flags<S> {
@@ -398,12 +397,13 @@ impl<S: McpServerCore> MethodRouter<S> {
         }));
         self.flags.resources_list_changed = Some(|server: &S| server.resources_list_changed());
         self.flags.resources_subscribe = Some(|server: &S| server.resources_subscribe());
-        self.watch = Some(Arc::new(|server: S, subscriber, uri, start| {
+        self.watch = Some(Arc::new(|server: S, event| {
             Box::pin(async move {
-                if start {
-                    server.watch_resource(&subscriber, uri).await;
-                } else {
-                    server.unwatch_resource(&subscriber, uri).await;
+                match event {
+                    WatchEvent::Start(ctx, uri) => server.watch_resource(&ctx, uri).await,
+                    WatchEvent::Stop(subscriber, uri) => {
+                        server.unwatch_resource(&subscriber, uri).await;
+                    }
                 }
             })
         }));
@@ -465,18 +465,13 @@ impl<S: McpServerCore> MethodRouter<S> {
         }
     }
 
-    /// Start (`start`) or stop watching `uri` on `server`, when it serves
-    /// resources.
+    /// Start or stop a watch on `server`, when it serves resources.
     pub(crate) fn dispatch_watch(
         &self,
         server: S,
-        subscriber: crate::Subscriber,
-        uri: String,
-        start: bool,
+        event: WatchEvent,
     ) -> Option<BoxFuture<'static, ()>> {
-        self.watch
-            .as_ref()
-            .map(|watch| watch(server, subscriber, uri, start))
+        self.watch.as_ref().map(|watch| watch(server, event))
     }
 
     /// Whether `tools/*` is served (drives capability advertisement).

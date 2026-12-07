@@ -230,13 +230,16 @@ pub(crate) struct Watcher {
     run: Arc<WatchHook>,
 }
 
-/// A subscriber started (`true`) or stopped watching a URI.
-type WatchEvent = (Subscriber, String, bool);
+/// A subscriber started watching a URI (with the request that subscribed),
+/// or stopped.
+pub(crate) enum WatchEvent {
+    Start(Box<crate::WatchContext>, String),
+    Stop(Subscriber, String),
+}
 
 /// Runs the server's hook for one [`WatchEvent`].
-pub(crate) type WatchHook = dyn Fn(Subscriber, String, bool) -> Option<futures::future::BoxFuture<'static, ()>>
-    + Send
-    + Sync;
+pub(crate) type WatchHook =
+    dyn Fn(WatchEvent) -> Option<futures::future::BoxFuture<'static, ()>> + Send + Sync;
 
 impl Watcher {
     pub(crate) fn new(run: Arc<WatchHook>) -> Self {
@@ -248,18 +251,18 @@ impl Watcher {
         }
     }
 
-    fn send(&self, subscriber: Subscriber, uri: String, start: bool) {
+    fn send(&self, event: WatchEvent) {
         if let Some(mut rx) = self.rx.lock().take() {
             let run = Arc::clone(&self.run);
             tokio::spawn(async move {
-                while let Some((subscriber, uri, start)) = rx.recv().await {
-                    if let Some(hook) = run(subscriber, uri, start) {
+                while let Some(event) = rx.recv().await {
+                    if let Some(hook) = run(event) {
                         hook.await;
                     }
                 }
             });
         }
-        if let Err(err) = self.tx.try_send((subscriber, uri, start)) {
+        if let Err(err) = self.tx.try_send(event) {
             tracing::warn!(error = %err, "resource watcher queue full; dropping watch transition");
         }
     }
@@ -271,22 +274,27 @@ impl SubscriptionRegistry {
         let _ = self.watcher.set(watcher);
     }
 
-    /// Count each of `more` (a URI and who watches it) watched once more and
-    /// each of `less` once less, telling the watcher when a subscriber starts
-    /// watching a URI and when it stops.
+    /// Count each of `more` (URIs `origin`'s subscriber watches, on the
+    /// strength of the request it describes) watched once more and each of
+    /// `less` (a URI and who watches it) once less, telling the watcher when
+    /// a subscriber starts watching a URI and when it stops.
     fn watch(
         &self,
-        more: impl IntoIterator<Item = (String, Subscriber)>,
+        more: Option<(&crate::WatchContext, Vec<String>)>,
         less: impl IntoIterator<Item = (String, Subscriber)>,
     ) {
         let mut events = Vec::new();
         {
             let mut watched = self.watched.lock();
-            for key in more {
-                let count = watched.entry(key.clone()).or_default();
-                *count += 1;
-                if *count == 1 {
-                    events.push((key, true));
+            if let Some((origin, uris)) = more {
+                for uri in uris {
+                    let count = watched
+                        .entry((uri.clone(), origin.subscriber.clone()))
+                        .or_default();
+                    *count += 1;
+                    if *count == 1 {
+                        events.push(WatchEvent::Start(Box::new(origin.clone()), uri));
+                    }
                 }
             }
             for key in less {
@@ -294,21 +302,22 @@ impl SubscriptionRegistry {
                     *count -= 1;
                     if *count == 0 {
                         watched.remove(&key);
-                        events.push((key, false));
+                        let (uri, subscriber) = key;
+                        events.push(WatchEvent::Stop(subscriber, uri));
                     }
                 }
             }
         }
         if let Some(watcher) = self.watcher.get() {
-            for ((uri, subscriber), start) in events {
-                watcher.send(subscriber, uri, start);
+            for event in events {
+                watcher.send(event);
             }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn insert(&self, peer: &Peer, id: &RequestId, filter: v0728::SubscriptionFilter) {
-        let _ = self.insert_with(peer, id, filter, Subscriber::default(), || {});
+        let _ = self.insert_with(peer, id, filter, tests::anyone(), || {});
     }
 
     /// [`insert`](Self::insert), queueing `ack` in the same step.
@@ -325,11 +334,11 @@ impl SubscriptionRegistry {
         peer: &Peer,
         id: &RequestId,
         filter: v0728::SubscriptionFilter,
-        subscriber: Subscriber,
+        origin: crate::WatchContext,
         slot: Reserved,
         ack: JsonRpcMessage,
     ) -> Result<(), McpError> {
-        self.insert_with(peer, id, filter, subscriber, move || slot.send(ack))
+        self.insert_with(peer, id, filter, origin, move || slot.send(ack))
     }
 
     fn insert_with(
@@ -337,7 +346,7 @@ impl SubscriptionRegistry {
         peer: &Peer,
         id: &RequestId,
         filter: v0728::SubscriptionFilter,
-        subscriber: Subscriber,
+        origin: crate::WatchContext,
         under_lock: impl FnOnce(),
     ) -> Result<(), McpError> {
         let mut live = self.lock();
@@ -371,7 +380,7 @@ impl SubscriptionRegistry {
             if per_conn >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
                 drop(draft_by_uri);
                 drop(live);
-                self.watch([], gone);
+                self.watch(None, gone);
                 return Err(McpError::invalid_params(format!(
                     "this connection already holds {MAX_SUBSCRIPTIONS_PER_CONNECTION} active subscriptions"
                 )));
@@ -379,13 +388,13 @@ impl SubscriptionRegistry {
         }
         under_lock();
         let new_uris: HashSet<String> = filter.resource_subscriptions.iter().cloned().collect();
+        let watching: Vec<String> = new_uris.iter().cloned().collect();
         let subscription = Subscription {
             peer: peer.clone(),
-            subscriber,
+            subscriber: origin.subscriber.clone(),
             uris: new_uris.clone(),
             filter,
         };
-        let watching = subscription.watches();
         if let Some(replaced) = live.insert(key.clone(), subscription) {
             for uri in &replaced.uris {
                 if let Some(set) = draft_by_uri.get_mut(uri) {
@@ -402,7 +411,7 @@ impl SubscriptionRegistry {
         }
         drop(draft_by_uri);
         drop(live);
-        self.watch(watching, gone);
+        self.watch(Some((&origin, watching)), gone);
         Ok(())
     }
 
@@ -428,7 +437,7 @@ impl SubscriptionRegistry {
         };
         match removed {
             Some(sub) => {
-                self.watch([], sub.watches());
+                self.watch(None, sub.watches());
                 true
             }
             None => false,
@@ -447,7 +456,7 @@ impl SubscriptionRegistry {
             self.touch_route(&mut routes, session, ext, &mut gone);
         }
         if !gone.is_empty() {
-            self.watch([], gone);
+            self.watch(None, gone);
         }
     }
 
@@ -476,7 +485,7 @@ impl SubscriptionRegistry {
     /// `list_changed` and `resources/updated`.
     ///
     /// Any evicted URIs are pushed into `gone` so the caller can invoke
-    /// `self.watch([], gone)` *after* dropping the `legacy` lock.
+    /// `self.watch(None, gone)` *after* dropping the `legacy` lock.
     fn touch_route<'a>(
         &self,
         routes: &'a mut HashMap<String, LegacyRoute>,
@@ -531,7 +540,8 @@ impl SubscriptionRegistry {
     }
 
     /// Legacy `resources/subscribe`: deliver `notifications/resources/updated`
-    /// for `uri` to this session, whose caller is `principal`.
+    /// for `uri` to this session, on the strength of the request `origin`
+    /// describes.
     ///
     /// # Errors
     /// The session already watches [`MAX_URIS_PER_SESSION`] URIs, or the
@@ -541,7 +551,7 @@ impl SubscriptionRegistry {
         session: &str,
         ext: &Extensions,
         uri: String,
-        principal: Option<String>,
+        origin: &RequestContext,
     ) -> Result<(), McpError> {
         let mut gone = Vec::new();
         let added = {
@@ -549,7 +559,7 @@ impl SubscriptionRegistry {
             let Some(route) = self.touch_route(&mut routes, session, ext, &mut gone) else {
                 drop(routes);
                 if !gone.is_empty() {
-                    self.watch([], gone);
+                    self.watch(None, gone);
                 }
                 return Err(McpError::internal(
                     "no notification route is available for this session",
@@ -558,7 +568,7 @@ impl SubscriptionRegistry {
             if route.uris.len() >= MAX_URIS_PER_SESSION && !route.uris.contains_key(&uri) {
                 drop(routes);
                 if !gone.is_empty() {
-                    self.watch([], gone);
+                    self.watch(None, gone);
                 }
                 return Err(McpError::invalid_params(format!(
                     "this session already watches {MAX_URIS_PER_SESSION} resources; \
@@ -567,12 +577,15 @@ impl SubscriptionRegistry {
             }
             // A session subscribed again keeps its first subscriber: the
             // watch it counted is the one its unsubscribe must end.
-            let subscriber = Subscriber::new(principal, Some(SessionId::from(session)));
+            let subscriber = Subscriber::new(
+                origin.identity.principal_key(),
+                Some(SessionId::from(session)),
+            );
             let added = match route.uris.entry(uri.clone()) {
                 std::collections::hash_map::Entry::Occupied(_) => None,
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(subscriber.clone());
-                    Some(subscriber)
+                    Some(crate::WatchContext::new(origin.clone(), subscriber))
                 }
             };
             if added.is_some() {
@@ -585,8 +598,8 @@ impl SubscriptionRegistry {
             added
         };
         match added {
-            Some(subscriber) => self.watch([(uri, subscriber)], gone),
-            None if !gone.is_empty() => self.watch([], gone),
+            Some(origin) => self.watch(Some((&origin, vec![uri])), gone),
+            None if !gone.is_empty() => self.watch(None, gone),
             None => {}
         }
         Ok(())
@@ -611,7 +624,7 @@ impl SubscriptionRegistry {
             removed
         };
         if let Some(subscriber) = removed {
-            self.watch([], [(uri.to_owned(), subscriber)]);
+            self.watch(None, [(uri.to_owned(), subscriber)]);
         }
     }
 
@@ -639,7 +652,7 @@ impl SubscriptionRegistry {
         }) else {
             return false;
         };
-        self.watch([], route.uris.drain());
+        self.watch(None, route.uris.drain());
         // The session is over, so its `GET` stream has nothing more to
         // carry; left open, it held its connection and a stream slot until
         // the client happened to hang up.
@@ -815,7 +828,7 @@ impl SubscriptionRegistry {
                 })
                 .collect()
         };
-        self.watch([], gone);
+        self.watch(None, gone);
         for (id, peer) in targets {
             let result = json!({
                 "resultType": turbomcp_protocol::neutral::result_type::COMPLETE,
@@ -1117,8 +1130,28 @@ fn deliver_list_changed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A request with no identity, for a subscription whose caller doesn't
+    /// matter.
+    pub(crate) fn anyone() -> crate::WatchContext {
+        crate::WatchContext::of(&caller(None))
+    }
+
+    /// A request by `name` (anonymous for `None`).
+    fn caller(name: Option<&str>) -> RequestContext {
+        let mut ctx = RequestContext::new(turbomcp_core::ProtocolVersion::V2026_07_28);
+        if let Some(name) = name {
+            ctx.identity = turbomcp_core::Identity::bearer(name, turbomcp_core::Claims::default());
+        }
+        ctx
+    }
+
+    /// `name`'s principal key.
+    fn principal(name: &str) -> Option<String> {
+        caller(Some(name)).identity.principal_key()
+    }
 
     fn filter(tools: bool, uris: &[&str]) -> v0728::SubscriptionFilter {
         v0728::SubscriptionFilter {
@@ -1140,7 +1173,7 @@ mod tests {
             &peer,
             &RequestId::from(1i64),
             filter(false, &["file://a"]),
-            Subscriber::default(),
+            anyone(),
             slot,
             ack.into(),
         )
@@ -1295,19 +1328,13 @@ mod tests {
             let peer = Peer::new(format!("conn-{c}"), &tx);
             for i in 0..MAX_SUBSCRIPTIONS_PER_CONNECTION {
                 let id = RequestId::from(i64::try_from(i).unwrap());
-                reg.insert_with(&peer, &id, filter(true, &[]), Subscriber::default(), || {})
+                reg.insert_with(&peer, &id, filter(true, &[]), anyone(), || {})
                     .unwrap_or_else(|e| panic!("conn-{c} subscription {i}: {e}"));
             }
             if c == 0 {
                 let over = RequestId::from(i64::MAX);
                 let refused = reg
-                    .insert_with(
-                        &peer,
-                        &over,
-                        filter(true, &[]),
-                        Subscriber::default(),
-                        || {},
-                    )
+                    .insert_with(&peer, &over, filter(true, &[]), anyone(), || {})
                     .expect_err("one connection is held to its limit");
                 assert!(matches!(refused, McpError::InvalidParams(_)), "{refused:?}");
             }
@@ -1375,19 +1402,20 @@ mod tests {
         let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let reg = SubscriptionRegistry::default();
         let seen = Arc::clone(&events);
-        reg.set_watcher(Watcher::new(Arc::new(
-            move |subscriber: Subscriber, uri: String, start: bool| {
-                seen.lock().push((subscriber, uri, start));
-                None
-            },
-        )));
-        let alice = || Some("alice".to_owned());
+        reg.set_watcher(Watcher::new(Arc::new(move |event: WatchEvent| {
+            seen.lock().push(match event {
+                WatchEvent::Start(ctx, uri) => (ctx.subscriber, uri, true),
+                WatchEvent::Stop(subscriber, uri) => (subscriber, uri, false),
+            });
+            None
+        })));
+        let alice = || principal("alice");
         let ext = Extensions::new();
-        reg.legacy_subscribe("a", &ext, "mem://x".into(), alice())
+        reg.legacy_subscribe("a", &ext, "mem://x".into(), &caller(Some("alice")))
             .unwrap();
-        reg.legacy_subscribe("b", &ext, "mem://x".into(), None)
+        reg.legacy_subscribe("b", &ext, "mem://x".into(), &caller(None))
             .unwrap();
-        reg.legacy_subscribe("a", &ext, "mem://x".into(), alice())
+        reg.legacy_subscribe("a", &ext, "mem://x".into(), &caller(Some("alice")))
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let peer = Peer::new("listener", &tx);
@@ -1397,7 +1425,7 @@ mod tests {
                 &peer,
                 &RequestId::from(id),
                 filter(false, &["mem://x"]),
-                listening.clone(),
+                crate::WatchContext::new(caller(Some("alice")), listening.clone()),
                 || {},
             )
             .unwrap();
@@ -1433,24 +1461,24 @@ mod tests {
         let (bob_tx, mut bob_rx) = tokio::sync::mpsc::channel(8);
         let alice_peer = Peer::new("alice-conn", &alice_tx);
         let bob_peer = Peer::new("bob-conn", &bob_tx);
-        let principal = |name: &str| Some(name.to_owned());
         reg.legacy_subscribe(
             "alice-session",
             &Extensions::new().with(alice_peer.clone()),
             "mem://x".into(),
-            principal("alice"),
+            &caller(Some("alice")),
         )
         .unwrap();
         reg.insert_with(
             &bob_peer,
             &RequestId::from(1i64),
             filter(false, &["mem://x"]),
-            Subscriber::new(principal("bob"), None),
+            crate::WatchContext::of(&caller(Some("bob"))),
             || {},
         )
         .unwrap();
         for name in ["alice", "bob"] {
-            reg.publish_resource_updated_to("mem://x", |s| s.principal.as_deref() == Some(name))
+            let key = principal(name);
+            reg.publish_resource_updated_to("mem://x", |s| s.principal == key)
                 .await;
         }
         reg.publish_resource_updated_to("mem://x", |s| s.principal.is_none())
@@ -1468,12 +1496,12 @@ mod tests {
     fn a_full_route_table_refuses_rather_than_evicts() {
         let reg = SubscriptionRegistry::default();
         reg.set_route_capacity(2);
-        reg.legacy_subscribe("a", &Extensions::new(), "mem://a".into(), None)
+        reg.legacy_subscribe("a", &Extensions::new(), "mem://a".into(), &caller(None))
             .unwrap();
         reg.legacy_touch("b", &Extensions::new());
         reg.legacy_touch("c", &Extensions::new());
         assert!(
-            reg.legacy_subscribe("d", &Extensions::new(), "mem://d".into(), None)
+            reg.legacy_subscribe("d", &Extensions::new(), "mem://d".into(), &caller(None))
                 .is_err()
         );
         let routes = reg.lock_legacy();

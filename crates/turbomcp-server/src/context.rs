@@ -15,8 +15,9 @@
 use crate::logging::LogSender;
 use crate::mrtr::ClientHandle;
 use crate::progress::ProgressReporter;
+use crate::subscriptions::Subscriber;
 use crate::task_handle::TaskHandle;
-use turbomcp_core::RequestContext;
+use turbomcp_core::{CancellationToken, RequestContext};
 
 /// Define a per-RPC context that wraps only the shared [`RequestContext`].
 macro_rules! plain_context {
@@ -143,3 +144,42 @@ plain_context!(
     CancelledContext,
     "notifications/cancelled"
 );
+
+/// Seen by [`WithResources::watch_resource`](crate::WithResources::watch_resource):
+/// who started watching a resource, and the request that subscribed
+/// (`resources/subscribe`, or the `subscriptions/listen` whose filter names
+/// it).
+///
+/// The watch outlives that request, so `base.cancellation` is a token of
+/// its own, which nothing fires: what `base` is for is who asked and how
+/// (its `identity`, its `extensions`), as a lookup on the caller's behalf
+/// needs.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct WatchContext {
+    /// The subscribing request's metadata.
+    pub base: RequestContext,
+    /// Who watches: what
+    /// [`unwatch_resource`](crate::WithResources::unwatch_resource) names
+    /// when the watch ends, and what
+    /// [`ServerNotifier::resource_updated_to`](crate::ServerNotifier::resource_updated_to)
+    /// picks by.
+    pub subscriber: Subscriber,
+}
+
+impl WatchContext {
+    /// `subscriber`, watching on the strength of the request `base`
+    /// describes. `base` gets a cancellation token of its own.
+    #[must_use]
+    pub fn new(mut base: RequestContext, subscriber: Subscriber) -> Self {
+        base.cancellation = CancellationToken::new();
+        Self { base, subscriber }
+    }
+
+    /// The caller of the request `base` describes, as
+    /// [`Subscriber::of`] names it.
+    #[must_use]
+    pub fn of(base: &RequestContext) -> Self {
+        Self::new(base.clone(), Subscriber::of(base))
+    }
+}

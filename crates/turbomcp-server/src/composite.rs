@@ -105,8 +105,10 @@ use crate::builder::ServerBuilder;
 use crate::context::{
     CallToolContext, CompleteContext, GetPromptContext, ListPromptsContext,
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, ReadResourceContext,
+    WatchContext,
 };
 use crate::router::MethodRouter;
+use crate::subscriptions::{Subscriber, WatchEvent};
 use crate::traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 
 /// The name length the Anthropic and OpenAI tool APIs accept, under the spec's
@@ -140,12 +142,7 @@ trait Mounted: Send + Sync + 'static {
     fn has_completions(&self) -> bool;
     fn has_logging(&self) -> bool;
     fn capability_flags(&self) -> crate::router::CapabilityFlags;
-    fn watch(
-        &self,
-        subscriber: crate::Subscriber,
-        uri: String,
-        start: bool,
-    ) -> Option<BoxFuture<'static, ()>>;
+    fn watch(&self, event: WatchEvent) -> Option<BoxFuture<'static, ()>>;
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>>;
     fn on_cancelled(
         &self,
@@ -254,14 +251,8 @@ impl<S: McpServerCore> Mounted for Erased<S> {
     fn capability_flags(&self) -> crate::router::CapabilityFlags {
         self.router.capability_flags(&self.server)
     }
-    fn watch(
-        &self,
-        subscriber: crate::Subscriber,
-        uri: String,
-        start: bool,
-    ) -> Option<BoxFuture<'static, ()>> {
-        self.router
-            .dispatch_watch(self.server.clone(), subscriber, uri, start)
+    fn watch(&self, event: WatchEvent) -> Option<BoxFuture<'static, ()>> {
+        self.router.dispatch_watch(self.server.clone(), event)
     }
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>> {
         let server = self.server.clone();
@@ -611,6 +602,7 @@ impl Composite {
     pub fn build(self) -> CompositeServer {
         CompositeServer {
             inner: Arc::new(self),
+            watches: Arc::default(),
         }
     }
 
@@ -663,6 +655,9 @@ fn validate_prefix(prefix: &str, separator: &str) -> McpResult<()> {
 #[derive(Clone)]
 pub struct CompositeServer {
     inner: Arc<Composite>,
+    /// The mount (its index) each subscriber's watch of a URI went to, so
+    /// its unwatch goes there too, whatever the mounts list by then.
+    watches: Arc<parking_lot::Mutex<std::collections::HashMap<(Subscriber, String), usize>>>,
 }
 
 impl std::fmt::Debug for CompositeServer {
@@ -1201,22 +1196,62 @@ impl CompositeServer {
             .any(|m| flag(m.server.capability_flags()))
     }
 
-    /// Start or stop watching `uri` on every mount that serves resources.
+    /// Start watching `uri` on the mount that serves it, found as a read of
+    /// it would find it, on behalf of the request that subscribed.
     ///
-    /// URIs aren't prefixed, so which mount has it isn't known here, and
-    /// it can't be looked up: a watch has no caller, and under a visibility
-    /// policy which mount serves a URI depends on who asks. So each mount
-    /// decides for itself. A local one that doesn't serve `uri` has nothing
-    /// to report; a mount that passes watches on elsewhere must check it
-    /// serves the URI first, as `turbomcp-proxy`'s `RemoteServer` does, so
-    /// a URI one upstream serves never reaches another.
-    async fn watch_everywhere(&self, subscriber: &crate::Subscriber, uri: String, start: bool) {
-        let hooks = self
+    /// URIs aren't prefixed, so the mount isn't in the URI; telling every
+    /// mount instead disclosed each subscribed URI, and who subscribed, to
+    /// mounts that don't serve it (a third party's upstream, one the
+    /// subscriber can't see). A URI no mount declares (lists, or matches a
+    /// template of) goes nowhere: a mount that serves URIs it doesn't list
+    /// declares them through its
+    /// [`lookup_resource`](WithResources::lookup_resource), which is what a
+    /// visibility policy needs of it too.
+    async fn watch_owner(&self, ctx: &WatchContext, uri: String) {
+        let owner = match self.resource_owner(&ctx.base, &uri).await {
+            Ok(Some((mount, _))) => mount,
+            Ok(None) => {
+                tracing::debug!(uri = %uri, "no mounted server declares a watched URI");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not find the mount serving a watched URI");
+                return;
+            }
+        };
+        let index = self
             .inner
             .mounts
             .iter()
-            .filter_map(|m| m.server.watch(subscriber.clone(), uri.clone(), start));
-        futures::future::join_all(hooks).await;
+            .position(|m| std::ptr::eq(m, owner))
+            .expect("the owner is one of the mounts");
+        self.watches
+            .lock()
+            .insert((ctx.subscriber.clone(), uri.clone()), index);
+        if let Some(hook) = owner
+            .server
+            .watch(WatchEvent::Start(Box::new(ctx.clone()), uri))
+        {
+            hook.await;
+        }
+    }
+
+    /// Stop the watch [`watch_owner`](Self::watch_owner) started, on the
+    /// mount it started on.
+    async fn unwatch_owner(&self, subscriber: &Subscriber, uri: String) {
+        let index = self
+            .watches
+            .lock()
+            .remove(&(subscriber.clone(), uri.clone()));
+        let Some(mount) = index.and_then(|i| self.inner.mounts.get(i)) else {
+            return;
+        };
+        if let Some(hook) = mount
+            .server
+            .watch(WatchEvent::Stop(subscriber.clone(), uri))
+        {
+            hook.await;
+        }
     }
 }
 
@@ -1448,12 +1483,12 @@ impl WithResources for CompositeServer {
         self.any_flag(|f| f.resources_subscribe)
     }
 
-    async fn watch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
-        self.watch_everywhere(subscriber, uri, true).await;
+    async fn watch_resource(&self, ctx: &WatchContext, uri: String) {
+        self.watch_owner(ctx, uri).await;
     }
 
-    async fn unwatch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
-        self.watch_everywhere(subscriber, uri, false).await;
+    async fn unwatch_resource(&self, subscriber: &Subscriber, uri: String) {
+        self.unwatch_owner(subscriber, uri).await;
     }
 
     async fn list_resources(
