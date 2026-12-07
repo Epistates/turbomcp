@@ -60,6 +60,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// The waiting side of in-flight requests: id → the oneshot its caller awaits.
 type Pending = Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, ClientError>>>>;
 
+/// Where one request's answer arrives.
+type Reply = oneshot::Receiver<Result<Value, ClientError>>;
+
 /// One outbound frame and the facts meant for the transport alone (the
 /// revision it goes out under, `Mcp-Param-*` mirrors).
 type Frame = (JsonRpcMessage, Extensions);
@@ -442,6 +445,8 @@ impl Connection {
             id: id.clone(),
             reason: Some("the caller dropped the request"),
             notify: false,
+            reply: Some(reply_rx),
+            task_augmented: task_augmented(params.as_ref()),
         };
         let notify_on_abandon = cancellable(&method, params.as_ref());
         let msg = JsonRpcMessage::Request(JsonRpcRequest::new(id.clone(), method, params));
@@ -456,12 +461,12 @@ impl Connection {
             // The actor dropped the sender (connection closed) before replying.
             Err(_recv) => Err(ClientError::Closed),
         };
-        let mut reply_rx = reply_rx;
+        let reply_rx = abandon.reply.as_mut().expect("held until the guard drops");
         let mut inbound = self.inner.inbound.clone();
         let mut ticks = wait.progress;
         let outcome = loop {
             tokio::select! {
-                r = &mut reply_rx => break reply(r),
+                r = &mut *reply_rx => break reply(r),
                 () = tokio::time::sleep_until(deadline) => {
                     if inbound.borrow().pauses(&id) {
                         // Paused: wait for the client to finish answering this
@@ -469,7 +474,7 @@ impl Connection {
                         // the request its full timeout again.
                         let cap = self.inner.input_timeout;
                         tokio::select! {
-                            r = &mut reply_rx => break reply(r),
+                            r = &mut *reply_rx => break reply(r),
                             answered = tokio::time::timeout(cap, inbound.wait_for(|a| !a.pauses(&id))) => {
                                 match answered {
                                     Ok(Ok(_)) => {
@@ -555,6 +560,42 @@ impl Connection {
         self.inner.pending.lock().remove(id);
     }
 
+    /// Request `id` asked to run as a task and was abandoned before its
+    /// answer named the task. `notifications/cancelled` is forbidden for it,
+    /// so wait (for up to the request timeout) for the answer, and cancel the
+    /// task it names with `tasks/cancel`. Holds the connection only weakly:
+    /// a connection dropped meanwhile has no task left to cancel.
+    fn cancel_task_when_named(&self, id: RequestId, reply: Reply) {
+        let inner = Arc::downgrade(&self.inner);
+        let wait = self.inner.request_timeout;
+        self.inner.runtime.spawn(async move {
+            let answer = tokio::time::timeout(wait, reply).await;
+            let Some(inner) = inner.upgrade() else { return };
+            let conn = Connection { inner };
+            conn.forget(&id);
+            let Ok(Ok(Ok(answer))) = answer else { return };
+            let Some(task_id) = answer
+                .get("task")
+                .filter(|_| answer.get("content").is_none())
+                .and_then(|task| task.get("taskId"))
+                .and_then(Value::as_str)
+            else {
+                return;
+            };
+            let version = conn.inner.negotiated.lock().clone();
+            let cancelled = conn
+                .request_with(
+                    request::TASKS_CANCEL,
+                    Some(serde_json::json!({ "taskId": task_id })),
+                    Extensions::new().with(turbomcp_service::WireVersion(version)),
+                )
+                .await;
+            if let Err(error) = cancelled {
+                tracing::debug!(%task_id, %error, "tasks/cancel for an abandoned call's task failed");
+            }
+        });
+    }
+
     /// Tell the server to stop working on `id` (cancellation spec: receivers
     /// SHOULD stop processing, free resources, and send no response).
     ///
@@ -603,7 +644,12 @@ fn cancellable(method: &str, params: Option<&Value>) -> bool {
     // is what augments the request, so its presence is the test. A draft task
     // is server-initiated and has no such field: until the server hands back a
     // handle there is no task to cancel, and the notification is all we have.
-    !params.is_some_and(|p| p.get("task").is_some())
+    !task_augmented(params)
+}
+
+/// Whether a request asks to run as a task (`2025-11-25`): its `task` field.
+fn task_augmented(params: Option<&Value>) -> bool {
+    params.is_some_and(|p| p.get("task").is_some())
 }
 
 /// Retracts an abandoned request unless disarmed, covering both ways a caller
@@ -619,11 +665,22 @@ struct AbandonGuard<'a> {
     /// Cleared for the requests [`cancellable`] rules out. The pending entry is
     /// still retracted; only the notification is withheld.
     notify: bool,
+    /// Where the answer arrives, held here so an abandoned task-augmented
+    /// request can still learn which task to cancel.
+    reply: Option<Reply>,
+    /// Whether the request asked to run as a task.
+    task_augmented: bool,
 }
 
 impl Drop for AbandonGuard<'_> {
     fn drop(&mut self) {
         let Some(reason) = self.reason else { return };
+        if self.task_augmented
+            && let Some(reply) = self.reply.take()
+        {
+            self.conn.cancel_task_when_named(self.id.clone(), reply);
+            return;
+        }
         self.conn.forget(&self.id);
         if self.notify {
             self.conn.cancel_on_wire(&self.id, reason);

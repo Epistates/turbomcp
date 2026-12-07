@@ -911,7 +911,11 @@ impl Client {
         task_id: &str,
         tool: Option<&str>,
     ) -> ClientResult<neutral::CallToolResult> {
-        let current = self.task_get_raw(task_id).await?;
+        let current = self
+            .retrying(None, std::time::Instant::now(), || {
+                self.task_get_raw(task_id)
+            })
+            .await?;
         let v = if self.version == ProtocolVersion::V2026_07_28 {
             self.drive_task(current, false, None).await?
         } else {
