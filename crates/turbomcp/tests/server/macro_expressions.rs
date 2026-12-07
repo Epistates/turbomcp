@@ -123,6 +123,17 @@ struct Brief {
     /// The topic.
     topic: String,
     tone: Option<String>,
+    /// How many levels deep.
+    depth: Option<u8>,
+    strict: Option<bool>,
+    format: Option<Format>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    Bullets,
+    Prose,
 }
 
 #[derive(Clone)]
@@ -152,11 +163,21 @@ impl Inputs {
     /// A brief from a whole argument type.
     #[prompt]
     async fn brief(&self, Params(brief): Params<Brief>) -> String {
-        format!(
+        let mut out = format!(
             "{} ({})",
             brief.topic,
             brief.tone.unwrap_or_else(|| "plain".into())
-        )
+        );
+        if let Some(depth) = brief.depth {
+            out.push_str(&format!(" depth {depth}"));
+        }
+        if brief.strict == Some(true) {
+            out.push_str(" strict");
+        }
+        if let Some(Format::Bullets) = brief.format {
+            out.push_str(" as bullets");
+        }
+        out
     }
 
     #[resource("items://{id}")]
@@ -221,6 +242,23 @@ async fn whole_and_typed_inputs() {
     );
     let made = get("brief", &[("topic", "MCP")]).await.unwrap();
     assert_eq!(text(made), "MCP (plain)");
+    // Every argument arrives as a string; each reads as its field's type.
+    let typed = get(
+        "brief",
+        &[
+            ("topic", "MCP"),
+            ("depth", "3"),
+            ("strict", "true"),
+            ("format", "bullets"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(typed), "MCP (plain) depth 3 strict as bullets");
+    let bad = get("brief", &[("topic", "MCP"), ("depth", "deep")])
+        .await
+        .unwrap_err();
+    assert!(bad.to_string().contains("depth"), "{bad}");
 
     let item = client.read_resource("items://42").await.unwrap();
     assert!(

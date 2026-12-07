@@ -1059,14 +1059,12 @@ pub(super) fn gen_prompt_get_arm(p: &Handler, facade: &TokenStream) -> TokenStre
             None,
         )
     });
-    // A `Params<T>` prompt: its string arguments, deserialized into `T`.
+    // A `Params<T>` prompt: its string arguments, each read as its field's
+    // type.
     let whole = p.params.as_ref().map(|ty| {
         quote! {
-            let __tmcp_whole: #ty = match #facade::__macros::decode_arguments(
-                ::core::iter::Iterator::collect(::core::iter::Iterator::map(
-                    __tmcp_params.arguments.into_iter(),
-                    |(k, v)| (k, #facade::__macros::serde_json::Value::String(v)),
-                ))
+            let __tmcp_whole: #ty = match #facade::__macros::decode_prompt_arguments(
+                __tmcp_params.arguments
             ) {
                 ::core::result::Result::Ok(w) => w,
                 ::core::result::Result::Err(e) => return ::core::result::Result::Err(

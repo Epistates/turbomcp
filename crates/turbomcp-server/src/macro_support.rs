@@ -35,6 +35,164 @@ pub fn decode_arguments<T: serde::de::DeserializeOwned>(
     serde_path_to_error::deserialize(Value::Object(arguments)).map_err(|e| e.to_string())
 }
 
+/// Deserialize a prompt's arguments into `T` (a prompt's `Params<T>`),
+/// keeping the offending field path in the error message.
+///
+/// Prompt arguments are all strings, so each is read as the field it lands
+/// in asks: a number, `bool` or `char` field parses the string (`"3"` reads
+/// as a `u8`, as a per-argument `n: u8` does); a string field and a unit
+/// enum variant take it as it is; a sequence, map or struct field parses it
+/// as JSON. A field of a type with no string form fails with its path.
+///
+/// # Errors
+/// A formatted error string naming the field path when deserialization fails.
+pub fn decode_prompt_arguments<T: serde::de::DeserializeOwned>(
+    arguments: std::collections::BTreeMap<String, String>,
+) -> Result<T, String> {
+    let fields: serde::de::value::MapDeserializer<'_, _, serde::de::value::Error> =
+        serde::de::value::MapDeserializer::new(
+            arguments
+                .into_iter()
+                .map(|(name, value)| (name, prompt_value::Arg(value))),
+        );
+    serde_path_to_error::deserialize(fields).map_err(|e| e.to_string())
+}
+
+mod prompt_value {
+    use serde::de::{self, IntoDeserializer, Visitor};
+    use serde::forward_to_deserialize_any;
+
+    /// One prompt argument's string, read as the type that receives it.
+    pub(super) struct Arg(pub(super) String);
+
+    impl<'de> IntoDeserializer<'de, de::value::Error> for Arg {
+        type Deserializer = Self;
+
+        fn into_deserializer(self) -> Self {
+            self
+        }
+    }
+
+    /// `visit_$ty(self.0.parse()?)` for each scalar the string's text
+    /// parses to.
+    macro_rules! parsed {
+        ($($deserialize:ident => $visit:ident),* $(,)?) => {$(
+            fn $deserialize<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                match self.0.trim().parse() {
+                    Ok(v) => visitor.$visit(v),
+                    Err(_) => Err(de::Error::invalid_value(
+                        de::Unexpected::Str(&self.0),
+                        &visitor,
+                    )),
+                }
+            }
+        )*};
+    }
+
+    impl Arg {
+        /// The string parsed as JSON, for a structured field.
+        fn json(&self) -> Result<serde_json::Value, de::value::Error> {
+            serde_json::from_str(&self.0).map_err(de::Error::custom)
+        }
+    }
+
+    impl<'de> de::Deserializer<'de> for Arg {
+        type Error = de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_string(self.0)
+        }
+
+        parsed!(
+            deserialize_bool => visit_bool,
+            deserialize_i8 => visit_i8,
+            deserialize_i16 => visit_i16,
+            deserialize_i32 => visit_i32,
+            deserialize_i64 => visit_i64,
+            deserialize_i128 => visit_i128,
+            deserialize_u8 => visit_u8,
+            deserialize_u16 => visit_u16,
+            deserialize_u32 => visit_u32,
+            deserialize_u64 => visit_u64,
+            deserialize_u128 => visit_u128,
+            deserialize_f32 => visit_f32,
+            deserialize_f64 => visit_f64,
+            deserialize_char => visit_char,
+        );
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_some(self)
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_newtype_struct(self)
+        }
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            // A unit variant by its name; anything with data as JSON.
+            match self.json() {
+                Ok(value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => value
+                    .deserialize_enum(name, variants, visitor)
+                    .map_err(de::Error::custom),
+                _ => self
+                    .0
+                    .into_deserializer()
+                    .deserialize_enum(name, variants, visitor),
+            }
+        }
+
+        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_seq(self.json()?, visitor).map_err(de::Error::custom)
+        }
+
+        fn deserialize_tuple<V: Visitor<'de>>(
+            self,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_tuple(self.json()?, len, visitor)
+                .map_err(de::Error::custom)
+        }
+
+        fn deserialize_tuple_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_tuple_struct(self.json()?, name, len, visitor)
+                .map_err(de::Error::custom)
+        }
+
+        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_map(self.json()?, visitor).map_err(de::Error::custom)
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_struct(self.json()?, name, fields, visitor)
+                .map_err(de::Error::custom)
+        }
+
+        forward_to_deserialize_any! {
+            str string bytes byte_buf unit unit_struct identifier ignored_any
+        }
+    }
+}
+
 /// What a prompt argument or template capture can be: parsed from its
 /// string form.
 #[diagnostic::on_unimplemented(
@@ -364,4 +522,100 @@ pub fn mark_mcp_header(schema: &mut Value, property: &str) {
 #[must_use]
 pub fn match_uri_template(template: &str, uri: &str) -> Option<Vec<(String, String)>> {
     crate::UriTemplate::cached(template).ok()?.matches(uri)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::decode_prompt_arguments;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Mode {
+        Quick,
+        Deep,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Window {
+        from: u32,
+        to: u32,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Review {
+        path: String,
+        depth: u8,
+        strict: bool,
+        ratio: Option<f64>,
+        mode: Mode,
+        lines: Option<Window>,
+        tags: Option<Vec<String>>,
+        note: Option<String>,
+    }
+
+    fn args(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    /// Every argument arrives as a string, and each reads as its field's type.
+    #[test]
+    fn a_prompt_argument_reads_as_the_type_of_its_field() {
+        let review: Review = decode_prompt_arguments(args(&[
+            ("path", "007"),
+            ("depth", "3"),
+            ("strict", "true"),
+            ("ratio", "0.5"),
+            ("mode", "deep"),
+            ("lines", r#"{"from": 1, "to": 9}"#),
+            ("tags", r#"["a", "b"]"#),
+        ]))
+        .unwrap();
+        assert_eq!(
+            review,
+            Review {
+                path: "007".into(),
+                depth: 3,
+                strict: true,
+                ratio: Some(0.5),
+                mode: Mode::Deep,
+                lines: Some(Window { from: 1, to: 9 }),
+                tags: Some(vec!["a".into(), "b".into()]),
+                note: None,
+            }
+        );
+        let quick: Review = decode_prompt_arguments(args(&[
+            ("path", "p"),
+            ("depth", "0"),
+            ("strict", "false"),
+            ("mode", "quick"),
+        ]))
+        .unwrap();
+        assert_eq!(quick.mode, Mode::Quick);
+    }
+
+    /// A value that isn't its field's type is refused, naming the field.
+    #[test]
+    fn a_bad_argument_names_its_field() {
+        let err = decode_prompt_arguments::<Review>(args(&[
+            ("path", "p"),
+            ("depth", "deep"),
+            ("strict", "true"),
+            ("mode", "quick"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("depth"), "{err}");
+        let err = decode_prompt_arguments::<Review>(args(&[
+            ("path", "p"),
+            ("depth", "1"),
+            ("strict", "true"),
+            ("mode", "sideways"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("mode"), "{err}");
+    }
 }
