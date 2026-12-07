@@ -238,6 +238,47 @@ async fn header_mismatch_retry_case(mismatch_code: i64) {
     assert_eq!(lists.load(SeqCst), 1, "exactly one schema refresh");
 }
 
+/// Calls that hit a HeaderMismatch together share one `tools/list` before
+/// each retries. Each used to run its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_header_mismatches_share_one_refresh() {
+    let lists = Arc::new(AtomicUsize::new(0));
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    {
+        let lists = Arc::clone(&lists);
+        spawn_scripted(server_io, move |method, _| match method {
+            "server/discover" => Some(discover_ok()),
+            "tools/list" => {
+                lists.fetch_add(1, SeqCst);
+                Some(json!({ "result": {
+                    "tools": [], "resultType": "complete",
+                    "cacheScope": "private", "ttlMs": 0
+                }}))
+            }
+            // Stale headers until the client has listed the tools again.
+            "tools/call" if lists.load(SeqCst) == 0 => {
+                Some(json!({ "error": { "code": -32020, "message": "header mismatch" } }))
+            }
+            "tools/call" => Some(json!({ "result": {
+                "content": [{ "type": "text", "text": "ok" }],
+                "resultType": "complete"
+            }})),
+            other => panic!("unexpected method from client: {other}"),
+        });
+    }
+
+    let client = ClientBuilder::new("hm", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateless)
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    let calls = (0..10).map(|_| client.call_tool("echo", Map::new()));
+    for outcome in futures::future::join_all(calls).await {
+        assert!(!outcome.expect("each retry succeeds").is_error);
+    }
+    assert_eq!(lists.load(SeqCst), 1, "one refresh for every mismatch");
+}
+
 // ---- MRTR edges -----------------------------------------------------------------
 
 fn input_required_body(requests: Value) -> Value {

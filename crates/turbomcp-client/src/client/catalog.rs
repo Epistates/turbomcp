@@ -15,8 +15,9 @@ pub(super) struct ToolCatalog {
     /// The generation a listing this client ran on its own failed at: not
     /// tried again on its own until the server says its tools changed.
     pub(super) failed: Option<u64>,
-    /// Bumped each time a listing changes `facts`, so a caller can tell
-    /// whether the catalog was learned again since it last looked.
+    /// Bumped each time a listing changes `facts`, or one this client ran on
+    /// its own fails, so a caller can tell whether the catalog was tried
+    /// again since it last looked.
     pub(super) epoch: u64,
 }
 
@@ -66,9 +67,11 @@ impl Client {
     /// List every tool on behalf of whoever needs it now. A caller arriving
     /// while a listing runs waits for it rather than starting its own, then
     /// asks `needed` (with the catalog and the current generation) whether a
-    /// listing is still called for. A failure is logged and remembered for
-    /// its generation, so the calls after it don't each pay for another.
-    /// Returns whether a listing ran and succeeded.
+    /// listing is still called for. Cached `tools/list` pages are dropped
+    /// first: whatever sent the caller here says they may be out of date. A
+    /// failure is logged and remembered for its generation, so the calls
+    /// after it don't each pay for another. Returns whether a listing ran
+    /// and succeeded.
     pub(super) async fn relist_tools(
         &self,
         needed: impl FnOnce(&ToolCatalog, u64) -> bool,
@@ -78,11 +81,16 @@ impl Client {
         if !needed(&self.tools.lock(), generation) {
             return false;
         }
+        if let Some(cache) = &self.cache {
+            cache.forget(request::TOOLS_LIST);
+        }
         match self.list_all_tools().await {
             Ok(_) => true,
             Err(error) => {
                 tracing::warn!(%error, "could not learn the server's tools; calls go ahead without them");
-                self.tools.lock().failed = Some(generation);
+                let mut catalog = self.tools.lock();
+                catalog.failed = Some(generation);
+                catalog.epoch += 1;
                 false
             }
         }

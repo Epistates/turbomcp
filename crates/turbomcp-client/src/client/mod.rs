@@ -811,6 +811,8 @@ impl Client {
         } else {
             (arguments, None)
         };
+        // What the catalog looked like when this call's mirrors were built.
+        let epoch = self.tools.lock().epoch;
         let (params, facts) = build(self, first);
         let v = match self
             .mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
@@ -818,7 +820,11 @@ impl Client {
         {
             // HeaderMismatch: our mirror headers may be built from a stale
             // schema. Per the transports spec, refresh `tools/list` (which
-            // rebuilds the header cache) and retry once. Re-issuing is safe
+            // rebuilds the header cache) and retry once. Calls that hit it
+            // together share the refresh, and one that finds the catalog
+            // already learned again since it was sent just retries. A failed
+            // refresh is logged, and the retry's own answer is what the
+            // caller sees. Re-issuing is safe
             // only because a mismatch is refused before the tool runs — which
             // is why this is keyed to the one spec-allocated code, on the one
             // revision that has mirror headers. `-32001` (the RC's number) is
@@ -835,8 +841,7 @@ impl Client {
                     code,
                     "HeaderMismatch; refreshing tools/list and retrying once"
                 );
-                self.clear_response_cache();
-                self.list_all_tools().await?;
+                self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
                 let (params, facts) = build(self, arguments);
                 self.mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
                     .await?
