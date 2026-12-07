@@ -262,6 +262,7 @@ pub struct TaskWork {
     task_id: String,
     cancel: CancellationToken,
     max_run_ms: Option<i64>,
+    grace: Option<Duration>,
 }
 
 impl core::fmt::Debug for TaskWork {
@@ -269,6 +270,7 @@ impl core::fmt::Debug for TaskWork {
         f.debug_struct("TaskWork")
             .field("task_id", &self.task_id)
             .field("max_run_ms", &self.max_run_ms)
+            .field("grace", &self.grace)
             .finish_non_exhaustive()
     }
 }
@@ -276,7 +278,10 @@ impl core::fmt::Debug for TaskWork {
 impl TaskWork {
     /// The work of `task_id`, which `store` holds and `cancel` stops (the
     /// token the task was created with). No time limit until
-    /// [`with_max_run_ms`](Self::with_max_run_ms) sets one.
+    /// [`with_max_run_ms`](Self::with_max_run_ms) sets one, and the server's
+    /// default cancellation grace (30 s) until
+    /// [`with_cancellation_grace`](Self::with_cancellation_grace) sets
+    /// another.
     pub fn new(
         store: Arc<dyn TaskBackend>,
         task_id: impl Into<String>,
@@ -287,6 +292,7 @@ impl TaskWork {
             task_id: task_id.into(),
             cancel,
             max_run_ms: None,
+            grace: Some(crate::config::DEFAULT_CANCELLATION_GRACE),
         }
     }
 
@@ -294,6 +300,18 @@ impl TaskWork {
     /// for no limit).
     pub fn with_max_run_ms(mut self, max_run_ms: Option<i64>) -> Self {
         self.max_run_ms = max_run_ms;
+        self
+    }
+
+    /// How long the work has to stop its own way once the task is cancelled
+    /// (`None`: as long as it takes), as a call's handler has (see
+    /// [`ServerConfig::with_cancellation_grace`](crate::ServerConfig::with_cancellation_grace)).
+    /// Work still running then is dropped at its next `.await`. A front-end
+    /// running a call as a task passes the server's, which
+    /// [`CallRunner::cancellation_grace`](crate::CallRunner::cancellation_grace)
+    /// carries to an extension.
+    pub fn with_cancellation_grace(mut self, grace: Option<Duration>) -> Self {
+        self.grace = grace;
         self
     }
 
@@ -321,6 +339,7 @@ impl TaskWork {
             task_id,
             cancel,
             max_run_ms,
+            grace,
         } = self;
         let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
         let fut = async move {
@@ -345,12 +364,18 @@ impl TaskWork {
                         store.complete(&task_id, outcome).await;
                         on_terminal(task_id.clone()).await;
                     }
-                    // Notify subscribers at once, then give the handler a
-                    // short cooperative grace window to unwind cleanly before
-                    // dropping it.
+                    // Notify subscribers at once, then give the handler its
+                    // grace to stop its own way before dropping it.
                     None => {
                         on_terminal(task_id.clone()).await;
-                        let _ = tokio::time::timeout(Duration::from_millis(250), work).await;
+                        match grace {
+                            Some(grace) => {
+                                let _ = tokio::time::timeout(grace, work).await;
+                            }
+                            None => {
+                                let _ = work.await;
+                            }
+                        }
                     }
                 }
             }

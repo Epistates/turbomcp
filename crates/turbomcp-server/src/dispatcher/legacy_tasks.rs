@@ -77,6 +77,8 @@ pub(super) struct LegacyTaskCall {
     pub(super) params: neutral::CallToolParams,
     pub(super) validators: Arc<crate::catalog::Validators>,
     pub(super) output_schema: Option<Value>,
+    /// How long a cancelled task's handler has to stop.
+    pub(super) grace: Option<std::time::Duration>,
 }
 
 /// `tools/call` with a `task` field: validate, register the task, spawn the
@@ -97,6 +99,7 @@ pub(super) async fn task_augmented_call<S: McpServerCore>(
         params,
         validators,
         output_schema,
+        grace,
     } = call;
     let contract = (validators, output_schema);
     let task_meta: RawTaskMetadata = match req
@@ -213,6 +216,7 @@ pub(super) async fn task_augmented_call<S: McpServerCore>(
     let task_id_for_log = task_id.clone();
     crate::tasks::TaskWork::new(store, task_id, token)
         .with_max_run_ms(ttl)
+        .with_cancellation_grace(grace)
         .spawn(
             work,
             move |out| match out {

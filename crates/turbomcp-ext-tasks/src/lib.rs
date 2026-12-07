@@ -607,6 +607,7 @@ impl Extension for TasksExtension {
         // unlike on `2025-11-25`.
         turbomcp_server::TaskWork::new(store, task_id, cancel)
             .with_max_run_ms(self.max_run_ms)
+            .with_cancellation_grace(run.cancellation_grace())
             .spawn(
             run.run(),
             move |out| match out {

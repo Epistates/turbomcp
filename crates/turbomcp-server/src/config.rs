@@ -298,9 +298,11 @@ impl ServerConfig {
     /// How long a [cooperatively](Cancellation::Cooperative) cancelled
     /// handler has to stop on its own (default 30 s), counted from when its
     /// token fires: a `notifications/cancelled`, its client disconnecting,
-    /// or [`with_call_timeout`](Self::with_call_timeout). One still running
+    /// or [`with_call_timeout`](Self::with_call_timeout); for a call running
+    /// as a task, `tasks/cancel` or its session ending. One still running
     /// then is dropped at its next `.await`, as under
-    /// [`Cancellation::Abort`].
+    /// [`Cancellation::Abort`]. A cancelled task's handler keeps its place
+    /// under its owner's running-task limit until it stops.
     ///
     /// A handler running on after its request was cancelled keeps the
     /// request's place under the transport's in-flight limit until it ends,

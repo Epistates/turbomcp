@@ -275,6 +275,15 @@ impl From<CachePolicy> for CachePolicies {
 }
 
 impl Shared {
+    /// How long a cancelled handler may go on before it is dropped: none
+    /// under [`Cancellation::Abort`].
+    fn handler_grace(&self) -> Option<std::time::Duration> {
+        match self.cancellation {
+            Cancellation::Abort => Some(std::time::Duration::ZERO),
+            Cancellation::Cooperative => self.cancellation_grace,
+        }
+    }
+
     /// Reclaim every idle-expired session and tear down its legacy
     /// subscription routes in one place (the session store and the
     /// subscription registry don't know about each other). Called
@@ -1430,6 +1439,7 @@ async fn handle_request<S: McpServerCore>(
                                     params,
                                     validators: shared.validators.clone(),
                                     output_schema: tool.output_schema.clone(),
+                                    grace: shared.handler_grace(),
                                 },
                             )
                             .await);
