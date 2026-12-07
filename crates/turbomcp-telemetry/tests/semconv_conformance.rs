@@ -16,7 +16,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry::metrics::{Meter, MeterProvider as _};
 use opentelemetry::trace::{SpanKind, TracerProvider as _};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
@@ -26,7 +26,10 @@ use tokio::io::{BufReader, split};
 use tracing_subscriber::layer::SubscriberExt;
 use turbomcp_client::{ClientBuilder, ConnectMode};
 use turbomcp_core::codec::DefaultCodec;
-use turbomcp_core::{Implementation, JsonRpcMessage, McpError, McpResult};
+use turbomcp_core::{
+    Implementation, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpError,
+    McpRequest, McpResult,
+};
 use turbomcp_protocol::neutral;
 use turbomcp_server::{
     CallToolContext, GetPromptContext, IntoServerBuilder, ListPromptsContext, ListResourcesContext,
@@ -102,6 +105,20 @@ impl Conventions {
         let mut keys = BTreeSet::new();
         self.resolve(&span["attributes"], &mut keys);
         keys
+    }
+
+    /// The methods `mcp.method.name` names.
+    fn methods(&self) -> Vec<String> {
+        let method = self
+            .all("attributes")
+            .find(|a| a.get("key").and_then(Value::as_str) == Some("mcp.method.name"))
+            .expect("mcp.method.name in the registry");
+        method["type"]["members"]
+            .as_array()
+            .expect("its members")
+            .iter()
+            .map(|m| m["value"].as_str().expect("a method").to_owned())
+            .collect()
     }
 
     fn metric(&self, name: &str) -> Option<MetricModel> {
@@ -260,30 +277,71 @@ fn strays<'a>(
         .collect()
 }
 
+/// Collects what the layers record while it lives: spans through a
+/// subscriber on this thread, measurements through its own meter.
+struct Capture {
+    spans: InMemorySpanExporter,
+    tracer: SdkTracerProvider,
+    metrics: InMemoryMetricExporter,
+    meters: SdkMeterProvider,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+impl Capture {
+    fn start() -> Self {
+        let spans = InMemorySpanExporter::default();
+        let tracer = SdkTracerProvider::builder()
+            .with_simple_exporter(spans.clone())
+            .build();
+        // Only what the layers record: none of tracing-opentelemetry's own
+        // attributes (source location, thread, timings), which the
+        // subscriber decides.
+        let otel = tracing_opentelemetry::layer()
+            .with_tracer(tracer.tracer("conformance"))
+            .with_location(false)
+            .with_threads(false)
+            .with_target(false)
+            .with_level(false)
+            .with_tracked_inactivity(false);
+        let subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(otel));
+        let metrics = InMemoryMetricExporter::default();
+        let meters = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+            .build();
+        Self {
+            spans,
+            tracer,
+            metrics,
+            meters,
+            _subscriber: subscriber,
+        }
+    }
+
+    fn meter(&self) -> Meter {
+        self.meters.meter("conformance")
+    }
+
+    /// Every finished span and the final metric snapshot.
+    fn finish(self) -> (Vec<SpanData>, ResourceMetrics) {
+        self.tracer.force_flush().unwrap();
+        self.meters.force_flush().unwrap();
+        let snapshot = self
+            .metrics
+            .get_finished_metrics()
+            .unwrap()
+            .pop()
+            .expect("a metric snapshot");
+        (self.spans.get_finished_spans().unwrap(), snapshot)
+    }
+}
+
 /// Runs a client and a server over a pipe that reports itself as HTTP over
 /// TCP, both instrumented, through the common requests and their failures,
 /// and returns every span and the final metric snapshot.
-async fn exchange() -> (Vec<SpanData>, Vec<ResourceMetrics>) {
-    let spans = InMemorySpanExporter::default();
-    let tracer = SdkTracerProvider::builder()
-        .with_simple_exporter(spans.clone())
-        .build();
-    // Only what the layers record: none of tracing-opentelemetry's own
-    // attributes (source location, thread, timings), which the subscriber
-    // decides.
-    let otel = tracing_opentelemetry::layer()
-        .with_tracer(tracer.tracer("conformance"))
-        .with_location(false)
-        .with_threads(false)
-        .with_target(false)
-        .with_level(false)
-        .with_tracked_inactivity(false);
-    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(otel));
-    let metrics = InMemoryMetricExporter::default();
-    let meters = SdkMeterProvider::builder()
-        .with_reader(PeriodicReader::builder(metrics.clone()).build())
-        .build();
-    let meter = meters.meter("conformance");
+async fn exchange() -> (Vec<SpanData>, ResourceMetrics) {
+    let capture = Capture::start();
+    let meter = capture.meter();
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (s_rd, s_wr) = split(server_io);
@@ -336,18 +394,13 @@ async fn exchange() -> (Vec<SpanData>, Vec<ResourceMetrics>) {
     drop(client);
     serving.await.unwrap().unwrap();
 
-    tracer.force_flush().unwrap();
-    meters.force_flush().unwrap();
-    (
-        spans.get_finished_spans().unwrap(),
-        metrics.get_finished_metrics().unwrap(),
-    )
+    capture.finish()
 }
 
 #[tokio::test]
 async fn telemetry_conforms_to_the_pinned_conventions() {
     let conventions = Conventions::load();
-    let (spans, snapshots) = exchange().await;
+    let (spans, snapshot) = exchange().await;
     let mut problems = Vec::new();
 
     let client_span = conventions.span("mcp.client");
@@ -371,7 +424,6 @@ async fn telemetry_conforms_to_the_pinned_conventions() {
     }
     assert_eq!(kinds.len(), 2, "both ends traced: {spans:#?}");
 
-    let snapshot = snapshots.last().expect("a metric snapshot");
     let mut measured = BTreeSet::new();
     for metric in snapshot.scope_metrics().flat_map(|s| s.metrics()) {
         let name = metric.name();
@@ -421,4 +473,87 @@ async fn telemetry_conforms_to_the_pinned_conventions() {
     problems.sort();
     problems.dedup();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The `mcp.method.name` among `attributes`.
+fn method_of<'a>(mut attributes: impl Iterator<Item = &'a KeyValue>) -> Option<String> {
+    attributes
+        .find(|kv| kv.key.as_str() == "mcp.method.name")
+        .map(|kv| kv.value.as_str().into_owned())
+}
+
+/// Answers a request with an empty result, and a notification with nothing.
+#[derive(Clone)]
+struct Acknowledge;
+
+impl tower::Service<McpRequest> for Acknowledge {
+    type Response = Option<JsonRpcMessage>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: McpRequest) -> Self::Future {
+        std::future::ready(Ok(match req.message {
+            JsonRpcMessage::Request(r) => Some(JsonRpcResponse::success(r.id, json!({})).into()),
+            _ => None,
+        }))
+    }
+}
+
+/// Every method the conventions name is labelled by that name on the span
+/// and the operation's measurement, a notification as much as a request:
+/// "MCP request or notification duration as observed on the receiver".
+#[tokio::test]
+async fn every_method_the_conventions_name_is_labelled_and_measured() {
+    let methods = Conventions::load().methods();
+    assert!(methods.len() > 20, "{methods:?}");
+    let capture = Capture::start();
+    let layer = TelemetryLayer::new().with_meter(&capture.meter());
+    for method in &methods {
+        let message: JsonRpcMessage = if method.starts_with("notifications/") {
+            JsonRpcNotification::new(method.as_str(), None).into()
+        } else {
+            JsonRpcRequest::new(1, method.as_str(), None).into()
+        };
+        tower::ServiceExt::oneshot(
+            tower::Layer::layer(&layer, Acknowledge),
+            McpRequest::new(message),
+        )
+        .await
+        .unwrap();
+    }
+    let (spans, snapshot) = capture.finish();
+
+    let traced: BTreeSet<String> = spans
+        .iter()
+        .filter_map(|span| method_of(span.attributes.iter()))
+        .collect();
+    let measured: BTreeSet<String> = snapshot
+        .scope_metrics()
+        .flat_map(|scope| scope.metrics())
+        .filter(|m| m.name() == "mcp.server.operation.duration")
+        .flat_map(|m| match m.data() {
+            AggregatedMetrics::F64(MetricData::Histogram(h)) => h
+                .data_points()
+                .filter_map(|dp| method_of(dp.attributes()))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    for method in &methods {
+        assert!(
+            traced.contains(method),
+            "no span names {method}: {traced:?}"
+        );
+        assert!(
+            measured.contains(method),
+            "no measurement names {method}: {measured:?}"
+        );
+    }
 }

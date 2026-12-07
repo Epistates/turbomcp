@@ -1,6 +1,6 @@
 //! [`MetricsLayer`] — a [`tower::Layer`] recording the MCP semantic
-//! conventions' `mcp.server.operation.duration` histogram for each request,
-//! plus an in-flight counter.
+//! conventions' `mcp.server.operation.duration` histogram for each request
+//! and notification, plus an in-flight counter.
 //!
 //! Like [`TraceContextLayer`](crate::TraceContextLayer) it is transport-
 //! agnostic (it sees `JsonRpcMessage`) and composes around a dispatcher as
@@ -208,12 +208,13 @@ where
     }
 
     fn call(&mut self, mut req: McpRequest) -> Self::Future {
-        // Only requests are measured: they are the operations with a result.
-        let pending = match &req.message {
-            JsonRpcMessage::Request(r) => {
+        // Requests and notifications are operations ("MCP request or
+        // notification duration"); a response answers one of ours.
+        let pending = match req.message.method() {
+            Some(method) => {
                 let mut base = vec![KeyValue::new(
                     semconv::MCP_METHOD_NAME,
-                    semconv::method_label(&r.method, &self.extra_methods).into_owned(),
+                    semconv::method_label(method, &self.extra_methods).into_owned(),
                 )];
                 if let Some(version) = semconv::protocol_version(&req.message) {
                     base.push(KeyValue::new(semconv::MCP_PROTOCOL_VERSION, version));
@@ -231,7 +232,7 @@ where
                     found,
                 })
             }
-            _ => None,
+            None => None,
         };
         let inner = self.inner.call(req);
         if let Some(pending) = &pending {

@@ -10,7 +10,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 use turbomcp_core::{JsonRpcMessage, ProtocolVersion, codes, meta};
-use turbomcp_protocol::methods::request;
+use turbomcp_protocol::methods::{notification, request};
 use turbomcp_service::spi::TargetFound;
 
 pub(crate) const MCP_METHOD_NAME: &str = "mcp.method.name";
@@ -139,10 +139,14 @@ pub(crate) fn network_labels(
 /// `-32601`s), a status code outside the reserved ranges, and a tool error.
 pub(crate) const OTHER: &str = "_OTHER";
 
-/// `mcp.method.name` for `method`: its own name when it is a spec method or
-/// one in `extra`, `_OTHER` otherwise.
+/// `mcp.method.name` for `method`: its own name when it is a spec request or
+/// notification or one in `extra`, `_OTHER` otherwise.
 pub(crate) fn method_label(method: &str, extra: &[String]) -> Cow<'static, str> {
-    if let Some(known) = request::ALL.iter().find(|m| **m == method) {
+    if let Some(known) = request::ALL
+        .iter()
+        .chain(notification::ALL)
+        .find(|m| **m == method)
+    {
         return Cow::Borrowed(known);
     }
     if let Some(known) = extra.iter().find(|m| *m == method) {
@@ -153,15 +157,15 @@ pub(crate) fn method_label(method: &str, extra: &[String]) -> Cow<'static, str> 
 
 /// `mcp.protocol.version`: a supported revision by name, `other` for any
 /// other declared version (never the raw string, which the client chose), or
-/// `None` when the request declares none (`initialize` carries it in the
+/// `None` when the message declares none (`initialize` carries it in the
 /// body instead).
 pub(crate) fn protocol_version(msg: &JsonRpcMessage) -> Option<&'static str> {
-    let JsonRpcMessage::Request(r) = msg else {
-        return None;
+    let params = match msg {
+        JsonRpcMessage::Request(r) => r.params.as_ref(),
+        JsonRpcMessage::Notification(n) => n.params.as_ref(),
+        JsonRpcMessage::Response(_) => None,
     };
-    let declared = r
-        .params
-        .as_ref()?
+    let declared = params?
         .get("_meta")?
         .get(meta::keys::PROTOCOL_VERSION)?
         .as_str()?;
