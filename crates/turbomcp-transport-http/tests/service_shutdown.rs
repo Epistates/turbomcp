@@ -1,6 +1,8 @@
 //! Shutting down an endpoint mounted with `service()`: the app that serves
 //! it can close its listen streams and wait for its work, as `Http` does.
 
+#![cfg(feature = "server")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

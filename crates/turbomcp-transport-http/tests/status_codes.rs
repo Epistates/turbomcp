@@ -4,6 +4,8 @@
 //! stateless envelope is a `400`, and every refusal carries a JSON-RPC body a
 //! client can classify.
 
+#![cfg(feature = "server")]
+
 use std::sync::Arc;
 
 use axum::body::Body;

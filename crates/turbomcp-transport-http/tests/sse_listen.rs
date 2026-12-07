@@ -3,6 +3,8 @@
 //! comments between (the "survives a buffering proxy" exit piece), JSON error
 //! bodies for rejected listens, and pruning when a stream is dropped.
 
+#![cfg(feature = "server")]
+
 use std::time::Duration;
 
 use axum::body::Body;

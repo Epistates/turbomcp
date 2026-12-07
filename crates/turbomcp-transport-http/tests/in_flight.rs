@@ -1,6 +1,8 @@
 //! Requests in flight are shared fairly: one caller holds only its share of
 //! the admission pool, abandoned calls included.
 
+#![cfg(feature = "server")]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

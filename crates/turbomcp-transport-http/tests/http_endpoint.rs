@@ -6,6 +6,8 @@
 //! Tests drive the configured `turbomcp_transport_http::HttpService` via `tower::ServiceExt::oneshot`,
 //! so no socket is bound.
 
+#![cfg(feature = "server")]
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;

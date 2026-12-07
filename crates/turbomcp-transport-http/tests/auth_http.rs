@@ -2,6 +2,8 @@
 //! endpoint, 401 on unauthenticated requests, and a valid bearer token both
 //! passing AND reaching the handler as `ctx.base.identity`.
 
+#![cfg(feature = "server")]
+
 use std::sync::Arc;
 
 use axum::body::Body;
