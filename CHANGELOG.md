@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   meets three new variants: `Store`, `ClientNotSaved` and `TokensNotSaved`.
   The last two carry credentials or tokens that are good to use; save them
   again with `OAuthClient::save_client` or `OAuthClient::save_tokens`.
+- **`HttpJwks` ignores symmetric keys.** An `oct` key in a fetched JWKS no
+  longer verifies anything, whatever algorithms the validator allows. A
+  shared HMAC secret belongs in a `StaticJwks` you configure, not at a URL.
 
 ### Breaking Changes & Security Hardening
 
@@ -109,6 +112,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`connect_child` says why a server didn't start** (`turbomcp-client`). A command that couldn't be spawned was a `ClientError::Protocol` string, so a host couldn't tell a missing program from a server that misbehaved, and a server that died during the handshake was a bare `ClientError::Closed`. These are now `ClientError::Spawn`, carrying the `std::io::Error` (`NotFound` for a missing program), and `ClientError::ServerExited`, carrying the exit status and, when the server's stderr was piped, the end of what it wrote there.
 - **A URL-mode elicitation hands the handler the URL that was checked** (`turbomcp-client`). The client validated the server's `url` with a WHATWG parser and then passed the raw string on. The two can read differently: `https://evil.example\@good.example/` passes the check with the host `evil.example`, but a person reads `@good.example` as the destination. `ElicitUrlParams::url` is now the canonical form of the URL checked, and the new `HandlerContext::url` carries it parsed, for showing its domain and spotting Punycode as the spec asks. `ElicitationHandler::elicit_url` now documents when to return on each revision.
 - **A credential store can report a failure** (`turbomcp-auth`). `CredentialStore` had no way to say a read or write failed. A store over a file or a keychain answered a failed read with "nothing stored", so `OAuthClient` registered a new client, leaving the stored one orphaned at the authorization server, and swallowed a failed write after a refresh, so the next run presented a refresh token the server had already rotated away and could answer by revoking the whole token family. Each method now returns a `Result`. A failed read stops the flow with `OAuthClientError::Store` before anything is registered or redeemed. A failed write returns `OAuthClientError::TokensNotSaved` or `ClientNotSaved` carrying what the server issued, to keep using and save again with `OAuthClient::save_tokens` or `save_client`. `OAuthSession` (`turbomcp-transport-http`) keeps using such tokens and saves them before it next presents the token.
+- **A fetched JWKS can't supply a symmetric key** (`turbomcp-auth`). `HttpJwks` compiled every key in the set it fetched, `oct` keys included. A key at a `jwks_uri` is public, so with an `HS*` algorithm allowed, anyone who read it could sign tokens the server accepted. A fetched set now keeps only asymmetric keys; `StaticJwks` keeps symmetric keys you configure yourself.
 
 ## [4.0.0-beta.3] - 2026-11-30
 
