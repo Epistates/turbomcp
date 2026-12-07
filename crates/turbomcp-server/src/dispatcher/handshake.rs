@@ -130,11 +130,14 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
             ));
         }
         let sid = session.as_str();
+        let network = ext.get::<turbomcp_service::NetworkFacts>();
         let state = SessionState::new(negotiated.clone(), client_info, client_capabilities)
             .with_owner(ext.get::<Identity>().and_then(Identity::principal_key))
-            .with_peer_address(
-                ext.get::<turbomcp_service::NetworkFacts>()
-                    .and_then(|facts| facts.peer_address.clone()),
+            .with_peer_address(network.and_then(|facts| facts.peer_address.clone()))
+            .with_network_protocol(
+                network
+                    .and_then(|facts| facts.protocol_name)
+                    .map(String::from),
             );
         // A handshake its client gave up on (its call timed out, or it hung
         // up) while `on_initialize` ran is never answered, so nobody would

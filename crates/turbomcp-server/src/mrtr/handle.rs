@@ -803,7 +803,7 @@ async fn send_and_await(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let params = request.get("params").cloned();
+    let mut params = request.get("params").cloned();
 
     // A uuid id can't collide with client-issued ids and can't be guessed.
     let id = RequestId::from(format!("srv-{}", uuid::Uuid::new_v4()));
@@ -818,13 +818,32 @@ async fn send_and_await(
             "no server→client channel for this session (open the GET stream or keep the pipe alive)",
         )
     })?;
-    writer
+    // Watched from here until the client answers; dropped unanswered (the
+    // handler cancelled), the observer hears that too.
+    let scope = writer.observe(Some(&id), &method, &mut params);
+    let ended = |scope: Option<Box<dyn turbomcp_service::PeerScope>>,
+                 outcome: Result<&Value, &McpError>| {
+        if let Some(scope) = scope {
+            scope.finish(outcome);
+        }
+    };
+    if writer
         .send(JsonRpcRequest::new(id.clone(), method, params).into())
         .await
-        .map_err(|_| McpError::transport("server→client channel closed"))?;
+        .is_err()
+    {
+        let error = McpError::transport("server→client channel closed");
+        ended(scope, Err(&error));
+        return Err(error);
+    }
 
     let response = match tokio::time::timeout(pending.timeout, rx).await {
-        Ok(answer) => answer.map_err(|_| McpError::transport("server→client request dropped"))?,
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => {
+            let error = McpError::transport("server→client request dropped");
+            ended(scope, Err(&error));
+            return Err(error);
+        }
         Err(_) => {
             // "When the request has not received a success or error response
             // within the timeout period, the sender SHOULD issue a
@@ -838,18 +857,26 @@ async fn send_and_await(
             // Non-blocking: a peer that stopped reading must not block timeout
             // cleanup forever.
             let _ = writer.offer(cancelled.into());
-            return Err(McpError::timeout(
-                "client did not answer the input request in time",
-            ));
+            let error = McpError::timeout("client did not answer the input request in time");
+            ended(scope, Err(&error));
+            return Err(error);
         }
     };
     match (response.result, response.error) {
-        (Some(result), None) => Ok(result),
+        (Some(result), None) => {
+            ended(scope, Ok(&result));
+            Ok(result)
+        }
         // The client's own error, as it sent it, for the handler to act on.
-        (_, Some(e)) => Err(McpError::from_jsonrpc(&e, version)),
-        _ => Err(McpError::internal(
-            "client answered input request with an empty response",
-        )),
+        (_, Some(e)) => {
+            ended(scope, Err(&McpError::rpc(e.code, e.message.clone())));
+            Err(McpError::from_jsonrpc(&e, version))
+        }
+        _ => {
+            let error = McpError::internal("client answered input request with an empty response");
+            ended(scope, Err(&error));
+            Err(error)
+        }
     }
 }
 

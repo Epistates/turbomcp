@@ -319,12 +319,10 @@ impl Shared {
         reason: turbomcp_service::SessionEndReason,
     ) {
         if let Some(observer) = &self.session_observer {
-            observer.session_ended(&turbomcp_service::EndedSession::new(
-                id,
-                state.age(),
-                &state.version,
-                reason,
-            ));
+            observer.session_ended(
+                &turbomcp_service::EndedSession::new(id, state.age(), &state.version, reason)
+                    .with_network_protocol_name(state.network_protocol.as_deref()),
+            );
         }
     }
 
@@ -465,18 +463,16 @@ pub(crate) struct SessionEnd {
 }
 
 impl SessionEnd {
-    /// Tear down session `id` in the background: called from `Drop`, which
-    /// can't wait. Outside a runtime (a test dropping an adapter on a plain
-    /// thread) there is nothing to run it on, and nothing is left to leak.
-    pub(crate) fn end(self, id: String) {
+    /// Tear down session `id`, ended for `reason`, in the background: called
+    /// from `Drop`, which can't wait. Outside a runtime (a test dropping an
+    /// adapter on a plain thread) there is nothing to run it on, and nothing
+    /// is left to leak.
+    pub(crate) fn end(self, id: String, reason: turbomcp_service::SessionEndReason) {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if let Err(e) = self
                     .shared
-                    .terminate_session(
-                        &SessionId::new(id),
-                        turbomcp_service::SessionEndReason::Closed,
-                    )
+                    .terminate_session(&SessionId::new(id), reason)
                     .await
                 {
                     tracing::warn!(error = %e, "could not end a closed connection's session");
@@ -1117,6 +1113,11 @@ async fn handle_notification<S: McpServerCore>(
                     .sessions
                     .update(sid, &|state| state.initialized = true)
                     .await;
+                // Refresh the delivery route `initialize` recorded: its
+                // handles came before the version was settled, so what the
+                // server sends through them couldn't say which revision it
+                // is. This notification's handles can.
+                subs.legacy_touch(sid.as_str(), ext);
             }
             tracing::debug!("received notifications/initialized");
         }

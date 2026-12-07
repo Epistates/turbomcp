@@ -63,7 +63,8 @@ pub struct OtlpConfig {
     /// for HTTP).
     pub endpoint: Option<String>,
     /// The protocol. `None` reads `OTEL_EXPORTER_OTLP_PROTOCOL`, and
-    /// otherwise speaks gRPC.
+    /// otherwise speaks HTTP/protobuf, the OTLP specification's default, when
+    /// `otlp-http` is compiled in, and gRPC when only `otlp-grpc` is.
     pub protocol: Option<OtlpProtocol>,
 }
 
@@ -96,13 +97,14 @@ impl OtlpConfig {
 
     fn resolved_protocol(&self) -> OtlpProtocol {
         self.protocol.or_else(OtlpProtocol::from_env).unwrap_or({
-            #[cfg(feature = "otlp-grpc")]
-            {
-                OtlpProtocol::Grpc
-            }
-            #[cfg(all(not(feature = "otlp-grpc"), feature = "otlp-http"))]
+            // "The default transport SHOULD be `http/protobuf`."
+            #[cfg(feature = "otlp-http")]
             {
                 OtlpProtocol::HttpProtobuf
+            }
+            #[cfg(not(feature = "otlp-http"))]
+            {
+                OtlpProtocol::Grpc
             }
         })
     }
@@ -116,11 +118,24 @@ fn exporters(config: &OtlpConfig) -> Result<(SpanExporter, MetricExporter), Tele
         OtlpProtocol::Grpc => {
             #[cfg(feature = "otlp-grpc")]
             {
+                use opentelemetry_otlp::WithTonicConfig;
                 let mut spans = SpanExporter::builder().with_tonic();
                 let mut metrics = MetricExporter::builder().with_tonic();
                 if let Some(endpoint) = &config.endpoint {
                     spans = spans.with_endpoint(endpoint.clone());
                     metrics = metrics.with_endpoint(endpoint.clone());
+                }
+                if let Some(tls) = grpc_tls(
+                    config,
+                    opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+                ) {
+                    spans = spans.with_tls_config(tls);
+                }
+                if let Some(tls) = grpc_tls(
+                    config,
+                    opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+                ) {
+                    metrics = metrics.with_tls_config(tls);
                 }
                 (
                     spans.build().map_err(failed)?,
@@ -168,12 +183,53 @@ fn exporters(config: &OtlpConfig) -> Result<(SpanExporter, MetricExporter), Tele
     })
 }
 
+/// TLS for a gRPC exporter whose collector is `https`, found the way the
+/// exporter resolves its endpoint: the configured one, then the signal's own
+/// variable, then `OTEL_EXPORTER_OTLP_ENDPOINT`. It trusts the operating
+/// system's certificate store. Without it the exporter's default TLS trusts
+/// no certificate authority at all, so no collector's certificate verifies.
+#[cfg(feature = "otlp-grpc")]
+fn grpc_tls(
+    config: &OtlpConfig,
+    signal_endpoint_var: &str,
+) -> Option<opentelemetry_otlp::tonic_types::transport::ClientTlsConfig> {
+    let set = |value: String| Some(value).filter(|v| !v.trim().is_empty());
+    let endpoint = config
+        .endpoint
+        .clone()
+        .and_then(set)
+        .or_else(|| std::env::var(signal_endpoint_var).ok().and_then(set))
+        .or_else(|| {
+            std::env::var(opentelemetry_otlp::OTEL_EXPORTER_OTLP_ENDPOINT)
+                .ok()
+                .and_then(set)
+        })?;
+    let uri: http::Uri = endpoint.trim().parse().ok()?;
+    (uri.scheme() == Some(&http::uri::Scheme::HTTPS)).then(|| {
+        opentelemetry_otlp::tonic_types::transport::ClientTlsConfig::new().with_native_roots()
+    })
+}
+
 /// Keeps the tracer + meter providers alive; flushes pending spans and metrics
 /// on drop. Hold it for the process lifetime.
+///
+/// One case can't flush on drop: OTLP over gRPC on a `current_thread` Tokio
+/// runtime (`#[tokio::main(flavor = "current_thread")]`, common for stdio
+/// servers). The gRPC client does its I/O on that runtime, which can't run
+/// while the drop blocks it, so the drop logs a warning and skips the flush
+/// instead of hanging. Shut down from a blocking task while the runtime still
+/// runs, before `main` returns:
+///
+/// ```ignore
+/// tokio::task::spawn_blocking(move || guard.shutdown()).await?;
+/// ```
+///
+/// OTLP over HTTP flushes on drop on either runtime flavor.
 #[must_use = "dropping the guard shuts the exporters down and stops trace/metric export"]
 pub struct TelemetryGuard {
     provider: SdkTracerProvider,
     meter_provider: SdkMeterProvider,
+    protocol: OtlpProtocol,
 }
 
 impl core::fmt::Debug for TelemetryGuard {
@@ -223,16 +279,19 @@ impl TelemetryGuard {
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
-        // Avoid deadlocking single-threaded Tokio runtimes where blocking
-        // `shutdown()` waits on background exporter tasks scheduled on the
-        // very thread currently inside `Drop`.
-        #[cfg(any(feature = "otlp-grpc", feature = "otlp-http"))]
-        if let Ok(handle) = tokio::runtime::Handle::try_current()
+        // The gRPC client's I/O runs on the application's runtime: on a
+        // single-threaded one, a blocking `shutdown()` here would wait on
+        // tasks scheduled on the very thread inside `Drop`. The HTTP client
+        // runs on threads of its own.
+        if self.protocol == OtlpProtocol::Grpc
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
         {
             tracing::warn!(
-                "TelemetryGuard dropped on a current_thread Tokio runtime; \
-                 call TelemetryGuard::shutdown() outside the runtime to flush cleanly"
+                "TelemetryGuard dropped on a current_thread Tokio runtime with OTLP over gRPC: \
+                 pending spans and metrics were not flushed. Call \
+                 `tokio::task::spawn_blocking(move || guard.shutdown()).await` before the \
+                 runtime ends"
             );
             return;
         }
@@ -242,9 +301,8 @@ impl Drop for TelemetryGuard {
     }
 }
 
-fn build_providers(
-    config: OtlpConfig,
-) -> Result<(SdkTracerProvider, SdkMeterProvider), TelemetryError> {
+fn build_providers(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
+    let protocol = config.resolved_protocol();
     let (exporter, metric_exporter) = exporters(&config)?;
 
     let resource = Resource::builder()
@@ -260,7 +318,11 @@ fn build_providers(
         .with_resource(resource)
         .build();
 
-    Ok((provider, meter_provider))
+    Ok(TelemetryGuard {
+        provider,
+        meter_provider,
+        protocol,
+    })
 }
 
 /// Install W3C propagators only when no global propagator has been configured
@@ -287,14 +349,11 @@ static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// # Errors
 /// - [`TelemetryError::Exporter`] if either OTLP exporter can't be built.
 pub fn init_otlp_providers(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
-    let (provider, meter_provider) = build_providers(config)?;
-    global::set_meter_provider(meter_provider.clone());
-    global::set_tracer_provider(provider.clone());
+    let guard = build_providers(config)?;
+    global::set_meter_provider(guard.meter_provider.clone());
+    global::set_tracer_provider(guard.provider.clone());
     install_propagator_if_unset();
-    Ok(TelemetryGuard {
-        provider,
-        meter_provider,
-    })
+    Ok(guard)
 }
 
 /// Install the OTLP export pipeline (traces **and** metrics) and a `tracing`
@@ -309,6 +368,10 @@ pub fn init_otlp_providers(config: OtlpConfig) -> Result<TelemetryGuard, Telemet
 /// For applications that already installed a `tracing` subscriber, use
 /// [`init_otlp_providers`] and compose [`TelemetryGuard::tracing_layer`] instead.
 ///
+/// Call it inside the Tokio runtime the server runs on. On a
+/// `current_thread` runtime with OTLP over gRPC, dropping the guard can't
+/// flush: shut it down as [`TelemetryGuard`] describes.
+///
 /// # Errors
 /// - [`TelemetryError::Exporter`] if either OTLP exporter can't be built.
 /// - [`TelemetryError::Subscriber`] if a global subscriber is already installed.
@@ -316,9 +379,9 @@ pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
     let _init_guard = INIT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (provider, meter_provider) = build_providers(config)?;
+    let guard = build_providers(config)?;
 
-    let tracer = provider.tracer("turbomcp");
+    let tracer = guard.provider.tracer("turbomcp");
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let had_subscriber = tracing::dispatcher::has_been_set();
     if let Err(e) = tracing_subscriber::registry()
@@ -339,21 +402,17 @@ pub fn init_otlp(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError> {
         if !ours_installed {
             // Shut down the background exporter tasks cleanly and avoid
             // clobbering already-installed global providers.
-            let _ = provider.shutdown();
-            let _ = meter_provider.shutdown();
+            guard.shutdown();
             return Err(TelemetryError::Subscriber(e.to_string()));
         }
         tracing::debug!(error = %e, "OTLP subscriber installed without the `log` bridge");
     }
 
-    global::set_meter_provider(meter_provider.clone());
-    global::set_tracer_provider(provider.clone());
+    global::set_meter_provider(guard.meter_provider.clone());
+    global::set_tracer_provider(guard.provider.clone());
     install_propagator_if_unset();
 
-    Ok(TelemetryGuard {
-        provider,
-        meter_provider,
-    })
+    Ok(guard)
 }
 
 #[cfg(test)]
@@ -374,5 +433,33 @@ mod tests {
             assert_eq!(config.resolved_protocol(), protocol);
             exporters(&config).expect("exporters build");
         }
+    }
+
+    /// A hosted collector is reached over TLS: an `https` endpoint builds a
+    /// gRPC exporter (it failed to build with no TLS support compiled in).
+    #[cfg(feature = "otlp-grpc")]
+    #[tokio::test]
+    async fn a_grpc_exporter_builds_for_an_https_collector() {
+        let config = OtlpConfig::new("svc")
+            .with_protocol(OtlpProtocol::Grpc)
+            .with_endpoint("https://127.0.0.1:4317");
+        exporters(&config).expect("an https gRPC exporter builds");
+        assert!(grpc_tls(&config, "TURBOMCP_TEST_UNSET").is_some());
+        let plain = OtlpConfig::new("svc").with_endpoint("http://127.0.0.1:4317");
+        assert!(grpc_tls(&plain, "TURBOMCP_TEST_UNSET").is_none());
+    }
+
+    /// With both transports compiled in, the default is HTTP/protobuf, as
+    /// the OTLP exporter specification says it SHOULD be.
+    #[cfg(all(feature = "otlp-grpc", feature = "otlp-http"))]
+    #[test]
+    fn http_is_the_default_protocol() {
+        if std::env::var_os("OTEL_EXPORTER_OTLP_PROTOCOL").is_some() {
+            return;
+        }
+        assert_eq!(
+            OtlpConfig::new("svc").resolved_protocol(),
+            OtlpProtocol::HttpProtobuf
+        );
     }
 }

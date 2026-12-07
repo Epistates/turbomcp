@@ -58,7 +58,17 @@ struct MockState {
     token_endpoint_override: Option<String>,
     /// Point the resource's `authorization_servers` at another host.
     authorization_servers_override: Option<Vec<String>>,
+    /// The `token_type` the code exchange answers with: `None` leaves it out.
+    /// Defaults to `bearer` (see [`spawn_mock`]).
+    token_type: Option<Option<String>>,
+    /// Register clients as confidential, authenticating with this method
+    /// (and refuse any other at the token endpoint), though the metadata
+    /// lists both secret methods.
+    registered_auth_method: Option<String>,
 }
+
+/// The secret a client registered with `registered_auth_method` gets.
+const REGISTERED_SECRET: &str = "registered-secret";
 
 type Shared = Arc<Mutex<MockState>>;
 
@@ -111,6 +121,10 @@ async fn as_metadata(State((state, base)): State<(Shared, String)>) -> impl Into
     if !s.omit_pkce {
         meta["code_challenge_methods_supported"] = json!(["S256"]);
     }
+    if s.registered_auth_method.is_some() {
+        meta["token_endpoint_auth_methods_supported"] =
+            json!(["client_secret_basic", "client_secret_post"]);
+    }
     axum::Json(meta)
 }
 
@@ -118,8 +132,18 @@ async fn register(
     State((state, _)): State<(Shared, String)>,
     axum::Json(body): axum::Json<Value>,
 ) -> impl IntoResponse {
-    state.lock().unwrap().registrations.push(body);
-    axum::Json(json!({ "client_id": "dyn-client-1" }))
+    let mut s = state.lock().unwrap();
+    s.registrations.push(body);
+    // RFC 7591 §3.2.1: the answer carries the metadata actually registered,
+    // which may differ from what the client asked for.
+    match &s.registered_auth_method {
+        Some(method) => axum::Json(json!({
+            "client_id": "dyn-client-1",
+            "client_secret": REGISTERED_SECRET,
+            "token_endpoint_auth_method": method,
+        })),
+        None => axum::Json(json!({ "client_id": "dyn-client-1" })),
+    }
 }
 
 async fn authorize(
@@ -158,10 +182,26 @@ async fn authorize(
 
 async fn token(
     State((state, _)): State<(Shared, String)>,
+    headers: axum::http::HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let mut s = state.lock().unwrap();
     s.token_forms.push(form.clone());
+    // A server that enforces the method it registered the client with.
+    let basic = headers.contains_key(axum::http::header::AUTHORIZATION);
+    let post = form.get("client_secret").map(String::as_str) == Some(REGISTERED_SECRET);
+    let authenticated = match s.registered_auth_method.as_deref() {
+        Some("client_secret_post") => post && !basic,
+        Some("client_secret_basic") => basic && !post,
+        _ => true,
+    };
+    if !authenticated {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "invalid_client"})),
+        )
+            .into_response();
+    }
     let grant = form.get("grant_type").map(String::as_str);
     if grant == Some("refresh_token") {
         let live = if s.no_refresh_rotation {
@@ -208,14 +248,21 @@ async fn token(
         )
             .into_response();
     }
-    axum::Json(json!({
+    let mut body = json!({
         "access_token": "access-1",
         "token_type": "bearer",
         "expires_in": 3600,
         "refresh_token": "refresh-1",
         "scope": "mcp:tools",
-    }))
-    .into_response()
+    });
+    match s.token_type.clone() {
+        Some(Some(token_type)) => body["token_type"] = json!(token_type),
+        Some(None) => {
+            body.as_object_mut().unwrap().remove("token_type");
+        }
+        None => {}
+    }
+    axum::Json(body).into_response()
 }
 
 fn urlencode(s: &str) -> String {
@@ -468,6 +515,7 @@ async fn full_flow_discovery_registration_pkce_exchange_refresh() {
         engine
             .stored_tokens(&discovered)
             .await
+            .unwrap()
             .unwrap()
             .access_token
             .as_str(),
@@ -756,6 +804,7 @@ async fn a_non_rotating_refresh_keeps_the_existing_token() {
             .stored_tokens(&discovered)
             .await
             .unwrap()
+            .unwrap()
             .refresh_token
             .as_deref()
             .map(String::as_str),
@@ -977,5 +1026,263 @@ async fn a_private_resource_metadata_url_is_refused() {
         .expect("a bearer challenge");
         let err = engine.discover(Some(&challenge)).await.unwrap_err();
         assert!(err.to_string().contains("NetworkPolicy"), "{url}: {err}");
+    }
+}
+
+/// A store over [`MemoryCredentialStore`] whose reads or writes fail on
+/// demand, as a file on a full disk or a keychain locked after sleep does.
+#[derive(Default)]
+struct FailingStore {
+    inner: turbomcp_auth::client::MemoryCredentialStore,
+    fail_reads: std::sync::atomic::AtomicBool,
+    fail_writes: std::sync::atomic::AtomicBool,
+}
+
+impl FailingStore {
+    fn check(
+        &self,
+        flag: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), turbomcp_auth::client::CredentialStoreError> {
+        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(turbomcp_auth::client::CredentialStoreError::new(
+                "the keychain is locked",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl turbomcp_auth::client::CredentialStore for FailingStore {
+    fn load_client<'a>(
+        &'a self,
+        issuer: &'a str,
+    ) -> futures::future::BoxFuture<
+        'a,
+        turbomcp_auth::client::StoreResult<Option<turbomcp_auth::client::ClientCredentials>>,
+    > {
+        Box::pin(async move {
+            self.check(&self.fail_reads)?;
+            self.inner.load_client(issuer).await
+        })
+    }
+
+    fn store_client<'a>(
+        &'a self,
+        issuer: &'a str,
+        credentials: &'a turbomcp_auth::client::ClientCredentials,
+    ) -> futures::future::BoxFuture<'a, turbomcp_auth::client::StoreResult<()>> {
+        Box::pin(async move {
+            self.check(&self.fail_writes)?;
+            self.inner.store_client(issuer, credentials).await
+        })
+    }
+
+    fn load_tokens<'a>(
+        &'a self,
+        issuer: &'a str,
+        resource: &'a str,
+    ) -> futures::future::BoxFuture<
+        'a,
+        turbomcp_auth::client::StoreResult<Option<turbomcp_auth::client::TokenSet>>,
+    > {
+        Box::pin(async move {
+            self.check(&self.fail_reads)?;
+            self.inner.load_tokens(issuer, resource).await
+        })
+    }
+
+    fn store_tokens<'a>(
+        &'a self,
+        issuer: &'a str,
+        resource: &'a str,
+        tokens: &'a turbomcp_auth::client::TokenSet,
+    ) -> futures::future::BoxFuture<'a, turbomcp_auth::client::StoreResult<()>> {
+        Box::pin(async move {
+            self.check(&self.fail_writes)?;
+            self.inner.store_tokens(issuer, resource, tokens).await
+        })
+    }
+
+    fn clear<'a>(
+        &'a self,
+        issuer: &'a str,
+    ) -> futures::future::BoxFuture<'a, turbomcp_auth::client::StoreResult<()>> {
+        Box::pin(async move {
+            self.check(&self.fail_writes)?;
+            self.inner.clear(issuer).await
+        })
+    }
+}
+
+fn set(flag: &std::sync::atomic::AtomicBool, on: bool) {
+    flag.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A store that can't be read isn't an empty one: the flow stops with the
+/// store's error instead of registering a second client (orphaning the
+/// stored one) or redeeming a refresh token another process may have
+/// rotated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_cant_be_read_stops_the_flow() {
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let store = Arc::new(FailingStore::default());
+    let engine = engine(&base).with_store(store.clone());
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().registrations.len(), 1);
+
+    set(&store.fail_reads, true);
+    let err = engine.credentials(&discovered).await.unwrap_err();
+    assert!(
+        matches!(err, turbomcp_auth::client::OAuthClientError::Store(_)),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("keychain is locked"), "{err}");
+    assert_eq!(
+        state.lock().unwrap().registrations.len(),
+        1,
+        "registered again over a store it couldn't read"
+    );
+    let err = engine
+        .refresh(&discovered, &credentials, &tokens)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, turbomcp_auth::client::OAuthClientError::Store(_)),
+        "{err:?}"
+    );
+    assert_eq!(state.lock().unwrap().refreshes, 0, "redeemed blind");
+    assert!(engine.stored_tokens(&discovered).await.is_err());
+}
+
+/// The server rotates the refresh token, and the store can't save the new
+/// set. The refresh says so and hands back the new tokens, the only live
+/// ones now, so the caller keeps using them and saves them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_the_store_cant_save_are_handed_back() {
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let store = Arc::new(FailingStore::default());
+    let engine = engine(&base).with_store(store.clone());
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap();
+
+    set(&store.fail_writes, true);
+    let err = engine
+        .refresh(&discovered, &credentials, &tokens)
+        .await
+        .unwrap_err();
+    let turbomcp_auth::client::OAuthClientError::TokensNotSaved {
+        tokens: rotated, ..
+    } = err
+    else {
+        panic!("expected TokensNotSaved, got {err:?}");
+    };
+    assert_eq!(rotated.access_token.as_str(), "access-2");
+    assert_eq!(
+        rotated.refresh_token.as_deref().map(String::as_str),
+        Some("refresh-2")
+    );
+
+    // Saved again once the store works, the next run finds them.
+    set(&store.fail_writes, false);
+    engine.save_tokens(&discovered, &rotated).await.unwrap();
+    let stored = engine.stored_tokens(&discovered).await.unwrap().unwrap();
+    assert_eq!(stored.access_token.as_str(), "access-2");
+}
+
+/// A client the store can't save is still registered: `credentials` says so
+/// and hands it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_the_store_cant_save_is_handed_back() {
+    let base = spawn_mock(Shared::default()).await;
+    let store = Arc::new(FailingStore::default());
+    set(&store.fail_writes, true);
+    let engine = engine(&base).with_store(store.clone());
+    let discovered = engine.discover(None).await.unwrap();
+    let err = engine.credentials(&discovered).await.unwrap_err();
+    let turbomcp_auth::client::OAuthClientError::ClientNotSaved { credentials, .. } = err else {
+        panic!("expected ClientNotSaved, got {err:?}");
+    };
+    assert_eq!(credentials.client_id, "dyn-client-1");
+}
+
+/// An access token this client can't present as a `Bearer` (a DPoP-bound
+/// one, say) is refused by name, not sent as a bearer for the server to
+/// reject in a 401 loop. `Bearer` in any case, or none at all, is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_isnt_a_bearer_token_is_refused() {
+    for (token_type, accepted) in [
+        (Some("DPoP"), false),
+        (Some("N_A"), false),
+        (Some("Bearer"), true),
+        (Some("BEARER"), true),
+        (None, true),
+    ] {
+        let state = Shared::default();
+        state.lock().unwrap().token_type = Some(token_type.map(str::to_owned));
+        let base = spawn_mock(Arc::clone(&state)).await;
+        let engine = engine(&base);
+        let discovered = engine.discover(None).await.unwrap();
+        let credentials = engine.credentials(&discovered).await.unwrap();
+        let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+        let callback = browser(&pending.authorize_url).await;
+        let result = engine
+            .complete(&discovered, &credentials, pending, &callback)
+            .await;
+        if accepted {
+            assert_eq!(result.unwrap().access_token.as_str(), "access-1");
+        } else {
+            let err = result.expect_err("a token that isn't a bearer token");
+            assert!(
+                err.to_string().contains(token_type.unwrap()),
+                "{token_type:?}: {err}"
+            );
+            assert!(engine.stored_tokens(&discovered).await.unwrap().is_none());
+        }
+    }
+}
+
+/// RFC 7591 §3.2.1: registration answers with the metadata actually
+/// registered. A server that registers the client as `client_secret_post`,
+/// though its metadata lists Basic too, refuses Basic as `invalid_client`;
+/// sending Basic dropped the client, registered it again, and failed again.
+/// The method registered is the one used, for the code and the refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auth_method_a_client_registered_with_is_used() {
+    for method in ["client_secret_post", "client_secret_basic"] {
+        let state = Shared::default();
+        state.lock().unwrap().registered_auth_method = Some(method.to_owned());
+        let base = spawn_mock(Arc::clone(&state)).await;
+        let engine = engine(&base);
+        let discovered = engine.discover(None).await.unwrap();
+        let credentials = engine.credentials(&discovered).await.unwrap();
+        let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+        let callback = browser(&pending.authorize_url).await;
+        let tokens = engine
+            .complete(&discovered, &credentials, pending, &callback)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+        engine
+            .refresh(&discovered, &credentials, &tokens)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+        assert_eq!(state.lock().unwrap().registrations.len(), 1, "{method}");
+        // A store keeps the method with the client, so a later run uses it.
+        let stored = serde_json::to_value(&credentials).unwrap();
+        assert_eq!(stored["token_endpoint_auth_method"], method);
     }
 }

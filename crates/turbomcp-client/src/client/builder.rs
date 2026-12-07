@@ -304,10 +304,11 @@ impl ClientBuilder {
         self
     }
 
-    /// Watch every request this client sends with `observer`: client-side
-    /// tracing and metrics (`turbomcp_telemetry::ClientTelemetry`), or your
-    /// own logging. It may add `_meta` entries (trace context) to each
-    /// request; see [`RequestObserver`](crate::RequestObserver).
+    /// Watch every request and notification this client sends, and every
+    /// one the server sends it, with `observer`: client-side tracing and
+    /// metrics (`turbomcp_telemetry::ClientTelemetry`), or your own logging.
+    /// It may add `_meta` entries (trace context) to each message the client
+    /// sends; see [`RequestObserver`](crate::RequestObserver).
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn crate::RequestObserver>) -> Self {
         self.observer = Some(observer);

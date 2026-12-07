@@ -2,7 +2,7 @@
 //! HTTPS endpoints (an operator's own JWKS or authorization server);
 //! [`NetworkPolicy::public_only`] is for URLs someone else chose, and is what
 //! the OAuth client engine uses unless told otherwise.
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -153,10 +153,10 @@ impl NetworkPolicy {
         if !self.public_only {
             return true;
         }
-        // `::ffff:10.0.0.1` is `10.0.0.1`; normalize before either check so the
-        // two spellings of one host cannot disagree.
+        // `::ffff:10.0.0.1` and `64:ff9b::a00:1` are `10.0.0.1`; normalize
+        // before either check so the spellings of one host cannot disagree.
         let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            IpAddr::V6(v6) => embedded_ipv4(v6).map_or(ip, IpAddr::V4),
             v4 => v4,
         };
         public_address(ip) || self.allow_ranges.iter().any(|net| net.contains(&ip))
@@ -342,16 +342,49 @@ impl NetworkPolicy {
         feature = "oauth-client",
         feature = "introspection"
     ))]
-    pub(crate) async fn body(&self, mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    pub(crate) async fn body(&self, response: reqwest::Response) -> Result<Vec<u8>, String> {
+        let mut bytes = self.secret_body(response).await?;
+        Ok(std::mem::take(&mut *bytes))
+    }
+
+    /// [`body`](Self::body) for an answer that carries secrets (a token
+    /// response, a registered client's secret): every buffer this fills is
+    /// wiped when dropped, the ones outgrown on the way included. What the
+    /// HTTP stack buffered below this is out of its reach.
+    #[cfg(any(
+        feature = "http-jwks",
+        feature = "oauth-client",
+        feature = "introspection"
+    ))]
+    pub(crate) async fn secret_body(
+        &self,
+        mut response: reqwest::Response,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        use zeroize::Zeroizing;
+        let limit = self.max_response_bytes;
+        let declared = response
+            .content_length()
+            .and_then(|length| usize::try_from(length).ok())
+            .unwrap_or(0);
         tokio::time::timeout(self.timeout, async {
-            let mut bytes = Vec::new();
+            let mut bytes = Zeroizing::new(Vec::with_capacity(declared.min(limit)));
             while let Some(chunk) = response
                 .chunk()
                 .await
                 .map_err(|e| e.without_url().to_string())?
             {
-                if chunk.len() > self.max_response_bytes.saturating_sub(bytes.len()) {
+                if chunk.len() > limit.saturating_sub(bytes.len()) {
                     return Err("authorization response exceeds byte limit".into());
+                }
+                let needed = bytes.len() + chunk.len();
+                if needed > bytes.capacity() {
+                    // Grow by hand: `Vec` would move the bytes to a new
+                    // buffer and free the old one without wiping it.
+                    let mut grown = Zeroizing::new(Vec::with_capacity(
+                        needed.max(bytes.capacity().saturating_mul(2)).min(limit),
+                    ));
+                    grown.extend_from_slice(&bytes);
+                    bytes = grown;
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -377,6 +410,23 @@ impl reqwest::dns::Resolve for PolicyResolver {
     }
 }
 
+/// The IPv4 address an IPv6 one stands for: an IPv4-mapped address
+/// (`::ffff:0:0/96`), or one under the well-known NAT64 prefix
+/// (`64:ff9b::/96`, RFC 6052), which DNS64 hands out on an IPv6-only network
+/// for every IPv4-only host. Either is judged by the IPv4 address's rules.
+/// The local-use NAT64 prefix (`64:ff9b:1::/48`, RFC 8215) is not: what it
+/// translates to is the operator's own choice.
+fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = ip.segments();
+    (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]).then(|| {
+        let [.., a, b, c, d] = ip.octets();
+        Ipv4Addr::new(a, b, c, d)
+    })
+}
+
 fn public_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -394,7 +444,7 @@ fn public_address(ip: IpAddr) -> bool {
                 || (a == 198 && (b == 18 || b == 19)))
         }
         IpAddr::V6(ip) => {
-            if let Some(ip) = ip.to_ipv4_mapped() {
+            if let Some(ip) = embedded_ipv4(ip) {
                 return public_address(IpAddr::V4(ip));
             }
             let s = ip.segments();
@@ -468,6 +518,80 @@ mod tests {
         ] {
             assert!(!public_address(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    /// On an IPv6-only network, DNS64 answers for an IPv4-only host with its
+    /// address under `64:ff9b::/96`. That is the host's public IPv4 address,
+    /// and is reachable; a private one under the same prefix is still private,
+    /// and the local-use prefix stays refused.
+    #[test]
+    fn a_nat64_address_is_judged_by_the_ipv4_address_inside() {
+        let strict = NetworkPolicy::public_only();
+        for public in ["64:ff9b::808:808", "64:ff9b::1.1.1.1"] {
+            assert!(public_address(public.parse().unwrap()), "{public}");
+            assert!(
+                strict.validate_url(&format!("https://[{public}]/")).is_ok(),
+                "{public}"
+            );
+        }
+        for internal in [
+            "64:ff9b::a00:1",     // 10.0.0.1
+            "64:ff9b::7f00:1",    // 127.0.0.1
+            "64:ff9b::a9fe:a9fe", // 169.254.169.254, cloud metadata
+            "64:ff9b:1::808:808", // the local-use prefix
+            "64:ff9b:0:0:1::808", // outside the /96
+        ] {
+            assert!(!public_address(internal.parse().unwrap()), "{internal}");
+        }
+        let policy =
+            NetworkPolicy::public_only().with_allowed_ranges(["10.42.0.0/16".parse().unwrap()]);
+        assert!(policy.validate_url("https://[64:ff9b::a2a:5]/").is_ok());
+    }
+
+    /// A secret body that arrives in many chunks, with no length declared,
+    /// grows through several buffers and comes out whole; one past the
+    /// limit is still refused.
+    #[cfg(any(
+        feature = "http-jwks",
+        feature = "oauth-client",
+        feature = "introspection"
+    ))]
+    #[tokio::test]
+    async fn a_secret_body_is_read_whole_across_chunks() {
+        use axum::{Router, body::Body, routing::get};
+        let chunks: Vec<Vec<u8>> = (0u8..64).map(|i| vec![i; 1000]).collect();
+        let expected: Vec<u8> = chunks.concat();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let chunks = chunks.clone();
+                async move {
+                    Body::from_stream(futures::stream::iter(
+                        chunks.into_iter().map(Ok::<_, std::io::Error>),
+                    ))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let policy = NetworkPolicy::default();
+        let http = policy.http_client().unwrap();
+        let response = policy.send(&http, http.get(&url)).await.unwrap();
+        assert_eq!(response.content_length(), None, "streamed, no length");
+        assert_eq!(*policy.secret_body(response).await.unwrap(), expected);
+
+        let small = NetworkPolicy::default().with_max_response_bytes(10_000);
+        let response = small.send(&http, http.get(&url)).await.unwrap();
+        assert!(
+            small
+                .secret_body(response)
+                .await
+                .unwrap_err()
+                .contains("byte limit")
+        );
+        task.abort();
     }
 
     /// The escape hatch from public-only egress is a named range, not the whole

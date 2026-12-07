@@ -65,7 +65,46 @@ type Reply = oneshot::Receiver<Result<Value, ClientError>>;
 
 /// One outbound frame and the facts meant for the transport alone (the
 /// revision it goes out under, `Mcp-Param-*` mirrors).
-type Frame = (JsonRpcMessage, Extensions);
+struct Frame {
+    msg: JsonRpcMessage,
+    facts: Extensions,
+    /// The observer's scope for a notification, finished once it is written.
+    sent: Option<Sent>,
+}
+
+impl Frame {
+    fn new(msg: JsonRpcMessage, facts: Extensions) -> Self {
+        Self {
+            msg,
+            facts,
+            sent: None,
+        }
+    }
+}
+
+/// An outgoing notification the observer watches: it ends when the
+/// transport has written it, or as [`ClientError::Closed`] if the frame is
+/// dropped unwritten.
+struct Sent(Option<Box<dyn crate::RequestScope>>);
+
+impl Sent {
+    fn written(mut self, outcome: Result<(), ClientError>) {
+        if let Some(scope) = self.0.take() {
+            match outcome {
+                Ok(()) => scope.finish(Ok(&Value::Null)),
+                Err(error) => scope.finish(Err(&error)),
+            }
+        }
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        if let Some(scope) = self.0.take() {
+            scope.finish(Err(&ClientError::Closed));
+        }
+    }
+}
 
 /// Shared connection state, held by every [`Connection`] clone.
 struct Inner {
@@ -117,8 +156,9 @@ struct Inner {
     network: Option<turbomcp_service::NetworkFacts>,
     /// When the connection opened, for the observer's session duration.
     opened: Instant,
-    /// Whether a handshake settled `negotiated` (it starts as a default).
-    settled: AtomicBool,
+    /// Whether a handshake settled `negotiated` (it starts as a default),
+    /// shared with the actor.
+    settled: Arc<AtomicBool>,
 }
 
 impl Drop for Inner {
@@ -224,6 +264,7 @@ impl Connection {
         let (inbound_tx, inbound) = watch::channel(Answering::default());
         let input = Arc::new(InputRoutes::default());
         let tools_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let settled = Arc::new(AtomicBool::new(false));
         tokio::spawn(actor(
             transport,
             rx,
@@ -239,6 +280,9 @@ impl Connection {
                 input: Arc::clone(&input),
                 tools_generation: Arc::clone(&tools_generation),
                 input_timeout,
+                observer: observer.clone(),
+                network: network.clone(),
+                settled: Arc::clone(&settled),
             },
             (shutdown.clone(), done.clone()),
         ));
@@ -263,7 +307,7 @@ impl Connection {
                 observer,
                 network,
                 opened: Instant::now(),
-                settled: AtomicBool::new(false),
+                settled,
             }),
         }
     }
@@ -401,14 +445,16 @@ impl Connection {
             return self.request_as_inner(id, method, params, facts, wait).await;
         };
         let mut params = params;
-        let scope = observer.start(&crate::OutboundRequest {
-            id: &id,
-            method: &method,
-            params: params.as_ref().and_then(Value::as_object),
-            protocol_version: facts.get::<turbomcp_service::WireVersion>().map(|w| &w.0),
-            network: self.inner.network.as_ref(),
-        });
-        crate::observe::merge_meta(&mut params, scope.meta());
+        let scope = observer.start(
+            &crate::OutboundRequest::new(
+                Some(&id),
+                &method,
+                params.as_ref().and_then(Value::as_object),
+            )
+            .with_protocol_version(facts.get::<turbomcp_service::WireVersion>().map(|w| &w.0))
+            .with_network(self.inner.network.as_ref()),
+        );
+        turbomcp_service::spi::merge_meta(&mut params, scope.meta());
         let result = self.request_as_inner(id, method, params, facts, wait).await;
         scope.finish(result.as_ref());
         result
@@ -450,7 +496,9 @@ impl Connection {
         };
         let notify_on_abandon = cancellable(&method, params.as_ref());
         let msg = JsonRpcMessage::Request(JsonRpcRequest::new(id.clone(), method, params));
-        match tokio::time::timeout_at(deadline, self.inner.outbound.send((msg, facts))).await {
+        match tokio::time::timeout_at(deadline, self.inner.outbound.send(Frame::new(msg, facts)))
+            .await
+        {
             Ok(Ok(())) => abandon.notify = notify_on_abandon,
             Ok(Err(_)) => return Err(ClientError::Closed),
             Err(_) => return Err(ClientError::Timeout),
@@ -532,13 +580,47 @@ impl Connection {
         params: Option<Value>,
         facts: Extensions,
     ) -> ClientResult<()> {
-        use turbomcp_core::JsonRpcNotification;
         let msg = JsonRpcMessage::Notification(JsonRpcNotification::new(method, params));
+        let frame = self.frame(msg, facts);
         self.inner
             .outbound
-            .send((msg, facts))
+            .send(frame)
             .await
             .map_err(|_| ClientError::Closed)
+    }
+
+    /// `msg` as a frame, with the observer watching it if it is a
+    /// notification (a request is watched where it waits for its response).
+    fn frame(&self, mut msg: JsonRpcMessage, facts: Extensions) -> Frame {
+        let (Some(observer), JsonRpcMessage::Notification(note)) = (&self.inner.observer, &mut msg)
+        else {
+            return Frame::new(msg, facts);
+        };
+        let negotiated = self.inner.negotiated.lock().clone();
+        let version = facts
+            .get::<turbomcp_service::WireVersion>()
+            .map(|w| &w.0)
+            .or_else(|| {
+                self.inner
+                    .settled
+                    .load(Ordering::Acquire)
+                    .then_some(&negotiated)
+            });
+        let scope = observer.start(
+            &crate::OutboundRequest::new(
+                None,
+                &note.method,
+                note.params.as_ref().and_then(Value::as_object),
+            )
+            .with_protocol_version(version)
+            .with_network(self.inner.network.as_ref()),
+        );
+        turbomcp_service::spi::merge_meta(&mut note.params, scope.meta());
+        Frame {
+            msg,
+            facts,
+            sent: Some(Sent(Some(scope))),
+        }
     }
 
     /// Push a raw frame onto the outbound wire (e.g. a reply to a server→client
@@ -547,9 +629,10 @@ impl Connection {
     /// # Errors
     /// [`ClientError::Closed`] if the connection is gone.
     pub async fn send_message(&self, msg: JsonRpcMessage) -> ClientResult<()> {
+        let frame = self.frame(msg, Extensions::new());
         self.inner
             .outbound
-            .send((msg, Extensions::new()))
+            .send(frame)
             .await
             .map_err(|_| ClientError::Closed)
     }
@@ -608,11 +691,15 @@ impl Connection {
     /// connection here instead failed every other call on it.
     pub(crate) fn cancel_on_wire(&self, id: &RequestId, reason: &str) {
         let params = serde_json::json!({ "requestId": id, "reason": reason });
-        let msg = JsonRpcMessage::Notification(turbomcp_core::JsonRpcNotification::new(
+        let msg = JsonRpcMessage::Notification(JsonRpcNotification::new(
             notification::CANCELLED,
             Some(params),
         ));
-        match self.inner.outbound.try_send((msg, Extensions::new())) {
+        match self
+            .inner
+            .outbound
+            .try_send(self.frame(msg, Extensions::new()))
+        {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(frame)) => {
                 let outbound = self.inner.outbound.clone();
@@ -727,7 +814,57 @@ struct SessionState {
     tools_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The longest a handler may take to answer one server→client request.
     input_timeout: Duration,
+    /// Watches every request and notification the server sends.
+    observer: Option<Arc<dyn crate::RequestObserver>>,
+    /// The connection the transport carries, for the observer.
+    network: Option<turbomcp_service::NetworkFacts>,
+    /// Whether a handshake settled `negotiated`.
+    settled: Arc<AtomicBool>,
 }
+
+impl SessionState {
+    /// The observer's scope for a request (with its `id`) or notification
+    /// from the server, if an observer watches.
+    fn receive(
+        &self,
+        id: Option<&RequestId>,
+        method: &str,
+        params: Option<&Value>,
+    ) -> Option<Box<dyn crate::InboundScope>> {
+        let observer = self.observer.as_ref()?;
+        let negotiated = self.negotiated.lock().clone();
+        Some(observer.receive(&crate::InboundRequest {
+            id,
+            method,
+            params: params.and_then(Value::as_object),
+            protocol_version: self.settled.load(Ordering::Acquire).then_some(&negotiated),
+            network: self.network.as_ref(),
+        }))
+    }
+}
+
+/// Finish an observed server request with the client's `reply`, and hand
+/// the reply on to be written.
+fn answered(
+    scope: Option<Box<dyn crate::InboundScope>>,
+    reply: JsonRpcResponse,
+) -> Option<JsonRpcMessage> {
+    if let Some(scope) = scope {
+        match &reply.error {
+            Some(error) => scope.finish(Err(error)),
+            None => scope.finish(Ok(reply.result.as_ref().unwrap_or(&Value::Null))),
+        }
+    }
+    Some(JsonRpcMessage::Response(reply))
+}
+
+/// A notification on its way to the client's handlers: the elicitation it
+/// completes, if it is one this client was sent, and the observer's scope.
+type Note = (
+    JsonRpcNotification,
+    Option<String>,
+    Option<Box<dyn crate::InboundScope>>,
+);
 
 async fn actor<T>(
     mut transport: T,
@@ -840,7 +977,7 @@ async fn actor<T>(
                     // not an oversight: `close()` is documented as "cancel this
                     // connection", so it has to return promptly rather than
                     // wait out a stalled peer for the write timeout below.
-                    Some((msg, facts)) => {
+                    Some(Frame { msg, facts, sent }) => {
                         abort_related_if_cancelled(&msg, &mut dispatch);
                         dispatch.last_written = match &msg {
                             JsonRpcMessage::Request(request) => Some(request.id.clone()),
@@ -850,13 +987,20 @@ async fn actor<T>(
                             () = shutdown.cancelled() => break,
                             result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
                                 match result {
-                                    Ok(Ok(())) => {}
+                                    Ok(Ok(())) => {
+                                        if let Some(sent) = sent {
+                                            sent.written(Ok(()));
+                                        }
+                                    }
                                     Ok(Err(e)) => {
                                         tracing::debug!(error = %e, "client transport send_with failed; closing");
                                         break;
                                     }
                                     Err(_) => {
                                         tracing::debug!("client transport send_with timed out; closing");
+                                        if let Some(sent) = sent {
+                                            sent.written(Err(ClientError::Timeout));
+                                        }
                                         break;
                                     }
                                 }
@@ -1010,7 +1154,7 @@ struct Dispatch {
     /// Notifications, in arrival order, for the one task that delivers them.
     /// Each used to be its own task, so progress could reach the handler at
     /// 90% before 10%, and a burst past 128 closed the connection.
-    notes: Option<mpsc::Sender<(JsonRpcNotification, Option<String>)>>,
+    notes: Option<mpsc::Sender<Note>>,
     notifier: Option<tokio::task::JoinHandle<()>>,
     /// Notifications dropped since the handler last kept up.
     dropping: u64,
@@ -1131,12 +1275,13 @@ fn abort_related_if_cancelled(msg: &JsonRpcMessage, dispatch: &mut Dispatch) {
 }
 
 /// Hand each notification to the handlers, one at a time, in order.
-async fn deliver_notifications(
-    mut notes: mpsc::Receiver<(JsonRpcNotification, Option<String>)>,
-    handler: ClientHandlers,
-) {
-    while let Some((n, completed_elicitation)) = notes.recv().await {
+async fn deliver_notifications(mut notes: mpsc::Receiver<Note>, handler: ClientHandlers) {
+    use tracing::Instrument as _;
+    while let Some((n, completed_elicitation, scope)) = notes.recv().await {
         let method = n.method.clone();
+        let span = scope
+            .as_ref()
+            .map_or_else(tracing::Span::none, |scope| scope.span());
         // A handler that panics loses that one notification, not every one
         // after it: the task used to end, and later notifications were
         // dropped without a word.
@@ -1153,9 +1298,24 @@ async fn deliver_notifications(
                 crate::handler::deliver_notification(h.as_ref(), n.method, n.params).await;
             }
         })
+        .instrument(span)
         .await;
-        if let Err(panic) = delivered {
-            tracing::error!(panic, method = %method, "notification handler panicked");
+        match delivered {
+            Ok(()) => {
+                if let Some(scope) = scope {
+                    scope.finish(Ok(&Value::Null));
+                }
+            }
+            Err(panic) => {
+                tracing::error!(panic, method = %method, "notification handler panicked");
+                if let Some(scope) = scope {
+                    scope.finish(Err(&JsonRpcError {
+                        code: turbomcp_core::codes::INTERNAL_ERROR,
+                        message: "the notification handler panicked".to_owned(),
+                        data: None,
+                    }));
+                }
+            }
         }
     }
 }
@@ -1183,7 +1343,16 @@ fn route_inbound(
         input,
         tools_generation,
         input_timeout,
+        observer: _,
+        network: _,
+        settled: _,
     } = state;
+    // A notification is watched from here until the client is done with it:
+    // here, or once its handlers have had it.
+    let mut noted = match &msg {
+        JsonRpcMessage::Notification(n) => state.receive(None, &n.method, n.params.as_ref()),
+        _ => None,
+    };
     match msg {
         JsonRpcMessage::Response(resp) => {
             // A call with its own handlers that became a `2025-11-25` task:
@@ -1219,6 +1388,9 @@ fn route_inbound(
         JsonRpcMessage::Notification(n)
             if n.method == notification::PROGRESS && progress.deliver(n.params.as_ref()) =>
         {
+            if let Some(scope) = noted.take() {
+                scope.finish(Ok(&Value::Null));
+            }
             None
         }
         JsonRpcMessage::Notification(n) => {
@@ -1285,16 +1457,26 @@ fn route_inbound(
             match &dispatch.notes {
                 None => {
                     tracing::trace!(method = %n.method, "client received notification (no handler)");
+                    if let Some(scope) = noted {
+                        scope.finish(Ok(&Value::Null));
+                    }
                 }
-                Some(notes) => match notes.try_send((n, recognized)) {
+                Some(notes) => match notes.try_send((n, recognized, noted)) {
                     Ok(()) => dispatch.dropping = 0,
                     // Said once per stretch of falling behind, not per drop.
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(mpsc::error::TrySendError::Full((_, _, scope))) => {
                         dispatch.dropping += 1;
                         if dispatch.dropping == 1 {
                             tracing::warn!(
                                 "notification handler is {NOTIFICATION_QUEUE} behind; dropping notifications"
                             );
+                        }
+                        if let Some(scope) = scope {
+                            scope.finish(Err(&JsonRpcError {
+                                code: turbomcp_core::codes::INTERNAL_ERROR,
+                                message: "the notification handler fell behind; dropped".to_owned(),
+                                data: None,
+                            }));
                         }
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -1325,9 +1507,10 @@ fn route_inbound(
             tracing::warn!(id = ?req.id, method = %req.method, "server reused the id of a request still in flight; ignored");
             None
         }
-        JsonRpcMessage::Request(req) if req.method == request::PING => {
-            Some(JsonRpcResponse::success(req.id, serde_json::json!({})).into())
-        }
+        JsonRpcMessage::Request(req) if req.method == request::PING => answered(
+            state.receive(Some(&req.id), &req.method, req.params.as_ref()),
+            JsonRpcResponse::success(req.id, serde_json::json!({})),
+        ),
         // `2026-07-28` carries sampling, elicitation and roots inside the
         // call that needs them (`InputRequiredResult`); "the server MUST NOT
         // write JSON-RPC requests" to stdio, and a request arriving outside
@@ -1337,28 +1520,34 @@ fn route_inbound(
         // outbound request SHOULD respond with a `-32602`."
         JsonRpcMessage::Request(req) if *negotiated.lock() == ProtocolVersion::V2026_07_28 => {
             tracing::debug!(method = %req.method, "unassociated server request on 2026-07-28; refused");
-            Some(JsonRpcMessage::Response(JsonRpcResponse::error(
-                req.id,
-                JsonRpcError {
-                    code: turbomcp_core::codes::INVALID_PARAMS,
-                    message: format!(
-                        "`{}` is not associated with any request from this client",
-                        req.method
-                    ),
-                    data: None,
-                },
-            )))
+            answered(
+                state.receive(Some(&req.id), &req.method, req.params.as_ref()),
+                JsonRpcResponse::error(
+                    req.id,
+                    JsonRpcError {
+                        code: turbomcp_core::codes::INVALID_PARAMS,
+                        message: format!(
+                            "`{}` is not associated with any request from this client",
+                            req.method
+                        ),
+                        data: None,
+                    },
+                ),
+            )
         }
         JsonRpcMessage::Request(req) if dispatch.held() >= MAX_INBOUND_REQUESTS => {
             tracing::warn!(method = %req.method, "too many server requests in flight; refusing one");
-            Some(JsonRpcMessage::Response(JsonRpcResponse::error(
-                req.id,
-                JsonRpcError {
-                    code: turbomcp_core::codes::INTERNAL_ERROR,
-                    message: "client is busy: too many server requests in flight".to_owned(),
-                    data: None,
-                },
-            )))
+            answered(
+                state.receive(Some(&req.id), &req.method, req.params.as_ref()),
+                JsonRpcResponse::error(
+                    req.id,
+                    JsonRpcError {
+                        code: turbomcp_core::codes::INTERNAL_ERROR,
+                        message: "client is busy: too many server requests in flight".to_owned(),
+                        data: None,
+                    },
+                ),
+            )
         }
         JsonRpcMessage::Request(req)
             if !dispatch.replaying
@@ -1376,6 +1565,7 @@ fn route_inbound(
             None
         }
         JsonRpcMessage::Request(req) => {
+            let scope = state.receive(Some(&req.id), &req.method, req.params.as_ref());
             // SEP-2260: a request that belongs to a call made with its own
             // handlers goes to them (see `crate::input`).
             let only_pending = {
@@ -1408,17 +1598,20 @@ fn route_inbound(
                         method = %req.method,
                         "a server request with several calls in flight could belong to any; refused"
                     );
-                    return Some(JsonRpcMessage::Response(JsonRpcResponse::error(
-                        req.id,
-                        JsonRpcError {
-                            code: turbomcp_core::codes::INTERNAL_ERROR,
-                            message: format!(
-                                "cannot tell which of several calls in flight this {} belongs to",
-                                req.method
-                            ),
-                            data: None,
-                        },
-                    )));
+                    return answered(
+                        scope,
+                        JsonRpcResponse::error(
+                            req.id,
+                            JsonRpcError {
+                                code: turbomcp_core::codes::INTERNAL_ERROR,
+                                message: format!(
+                                    "cannot tell which of several calls in flight this {} belongs to",
+                                    req.method
+                                ),
+                                data: None,
+                            },
+                        ),
+                    );
                 }
             };
             match !handler.answers(&req.method) {
@@ -1450,8 +1643,12 @@ fn route_inbound(
                         HandlerContext::new(version.clone(), req.params.as_ref(), cancel.clone())
                             .with_request_id(req.id.clone());
                     let input_timeout = *input_timeout;
+                    let span = scope
+                        .as_ref()
+                        .map_or_else(tracing::Span::none, |scope| scope.span());
                     let task =
                         dispatch.requests.spawn(async move {
+                            use tracing::Instrument as _;
                             let id = req.id.clone();
                             // `dispatch_server_request` answers a panicking
                             // handler with `-32603` itself. A handler that never
@@ -1461,7 +1658,8 @@ fn route_inbound(
                             // input timeout it is stopped and the server told.
                             let outcome = tokio::time::timeout(
                                 input_timeout,
-                                dispatch_server_request(&handlers, &ctx, &req.method, req.params),
+                                dispatch_server_request(&handlers, &ctx, &req.method, req.params)
+                                    .instrument(span),
                             )
                             .await
                             .unwrap_or_else(|_elapsed| {
@@ -1479,6 +1677,9 @@ fn route_inbound(
                                     data: None,
                                 })
                             });
+                            if let Some(scope) = scope {
+                                scope.finish(outcome.as_ref());
+                            }
                             let reply = match outcome {
                                 Ok(mut value) => {
                                     if let (Some(task), Some(result)) =
@@ -1499,7 +1700,7 @@ fn route_inbound(
                             };
                             if let Some(tx) = weak_out.upgrade() {
                                 let _ = tx
-                                    .send((JsonRpcMessage::Response(reply), Extensions::new()))
+                                    .send(Frame::new(JsonRpcMessage::Response(reply), Extensions::new()))
                                     .await;
                             }
                             id
@@ -1517,14 +1718,17 @@ fn route_inbound(
                 // No handler configured: refuse politely rather than hang the server.
                 true => {
                     tracing::debug!(method = %req.method, "server→client request with no handler");
-                    Some(JsonRpcMessage::Response(JsonRpcResponse::error(
-                        req.id,
-                        JsonRpcError {
-                            code: turbomcp_core::codes::METHOD_NOT_FOUND,
-                            message: format!("method not found: {}", req.method),
-                            data: None,
-                        },
-                    )))
+                    answered(
+                        scope,
+                        JsonRpcResponse::error(
+                            req.id,
+                            JsonRpcError {
+                                code: turbomcp_core::codes::METHOD_NOT_FOUND,
+                                message: format!("method not found: {}", req.method),
+                                data: None,
+                            },
+                        ),
+                    )
                 }
             }
         }
@@ -1768,7 +1972,7 @@ mod tests {
         while conn
             .inner
             .outbound
-            .try_send((request(queued + 1), Extensions::new()))
+            .try_send(Frame::new(request(queued + 1), Extensions::new()))
             .is_ok()
         {
             queued += 1;

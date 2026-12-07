@@ -8,9 +8,9 @@
 //! global registration would surface first in a user's production startup.
 //!
 //! An integration test gets its own process, so the one-shot install is safe
-//! here. No collector is required — the tonic exporters connect lazily, so a
+//! here. No collector is required: the exporters connect lazily, so a
 //! successful build proves the pipeline is assembled without needing one
-//! listening on 4317.
+//! listening on 4318.
 
 #![cfg(feature = "otlp")]
 
@@ -49,7 +49,7 @@ fn config_defaults_to_the_collectors_own_default_endpoint() {
 /// `TelemetryError::Subscriber`, not a panic.
 #[tokio::test]
 async fn init_installs_once_and_reports_a_second_attempt() {
-    let guard = init_otlp(OtlpConfig::new("turbomcp-test").with_endpoint("http://127.0.0.1:4317"))
+    let guard = init_otlp(OtlpConfig::new("turbomcp-test").with_endpoint("http://127.0.0.1:4318"))
         .expect("the OTLP pipeline builds without a live collector");
 
     match init_otlp(OtlpConfig::new("turbomcp-test-again")) {

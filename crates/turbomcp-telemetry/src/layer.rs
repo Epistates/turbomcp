@@ -5,20 +5,32 @@
 //! It is transport-agnostic (it sees `JsonRpcMessage`, like every shared RPC
 //! layer). For each request it:
 //!
-//! - names the span `{mcp.method.name} {target}` (`tools/call add`), with
-//!   `mcp.method.name`, `mcp.protocol.version`, `jsonrpc.request.id`, the
-//!   target's `gen_ai.tool.name` / `gen_ai.prompt.name` / `mcp.resource.uri`,
-//!   and `gen_ai.operation.name = execute_tool` on tool calls;
+//! - names the span `{mcp.method.name} {target}` (`tools/call add`) once
+//!   the target proves to be one the server has (the server found the tool,
+//!   or answered the call), and `{mcp.method.name}` otherwise, so names a
+//!   client makes up don't become operations; records `mcp.method.name`,
+//!   `mcp.protocol.version`, `jsonrpc.request.id`, the target's
+//!   `gen_ai.tool.name` / `gen_ai.prompt.name` / `mcp.resource.uri` whether
+//!   or not it was found, and `gen_ai.operation.name = execute_tool` on tool
+//!   calls;
 //! - parents it to the context the caller propagated in `_meta`
 //!   (`traceparent`, `tracestate`, `baggage`), linking whatever span was
 //!   current when the request arrived;
-//! - when the request finishes, records `rpc.response.status_code`,
+//! - when the request finishes, records `rpc.status_code`,
 //!   `error.type` and an `ERROR` status as the conventions classify the
 //!   outcome (`-32601`, `-32602` and friends are the caller's mistakes, not
-//!   failures; an `isError` tool result is `tool_error`);
-//! - records the caller's subject and the session id only as keyed hashes
-//!   (see [`RedactionKey`](crate::RedactionKey)), and claim *keys*, never
-//!   their values.
+//!   failures; an `isError` tool result is `_OTHER`);
+//! - records the caller's subject (`turbomcp.identity.sub`) and the session
+//!   id only as keyed hashes (see [`RedactionKey`](crate::RedactionKey)),
+//!   and claim *keys* (`turbomcp.identity.claims`), never their values.
+//!   Attributes the conventions don't define are named under `turbomcp.`:
+//!   `mcp.` is the conventions' own namespace.
+//!
+//! What the server sends its client through the request's connection (a
+//! sampling, elicitation or roots request, a log message, progress, a list
+//! change) gets a `CLIENT` span of its own, as the conventions describe for
+//! an operation the server initiates, with its trace context in the
+//! message's `_meta` so the client's span continues it.
 //!
 //! With a `tracing` subscriber carrying the `tracing-opentelemetry` layer (see
 //! the `otlp` module), these spans export as OTLP.
@@ -87,6 +99,10 @@ impl<S> Layer<S> for TraceContextLayer {
             inner,
             policy: self.policy.clone(),
             extra_methods: std::sync::Arc::clone(&self.extra_methods),
+            sender: crate::outbound::Sender::traced(
+                self.policy.clone(),
+                std::sync::Arc::clone(&self.extra_methods),
+            ),
         }
     }
 }
@@ -97,6 +113,8 @@ pub struct TraceContextService<S> {
     inner: S,
     policy: SpanPolicy,
     extra_methods: std::sync::Arc<[String]>,
+    /// Traces what the server sends the client while it handles a request.
+    sender: std::sync::Arc<crate::outbound::Sender>,
 }
 
 impl<S, E> Service<McpRequest> for TraceContextService<S>
@@ -111,10 +129,13 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: McpRequest) -> Self::Future {
-        let is_tool = matches!(Target::of(&req.message), Some(Target::Tool(_)));
+    fn call(&mut self, mut req: McpRequest) -> Self::Future {
+        self.sender.watch(&mut req);
+        let target = Target::of(&req.message);
+        let found = matches!(target, Some(Target::Tool(_)))
+            .then(|| semconv::target_found(&mut req.extensions));
         let expects_response = semconv::expects_response(&req.message);
-        let span = self.make_span(&req);
+        let (span, named) = self.make_span(&req, target.as_ref());
         // Enter the span synchronously so work performed inside `inner.call`
         // (before the returned future is polled) inherits it too.
         let fut = {
@@ -124,7 +145,9 @@ where
         TracedFuture {
             inner: fut.instrument(span.clone()),
             span,
-            is_tool,
+            target,
+            found,
+            named,
             expects_response,
             record_error_descriptions: self.policy.record_error_descriptions,
             finished: false,
@@ -139,7 +162,11 @@ pin_project! {
         #[pin]
         inner: tracing::instrument::Instrumented<F>,
         span: tracing::Span,
-        is_tool: bool,
+        target: Option<Target>,
+        // The server's signal that it found the tool.
+        found: Option<turbomcp_service::spi::TargetFound>,
+        // The span's name with its target, for once the target is known.
+        named: Option<String>,
         expects_response: bool,
         record_error_descriptions: bool,
         finished: bool,
@@ -166,10 +193,22 @@ where
         let this = self.project();
         let result = std::task::ready!(this.inner.poll(cx));
         *this.finished = true;
-        let outcome = Outcome::of_for(&result, *this.is_tool, *this.expects_response);
+        let is_tool = matches!(this.target, Some(Target::Tool(_)));
+        let outcome = Outcome::of_for(&result, is_tool, *this.expects_response);
+        // "Span name SHOULD follow the format `{mcp.method.name} {target}`",
+        // but the name is an indexed, low-cardinality field, and the target
+        // the client's until the server is known to have it.
+        // It is renamed on the OpenTelemetry span itself: once a span has
+        // been entered, `tracing-opentelemetry` ignores a recorded
+        // `otel.name`.
+        if let Some(target) = this.target.as_ref()
+            && outcome.names(target, this.found.as_ref())
+            && let Some(named) = this.named.take()
+        {
+            this.span.context().span().update_name(named);
+        }
         if let Some(code) = outcome.status_code {
-            this.span
-                .record(semconv::RPC_RESPONSE_STATUS_CODE, code.to_string());
+            this.span.record(semconv::RPC_STATUS_CODE, code.to_string());
         }
         if let Some(error_type) = &outcome.error_type {
             this.span.record(semconv::ERROR_TYPE, error_type.as_ref());
@@ -186,22 +225,25 @@ where
 }
 
 impl<S> TraceContextService<S> {
-    fn make_span(&self, req: &McpRequest) -> tracing::Span {
+    /// The request's span, named `{mcp.method.name}`, and the name it takes
+    /// once its target proves to be one the server has.
+    fn make_span(
+        &self,
+        req: &McpRequest,
+        target: Option<&Target>,
+    ) -> (tracing::Span, Option<String>) {
         let msg = &req.message;
         let method = msg
             .method()
             .map_or(std::borrow::Cow::Borrowed("(response)"), |m| {
                 semconv::method_label(m, &self.extra_methods)
             });
-        let target = Target::of(msg);
-        // "Span name SHOULD follow the format `{mcp.method.name} {target}`."
-        let name = match target.as_ref().and_then(Target::span_suffix) {
-            Some(suffix) => format!("{method} {suffix}"),
-            None => method.to_string(),
-        };
+        let named = target
+            .and_then(Target::span_suffix)
+            .map(|suffix| format!("{method} {suffix}"));
         let span = tracing::info_span!(
             "mcp.server",
-            otel.name = name.as_str(),
+            otel.name = method.as_ref(),
             otel.kind = "server",
             otel.status_code = Empty,
             otel.status_description = Empty,
@@ -214,14 +256,15 @@ impl<S> TraceContextService<S> {
             "gen_ai.prompt.name" = Empty,
             "gen_ai.operation.name" = Empty,
             "error.type" = Empty,
-            "rpc.response.status_code" = Empty,
+            "rpc.status_code" = Empty,
             "network.transport" = Empty,
             "network.protocol.name" = Empty,
             "network.protocol.version" = Empty,
             "client.address" = Empty,
             "client.port" = Empty,
-            mcp.identity.sub = Empty,
-            mcp.identity.claims = Empty,
+            turbomcp.client.address_hash = Empty,
+            turbomcp.identity.sub = Empty,
+            turbomcp.identity.claims = Empty,
         );
 
         if let JsonRpcMessage::Request(r) = msg {
@@ -230,7 +273,7 @@ impl<S> TraceContextService<S> {
         if let Some(version) = semconv::protocol_version(msg) {
             span.record(semconv::MCP_PROTOCOL_VERSION, version);
         }
-        match &target {
+        match target {
             Some(Target::Tool(name)) => {
                 span.record(semconv::GEN_AI_TOOL_NAME, name.as_str());
                 span.record(semconv::GEN_AI_OPERATION_NAME, "execute_tool");
@@ -265,8 +308,10 @@ impl<S> TraceContextService<S> {
             }
             if let Some(address) = &network.peer_address {
                 if self.policy.redact_client_address {
+                    // A digest is no address: backends parse `client.address`
+                    // (geo-IP lookups, service maps), so it stays unset.
                     span.record(
-                        semconv::CLIENT_ADDRESS,
+                        semconv::TURBOMCP_CLIENT_ADDRESS_HASH,
                         self.policy.key.redact("ip", address),
                     );
                 } else {
@@ -287,31 +332,8 @@ impl<S> TraceContextService<S> {
             );
         }
 
-        // "MCP server instrumentation SHOULD, by default, use context
-        // extracted from MCP `params._meta` as a parent for MCP server span
-        // and SHOULD link current ambient context, if it's present."
-        // `set_parent` errors only when no `tracing-opentelemetry` layer is
-        // installed, which leaves nothing to parent.
-        if self.policy.parent_policy != crate::ParentPolicy::Ignore
-            && let Some(meta) = request_meta(msg)
-        {
-            let parent = propagation::extract_with_options(meta, self.policy.extract_baggage);
-            if parent.span().span_context().is_valid() {
-                match self.policy.parent_policy {
-                    crate::ParentPolicy::Trust => {
-                        let ambient = tracing::Span::current().context();
-                        let ambient = ambient.span().span_context().clone();
-                        let _ = span.set_parent(parent);
-                        if ambient.is_valid() {
-                            span.add_link(ambient);
-                        }
-                    }
-                    crate::ParentPolicy::LinkOnly => {
-                        span.add_link(parent.span().span_context().clone());
-                    }
-                    crate::ParentPolicy::Ignore => {}
-                }
-            }
+        if let Some(meta) = request_meta(msg) {
+            propagation::adopt_parent(&span, meta, &self.policy);
         }
 
         if let Some(identity) = req
@@ -321,9 +343,12 @@ impl<S> TraceContextService<S> {
         {
             if let Some(sub) = identity.subject() {
                 if self.policy.redact_subject {
-                    span.record("mcp.identity.sub", self.policy.key.redact("sub", sub));
+                    span.record(
+                        semconv::TURBOMCP_IDENTITY_SUB,
+                        self.policy.key.redact("sub", sub),
+                    );
                 } else {
-                    span.record("mcp.identity.sub", sub);
+                    span.record(semconv::TURBOMCP_IDENTITY_SUB, sub);
                 }
             }
             if self.policy.record_claim_keys {
@@ -338,12 +363,12 @@ impl<S> TraceContextService<S> {
                     keys.push_str(k);
                 }
                 if !keys.is_empty() {
-                    span.record("mcp.identity.claims", keys.as_str());
+                    span.record(semconv::TURBOMCP_IDENTITY_CLAIMS, keys.as_str());
                 }
             }
         }
 
-        span
+        (span, named)
     }
 }
 

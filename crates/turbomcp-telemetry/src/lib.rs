@@ -43,8 +43,9 @@
 //!
 //! ## Redaction
 //!
-//! By default a span records the caller's subject, its IP address and the
-//! session id as keyed hashes (HMAC-SHA256 under a [`RedactionKey`], random
+//! By default a span records the caller's subject, its IP address (in
+//! `turbomcp.client.address_hash`, not `client.address`) and the session id
+//! as keyed hashes (HMAC-SHA256 under a [`RedactionKey`], random
 //! per process unless you share one), and the claim *keys* only, never claim
 //! values. An unkeyed hash
 //! of an email is reversible with a dictionary by anyone who can read the
@@ -55,15 +56,15 @@
 //!
 #![cfg_attr(
     feature = "otlp",
-    doc = "With the `otlp` feature, [`init_otlp`] builds an OTLP exporter (gRPC, or",
-    doc = "HTTP/protobuf with [`OtlpProtocol::HttpProtobuf`] or"
+    doc = "With the `otlp` feature, [`init_otlp`] builds an OTLP exporter (HTTP/protobuf",
+    doc = "by default, or gRPC with [`OtlpProtocol::Grpc`] or"
 )]
 #![cfg_attr(
     not(feature = "otlp"),
-    doc = "With the `otlp` feature, `init_otlp` builds an OTLP exporter (gRPC, or",
-    doc = "HTTP/protobuf with `OtlpProtocol::HttpProtobuf` or"
+    doc = "With the `otlp` feature, `init_otlp` builds an OTLP exporter (HTTP/protobuf",
+    doc = "by default, or gRPC with `OtlpProtocol::Grpc` or"
 )]
-//! `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`) and installs a `tracing`
+//! `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`) and installs a `tracing`
 //! subscriber that exports the layer's spans and metrics. Without it,
 //! the spans flow to whatever `tracing` subscriber the host installs.
 #![forbid(unsafe_code)]
@@ -75,6 +76,7 @@
 mod combined;
 mod layer;
 mod metrics;
+mod outbound;
 mod propagation;
 mod semconv;
 
@@ -83,9 +85,21 @@ pub use layer::{TraceContextLayer, TraceContextService};
 pub use metrics::{Metrics, MetricsLayer};
 pub use propagation::{
     extract as extract_context, extract_with_baggage as extract_context_with_baggage,
-    inject as inject_context, w3c_propagator,
+    inject as inject_context, inject_with_baggage as inject_context_with_baggage, w3c_propagator,
 };
 pub use semconv::RedactionKey;
+
+/// The OpenTelemetry API these layers record through. Build providers from
+/// it (or pin your own dependency to the same version): a second copy of
+/// `opentelemetry` has its own global providers, and spans and measurements
+/// recorded through this one would go to a no-op provider without an error.
+pub use opentelemetry;
+/// The OpenTelemetry SDK these layers are tested against: providers,
+/// exporters, readers.
+pub use opentelemetry_sdk;
+/// The bridge from `tracing` spans, which [`TraceContextLayer`] opens, to
+/// OpenTelemetry spans.
+pub use tracing_opentelemetry;
 
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
@@ -136,7 +150,8 @@ pub enum ResourceUriPolicy {
 /// on a span.
 ///
 /// The default is PII-safe: keyed-hash subject/address/session, claim keys
-/// only, sanitized resource URIs, and untrusted baggage ignored.
+/// only, sanitized resource URIs, and baggage neither read from callers nor
+/// sent to servers.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SpanPolicy {
@@ -146,9 +161,10 @@ pub struct SpanPolicy {
     /// Record the set of claim *keys* (never values) on the span (default
     /// `true`).
     pub record_claim_keys: bool,
-    /// Record `client.address` as a keyed hash rather than the raw IP, and
-    /// leave `client.port` out (default `true`). An IP address is personal
-    /// data under GDPR, like the subject.
+    /// Record the client's IP as a keyed hash in
+    /// `turbomcp.client.address_hash`, leaving `client.address` and
+    /// `client.port` out (default `true`). An IP address is personal data
+    /// under GDPR, like the subject.
     pub redact_client_address: bool,
     /// How `mcp.resource.uri` is recorded on spans (default:
     /// [`ResourceUriPolicy::Sanitized`]).
@@ -157,6 +173,11 @@ pub struct SpanPolicy {
     /// `false`, preventing untrusted peers from injecting arbitrary baggage
     /// entries into downstream spans/requests).
     pub extract_baggage: bool,
+    /// Whether `ClientTelemetry` (feature `client`) sends the current
+    /// baggage in each request's `_meta` beside the trace context (default
+    /// `false`: entries set upstream, a tenant or a user id, are not for
+    /// every server a client talks to).
+    pub inject_baggage: bool,
     /// Whether to record `otel.status_description` from JSON-RPC error messages
     /// on spans (default `false` to avoid leaking sensitive payloads or
     /// internal error strings to trace backends).
@@ -177,6 +198,7 @@ impl Default for SpanPolicy {
             redact_client_address: true,
             resource_uri: ResourceUriPolicy::Sanitized,
             extract_baggage: false,
+            inject_baggage: false,
             record_error_descriptions: false,
             parent_policy: ParentPolicy::Trust,
             key: RedactionKey::per_process(),
@@ -220,6 +242,15 @@ impl SpanPolicy {
         self
     }
 
+    /// Enable or disable sending the current baggage in outgoing requests'
+    /// `_meta` (client side). Turn it on only toward servers you trust with
+    /// what upstream services put there.
+    #[must_use]
+    pub fn with_baggage_injection(mut self, allow: bool) -> Self {
+        self.inject_baggage = allow;
+        self
+    }
+
     /// Enable or disable recording error messages in `otel.status_description`.
     #[must_use]
     pub fn with_error_descriptions(mut self, record: bool) -> Self {
@@ -255,6 +286,7 @@ pub mod fuzzing {
         let cx_without_baggage = propagation::extract_with_options(meta, false);
         let mut out = Map::new();
         propagation::inject(&cx_with_baggage, &mut out);
+        propagation::inject_with_baggage(&cx_with_baggage, &mut out);
         propagation::inject(&cx_without_baggage, &mut out);
 
         let sanitized = semconv::sanitize_uri(uri);

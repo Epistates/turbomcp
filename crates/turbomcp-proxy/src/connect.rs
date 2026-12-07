@@ -25,7 +25,8 @@ pub(crate) enum Credential {
     /// for a connection acting for no caller.
     #[cfg(feature = "oauth")]
     Exchange {
-        engine: turbomcp_auth::client::MachineAuthorization,
+        // Boxed: an authorization is far larger than the other variants.
+        engine: Box<turbomcp_auth::client::MachineAuthorization>,
         scopes: Option<Vec<String>>,
     },
 }
@@ -71,7 +72,7 @@ impl Credential {
             }
             #[cfg(feature = "oauth")]
             OutboundAuth::TokenExchange(account) => Self::Exchange {
-                engine: engine(account)?,
+                engine: Box::new(engine(account)?),
                 scopes: account.scopes.clone(),
             },
         })
@@ -88,10 +89,10 @@ impl Credential {
                 use turbomcp_transport_http::oauth::MachineSession;
                 let mut session = match subject {
                     Some(slot) => MachineSession::token_exchange(
-                        engine.clone(),
+                        (**engine).clone(),
                         Arc::new(SlotSource(Arc::clone(slot))),
                     ),
-                    None => MachineSession::client_credentials(engine.clone()),
+                    None => MachineSession::client_credentials((**engine).clone()),
                 };
                 if let Some(scopes) = scopes {
                     session = session.with_scopes(scopes.clone());

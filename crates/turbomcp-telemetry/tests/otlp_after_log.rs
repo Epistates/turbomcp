@@ -27,6 +27,6 @@ static QUIET: Quiet = Quiet;
 #[tokio::test]
 async fn an_application_that_set_up_log_first_still_gets_its_pipeline() {
     log::set_logger(&QUIET).expect("the first logger");
-    let installed = init_otlp(OtlpConfig::new("log-first").with_endpoint("http://127.0.0.1:4317"));
+    let installed = init_otlp(OtlpConfig::new("log-first").with_endpoint("http://127.0.0.1:4318"));
     assert!(installed.is_ok(), "{:?}", installed.err());
 }

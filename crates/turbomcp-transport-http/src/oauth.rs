@@ -7,7 +7,8 @@
 use std::{sync::Arc, time::Duration};
 use turbomcp_auth::client::{
     BearerChallenge, CallbackParams, ClientCredentials, Discovered, EnterpriseAuthorization,
-    IdentityAssertion, MachineAuthorization, OAuthClient, TokenSet, parse_bearer_challenge,
+    IdentityAssertion, MachineAuthorization, OAuthClient, OAuthClientError, TokenSet,
+    parse_bearer_challenge,
 };
 use zeroize::Zeroizing;
 
@@ -26,6 +27,64 @@ struct Authorized {
     /// The authorization server said the refresh token is dead
     /// (`invalid_grant`): only a new authorization replaces this token set.
     refresh_dead: bool,
+    /// The credential store couldn't save the client or this token set: it
+    /// is saved again before the token is next presented.
+    unsaved: bool,
+}
+
+impl Authorized {
+    fn new(discovered: Discovered, credentials: ClientCredentials, tokens: TokenSet) -> Self {
+        Self {
+            discovered,
+            credentials,
+            tokens,
+            refresh_dead: false,
+            unsaved: false,
+        }
+    }
+}
+
+/// `result`'s value, or the one the error carries when the authorization
+/// server issued it and only saving it failed: it is good to use, and
+/// `unsaved` is set so it is saved again later.
+fn unless_unsaved<T>(
+    result: Result<T, OAuthClientError>,
+    carried: impl FnOnce(OAuthClientError) -> Result<T, OAuthClientError>,
+    unsaved: &mut bool,
+) -> Result<T, String> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(e) => match carried(e) {
+            Ok(value) => {
+                *unsaved = true;
+                Ok(value)
+            }
+            Err(e) => Err(e.to_string()),
+        },
+    }
+}
+
+fn carried_tokens(e: OAuthClientError) -> Result<TokenSet, OAuthClientError> {
+    match e {
+        OAuthClientError::TokensNotSaved { tokens, error } => {
+            tracing::warn!(%error, "the credential store could not save new tokens; will retry");
+            Ok(*tokens)
+        }
+        e => Err(e),
+    }
+}
+
+fn carried_client(e: OAuthClientError) -> Result<ClientCredentials, OAuthClientError> {
+    match e {
+        OAuthClientError::ClientNotSaved { credentials, error } => {
+            tracing::warn!(
+                %error,
+                "the credential store could not save the registered client; will retry"
+            );
+            Ok(*credentials)
+        }
+        e => Err(e),
+    }
 }
 
 /// How many times one scope set may send the user to authorize within
@@ -91,6 +150,13 @@ impl OAuthSession {
                 current.tokens = tokens;
                 Ok(true)
             }
+            // The old refresh token is retired: these are the live ones.
+            Err(OAuthClientError::TokensNotSaved { tokens, error }) => {
+                tracing::warn!(%error, "the credential store could not save refreshed tokens; will retry");
+                current.tokens = *tokens;
+                current.unsaved = true;
+                Ok(true)
+            }
             // A definitive answer: only the user can replace this grant.
             Err(e) if e.is_invalid_grant() || e.is_invalid_client() => {
                 current.refresh_dead = true;
@@ -130,6 +196,28 @@ impl OAuthSession {
         *count += 1;
         Ok(())
     }
+
+    /// Save what the credential store couldn't before. Failing again, it is
+    /// tried again next time.
+    async fn save_unsaved(&self, current: &mut Authorized) {
+        if !current.unsaved {
+            return;
+        }
+        let saved = async {
+            self.engine
+                .save_client(&current.discovered, &current.credentials)
+                .await?;
+            self.engine
+                .save_tokens(&current.discovered, &current.tokens)
+                .await
+        };
+        match saved.await {
+            Ok(()) => current.unsaved = false,
+            Err(error) => {
+                tracing::warn!(%error, "the credential store still can't save; will retry")
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for OAuthSession {
@@ -157,6 +245,7 @@ impl crate::BearerSource for OAuthSession {
                 }
             }
         }
+        self.save_unsaved(current).await;
         Some(current.tokens.access_token.clone())
     }
 
@@ -210,11 +299,12 @@ impl crate::BearerSource for OAuthSession {
             .discover(challenge.as_ref())
             .await
             .map_err(|e| e.to_string())?;
-        let credentials = self
-            .engine
-            .credentials(&discovered)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut unsaved = false;
+        let credentials = unless_unsaved(
+            self.engine.credentials(&discovered).await,
+            carried_client,
+            &mut unsaved,
+        )?;
         let selected = OAuthClient::with_offline_access(
             OAuthClient::select_scopes(challenge.as_ref(), &discovered),
             &discovered,
@@ -238,16 +328,16 @@ impl crate::BearerSource for OAuthSession {
         // is used; expired with a refresh token, it is refreshed. Either beats
         // sending the user to the browser.
         if previous.is_none()
-            && let Some(tokens) = self.engine.stored_tokens(&discovered).await
+            && let Some(tokens) = self
+                .engine
+                .stored_tokens(&discovered)
+                .await
+                .map_err(|e| e.to_string())?
             && scopes.iter().all(|scope| tokens.scopes.contains(scope))
             && Some(tokens.access_token.as_str()) != rejected
         {
-            let mut restored = Authorized {
-                discovered: discovered.clone(),
-                credentials: credentials.clone(),
-                tokens,
-                refresh_dead: false,
-            };
+            let mut restored = Authorized::new(discovered.clone(), credentials.clone(), tokens);
+            restored.unsaved = unsaved;
             let usable = !restored.tokens.expires_within(EXPIRY_SKEW)
                 || self.try_refresh(&mut restored).await.unwrap_or(false);
             if usable {
@@ -272,17 +362,16 @@ impl crate::BearerSource for OAuthSession {
                 self.authorization_timeout
             )
         })??;
-        let tokens = self
-            .engine
-            .complete(&discovered, &credentials, pending, &callback)
-            .await
-            .map_err(|e| e.to_string())?;
-        *self.state.lock().await = Some(Authorized {
-            discovered,
-            credentials,
-            tokens,
-            refresh_dead: false,
-        });
+        let tokens = unless_unsaved(
+            self.engine
+                .complete(&discovered, &credentials, pending, &callback)
+                .await,
+            carried_tokens,
+            &mut unsaved,
+        )?;
+        let mut authorized = Authorized::new(discovered, credentials, tokens);
+        authorized.unsaved = unsaved;
+        *self.state.lock().await = Some(authorized);
         Ok(true)
     }
 }

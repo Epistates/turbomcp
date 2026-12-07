@@ -270,7 +270,7 @@ where
     N: FnOnce(String) -> NFut + Send + 'static,
     NFut: Future<Output = ()> + Send + 'static,
 {
-    let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
+    let span = tracing::info_span!("turbomcp.task", "turbomcp.task.id" = %task_id);
     let fut = async move {
         let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
         let outcome = tokio::select! {

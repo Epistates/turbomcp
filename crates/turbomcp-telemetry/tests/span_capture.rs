@@ -110,9 +110,11 @@ async fn drive(policy: SpanPolicy, req: impl Into<McpRequest>) -> HashMap<String
 async fn identity_fields_are_redacted_by_default() {
     let fields = drive(SpanPolicy::default(), identity_request()).await;
 
-    let sub = fields.get("mcp.identity.sub").expect("subject recorded");
+    let sub = fields
+        .get("turbomcp.identity.sub")
+        .expect("subject recorded");
     assert!(sub.starts_with("sub:"), "hashed form, got {sub}");
-    let claims = fields.get("mcp.identity.claims").expect("claim keys");
+    let claims = fields.get("turbomcp.identity.claims").expect("claim keys");
     assert!(
         claims.contains("email") && claims.contains("scope"),
         "{claims}"
@@ -136,7 +138,7 @@ async fn unredacted_policy_records_the_raw_subject_but_never_claim_values() {
     let fields = drive(SpanPolicy::unredacted(), identity_request()).await;
 
     assert_eq!(
-        fields.get("mcp.identity.sub").map(String::as_str),
+        fields.get("turbomcp.identity.sub").map(String::as_str),
         Some("alice")
     );
     for (name, value) in &fields {
@@ -156,14 +158,17 @@ fn http_request() -> McpRequest {
 }
 
 /// The network attributes are recorded; the client's IP, personal data, is a
-/// keyed hash by default and its port is left out.
+/// keyed hash by default and its port is left out. The hash is no address,
+/// so it isn't `client.address`, which backends parse (geo-IP, service
+/// maps): it goes in `turbomcp.client.address_hash`.
 #[tokio::test]
 async fn the_client_address_is_redacted_by_default() {
     let fields = drive(SpanPolicy::default(), http_request()).await;
     assert_eq!(fields["network.transport"], "tcp");
     assert_eq!(fields["network.protocol.name"], "http");
     assert_eq!(fields["network.protocol.version"], "2");
-    let address = &fields["client.address"];
+    assert!(!fields.contains_key("client.address"));
+    let address = &fields["turbomcp.client.address_hash"];
     assert!(address.starts_with("ip:"), "hashed, got {address}");
     assert!(!fields.values().any(|v| v.contains("203.0.113.9")));
     assert!(!fields.contains_key("client.port"));
@@ -174,14 +179,15 @@ async fn unredacted_policy_records_the_client_address_and_port() {
     let fields = drive(SpanPolicy::unredacted(), http_request()).await;
     assert_eq!(fields["client.address"], "203.0.113.9");
     assert_eq!(fields["client.port"], "50000");
+    assert!(!fields.contains_key("turbomcp.client.address_hash"));
 }
 
 #[tokio::test]
 async fn anonymous_requests_record_no_identity_fields() {
     let req: JsonRpcMessage = JsonRpcRequest::new(1, "ping", None).into();
     let fields = drive(SpanPolicy::default(), req).await;
-    assert!(!fields.contains_key("mcp.identity.sub"));
-    assert!(!fields.contains_key("mcp.identity.claims"));
+    assert!(!fields.contains_key("turbomcp.identity.sub"));
+    assert!(!fields.contains_key("turbomcp.identity.claims"));
 }
 
 /// The exported span continues the caller's distributed trace: same trace id,
@@ -228,8 +234,10 @@ async fn spans_continue_the_callers_trace() {
     );
 }
 
-/// `tracestate` survives `extract_context` → `inject_context`, while untrusted
-/// `baggage` is stripped unless opted into via `extract_context_with_baggage`.
+/// `tracestate` survives `extract_context` → `inject_context`, while
+/// `baggage` crosses only when both ends opt in:
+/// `extract_context_with_baggage` reads it, `inject_context_with_baggage`
+/// sends it.
 #[test]
 fn tracestate_and_baggage_survive_the_roundtrip() {
     let mut meta = Map::new();
@@ -254,6 +262,8 @@ fn tracestate_and_baggage_survive_the_roundtrip() {
     let cx_trusted = turbomcp_telemetry::extract_context_with_baggage(&meta);
     let mut out_trusted = Map::new();
     turbomcp_telemetry::inject_context(&cx_trusted, &mut out_trusted);
+    assert_eq!(out_trusted.get("baggage"), None);
+    turbomcp_telemetry::inject_context_with_baggage(&cx_trusted, &mut out_trusted);
     assert_eq!(
         out_trusted.get("baggage").and_then(Value::as_str),
         Some("tenant=t-42")
