@@ -37,6 +37,7 @@ mod mcp_headers;
 pub mod memory;
 mod middleware;
 mod network;
+mod observe;
 mod panic;
 mod peer;
 mod ratelimit;
@@ -55,6 +56,7 @@ pub use middleware::{
     BoxError, MapBoxError, MapBoxErrorLayer, Timeout, TimeoutLayer, Tracing, TracingLayer,
 };
 pub use network::NetworkFacts;
+pub use observe::OutboundRequest;
 pub use peer::{Delivery, Peer, PeerClosed, Reserved};
 #[cfg(feature = "governor")]
 #[cfg_attr(docsrs, doc(cfg(feature = "governor")))]
@@ -85,6 +87,7 @@ pub mod spi {
         pub use crate::mcp_headers::*;
     }
     pub use crate::network::client_key;
+    pub use crate::observe::merge_meta;
     pub use crate::panic::{
         call_catching_panics, catch_handler_panic, catch_panic, ready_catching_panics,
     };

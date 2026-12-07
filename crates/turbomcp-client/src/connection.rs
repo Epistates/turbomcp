@@ -445,14 +445,16 @@ impl Connection {
             return self.request_as_inner(id, method, params, facts, wait).await;
         };
         let mut params = params;
-        let scope = observer.start(&crate::OutboundRequest {
-            id: Some(&id),
-            method: &method,
-            params: params.as_ref().and_then(Value::as_object),
-            protocol_version: facts.get::<turbomcp_service::WireVersion>().map(|w| &w.0),
-            network: self.inner.network.as_ref(),
-        });
-        crate::observe::merge_meta(&mut params, scope.meta());
+        let scope = observer.start(
+            &crate::OutboundRequest::new(
+                Some(&id),
+                &method,
+                params.as_ref().and_then(Value::as_object),
+            )
+            .with_protocol_version(facts.get::<turbomcp_service::WireVersion>().map(|w| &w.0))
+            .with_network(self.inner.network.as_ref()),
+        );
+        turbomcp_service::spi::merge_meta(&mut params, scope.meta());
         let result = self.request_as_inner(id, method, params, facts, wait).await;
         scope.finish(result.as_ref());
         result
@@ -604,14 +606,16 @@ impl Connection {
                     .load(Ordering::Acquire)
                     .then_some(&negotiated)
             });
-        let scope = observer.start(&crate::OutboundRequest {
-            id: None,
-            method: &note.method,
-            params: note.params.as_ref().and_then(Value::as_object),
-            protocol_version: version,
-            network: self.inner.network.as_ref(),
-        });
-        crate::observe::merge_meta(&mut note.params, scope.meta());
+        let scope = observer.start(
+            &crate::OutboundRequest::new(
+                None,
+                &note.method,
+                note.params.as_ref().and_then(Value::as_object),
+            )
+            .with_protocol_version(version)
+            .with_network(self.inner.network.as_ref()),
+        );
+        turbomcp_service::spi::merge_meta(&mut note.params, scope.meta());
         Frame {
             msg,
             facts,
