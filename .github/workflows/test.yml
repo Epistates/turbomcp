@@ -2,7 +2,9 @@ name: Tests
 
 on:
   push:
-    branches: [ main ]
+    # A release cut from a tag instead of main (a security fix for a published
+    # prerelease) is tested on its own branch.
+    branches: [ main, 'release/**' ]
   pull_request:
     branches: [ main ]
 
