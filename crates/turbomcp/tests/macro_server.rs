@@ -2,6 +2,7 @@
 //! `#[prompt]` / `#[mcp_header]` macros: a macro-defined server is driven
 //! through the real `VersionDispatcher`, and its generated tool schemas are
 //! snapshot-tested with `insta`.
+#![cfg(feature = "server")]
 
 mod support;
 use serde_json::json;

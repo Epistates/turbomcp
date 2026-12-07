@@ -87,7 +87,7 @@ impl Health {
 }
 
 #[tokio::main]
-async fn main() -> McpResult<()> {
+async fn main() -> Result<(), turbomcp::ProtocolError> {
     // Logs MUST go to stderr — stdout carries the MCP protocol framing.
     let gateway = Composite::new(Implementation::new("gateway", "1.0.0"))
         .with_instructions("Weather lives under `weather__*`, headlines under `news__*`.")
@@ -107,9 +107,5 @@ async fn main() -> McpResult<()> {
 
     // `into_server()` registers exactly the capabilities the mounts provide,
     // and serves like any other server.
-    composed
-        .into_server()
-        .serve(stdio())
-        .await
-        .map_err(|e| McpError::internal(e.to_string()))
+    composed.into_server().serve(stdio()).await
 }

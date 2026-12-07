@@ -111,7 +111,7 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
 }
 
 /// Lightweight single-pass classifier for a frame that failed
-/// [`JsonRpcMessage`] decoding. Skips all nested values with `ValidatedSkip` so
+/// [`JsonRpcMessage`] decoding. Skips all nested values with `ValidatedIgnored` so
 /// malformed frames never allocate a `serde_json::Value` DOM.
 struct ClassifiedFrame {
     id: Option<crate::RequestId>,
@@ -120,63 +120,13 @@ struct ClassifiedFrame {
 
 impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use crate::jsonrpc::ValidatedIgnored;
         use serde::de::{MapAccess, SeqAccess, Visitor};
 
         /// Reads an `id` only if it is a valid `RequestId`; any other JSON
         /// value (null, float, bool, array, object) is validated without
         /// allocating a DOM.
         struct MaybeRequestId(Option<crate::RequestId>);
-
-        struct ValidatedSkip;
-        impl<'de> serde::Deserialize<'de> for ValidatedSkip {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct V;
-                impl<'de> Visitor<'de> for V {
-                    type Value = ValidatedSkip;
-                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                        f.write_str("any valid JSON value")
-                    }
-                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_none<E>(self) -> Result<Self::Value, E> {
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_seq<A: SeqAccess<'de>>(
-                        self,
-                        mut seq: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<ValidatedSkip>()?.is_some() {}
-                        Ok(ValidatedSkip)
-                    }
-                    fn visit_map<A: MapAccess<'de>>(
-                        self,
-                        mut map: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        while let Some(ValidatedSkip) = map.next_key::<ValidatedSkip>()? {
-                            let _ = map.next_value::<ValidatedSkip>()?;
-                        }
-                        Ok(ValidatedSkip)
-                    }
-                }
-                deserializer.deserialize_any(V)
-            }
-        }
 
         impl<'de> serde::Deserialize<'de> for MaybeRequestId {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -216,7 +166,7 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<ValidatedSkip>()?.is_some() {}
+                        while seq.next_element::<ValidatedIgnored>()?.is_some() {}
                         Ok(MaybeRequestId(None))
                     }
                     fn visit_map<A: MapAccess<'de>>(
@@ -231,7 +181,7 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                                 arb_num = Some(map.next_value::<String>()?);
                             } else {
                                 arb_num = None;
-                                map.next_value::<ValidatedSkip>()?;
+                                map.next_value::<ValidatedIgnored>()?;
                             }
                         }
                         let id = arb_num
@@ -293,7 +243,7 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                 })
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<ValidatedSkip>()?.is_some() {}
+                while seq.next_element::<ValidatedIgnored>()?.is_some() {}
                 Ok(ClassifiedFrame {
                     id: None,
                     is_response: false,
@@ -317,14 +267,14 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                         }
                         "method" => {
                             has_method = true;
-                            map.next_value::<ValidatedSkip>()?;
+                            map.next_value::<ValidatedIgnored>()?;
                         }
                         "result" | "error" => {
                             has_result_or_error = true;
-                            map.next_value::<ValidatedSkip>()?;
+                            map.next_value::<ValidatedIgnored>()?;
                         }
                         _ => {
-                            map.next_value::<ValidatedSkip>()?;
+                            map.next_value::<ValidatedIgnored>()?;
                         }
                     }
                 }

@@ -28,8 +28,12 @@ against the one before it; that is what the channel is for. **From
 or release candidate breaks it only to fix a defect, and the CHANGELOG calls
 each one out. `4.0.0` starts the full compatibility promise.
 
-`cargo semver-checks` runs in CI against the last published release, so an
-accidental break is caught before it ships rather than after.
+`cargo semver-checks` runs in CI (`just semver-check`) against each crate's
+last published 4.x, so an accidental break is caught before it ships rather
+than after. During a prerelease it checks each crate as a minor release and
+lists the breaks it finds, and it fails if there are any and the
+CHANGELOG's `[Unreleased]` section has no "Upgrading from" section to call
+them out.
 
 ## Release lines
 

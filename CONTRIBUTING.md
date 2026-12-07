@@ -95,8 +95,9 @@ through a squash merge.
 - If you spot a real problem outside your change's scope, say so in the PR
   rather than folding a fix into it.
 - Public API changes are gated by `cargo semver-checks` against the last
-  published release. If the job flags a break, that is a conversation, not
-  necessarily a blocker.
+  published release (`just semver-check`). If the job flags a break, that is
+  a conversation, not necessarily a blocker; a break that stays gets a bullet
+  in the CHANGELOG's "Upgrading from" section, which the job checks for.
 
 ## Reporting bugs
 

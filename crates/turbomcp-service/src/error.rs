@@ -84,10 +84,49 @@ impl ProtocolError {
     }
 }
 
+/// An [`McpError`](turbomcp_core::McpError) met while setting a server up or
+/// running it (a mount that collides, a preflight that fails), so a `main`
+/// that serves can use `?` on both. A transport failure stays one; anything
+/// else is [`Internal`](ProtocolError::Internal), with the error's text.
+impl From<turbomcp_core::McpError> for ProtocolError {
+    fn from(e: turbomcp_core::McpError) -> Self {
+        match e.without_data() {
+            turbomcp_core::McpError::Transport(message) => Self::Transport(message.clone()),
+            _ => Self::Internal(e.to_string()),
+        }
+    }
+}
+
 impl From<CodecError> for ProtocolError {
     fn from(e: CodecError) -> Self {
         // Both encode and decode failures surface as parse errors at the
         // protocol boundary — the frame could not be turned into/from a value.
         ProtocolError::Parse(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turbomcp_core::McpError;
+
+    #[test]
+    fn an_mcp_error_converts_for_a_serving_main() {
+        fn mount() -> Result<(), McpError> {
+            Err(McpError::invalid_params("the prefix `a` is mounted twice"))
+        }
+        fn main_like() -> Result<(), ProtocolError> {
+            mount()?;
+            Ok(())
+        }
+        let err = main_like().unwrap_err();
+        assert!(
+            matches!(&err, ProtocolError::Internal(m) if m.contains("mounted twice")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            ProtocolError::from(McpError::transport("gone")),
+            ProtocolError::Transport(m) if m == "gone"
+        ));
     }
 }

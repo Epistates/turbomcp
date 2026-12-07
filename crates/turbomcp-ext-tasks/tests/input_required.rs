@@ -69,7 +69,7 @@ fn dispatcher(extension: TasksExtension) -> VersionDispatcher<Guarded> {
         Guarded,
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new()
-            .with_extension(Arc::new(extension.task_tools(["guarded"]))),
+            .with_extension(Arc::new(extension.with_task_tools(["guarded"]))),
     )
 }
 

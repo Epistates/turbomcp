@@ -255,7 +255,7 @@ impl RemoteServerBuilder {
     /// Configure the upstream client further (its identity, observers such
     /// as `ClientTelemetry`, extensions). Every upstream connection is made
     /// from it.
-    pub fn client(mut self, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Self {
+    pub fn with_client(mut self, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Self {
         self.client = configure(self.client);
         self
     }
@@ -335,7 +335,7 @@ impl RemoteServerBuilder {
     }
 
     /// Tag every component this remote serves (`io.turbomcp/tags`), for the
-    /// gateway's visibility policy to judge (`Visibility::hiding_tagged`, a
+    /// gateway's visibility policy to judge (`Visibility::with_hidden_tags`, a
     /// policy of your own).
     ///
     /// Tags are the gateway's to give: whatever `io.turbomcp/*` metadata the
@@ -645,7 +645,7 @@ impl RemoteServer {
                 })
             }
         })
-        .client(|_| client)
+        .with_client(|_| client)
         .with_key(UpstreamKey::Global)
         .connect()
         .await

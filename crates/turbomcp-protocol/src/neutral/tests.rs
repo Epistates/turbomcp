@@ -1533,3 +1533,51 @@ fn a_legacy_sampling_tool_keeps_its_task_support() {
     let wire = params.to_wire(&ProtocolVersion::V2025_11_25).unwrap();
     assert_eq!(wire["tools"][0]["execution"]["taskSupport"], "optional");
 }
+
+/// A version without a wire form here is refused both ways, instead of being
+/// rendered or read as some other revision's shape.
+#[test]
+fn wire_type_refuses_a_version_it_has_no_wire_form_for() {
+    let tool = Tool::new("echo", json!({"type": "object"}));
+    for version in [
+        ProtocolVersion::V2024_11_05,
+        ProtocolVersion::V2025_03_26,
+        ProtocolVersion::from_wire("2099-01-01"),
+    ] {
+        let err = tool.clone().into_wire_value(&version).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                McpError::UnsupportedProtocolVersion { requested: Some(r), supported }
+                    if r == version.as_str() && supported.len() == ProtocolVersion::SUPPORTED.len()
+            ),
+            "{version}: {err:?}"
+        );
+        let err = Tool::from_wire_value(
+            &version,
+            json!({"name": "echo", "inputSchema": {"type": "object"}}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, McpError::UnsupportedProtocolVersion { .. }),
+            "{version}: {err:?}"
+        );
+    }
+    for version in ProtocolVersion::SUPPORTED {
+        let wire = tool.clone().into_wire_value(version).unwrap();
+        assert_eq!(Tool::from_wire_value(version, wire).unwrap().name, "echo");
+    }
+}
+
+/// For a version this build doesn't speak, an extra is written only when no
+/// revision declares its key.
+#[test]
+fn declared_keys_of_an_unknown_version_are_every_revisions() {
+    let unknown = ProtocolVersion::from_wire("2099-01-01");
+    let all: &[&[&str]] = declared!(ElicitResult);
+    assert_eq!(declared!(ElicitResult, &unknown), all);
+    assert_eq!(
+        declared!(ElicitResult, &ProtocolVersion::V2025_06_18),
+        &[v06::ElicitResult::DECLARED]
+    );
+}

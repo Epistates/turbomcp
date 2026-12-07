@@ -77,13 +77,20 @@ impl ProtocolVersion {
     pub const SUPPORTED: &'static [Self] =
         &[Self::V2025_06_18, Self::V2025_11_25, Self::V2026_07_28];
 
-    /// The stateful revisions: those that negotiate with an `initialize`
-    /// handshake and carry per-session state, as opposed to the stateless
-    /// per-request model.
-    pub const STATEFUL: &'static [Self] = &[Self::V2025_06_18, Self::V2025_11_25];
+    /// The supported stateful revisions: the subset of
+    /// [`SUPPORTED`](Self::SUPPORTED) reached through the `initialize`
+    /// handshake, with per-session state.
+    ///
+    /// Narrower than [`is_stateful`](Self::is_stateful), which also holds for
+    /// the stateful revisions this build doesn't speak (`2024-11-05`,
+    /// `2025-03-26`). Ask this one when deciding what to negotiate.
+    pub const SUPPORTED_STATEFUL: &'static [Self] = &[Self::V2025_06_18, Self::V2025_11_25];
 
-    /// Whether this version uses the `initialize` handshake and per-session
-    /// state (all published revisions prior to `2026-07-28`).
+    /// Whether this revision's model is the stateful one: an `initialize`
+    /// handshake and per-session state. True of every published revision
+    /// before `2026-07-28`, supported or not; see
+    /// [`SUPPORTED_STATEFUL`](Self::SUPPORTED_STATEFUL) for the ones this
+    /// build negotiates.
     #[must_use]
     pub const fn is_stateful(&self) -> bool {
         matches!(
@@ -92,13 +99,10 @@ impl ProtocolVersion {
         )
     }
 
-    /// The stateless revisions: version and client state ride every request's
-    /// `_meta`, and discovery is `server/discover`.
-    pub const STATELESS: &'static [Self] = &[Self::V2026_07_28];
-
-    /// Whether this version is a known stateless revision (see
-    /// [`STATELESS`](Self::STATELESS)). An unknown version is neither stateful
-    /// nor stateless: ask the positive question you mean.
+    /// Whether this revision's model is the stateless one: version and
+    /// client state ride every request's `_meta`, and discovery is
+    /// `server/discover`. An unknown version is neither stateful nor
+    /// stateless: ask the positive question you mean.
     #[must_use]
     pub const fn is_stateless(&self) -> bool {
         matches!(self, Self::V2026_07_28)
@@ -112,12 +116,6 @@ impl ProtocolVersion {
     #[must_use]
     pub const fn has_core_tasks(&self) -> bool {
         matches!(self, Self::V2025_11_25)
-    }
-
-    /// Whether this revision includes `icons` metadata (`2025-11-25` onwards).
-    #[must_use]
-    pub const fn supports_icons(&self) -> bool {
-        matches!(self, Self::V2025_11_25 | Self::V2026_07_28)
     }
 
     /// Whether this revision includes URL-mode elicitation (`2025-11-25` onwards).
@@ -138,23 +136,6 @@ impl ProtocolVersion {
     #[must_use]
     pub const fn supports_extensions(&self) -> bool {
         matches!(self, Self::V2026_07_28)
-    }
-
-    /// Whether this revision spells `ResourceNotFound` as `-32002` (stateful
-    /// revisions) rather than `-32602` (`2026-07-28` onwards).
-    #[must_use]
-    pub const fn uses_legacy_resource_not_found_code(&self) -> bool {
-        self.is_stateful()
-    }
-
-    /// Whether this revision requires `"id"` on JSON-RPC error responses
-    /// (`2025-06-18` and earlier).
-    #[must_use]
-    pub const fn requires_error_id_field(&self) -> bool {
-        matches!(
-            self,
-            Self::V2024_11_05 | Self::V2025_03_26 | Self::V2025_06_18
-        )
     }
 
     /// The wire string for this version.
@@ -191,18 +172,6 @@ impl ProtocolVersion {
             self,
             Self::V2025_06_18 | Self::V2025_11_25 | Self::V2026_07_28
         )
-    }
-
-    /// Whether `self` names a *published* MCP protocol version this build
-    /// recognizes (any variant other than [`ProtocolVersion::Unknown`]).
-    ///
-    /// Broader than [`is_supported`](Self::is_supported): an older revision such
-    /// as `2025-03-26` is recognized but not a first-class dispatch target. A
-    /// transport can tolerate a recognized version header (letting a session's
-    /// negotiated version govern) while still rejecting an unrecognized string.
-    #[must_use]
-    pub const fn is_recognized(&self) -> bool {
-        !matches!(self, Self::Unknown(_))
     }
 }
 
@@ -330,39 +299,44 @@ mod tests {
     /// What each revision has, as the spec dates it.
     #[test]
     fn each_revision_has_what_the_spec_gives_it() {
-        // icons, URL elicitation, agentic sampling, extensions,
-        // `-32002` for a missing resource, `id` required on errors
+        // stateful, stateless, core tasks, URL elicitation, agentic
+        // sampling, extensions
         let table = [
-            ("2024-11-05", [false, false, false, false, true, true]),
-            ("2025-03-26", [false, false, false, false, true, true]),
-            ("2025-06-18", [false, false, false, false, true, true]),
-            ("2025-11-25", [true, true, true, false, true, false]),
-            ("2026-07-28", [true, true, true, true, false, false]),
+            ("2024-11-05", [true, false, false, false, false, false]),
+            ("2025-03-26", [true, false, false, false, false, false]),
+            ("2025-06-18", [true, false, false, false, false, false]),
+            ("2025-11-25", [true, false, true, true, true, false]),
+            ("2026-07-28", [false, true, false, true, true, true]),
+            ("2099-01-01", [false, false, false, false, false, false]),
         ];
         for (wire, expected) in table {
             let v = ProtocolVersion::from_wire(wire);
             let has = [
-                v.supports_icons(),
+                v.is_stateful(),
+                v.is_stateless(),
+                v.has_core_tasks(),
                 v.supports_url_elicitation(),
                 v.supports_agentic_sampling(),
                 v.supports_extensions(),
-                v.uses_legacy_resource_not_found_code(),
-                v.requires_error_id_field(),
             ];
             assert_eq!(has, expected, "{wire}");
         }
     }
 
+    /// The supported stateful revisions are exactly the supported ones whose
+    /// model is stateful, so the constant and the predicate can't disagree
+    /// about a version this build speaks.
     #[test]
-    fn recognized_is_broader_than_supported() {
-        // Recognized but not a dispatch target (older revisions).
-        assert!(ProtocolVersion::from_wire("2025-03-26").is_recognized());
-        assert!(ProtocolVersion::from_wire("2024-11-05").is_recognized());
-        assert!(!ProtocolVersion::from_wire("2025-03-26").is_supported());
-        // Supported implies recognized.
-        assert!(ProtocolVersion::V2025_11_25.is_recognized());
-        assert!(ProtocolVersion::V2026_07_28.is_recognized());
-        // A garbage string is neither.
-        assert!(!ProtocolVersion::from_wire("nonsense").is_recognized());
+    fn supported_stateful_is_the_stateful_part_of_supported() {
+        let stateful: alloc::vec::Vec<_> = ProtocolVersion::SUPPORTED
+            .iter()
+            .filter(|v| v.is_stateful())
+            .cloned()
+            .collect();
+        assert_eq!(ProtocolVersion::SUPPORTED_STATEFUL, stateful.as_slice());
+        for v in ProtocolVersion::SUPPORTED {
+            assert!(v.is_supported());
+            assert_ne!(v.is_stateful(), v.is_stateless(), "{v}");
+        }
     }
 }

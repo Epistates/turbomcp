@@ -101,7 +101,7 @@ async fn connect() -> Client {
     turbomcp::testing::connect(
         Workshop.into_server().with_extension(Arc::new(
             TasksExtension::new()
-                .task_tools(["generate_report", "guarded_report"])
+                .with_task_tools(["generate_report", "guarded_report"])
                 .with_poll_interval_ms(Some(10)),
         )),
         ClientBuilder::new("workshop-client", "1.0.0")

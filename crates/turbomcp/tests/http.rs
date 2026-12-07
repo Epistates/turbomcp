@@ -1,5 +1,5 @@
 //! Consolidated `http` integration test suite.
-#![cfg(feature = "http")]
+#![cfg(all(feature = "server", feature = "http"))]
 
 mod support;
 
