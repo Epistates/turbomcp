@@ -324,18 +324,7 @@ pub(crate) async fn upstream(
                 Inherit::Nothing => {
                     cmd.env_clear();
                 }
-                Inherit::Safe => {
-                    cmd.env_clear();
-                    for name in Inherit::SAFE {
-                        // An exported bash function (`() { …`) is code, not
-                        // configuration.
-                        if let Some(value) = std::env::var_os(name)
-                            && !value.to_string_lossy().starts_with("()")
-                        {
-                            cmd.env(name, value);
-                        }
-                    }
-                }
+                Inherit::Safe => turbomcp_client::inherit_safe_environment(&mut cmd),
             }
             cmd.args(args)
                 .envs(env)

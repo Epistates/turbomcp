@@ -59,7 +59,7 @@ pub use process::ServerProcess;
 pub use progress::ProgressCallback;
 #[cfg(feature = "stdio")]
 #[cfg_attr(docsrs, doc(cfg(feature = "stdio")))]
-pub use stdio::connect_child;
+pub use stdio::{connect_child, inherit_safe_environment};
 pub use subscription::{Subscription, SubscriptionEnd, SubscriptionEvent};
 pub use task::{Detached, TaskInfo, TaskPage, TaskStatus, ToolTask};
 

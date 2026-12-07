@@ -43,7 +43,7 @@ pub async fn connect_child(
 ) -> ClientResult<(Client, ServerProcess)> {
     use std::process::Stdio;
 
-    safe_environment(&mut command);
+    inherit_safe_environment(&mut command);
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
@@ -87,9 +87,17 @@ const INHERITED: &[&str] = if cfg!(windows) {
     &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
 };
 
-/// Give `command` the [`INHERITED`] part of this process's environment, and
-/// keep what it set or removed itself.
-fn safe_environment(command: &mut Command) {
+/// Give `command` only the safe part of this process's environment, the
+/// variables the official MCP SDKs pass to a server they start: `HOME`,
+/// `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` (on Windows, `APPDATA`,
+/// `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATH`, `PROCESSOR_ARCHITECTURE`,
+/// `SYSTEMDRIVE`, `SYSTEMROOT`, `TEMP`, `USERNAME`, `USERPROFILE` and
+/// `PROGRAMFILES`). A value that is an exported shell function is never
+/// passed on. What `command` already set or removed itself is kept.
+///
+/// [`connect_child`] does this to every server it starts; call it when you
+/// spawn a server process yourself.
+pub fn inherit_safe_environment(command: &mut Command) {
     let explicit: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = command
         .as_std()
         .get_envs()
