@@ -47,7 +47,9 @@ own authorization server (`OutboundAuth`, feature `oauth`), stepping up
 there when the upstream asks for more scope. Or it acts for each caller
 by token exchange (RFC 8693): the caller's token, retained by the
 gateway's authenticator, is exchanged for one issued for the upstream, so
-the upstream sees who is calling without ever seeing the caller's token. A stdio upstream inherits only
+the upstream sees who is calling without ever seeing the caller's token.
+Both OAuth grants are for HTTP upstreams; a WebSocket upstream takes a
+static token. A stdio upstream inherits only
 what a program needs of the proxy's environment, and HTTP and WebSocket
 upstreams can be held to a `NetworkPolicy` (SSRF and DNS rebinding checked
 at every connect). Cancellation, progress and trace context cross the hop, and a stdio

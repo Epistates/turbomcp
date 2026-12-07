@@ -116,10 +116,15 @@ is a typo rather than another host's setting.
 
 `timeout` is how long the server may go silent on a call (progress restarts
 the clock). `key` is `global` (one connection for every caller),
-`principal` (one per authenticated caller) or `session`. `auth` is
+`principal` (one per authenticated caller) or `session`. `tags` marks each
+of the server's tools, prompts and resources with those tags, in its `_meta`
+under `io.turbomcp/tags`, for clients to read. The `turbomcp` gateway applies
+no visibility policy, so tags hide nothing on their own. `auth` is
 `{"bearer": token}`, `{"clientCredentials": account}` (the gateway calls as
 itself), or `{"tokenExchange": account}`, which exchanges each caller's own
-token for one issued for the server and so needs `--auth-issuer`. An
+token for one issued for the server and so needs `--auth-issuer`. The two
+OAuth grants are for servers given by `url` over Streamable HTTP; an entry
+with a `ws://` or `wss://` URL takes only a bearer token. An
 `"Authorization": "Bearer …"` header, as hosts write it, is the same as
 `{"bearer": …}`; an entry gives one or the other. For rate
 limits, per-caller visibility or your own tools beside the remote ones,

@@ -42,7 +42,7 @@ impl Credential {
         #[cfg(feature = "oauth")]
         let engine = |account: &crate::ServiceAccount| {
             let resource = upstream.resource().ok_or_else(|| {
-                ProxyError::Config("OAuth credentials are for HTTP and WebSocket upstreams".into())
+                ProxyError::Config("OAuth credentials are for HTTP upstreams".into())
             })?;
             let engine = turbomcp_auth::client::MachineAuthorization::new(
                 resource,

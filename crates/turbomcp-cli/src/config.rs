@@ -33,7 +33,7 @@
 //!   "key": "principal",           // connection per: global | principal | session
 //!   "forwardSampling": false,     // let it run the caller's model
 //!   "forwardRoots": false,        // let it see the caller's roots
-//!   "tags": ["internal"],         // tags the gateway gives its components
+//!   "tags": ["internal"],         // added to each component's `_meta`
 //!   "auth": { "bearer": "${TOKEN}" }
 //! }
 //! ```
@@ -42,7 +42,8 @@
 //! this command's own namespace and an unknown key there is a typo.
 //!
 //! `auth` is one of `{"bearer": token}`, `{"clientCredentials": account}` or
-//! `{"tokenExchange": account}`, an account being `{"issuer", "clientId",
+//! `{"tokenExchange": account}` (the two OAuth grants for a server given by an
+//! HTTP `url` only), an account being `{"issuer", "clientId",
 //! "clientSecret", "scopes"?}`.
 //!
 //! The `"Authorization": "Bearer …"` header hosts write for a remote's token

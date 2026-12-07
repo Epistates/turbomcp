@@ -710,8 +710,14 @@ impl TaskStore {
 
     /// Mint task ids with `ids` instead of random UUIDs: to encode the
     /// replica in each id, say, so a load balancer can route a task's
-    /// requests to the replica running it. Each id must be new, and should
-    /// be unguessable; a duplicate fails the create.
+    /// requests to the replica running it. Each id must be new; a duplicate
+    /// fails the create. Each must also be unguessable: the spec requires
+    /// ids with enough entropy that no third party can enumerate or guess
+    /// them (`2025-11-25` where tasks aren't bound to a caller, and SEP-2663
+    /// always), and a task whose owner is [`TaskOwner::Anonymous`] is shared
+    /// by every caller without an identity, so its id is all that keeps one
+    /// such caller from another's task. Keep a random part (a UUID v4, say)
+    /// beside whatever the id encodes; never number tasks in sequence.
     #[must_use]
     pub fn with_id_generator<F>(mut self, ids: F) -> Self
     where

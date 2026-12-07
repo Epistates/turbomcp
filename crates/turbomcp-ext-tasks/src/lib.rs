@@ -293,6 +293,13 @@ impl TasksExtension {
 
     /// Mint task ids with `ids` instead of random UUIDs in the bundled store.
     /// A [`with_backend`](Self::with_backend), set before or after, keeps its own generator.
+    ///
+    /// SEP-2663 requires ids with enough entropy that no third party can
+    /// enumerate or guess them, and a task whose owner is
+    /// `TaskOwner::Anonymous` is shared by every caller without an identity,
+    /// so its id is all that keeps one such caller from another's task. Keep
+    /// a random part (a UUID v4, say) in every id; never number tasks in
+    /// sequence.
     #[must_use]
     pub fn with_id_generator<F>(mut self, ids: F) -> Self
     where

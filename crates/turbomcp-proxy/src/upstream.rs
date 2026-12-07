@@ -173,15 +173,14 @@ impl Upstream {
         self
     }
 
-    /// The URL an OAuth authorization is for: the endpoint, a WebSocket one
-    /// as its HTTP equivalent (where its metadata is served).
+    /// The URL an OAuth authorization is for: an HTTP upstream's endpoint.
+    /// The OAuth grants are refused for any other upstream
+    /// (`connect::check_auth`), so none has one.
     #[cfg(feature = "oauth")]
     pub(crate) fn resource(&self) -> Option<String> {
         match self {
-            Self::Stdio { .. } => None,
             Self::Http { url, .. } => Some(url.clone()),
-            #[cfg(feature = "websocket")]
-            Self::WebSocket { url, .. } => Some(ws_to_http_url(url)),
+            _ => None,
         }
     }
 
@@ -299,7 +298,10 @@ pub enum OutboundAuth {
     /// authorization server, found by its discovery: the proxy calls as
     /// itself, with a token bound to the upstream, re-granted when it
     /// expires, on a `401`, and with wider scopes on a
-    /// `403 insufficient_scope` (feature `oauth`).
+    /// `403 insufficient_scope` (feature `oauth`). For an HTTP upstream
+    /// only: with a WebSocket upstream, connecting fails with
+    /// [`ProxyError::Config`](crate::ProxyError::Config); give one a
+    /// [`Static`](Self::Static) token.
     #[cfg(feature = "oauth")]
     #[cfg_attr(docsrs, doc(cfg(feature = "oauth")))]
     ClientCredentials(ServiceAccount),
@@ -312,7 +314,9 @@ pub enum OutboundAuth {
     /// default; `Global` is refused), the gateway holds callers to the
     /// upstream tools' declared scopes by default, and the connection made
     /// at startup to learn what the upstream serves uses the account's
-    /// client credentials and serves no caller (feature `oauth`).
+    /// client credentials and serves no caller (feature `oauth`). For an
+    /// HTTP upstream only, as for
+    /// [`ClientCredentials`](Self::ClientCredentials).
     #[cfg(feature = "oauth")]
     #[cfg_attr(docsrs, doc(cfg(feature = "oauth")))]
     TokenExchange(ServiceAccount),
