@@ -390,23 +390,23 @@ pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
     let tags = t.tags_meta(facade);
     let scopes = t.scopes_meta(facade);
     let extras = t.icons_and_meta(facade);
-    // `schema_extend` is applied last so an explicit keyword wins over the
-    // derived one (including `additionalProperties`).
+    // `schema_extend` merges before the schema is closed, so an explicit
+    // `additionalProperties` or `unevaluatedProperties` wins, and a branch
+    // the extension adds is closed the way a derived one is.
     let schema_extend = t
         .schema_extend
         .as_ref()
         .map(|s| quote!(__schema = #facade::__macros::extend_object_schema(__schema, #s);));
     let build = quote! {
-        let mut __schema = #facade::__macros::close_object_schema(
-            #facade::__macros::normalize_input_schema(
-                #facade::__macros::serde_json::to_value(
-                    #facade::__macros::schemars::schema_for!(#input_ty)
-                ).unwrap_or_else(|_| #facade::__macros::serde_json::Value::Object(
-                    ::core::default::Default::default()
-                ))
-            )
+        let mut __schema = #facade::__macros::normalize_input_schema(
+            #facade::__macros::serde_json::to_value(
+                #facade::__macros::schemars::schema_for!(#input_ty)
+            ).unwrap_or_else(|_| #facade::__macros::serde_json::Value::Object(
+                ::core::default::Default::default()
+            ))
         );
         #schema_extend
+        __schema = #facade::__macros::close_object_schema(__schema);
         #(#header_marks)*
         ::std::sync::Arc::new(#facade::neutral::Tool::new(#name, __schema)
             #desc #title #annotations #output_schema #task_support #tags #scopes #extras)

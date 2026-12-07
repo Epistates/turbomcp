@@ -371,21 +371,47 @@ pub fn normalize_input_schema(mut v: Value) -> Value {
     v
 }
 
-/// Close a generated object schema to additional properties. A tool
-/// `inputSchema` forbids unknown arguments — the function-calling norm (it
+/// Close a generated object schema to properties it doesn't declare. A tool
+/// `inputSchema` forbids unknown arguments: the function-calling norm (it
 /// keeps models from inventing parameters) and what the official MCP
 /// conformance suite's json-schema-2020-12 scenario checks. The
 /// dispatcher validates arguments against this schema, so an unknown
 /// argument is answered as invalid arguments (a tool error the model can
-/// correct), not silently dropped. No-op unless the root is an `object`
-/// that hasn't already set `additionalProperties`.
+/// correct), not silently dropped.
+///
+/// A root that declares all its properties itself gets
+/// `additionalProperties: false`, the keyword every function-calling host
+/// understands. A root that also has applicators (`allOf`, `anyOf`,
+/// `oneOf`, `$ref`, `if`/`then`/`else`, `dependentSchemas`), as a
+/// `#[serde(flatten)]` enum produces, gets `unevaluatedProperties: false`
+/// instead: `additionalProperties` sees only the sibling `properties`, so
+/// it would refuse every field a branch declares, while
+/// `unevaluatedProperties` counts what the matching branches evaluated.
+///
+/// No-op unless the root is an `object` that sets neither keyword itself.
 #[must_use]
 pub fn close_object_schema(mut v: Value) -> Value {
+    const APPLICATORS: [&str; 8] = [
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "$ref",
+        "if",
+        "then",
+        "else",
+        "dependentSchemas",
+    ];
     if let Some(obj) = v.as_object_mut()
         && obj.get("type").and_then(Value::as_str) == Some("object")
         && !obj.contains_key("additionalProperties")
+        && !obj.contains_key("unevaluatedProperties")
     {
-        obj.insert("additionalProperties".into(), Value::Bool(false));
+        let keyword = if APPLICATORS.iter().any(|k| obj.contains_key(*k)) {
+            "unevaluatedProperties"
+        } else {
+            "additionalProperties"
+        };
+        obj.insert(keyword.into(), Value::Bool(false));
     }
     v
 }
@@ -400,8 +426,7 @@ pub fn close_object_schema(mut v: Value) -> Value {
 /// wins at the leaves, so `{"properties":{"age":{"minimum":18}}}` adds a
 /// bound to `age` and keeps every other property. (A top-level replace
 /// used to swap out the whole `properties` map, leaving the others
-/// required but forbidden by `additionalProperties: false`: a tool no
-/// call could satisfy.) `required` is the union of both lists. The macro
+/// required but forbidden as unknown: a tool no call could satisfy.) `required` is the union of both lists. The macro
 /// already parsed `extra` at compile time, so a parse failure here is
 /// unreachable and leaves the schema as-is rather than panicking in a
 /// handler's list path.
