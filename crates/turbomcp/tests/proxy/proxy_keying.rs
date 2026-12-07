@@ -118,7 +118,7 @@ impl Farm {
                 Ok(client_end)
             }
         })
-        .client(move |c| c.with_connect_mode(mode))
+        .with_client(move |c| c.with_connect_mode(mode))
     }
 }
 

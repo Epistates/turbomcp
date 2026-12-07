@@ -302,7 +302,7 @@ async fn upstream_tags_count_only_when_the_gateway_trusts_them() {
             .unwrap()
             .into_server()
             .with_visibility(Arc::new(
-                turbomcp::visibility::Visibility::new().hiding_tagged(["internal"]),
+                turbomcp::visibility::Visibility::new().with_hidden_tags(["internal"]),
             ));
         let client = turbomcp::testing::connect(gateway, ClientBuilder::new("agent", "1.0.0"))
             .await
@@ -338,7 +338,7 @@ async fn a_composite_mounts_a_remote_beside_local_tools_under_its_visibility() {
         .unwrap()
         .into_server()
         .with_visibility(Arc::new(
-            turbomcp::visibility::Visibility::new().hiding_tagged(["internal"]),
+            turbomcp::visibility::Visibility::new().with_hidden_tags(["internal"]),
         ));
     let client = turbomcp::testing::connect(gateway, ClientBuilder::new("agent", "1.0.0"))
         .await
@@ -547,7 +547,7 @@ async fn upstream_questions_reach_the_caller_on_every_pair_of_revisions() {
     for upstream in [ConnectMode::Stateless, ConnectMode::Stateful] {
         for downstream in [ConnectMode::Stateless, ConnectMode::Stateful] {
             let remote = remote_with(Upstairs.into_server(), |b| {
-                b.client(move |c| c.with_connect_mode(upstream))
+                b.with_client(move |c| c.with_connect_mode(upstream))
                     .with_key(turbomcp::proxy::UpstreamKey::Global)
                     .with_forward_sampling(true)
                     .with_forward_roots(true)

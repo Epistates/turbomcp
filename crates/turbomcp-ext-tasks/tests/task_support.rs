@@ -1,5 +1,5 @@
 //! A tool's own `taskSupport` drives the 2026-07-28 Tasks extension: with no
-//! `task_tools` policy, `Optional` and `Required` tools become tasks for a
+//! `with_task_tools` policy, `Optional` and `Required` tools become tasks for a
 //! client that declares the extension, and a `Required` tool refuses a client
 //! that doesn't with `-32021` (SEP-2663), naming the extension to declare.
 
@@ -107,7 +107,7 @@ async fn without_a_policy_the_tools_own_task_support_decides() {
 
 #[tokio::test]
 async fn an_explicit_policy_overrides_task_support() {
-    let mut svc = dispatcher(TasksExtension::new().task_tools(["plain"]));
+    let mut svc = dispatcher(TasksExtension::new().with_task_tools(["plain"]));
     let out = call_tool(&mut svc, "plain", true).await;
     assert_eq!(out["result"]["resultType"], "task", "{out}");
     let out = call_tool(&mut svc, "optional", true).await;

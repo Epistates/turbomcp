@@ -467,7 +467,7 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
         "turbomcp-proxy",
         env!("CARGO_PKG_VERSION"),
     ))
-    .separator(args.separator.clone())
+    .with_separator(args.separator.clone())
     {
         Ok(g) => g,
         Err(e) => {

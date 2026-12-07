@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `serde_json::Map`; they are now any `Serialize` value. A call that relied
   on the parameter's type to infer its argument (`Default::default()`,
   `iter.collect()`) names the type now.
+- **Builder methods renamed to `with_*`.** `Visibility::hiding_tagged` is
+  `with_hidden_tags`, `TasksExtension::task_tools` and `task_policy` are
+  `with_task_tools` and `with_task_policy`, `Composite::separator` is
+  `with_separator`, and `RemoteServerBuilder::client` is `with_client`.
 
 ### Breaking Changes & Security Hardening
 
@@ -96,6 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`GovernorRateLimiter` makes room for new callers in a full table** (`turbomcp-service`). In beta.3, once the table held `with_max_keys` callers, every new caller shared one overflow bucket until the periodic reclaim freed a place. The table is now split into 16 shards: a new caller in a full shard takes the place of a caller whose bucket has refilled completely, and only when none has does it share that shard's overflow bucket. A caller whose bucket hasn't refilled keeps it, however many new callers arrive. Shards are picked with a hash seeded per limiter, so which callers share a shard can't be predicted from outside.
 - **A server started by `connect_child` gets a safe environment** (`turbomcp-client`). It inherited every variable of the host, cloud credentials and API keys included, though a stdio server is often a third-party package fetched at launch. It now gets only the variables the official MCP SDKs pass on (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`, and a Windows set), never one holding an exported shell function, plus whatever the `Command` sets or removes itself, as the gateway's stdio upstreams already did.
+- **Every builder method is a `with_*`** (`turbomcp-server`, `turbomcp-ext-tasks`, `turbomcp-proxy`). Five setters had other names beside `with_*` ones on the same types: `Visibility::with_hidden_tags`, `TasksExtension::with_task_tools` and `with_task_policy`, `Composite::with_separator` and `RemoteServerBuilder::with_client` replace `hiding_tagged`, `task_tools`, `task_policy`, `separator` and `client`.
 
 ### Removed
 
