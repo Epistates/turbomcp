@@ -73,12 +73,24 @@ impl ProtocolError {
         JsonRpcResponse::error(id, self.to_jsonrpc_error())
     }
 
-    /// This error as a JSON-RPC error object.
+    /// This error as a JSON-RPC error object, as the client sees it.
+    ///
+    /// An internal failure, a transport failure or an unavailable dependency
+    /// gets a generic message: its text is whatever the code that failed
+    /// wrote (a layer wrapping a database puts its connection string there),
+    /// which belongs in the server's log, so log `self` beside the answer.
+    /// The other conditions are the client's to act on, and keep their text.
     #[must_use]
     pub fn to_jsonrpc_error(&self) -> JsonRpcError {
+        let message = match self {
+            Self::Internal(_) => "internal error".to_owned(),
+            Self::Transport(_) => "transport error".to_owned(),
+            Self::Unavailable(_) => "service temporarily unavailable".to_owned(),
+            _ => self.to_string(),
+        };
         JsonRpcError {
             code: self.jsonrpc_code(),
-            message: self.to_string(),
+            message,
             data: None,
         }
     }

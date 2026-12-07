@@ -1210,3 +1210,52 @@ async fn a_service_that_is_not_ready_keeps_frames_in_arrival_order() {
         ["tools/call", "notifications/cancelled"]
     );
 }
+
+/// A service error reaches the client as a JSON-RPC error with its code and
+/// a generic message, as it does over HTTP: a layer that wraps a database
+/// or an upstream call puts its connection string or hostname in the
+/// error's text, which belongs in the log, not on the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_error_reaches_the_client_without_its_detail() {
+    #[derive(Clone)]
+    struct Failing;
+
+    impl Service<McpRequest> for Failing {
+        type Response = Option<JsonRpcMessage>;
+        type Error = ProtocolError;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: McpRequest) -> Self::Future {
+            Box::pin(async {
+                Err(ProtocolError::Internal(
+                    "connect postgres://admin:hunter2@db.internal:5432 refused".into(),
+                ))
+            })
+        }
+    }
+
+    let (in_tx, in_rx) = mpsc::channel(8);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let driver = tokio::spawn(serve_with(
+        MockTransport::new(in_rx, out_tx),
+        Failing,
+        ServeConfig::default(),
+    ));
+    in_tx.send(request(1, "tools/call")).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+        .await
+        .expect("an answer")
+        .expect("open");
+    let JsonRpcMessage::Response(reply) = reply else {
+        panic!("a response: {reply:?}");
+    };
+    let error = reply.error.expect("an error");
+    assert_eq!(error.code, turbomcp_core::codes::INTERNAL_ERROR);
+    assert_eq!(error.message, "internal error");
+    drop(in_tx);
+    driver.await.unwrap().unwrap();
+}
