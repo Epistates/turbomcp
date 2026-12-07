@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be started is `ClientError::Spawn` (it was `ClientError::Protocol`), and a
   server that exits during the handshake is `ClientError::ServerExited`
   (it was `ClientError::Closed`).
+- **`ProtocolVersion::STATEFUL` is `ProtocolVersion::SUPPORTED_STATEFUL`.**
+  `STATELESS` and `is_recognized()` are gone: use `is_stateless()`, and
+  `!matches!(version, ProtocolVersion::Unknown(_))`.
 
 ### Breaking Changes & Security Hardening
 
@@ -78,6 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`GovernorRateLimiter` makes room for new callers in a full table** (`turbomcp-service`). In beta.3, once the table held `with_max_keys` callers, every new caller shared one overflow bucket until the periodic reclaim freed a place. The table is now split into 16 shards: a new caller in a full shard takes the place of a caller whose bucket has refilled completely, and only when none has does it share that shard's overflow bucket. A caller whose bucket hasn't refilled keeps it, however many new callers arrive. Shards are picked with a hash seeded per limiter, so which callers share a shard can't be predicted from outside.
 - **A server started by `connect_child` gets a safe environment** (`turbomcp-client`). It inherited every variable of the host, cloud credentials and API keys included, though a stdio server is often a third-party package fetched at launch. It now gets only the variables the official MCP SDKs pass on (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`, and a Windows set), never one holding an exported shell function, plus whatever the `Command` sets or removes itself, as the gateway's stdio upstreams already did.
+
+### Removed
+
+- **Contradictory `ProtocolVersion` constants** (`turbomcp-core`). `STATEFUL` listed the two stateful revisions this build supports, while `is_stateful()` is also true of `2024-11-05` and `2025-03-26`, so the two answered "is this version stateful?" differently. The constant is now `SUPPORTED_STATEFUL`, which says what it lists. `STATELESS` (always `[V2026_07_28]`, the same as `is_stateless()`) and `is_recognized()` (nothing read it) are removed.
 
 ### Fixed
 
