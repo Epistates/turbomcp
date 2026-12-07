@@ -41,9 +41,6 @@ jobs:
         sudo rm -rf /usr/local/share/powershell /usr/share/swift
         sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
 
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
@@ -152,14 +149,6 @@ jobs:
       with:
         toolchain: stable
 
-    # turbomcp-telemetry's `otlp` feature exports over gRPC (tonic), whose build
-    # script needs protoc. The Linux jobs apt-get it; this installs the same tool
-    # on both runners.
-    - name: Install protoc
-      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-      with:
-        tool: protoc
-
     - name: Cache cargo registry & target
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -200,9 +189,6 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
@@ -240,9 +226,6 @@ jobs:
       run: |
         sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
         sudo rm -rf /usr/local/.ghcup /usr/local/lib/android
-
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
     # The published crates declare `rust-version = "1.95"` (VERSIONING.md has
     # the policy). The other CI jobs use `stable`, so an MSRV regression (a
@@ -414,9 +397,6 @@ jobs:
         sudo mkdir -p /mnt/cargo-coverage
         sudo chown "$USER" /mnt/cargo-coverage
         df -h / /mnt /tmp
-
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -607,9 +587,6 @@ jobs:
       with:
         toolchain: stable
         components: rustfmt, clippy
-
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
     # Keyed on this crate's own lockfile, and caching its own target dir — it
     # shares neither with the workspace.
