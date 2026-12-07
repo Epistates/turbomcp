@@ -50,6 +50,7 @@ pub struct ServerConfig {
     pub(crate) cancellation_grace: Option<Duration>,
     pub(crate) schema_cache_capacity: Option<u64>,
     pub(crate) mask_internal_errors: bool,
+    pub(crate) server_info_meta: bool,
     pub(crate) logging: bool,
     pub(crate) state_keys: Option<(StateKeyBytes, Vec<StateKeyBytes>)>,
     pub(crate) request_state_limit: Option<usize>,
@@ -81,6 +82,7 @@ impl Default for ServerConfig {
             cancellation_grace: Some(DEFAULT_CANCELLATION_GRACE),
             schema_cache_capacity: None,
             mask_internal_errors: true,
+            server_info_meta: true,
             logging: false,
             state_keys: None,
             request_state_limit: None,
@@ -273,7 +275,11 @@ impl ServerConfig {
     /// [`with_cancellation_grace`](Self::with_cancellation_grace)). Per request: a
     /// multi-round (`2026-07-28`) call gets `limit` per round, and a
     /// task-augmented call to return its task, not for the task's work
-    /// (bounded by its TTL). Default: no limit.
+    /// (bounded by its TTL). The limit is the handler's own time: on the
+    /// `2025-*` wires it stops while the call waits for the client to answer
+    /// an inline request (an elicitation a person is filling in), which
+    /// [`with_inline_request_timeout`](Self::with_inline_request_timeout)
+    /// bounds instead. Default: no limit.
     #[must_use]
     pub fn with_call_timeout(mut self, limit: Duration) -> Self {
         self.call_timeout = Some(limit);
@@ -294,9 +300,11 @@ impl ServerConfig {
     /// How long a [cooperatively](Cancellation::Cooperative) cancelled
     /// handler has to stop on its own (default 30 s), counted from when its
     /// token fires: a `notifications/cancelled`, its client disconnecting,
-    /// or [`with_call_timeout`](Self::with_call_timeout). One still running
+    /// or [`with_call_timeout`](Self::with_call_timeout); for a call running
+    /// as a task, `tasks/cancel` or its session ending. One still running
     /// then is dropped at its next `.await`, as under
-    /// [`Cancellation::Abort`].
+    /// [`Cancellation::Abort`]. A cancelled task's handler keeps its place
+    /// under its owner's running-task limit until it stops.
     ///
     /// A handler running on after its request was cancelled keeps the
     /// request's place under the transport's in-flight limit until it ends,
@@ -322,6 +330,18 @@ impl ServerConfig {
     pub fn with_schema_cache_capacity(mut self, capacity: u64) -> Self {
         self.schema_cache_capacity = Some(capacity);
         self.mark("with_schema_cache_capacity")
+    }
+
+    /// Whether each `2026-07-28` result names this server in its `_meta`
+    /// (`io.modelcontextprotocol/serverInfo`), as the spec says a server
+    /// should "unless specifically configured not to" (default `true`).
+    /// `false` keeps the server's name and version off every answer but
+    /// `server/discover`'s, which has nowhere else to put them, and saves
+    /// the bytes on each.
+    #[must_use]
+    pub fn with_server_info_meta(mut self, include: bool) -> Self {
+        self.server_info_meta = include;
+        self.mark("with_server_info_meta")
     }
 
     /// Send clients a reference instead of an internal error's text.
@@ -449,8 +469,10 @@ impl ServerConfig {
     /// (elicitation, sampling, roots, sent as a request on the session)
     /// waits for the answer before failing with a timeout (default two
     /// minutes). An elicitation waits on a person: raise it for forms that
-    /// take a while to fill in. (On `2026-07-28` the client answers by
-    /// retrying the call, and `with_request_state_ttl` bounds that.)
+    /// take a while to fill in. The wait doesn't count against
+    /// [`with_call_timeout`](Self::with_call_timeout). (On `2026-07-28` the
+    /// client answers by retrying the call, and `with_request_state_ttl`
+    /// bounds that.)
     #[must_use]
     pub fn with_inline_request_timeout(mut self, timeout: Duration) -> Self {
         self.inline_request_timeout = timeout;

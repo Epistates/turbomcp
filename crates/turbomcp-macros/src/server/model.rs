@@ -76,6 +76,14 @@ pub(super) struct Handler {
 }
 
 impl Handler {
+    /// Where a mismatch between the handler's return value and its result
+    /// is reported: the return type, or the method name when there is none.
+    pub(super) fn ret_span(&self) -> Span {
+        self.ret_ty
+            .as_ref()
+            .map_or_else(|| self.method.span(), Spanned::span)
+    }
+
     /// Apply the marker's arguments. Keys that don't belong to this handler's
     /// kind were already rejected at parse time, so they are simply absent.
     pub(super) fn apply(&mut self, args: MarkerArgs) {
@@ -267,6 +275,15 @@ impl Handler {
                             "`Params<T>` is the handler's whole input: put this field in `T`",
                         ));
                     }
+                    if let Some(instead) = owned_advice(&pt.ty) {
+                        return Err(syn::Error::new_spanned(
+                            &pt.ty,
+                            format!(
+                                "a handler's arguments are decoded from the request into values \
+                                 it owns, so they can't borrow: {instead}"
+                            ),
+                        ));
+                    }
                     let Pat::Ident(pi) = &*pt.pat else {
                         return Err(syn::Error::new(
                             pt.pat.span(),
@@ -399,4 +416,41 @@ impl Handler {
             })
             .collect()
     }
+}
+
+/// What to take in place of a borrowed argument type, or `None` when `ty`
+/// borrows nothing: `&str` is `String`, `&[T]` is `Vec<T>`, `&T` is `T`,
+/// and a type with a lifetime argument (`Cow<'_, str>`) needs one without.
+fn owned_advice(ty: &Type) -> Option<String> {
+    fn borrows(ty: &Type) -> bool {
+        match ty {
+            Type::Reference(_) => true,
+            Type::Path(p) => p.path.segments.iter().any(|seg| match &seg.arguments {
+                syn::PathArguments::AngleBracketed(args) => args.args.iter().any(|a| match a {
+                    syn::GenericArgument::Lifetime(l) => l.ident != "static",
+                    syn::GenericArgument::Type(t) => borrows(t),
+                    _ => false,
+                }),
+                _ => false,
+            }),
+            Type::Array(a) => borrows(&a.elem),
+            Type::Slice(s) => borrows(&s.elem),
+            Type::Tuple(t) => t.elems.iter().any(borrows),
+            Type::Paren(p) => borrows(&p.elem),
+            Type::Group(g) => borrows(&g.elem),
+            _ => false,
+        }
+    }
+    if !borrows(ty) {
+        return None;
+    }
+    let Type::Reference(r) = ty else {
+        return Some("take a type with no lifetime argument instead".into());
+    };
+    let owned = match &*r.elem {
+        Type::Path(p) if p.path.is_ident("str") => "String".into(),
+        Type::Slice(s) => format!("Vec<{}>", s.elem.to_token_stream()),
+        elem => elem.to_token_stream().to_string(),
+    };
+    Some(format!("take `{owned}` instead"))
 }

@@ -165,6 +165,10 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "shared with the wall-clock `dispatch` bench, which measures more of it"
+)]
 mod support;
 
 #[cfg(target_os = "linux")]

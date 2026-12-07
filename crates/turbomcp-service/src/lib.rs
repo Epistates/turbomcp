@@ -17,7 +17,7 @@
 //! - [`TracingLayer`] — the first shared RPC middleware.
 //! - [`io`] — newline-delimited JSON-RPC over any byte stream
 //!   ([`LineTransport`](io::LineTransport)), specialized to stdin/stdout by
-//!   [`stdio`](io::stdio) and [`serve_stdio`](io::serve_stdio).
+//!   [`stdio`](io::stdio).
 //!
 //! User errors (`McpError`) are *not* `ProtocolError`s: they become JSON-RPC
 //! error responses inside the `Ok` arm. `ProtocolError` is for parse failures,

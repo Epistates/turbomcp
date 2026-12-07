@@ -154,6 +154,9 @@ struct Shared {
     cancellation_grace: Option<std::time::Duration>,
     /// `2025-11-25` `execution.taskSupport` for a tool that declares none.
     undeclared_tasks: TaskSupport,
+    /// The server's identity as `2026-07-28` results carry it; `None` when
+    /// they don't.
+    server_info: Option<Arc<handshake::ServerInfoMeta>>,
 }
 
 /// What a server runs when a client's roots change. See
@@ -275,6 +278,15 @@ impl From<CachePolicy> for CachePolicies {
 }
 
 impl Shared {
+    /// How long a cancelled handler may go on before it is dropped: none
+    /// under [`Cancellation::Abort`].
+    fn handler_grace(&self) -> Option<std::time::Duration> {
+        match self.cancellation {
+            Cancellation::Abort => Some(std::time::Duration::ZERO),
+            Cancellation::Cooperative => self.cancellation_grace,
+        }
+    }
+
     /// Reclaim every idle-expired session and tear down its legacy
     /// subscription routes in one place (the session store and the
     /// subscription registry don't know about each other). Called
@@ -535,11 +547,9 @@ impl<S: McpServerCore> VersionDispatcher<S> {
         let subs = Arc::new(SubscriptionRegistry::default());
         if router.has_resources() {
             let (watching, hooks) = (server.clone(), Arc::clone(&router));
-            subs.set_watcher(crate::subscriptions::Watcher::new(Arc::new(
-                move |subscriber, uri, start| {
-                    hooks.dispatch_watch(watching.clone(), subscriber, uri, start)
-                },
-            )));
+            subs.set_watcher(crate::subscriptions::Watcher::new(Arc::new(move |event| {
+                hooks.dispatch_watch(watching.clone(), event)
+            })));
         }
         // A custom backend keeps its own eviction policy, so the idle timeout
         // configures only the bundled store.
@@ -610,6 +620,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
                 cancellation: config.cancellation,
                 cancellation_grace: config.cancellation_grace,
                 undeclared_tasks: config.undeclared_tasks,
+                server_info: config.server_info_meta.then(Arc::default),
             },
         };
         dispatcher.warn_on_public_per_caller_results();
@@ -684,15 +695,19 @@ impl<S: McpServerCore> VersionDispatcher<S> {
         }
     }
 
-    /// End every live `subscriptions/listen` subscription at graceful
-    /// shutdown, answering each listen request with the frozen `2026-07-28`
-    /// `SubscriptionsListenResult` envelope before clearing the registry.
-    /// Best-effort: a connection that is already gone gets nothing, which the
-    /// spec allows (an abrupt close carries no response). The runtime
+    /// End the live `subscriptions/listen` subscriptions of `connection`, or
+    /// of every connection for `None`, at graceful shutdown, answering each
+    /// listen request with the frozen `2026-07-28` `SubscriptionsListenResult`
+    /// envelope before forgetting it. Best-effort: a connection that is
+    /// already gone gets nothing, which the spec allows (an abrupt close
+    /// carries no response). The runtime
     /// ([`Server::serve`](crate::Server::serve)) calls it at shutdown, before
     /// any transport drains.
-    pub async fn close_subscriptions(&self) {
-        self.shared.subs.close_all().await;
+    pub async fn close_subscriptions(&self, connection: Option<&turbomcp_core::ConnectionId>) {
+        self.shared
+            .subs
+            .close_all(connection.map(turbomcp_core::ConnectionId::as_str))
+            .await;
     }
 }
 
@@ -817,15 +832,20 @@ async fn handle<S: McpServerCore>(
             // "Servers SHOULD identify themselves in each result's `_meta`"
             // on the stateless wire, which has no `initialize` result to say
             // it once in.
-            let identity = matches!(
-                classify_version(req.params.as_ref(), &supported),
-                VersionRoute::Modern
-            )
-            .then(|| server.server_info());
+            let identity = shared
+                .server_info
+                .clone()
+                .filter(|_| {
+                    matches!(
+                        classify_version(req.params.as_ref(), &supported),
+                        VersionRoute::Modern
+                    )
+                })
+                .map(|meta| (meta, server.server_info()));
             // Everything the handler sends on the request's behalf (progress,
             // logs) stops when it is answered: see `RequestLifetime`.
             let (lifetime, _ended) = crate::subscriptions::RequestLifetime::start();
-            let ext = ext.with(lifetime);
+            let mut ext = ext.with(lifetime);
             // A handshake abandoned after it made its session (its call timed
             // out, or its client hung up, as it finished) leaves a session no
             // client was told the id of; see `handshake::abandon`.
@@ -833,7 +853,11 @@ async fn handle<S: McpServerCore>(
                 .then(|| ext.get::<SessionId>().cloned())
                 .flatten();
             let shared_for_handshake = shared.clone();
-            let call_timeout = shared.call_timeout;
+            // Stopped while the call waits on its client: see `clock`.
+            let clock = shared.call_timeout.map(crate::clock::CallClock::start);
+            if let Some(clock) = &clock {
+                ext.insert(clock.clone());
+            }
             let abort_on_cancel = shared.cancellation == Cancellation::Abort;
             let admission = ext.get::<turbomcp_service::spi::Admission>().cloned();
             let grace = shared.cancellation_grace;
@@ -933,9 +957,9 @@ async fn handle<S: McpServerCore>(
             // the limit passes: `select!` drops `dispatch` before running the
             // branch, which fires the token.
             let limit = async {
-                match call_timeout {
-                    Some(limit) => {
-                        tokio::time::sleep(limit).await;
+                match &clock {
+                    Some(clock) => {
+                        clock.run_out().await;
                         cancel.is_cancelled()
                     }
                     None => std::future::pending().await,
@@ -982,7 +1006,7 @@ async fn handle<S: McpServerCore>(
                 return Ok(None);
             }
             let mut out = out?;
-            if let Some(identity) = identity {
+            if let Some(identity) = identity.and_then(|(meta, i)| meta.render(i)) {
                 handshake::stamp_server_info(&mut out, identity);
             }
             Ok(Some(out))
@@ -1425,6 +1449,7 @@ async fn handle_request<S: McpServerCore>(
                                     params,
                                     validators: shared.validators.clone(),
                                     output_schema: tool.output_schema.clone(),
+                                    grace: shared.handler_grace(),
                                 },
                             )
                             .await);
@@ -1497,12 +1522,7 @@ async fn handle_request<S: McpServerCore>(
                         match resource_hidden(shared, router, &server, &ctx, &uri).await {
                             Ok(true) => {}
                             Ok(false) => {
-                                if let Err(e) = subs.legacy_subscribe(
-                                    sid,
-                                    ext,
-                                    uri,
-                                    ctx.identity.principal_key(),
-                                ) {
+                                if let Err(e) = subs.legacy_subscribe(sid, ext, uri, &ctx) {
                                     return Ok(error_response_for(id, &version, &e));
                                 }
                             }
@@ -1699,9 +1719,33 @@ fn collect_header_params(schema: &Value, path: &mut Vec<String>, out: &mut Vec<H
     }
 }
 
+/// Whether `schema` declares any `x-mcp-header` parameter: what
+/// [`collect_header_params`] would find something in, without building
+/// anything.
+fn declares_header_params(schema: &Value, depth: usize) -> bool {
+    if depth >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    properties.values().any(|subschema| {
+        subschema
+            .get("x-mcp-header")
+            .and_then(Value::as_str)
+            .is_some_and(|header| !header.is_empty())
+            || declares_header_params(subschema, depth + 1)
+    })
+}
+
 /// Read the value a [`HeaderParam`] mirrors out of a call's `arguments`.
-fn argument_at<'a>(arguments: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter().try_fold(arguments, |v, key| v.get(key))
+fn argument_at<'a>(
+    arguments: &'a serde_json::Map<String, Value>,
+    path: &[String],
+) -> Option<&'a Value> {
+    let (first, rest) = path.split_first()?;
+    rest.iter()
+        .try_fold(arguments.get(first)?, |v, key| v.get(key))
 }
 
 /// SEP-2575 `-32602` for a malformed `2026-07-28` request envelope, naming the

@@ -144,8 +144,12 @@ where
         Some(Arc::new(self.dispatcher.session_terminator()))
     }
 
-    fn close_subscriptions(&self) -> BoxFuture<'static, ()> {
+    fn close_subscriptions(
+        &self,
+        connection: Option<&turbomcp_core::ConnectionId>,
+    ) -> BoxFuture<'static, ()> {
         let dispatcher = self.dispatcher.clone();
-        Box::pin(async move { dispatcher.close_subscriptions().await })
+        let connection = connection.cloned();
+        Box::pin(async move { dispatcher.close_subscriptions(connection.as_ref()).await })
     }
 }

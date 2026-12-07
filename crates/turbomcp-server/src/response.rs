@@ -15,6 +15,12 @@ use turbomcp_core::{McpError, McpResult};
 use turbomcp_protocol::neutral;
 
 /// Convert a `#[tool]` return value into a [`neutral::CallToolResult`].
+#[diagnostic::on_unimplemented(
+    message = "a `#[tool]` can't return `{Self}`",
+    label = "not a tool result",
+    note = "a tool returns `String` or `&str`, a number or `bool`, `()`, `Json<T>` for structured output, `Image` or `Audio`, or a `CallToolResult`, each optionally in `McpResult<_>`",
+    note = "for a list or a JSON value, return `Json<T>`, which also advertises the tool's `outputSchema`"
+)]
 pub trait IntoCallToolResult {
     /// Perform the conversion.
     ///
@@ -277,6 +283,11 @@ where
 
 /// Convert a `#[resource]` return value into a [`neutral::ReadResourceResult`],
 /// using the resolved `uri` when wrapping bare text.
+#[diagnostic::on_unimplemented(
+    message = "a `#[resource]` can't return `{Self}`",
+    label = "not a resource result",
+    note = "a resource returns `String` or `&str` (its text), or a `ReadResourceResult` for other contents, each optionally in `McpResult<_>`"
+)]
 pub trait IntoReadResourceResult {
     /// Perform the conversion. `uri` is the resource being read.
     ///
@@ -315,6 +326,11 @@ where
 
 /// Convert a `#[prompt]` return value into a [`neutral::GetPromptResult`]. A bare
 /// string becomes a single user message.
+#[diagnostic::on_unimplemented(
+    message = "a `#[prompt]` can't return `{Self}`",
+    label = "not a prompt result",
+    note = "a prompt returns `String` or `&str` (one user message), or a `GetPromptResult` for several messages, each optionally in `McpResult<_>`"
+)]
 pub trait IntoGetPromptResult {
     /// Perform the conversion.
     ///

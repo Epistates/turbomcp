@@ -23,6 +23,8 @@ struct Gated {
     gate: Arc<Semaphore>,
     /// How many calls were dropped (stopped) before they finished.
     stopped: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many `unwinds` calls finished their cleanup after a cancel.
+    unwound: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Gated {
@@ -30,6 +32,7 @@ impl Gated {
         Self {
             gate: Arc::new(Semaphore::new(0)),
             stopped: Arc::default(),
+            unwound: Arc::default(),
         }
     }
 }
@@ -64,6 +67,7 @@ impl WithTools for Gated {
             neutral::Tool::new("gated", json!({"type": "object", "properties": {}}))
                 .with_task_support(optional),
             neutral::Tool::new("reports", json!({"type": "object"})).with_task_support(optional),
+            neutral::Tool::new("unwinds", json!({"type": "object"})).with_task_support(optional),
         ]))
     }
 
@@ -74,6 +78,14 @@ impl WithTools for Gated {
     ) -> McpResult<neutral::CallToolResult> {
         if params.name == "fails" {
             return Err(turbomcp_core::McpError::internal("tool exploded"));
+        }
+        if params.name == "unwinds" {
+            // Waits for its cancel, then takes 400 ms to clean up.
+            ctx.base.cancellation.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            self.unwound
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(neutral::CallToolResult::text("cleaned up"));
         }
         if params.name == "reports" {
             ctx.progress.report(1.0, Some(4.0), Some("indexing")).await;
@@ -91,11 +103,15 @@ impl WithTools for Gated {
 type Svc = Checked<LegacySessionAdapter<VersionDispatcher<Gated>>>;
 
 fn tasked(server: &Gated) -> Svc {
+    tasked_with(server, |builder| builder)
+}
+
+fn tasked_with(
+    server: &Gated,
+    configure: impl FnOnce(ServerBuilder<Gated>) -> ServerBuilder<Gated>,
+) -> Svc {
     Checked::new(LegacySessionAdapter::new(
-        ServerBuilder::new(server.clone())
-            .with_tools()
-            .with_tasks()
-            .build(),
+        configure(ServerBuilder::new(server.clone()).with_tools().with_tasks()).build(),
     ))
 }
 
@@ -274,6 +290,53 @@ async fn cancel_transitions_and_terminal_cancel_is_rejected() {
     )
     .await;
     assert_eq!(got["status"], "cancelled");
+}
+
+/// Start an `unwinds` task, cancel it, and say how many handlers finished
+/// their cleanup a second later.
+async fn cleanups_after_cancel(svc: &mut Svc, server: &Gated) -> usize {
+    let _ = initialize(svc).await;
+    let created = ok(
+        svc,
+        JsonRpcRequest::new(
+            1,
+            "tools/call",
+            Some(json!({ "name": "unwinds", "task": {} })),
+        ),
+    )
+    .await;
+    let task_id = created["task"]["taskId"].as_str().unwrap().to_owned();
+    let cancelled = ok(
+        svc,
+        JsonRpcRequest::new(2, "tasks/cancel", Some(json!({ "taskId": task_id }))),
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    server.unwound.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A cancelled task's handler has the server's cancellation grace to stop its
+/// own way, as a call's handler has, and is dropped once it runs out.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_tasks_handler_gets_the_cancellation_grace() {
+    let server = Gated::new();
+    assert_eq!(
+        cleanups_after_cancel(&mut tasked(&server), &server).await,
+        1
+    );
+
+    let server = Gated::new();
+    let mut svc = tasked_with(&server, |builder| {
+        builder.with_cancellation_grace(Some(std::time::Duration::from_millis(100)))
+    });
+    assert_eq!(cleanups_after_cancel(&mut svc, &server).await, 0);
+
+    let server = Gated::new();
+    let mut svc = tasked_with(&server, |builder| {
+        builder.with_cancellation(turbomcp_server::Cancellation::Abort)
+    });
+    assert_eq!(cleanups_after_cancel(&mut svc, &server).await, 0);
 }
 
 #[tokio::test]

@@ -358,7 +358,10 @@ impl turbomcp_service::ServerHandle for SlowToClose {
         self.0.session_terminator()
     }
 
-    fn close_subscriptions(&self) -> futures::future::BoxFuture<'static, ()> {
+    fn close_subscriptions(
+        &self,
+        _connection: Option<&turbomcp_core::ConnectionId>,
+    ) -> futures::future::BoxFuture<'static, ()> {
         Box::pin(std::future::pending())
     }
 }

@@ -173,6 +173,10 @@ impl<S: McpServerCore> ServerBuilder<S> {
         with_schema_cache_capacity(capacity: u64)
     );
     config_setting!(
+        /// Whether each `2026-07-28` result names this server in its `_meta`.
+        with_server_info_meta(include: bool)
+    );
+    config_setting!(
         /// Send clients a reference instead of an internal error's text (default).
         with_masked_internal_errors()
     );

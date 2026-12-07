@@ -123,6 +123,17 @@ struct Brief {
     /// The topic.
     topic: String,
     tone: Option<String>,
+    /// How many levels deep.
+    depth: Option<u8>,
+    strict: Option<bool>,
+    format: Option<Format>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    Bullets,
+    Prose,
 }
 
 #[derive(Clone)]
@@ -152,11 +163,21 @@ impl Inputs {
     /// A brief from a whole argument type.
     #[prompt]
     async fn brief(&self, Params(brief): Params<Brief>) -> String {
-        format!(
+        let mut out = format!(
             "{} ({})",
             brief.topic,
             brief.tone.unwrap_or_else(|| "plain".into())
-        )
+        );
+        if let Some(depth) = brief.depth {
+            out.push_str(&format!(" depth {depth}"));
+        }
+        if brief.strict == Some(true) {
+            out.push_str(" strict");
+        }
+        if let Some(Format::Bullets) = brief.format {
+            out.push_str(" as bullets");
+        }
+        out
     }
 
     #[resource("items://{id}")]
@@ -221,6 +242,23 @@ async fn whole_and_typed_inputs() {
     );
     let made = get("brief", &[("topic", "MCP")]).await.unwrap();
     assert_eq!(text(made), "MCP (plain)");
+    // Every argument arrives as a string; each reads as its field's type.
+    let typed = get(
+        "brief",
+        &[
+            ("topic", "MCP"),
+            ("depth", "3"),
+            ("strict", "true"),
+            ("format", "bullets"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(typed), "MCP (plain) depth 3 strict as bullets");
+    let bad = get("brief", &[("topic", "MCP"), ("depth", "deep")])
+        .await
+        .unwrap_err();
+    assert!(bad.to_string().contains("depth"), "{bad}");
 
     let item = client.read_resource("items://42").await.unwrap();
     assert!(
@@ -326,4 +364,34 @@ async fn attributes_carry_icons_meta_and_schemas() {
 
     let prompt = client.list_all_prompts().await.unwrap().remove(0);
     assert_eq!(prompt.icons[0].src, "https://example.com/wave.png");
+}
+
+/// A generic server's tool is built once for each server type and shared
+/// after, as a concrete server's is, so each `tools/call` neither re-runs
+/// schemars nor misses the validator cache, which is keyed by the tool's
+/// `Arc`. Another instantiation of the server gets its own.
+#[tokio::test]
+async fn a_generic_servers_tool_is_built_once_per_type() {
+    use turbomcp::WithTools;
+    let ctx = turbomcp::ListToolsContext::new(Default::default());
+    let lookup = |server: Phantom<u8>| {
+        let ctx = ctx.clone();
+        async move {
+            server
+                .lookup_tool(&ctx, "ping".into())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let first = lookup(Phantom(PhantomData)).await;
+    let again = lookup(Phantom(PhantomData)).await;
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+    let other = Phantom::<u16>(PhantomData)
+        .lookup_tool(&ctx, "ping".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &other));
+    assert_eq!(first.name, other.name);
 }

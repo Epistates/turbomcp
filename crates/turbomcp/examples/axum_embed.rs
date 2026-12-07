@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
-            server.close_subscriptions().await;
+            server.close_subscriptions(None).await;
             shutdown.cancel();
         })
         .await?;

@@ -1,0 +1,5 @@
+error: a handler's arguments are decoded from the request into values it owns, so they can't borrow: take `Vec<i64>` instead
+  --> tests/ui/borrowed_slice_param.rs:10:33
+   |
+10 |     async fn sum(&self, values: &[i64]) -> i64 {
+   |                                 ^^^^^^

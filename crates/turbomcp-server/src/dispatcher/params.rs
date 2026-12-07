@@ -74,9 +74,9 @@ pub(super) async fn legacy_context(
         return Ok(Err(JsonRpcResponse::error(req.id.clone(), err).into()));
     }
     let mut ctx = RequestContext::new(state.version.clone())
-        .with_client_info(state.client_info.clone())
+        .with_client_info(Arc::clone(&state.client_info))
         .with_identity(identity);
-    ctx.client_capabilities = Some(Arc::new(state.client_capabilities.clone()));
+    ctx.client_capabilities = Some(Arc::clone(&state.client_capabilities));
     ctx.log_level = state.log_level;
     ctx.extensions = ext.clone();
     if let Some(m) = req
@@ -108,17 +108,19 @@ pub(super) fn build_context(req: &JsonRpcRequest, ext: &Extensions) -> RequestCo
         .and_then(Value::as_object)
     {
         ctx.trace_context = turbomcp_core::meta::extract_trace_context(meta);
-        let (consumed, propagated) = turbomcp_core::meta::partition(meta.clone());
+        // One copy of the request's `_meta`, whose parts then move to where
+        // they go.
+        let (mut consumed, propagated) = turbomcp_core::meta::partition(meta.clone());
         // Everything the client said about itself, `description`, `icons`
         // and `websiteUrl` included.
         if let Some(info) = consumed
-            .get(meta::keys::CLIENT_INFO)
-            .and_then(|v| serde_json::from_value::<Implementation>(v.clone()).ok())
+            .remove(meta::keys::CLIENT_INFO)
+            .and_then(|v| serde_json::from_value::<Implementation>(v).ok())
         {
             ctx = ctx.with_client_info(info);
         }
-        if let Some(caps) = consumed.get(meta::keys::CLIENT_CAPABILITIES) {
-            ctx.client_capabilities = Some(Arc::new(caps.clone()));
+        if let Some(caps) = consumed.remove(meta::keys::CLIENT_CAPABILITIES) {
+            ctx.client_capabilities = Some(Arc::new(caps));
         }
         ctx = ctx.with_propagated_meta(propagated);
     }

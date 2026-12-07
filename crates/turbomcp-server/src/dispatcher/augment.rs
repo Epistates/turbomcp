@@ -97,7 +97,8 @@ pub(super) async fn try_augment_call<S: McpServerCore>(
             params,
             ctx,
             (shared.validators.clone(), tool.output_schema.clone()),
-        );
+        )
+        .with_cancellation_grace(shared.handler_grace());
         if let Some(resp) = ext
             .augment_call(CallAugmentRequest {
                 request: req.clone(),

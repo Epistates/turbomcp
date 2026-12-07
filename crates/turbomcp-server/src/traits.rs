@@ -19,6 +19,7 @@ use crate::Subscriber;
 use crate::context::{
     CallToolContext, CompleteContext, GetPromptContext, ListPromptsContext,
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, ReadResourceContext,
+    WatchContext,
 };
 
 /// The required server trait. Every server implements this; capability traits
@@ -174,22 +175,19 @@ pub trait WithResources: McpServerCore {
         true
     }
 
-    /// `subscriber` started watching `uri`: the place to start watching the
-    /// source (a file watcher, an upstream subscription). Called once per
-    /// URI and subscriber, however many of its sessions' subscriptions and
-    /// listen streams name the URI, until
+    /// `ctx.subscriber` started watching `uri`: the place to start watching
+    /// the source (a file watcher, an upstream subscription). Called once
+    /// per URI and subscriber, however many of its sessions' subscriptions
+    /// and listen streams name the URI, until
     /// [`unwatch_resource`](Self::unwatch_resource). Several subscribers
     /// watching one URI each call it: a server that watches a source once
     /// for all of them counts them. The subscriber is what
     /// [`ServerNotifier::resource_updated_to`](crate::ServerNotifier::resource_updated_to)
-    /// picks by, for a change only some subscribers may hear. The default
-    /// does nothing.
-    fn watch_resource(
-        &self,
-        subscriber: &Subscriber,
-        uri: String,
-    ) -> impl Future<Output = ()> + Send {
-        let _ = (subscriber, uri);
+    /// picks by, for a change only some subscribers may hear, and
+    /// `ctx.base` is the request that subscribed, for a lookup on its
+    /// caller's behalf. The default does nothing.
+    fn watch_resource(&self, ctx: &WatchContext, uri: String) -> impl Future<Output = ()> + Send {
+        let _ = (ctx, uri);
         core::future::ready(())
     }
 

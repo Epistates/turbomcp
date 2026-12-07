@@ -49,7 +49,7 @@
 //! Their names are flat, short, and chosen without knowing what else the process
 //! will serve, so collisions are likely; prefixing makes them impossible. The
 //! separator is [`Composite::DEFAULT_SEPARATOR`] (`__`), configurable with
-//! [`separator`](Composite::separator). Not `.`: the spec's name charset allows
+//! [`with_separator`](Composite::with_separator). Not `.`: the spec's name charset allows
 //! it, but the Anthropic and OpenAI tool APIs accept only
 //! `[a-zA-Z0-9_-]{1,64}`, so a dotted name breaks the moment a host hands the
 //! catalogue to a model. A mount prefix may not contain the separator (or end
@@ -105,8 +105,10 @@ use crate::builder::ServerBuilder;
 use crate::context::{
     CallToolContext, CompleteContext, GetPromptContext, ListPromptsContext,
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, ReadResourceContext,
+    WatchContext,
 };
 use crate::router::MethodRouter;
+use crate::subscriptions::{Subscriber, WatchEvent};
 use crate::traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 
 /// The name length the Anthropic and OpenAI tool APIs accept, under the spec's
@@ -140,12 +142,7 @@ trait Mounted: Send + Sync + 'static {
     fn has_completions(&self) -> bool;
     fn has_logging(&self) -> bool;
     fn capability_flags(&self) -> crate::router::CapabilityFlags;
-    fn watch(
-        &self,
-        subscriber: crate::Subscriber,
-        uri: String,
-        start: bool,
-    ) -> Option<BoxFuture<'static, ()>>;
+    fn watch(&self, event: WatchEvent) -> Option<BoxFuture<'static, ()>>;
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>>;
     fn on_cancelled(
         &self,
@@ -254,14 +251,8 @@ impl<S: McpServerCore> Mounted for Erased<S> {
     fn capability_flags(&self) -> crate::router::CapabilityFlags {
         self.router.capability_flags(&self.server)
     }
-    fn watch(
-        &self,
-        subscriber: crate::Subscriber,
-        uri: String,
-        start: bool,
-    ) -> Option<BoxFuture<'static, ()>> {
-        self.router
-            .dispatch_watch(self.server.clone(), subscriber, uri, start)
+    fn watch(&self, event: WatchEvent) -> Option<BoxFuture<'static, ()>> {
+        self.router.dispatch_watch(self.server.clone(), event)
     }
     fn on_initialize(&self, ctx: crate::InitializeContext) -> BoxFuture<'static, McpResult<()>> {
         let server = self.server.clone();
@@ -611,6 +602,8 @@ impl Composite {
     pub fn build(self) -> CompositeServer {
         CompositeServer {
             inner: Arc::new(self),
+            watches: Arc::default(),
+            renamed: moka::sync::Cache::new(RENAMED_TOOLS),
         }
     }
 
@@ -663,7 +656,22 @@ fn validate_prefix(prefix: &str, separator: &str) -> McpResult<()> {
 #[derive(Clone)]
 pub struct CompositeServer {
     inner: Arc<Composite>,
+    /// The mount (its index) each subscriber's watch of a URI went to, so
+    /// its unwatch goes there too, whatever the mounts list by then.
+    watches: Arc<parking_lot::Mutex<std::collections::HashMap<(Subscriber, String), usize>>>,
+    /// Each prefixed tool as last renamed, by its composed name, with the
+    /// mount's own definition it was renamed from. See [`Self::renamed`].
+    renamed: moka::sync::Cache<String, Arc<RenamedTool>>,
 }
+
+/// A prefixed mount's tool under its composed name, and the mount's own
+/// definition it was copied from, held weakly: while that is alive its
+/// address can't be reused, so a pointer match means the same definition.
+type RenamedTool = (std::sync::Weak<neutral::Tool>, Arc<neutral::Tool>);
+
+/// How many renamed tools a composite keeps: as many as the dispatcher's
+/// validator cache keeps compiled schemas, which they exist to hit.
+const RENAMED_TOOLS: u64 = crate::catalog::DEFAULT_SCHEMA_CACHE;
 
 impl std::fmt::Debug for CompositeServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -995,6 +1003,64 @@ fn resume_cursor(mount: &Mount, own: &str) -> String {
     cursor
 }
 
+/// The cache policy the dispatcher gives a list result whose handler set
+/// none, after any clamp (a visibility policy makes it private). The
+/// dispatcher puts it on the context of each list request, so a
+/// [`CompositeServer`] can fold it in for a mount that left its page's
+/// policy to the default.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListCacheDefault(pub(crate) neutral::CachePolicy);
+
+/// The cache policies of the pages one composed page is made of (SEP-2549).
+///
+/// A composed page may be cached only as its most restrictive part allows:
+/// the shortest lifetime, and private if any part is. A mount that set no
+/// policy is held to the default its page would have got on its own, so a
+/// mount whose catalogue differs per caller can't be published for shared
+/// caching on the strength of another mount's `public`. When no mount set
+/// one, the page sets none either, and the dispatcher's default applies as
+/// it would to any server's.
+#[derive(Default)]
+struct CacheFold {
+    set: Option<neutral::CachePolicy>,
+    unset: bool,
+}
+
+impl CacheFold {
+    fn add(&mut self, policy: Option<neutral::CachePolicy>) {
+        match policy {
+            Some(policy) => self.set = Some(strictest(self.set, policy)),
+            None => self.unset = true,
+        }
+    }
+
+    fn finish(self, request: &RequestContext) -> Option<neutral::CachePolicy> {
+        let set = self.set?;
+        if !self.unset {
+            return Some(set);
+        }
+        let default = request
+            .extensions
+            .get::<ListCacheDefault>()
+            .map_or(neutral::CachePolicy::NO_CACHE, |d| d.0);
+        Some(strictest(Some(set), default))
+    }
+}
+
+/// The policy that allows no more than either of `a` and `b`.
+fn strictest(a: Option<neutral::CachePolicy>, b: neutral::CachePolicy) -> neutral::CachePolicy {
+    let Some(a) = a else { return b };
+    let mut out = neutral::CachePolicy::NO_CACHE;
+    out.ttl_ms = a.ttl_ms.min(b.ttl_ms);
+    out.scope = if a.scope == neutral::CacheScope::Public && b.scope == neutral::CacheScope::Public
+    {
+        neutral::CacheScope::Public
+    } else {
+        neutral::CacheScope::Private
+    };
+    out
+}
+
 /// One page of a composed list.
 ///
 /// Walks the mounts from wherever `params.cursor` left off, handing the
@@ -1024,6 +1090,7 @@ macro_rules! page_through {
         let mut next = None;
         let mut meta = serde_json::Map::new();
         let mut extra = serde_json::Map::new();
+        let mut cache = CacheFold::default();
         let (mut answered, mut failed) = (false, None);
         for $mount in &mounts[start..] {
             let mut params = $params.clone();
@@ -1043,6 +1110,7 @@ macro_rules! page_through {
                 }
             };
             answered = true;
+            cache.add(page.cache);
             for (k, v) in page.meta {
                 meta.entry(k).or_insert(v);
             }
@@ -1066,6 +1134,7 @@ macro_rules! page_through {
         out.next_cursor = next;
         out.meta = meta;
         out.extra = extra;
+        out.cache = cache.finish(&$ctx.base);
         Ok(out)
     }};
 }
@@ -1140,22 +1209,84 @@ impl CompositeServer {
             .any(|m| flag(m.server.capability_flags()))
     }
 
-    /// Start or stop watching `uri` on every mount that serves resources.
+    /// Start watching `uri` on the mount that serves it, found as a read of
+    /// it would find it, on behalf of the request that subscribed.
     ///
-    /// URIs aren't prefixed, so which mount has it isn't known here, and
-    /// it can't be looked up: a watch has no caller, and under a visibility
-    /// policy which mount serves a URI depends on who asks. So each mount
-    /// decides for itself. A local one that doesn't serve `uri` has nothing
-    /// to report; a mount that passes watches on elsewhere must check it
-    /// serves the URI first, as `turbomcp-proxy`'s `RemoteServer` does, so
-    /// a URI one upstream serves never reaches another.
-    async fn watch_everywhere(&self, subscriber: &crate::Subscriber, uri: String, start: bool) {
-        let hooks = self
+    /// URIs aren't prefixed, so the mount isn't in the URI; telling every
+    /// mount instead disclosed each subscribed URI, and who subscribed, to
+    /// mounts that don't serve it (a third party's upstream, one the
+    /// subscriber can't see). A URI no mount declares (lists, or matches a
+    /// template of) goes nowhere: a mount that serves URIs it doesn't list
+    /// declares them through its
+    /// [`lookup_resource`](WithResources::lookup_resource), which is what a
+    /// visibility policy needs of it too.
+    async fn watch_owner(&self, ctx: &WatchContext, uri: String) {
+        let owner = match self.resource_owner(&ctx.base, &uri).await {
+            Ok(Some((mount, _))) => mount,
+            Ok(None) => {
+                tracing::debug!(uri = %uri, "no mounted server declares a watched URI");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not find the mount serving a watched URI");
+                return;
+            }
+        };
+        let index = self
             .inner
             .mounts
             .iter()
-            .filter_map(|m| m.server.watch(subscriber.clone(), uri.clone(), start));
-        futures::future::join_all(hooks).await;
+            .position(|m| std::ptr::eq(m, owner))
+            .expect("the owner is one of the mounts");
+        self.watches
+            .lock()
+            .insert((ctx.subscriber.clone(), uri.clone()), index);
+        if let Some(hook) = owner
+            .server
+            .watch(WatchEvent::Start(Box::new(ctx.clone()), uri))
+        {
+            hook.await;
+        }
+    }
+
+    /// Stop the watch [`watch_owner`](Self::watch_owner) started, on the
+    /// mount it started on.
+    async fn unwatch_owner(&self, subscriber: &Subscriber, uri: String) {
+        let index = self
+            .watches
+            .lock()
+            .remove(&(subscriber.clone(), uri.clone()));
+        let Some(mount) = index.and_then(|i| self.inner.mounts.get(i)) else {
+            return;
+        };
+        if let Some(hook) = mount
+            .server
+            .watch(WatchEvent::Stop(subscriber.clone(), uri))
+        {
+            hook.await;
+        }
+    }
+}
+
+impl CompositeServer {
+    /// `tool`, a prefixed mount's own definition, under its composed `name`:
+    /// the copy made the last time, while the mount still hands out the same
+    /// definition. Each call through a prefixed mount used to make a fresh
+    /// copy, which missed the dispatcher's validator cache (keyed by the
+    /// tool's `Arc`) and had it find the compiled schema by hashing the
+    /// whole schema instead.
+    fn renamed(&self, tool: &Arc<neutral::Tool>, name: String) -> Arc<neutral::Tool> {
+        if let Some(kept) = self.renamed.get(&name)
+            && kept.0.upgrade().is_some_and(|own| Arc::ptr_eq(&own, tool))
+        {
+            return Arc::clone(&kept.1);
+        }
+        let mut copy = neutral::Tool::clone(tool);
+        copy.name.clone_from(&name);
+        let copy = Arc::new(copy);
+        self.renamed
+            .insert(name, Arc::new((Arc::downgrade(tool), Arc::clone(&copy))));
+        copy
     }
 }
 
@@ -1177,7 +1308,7 @@ impl WithTools for CompositeServer {
         self.lookup(
             name,
             |mount, name| mount.server.lookup_tool(ctx.clone(), name),
-            |tool, name| Arc::make_mut(tool).name = name,
+            |tool, name| *tool = self.renamed(tool, name),
         )
         .await
     }
@@ -1319,6 +1450,65 @@ impl CompositeServer {
     }
 }
 
+impl CompositeServer {
+    /// The mount that declares what a `ref/resource` completion names: the
+    /// first that lists `uri` as a resource, else the first that lists a
+    /// template whose `uriTemplate` is `uri` exactly. The same order, and
+    /// the same exact match, as the dispatcher's check of the reference.
+    ///
+    /// Not [`resource_owner`](Self::resource_owner): that matches `uri` as a
+    /// concrete URI against each mount's templates, and a template's text
+    /// can match another mount's pattern (`files://{+p}` matches the string
+    /// `files://{path}{?rev}`).
+    async fn reference_owner(&self, base: &RequestContext, uri: &str) -> McpResult<Option<&Mount>> {
+        let mut failed = None;
+        for mount in &self.inner.mounts {
+            let Some(fut) = mount
+                .server
+                .lookup_resource(ListResourcesContext::new(base.clone()), uri.to_owned())
+            else {
+                continue;
+            };
+            match fut.await {
+                Ok(Some(_)) => return Ok(Some(mount)),
+                Ok(None) => {}
+                Err(e) => {
+                    unavailable(mount, &e);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        for mount in &self.inner.mounts {
+            let found = crate::catalog::find(
+                |params| {
+                    let listed = mount.server.list_resource_templates(
+                        ListResourceTemplatesContext::new(base.clone()),
+                        params,
+                    );
+                    async move {
+                        let Some(listed) = listed else {
+                            return Ok((Vec::new(), None));
+                        };
+                        let page = listed.await?;
+                        Ok((page.resource_templates, page.next_cursor))
+                    }
+                },
+                |t: &neutral::ResourceTemplate| t.uri_template == uri,
+            )
+            .await;
+            match found {
+                Ok(Some(_)) => return Ok(Some(mount)),
+                Ok(None) => {}
+                Err(e) => {
+                    unavailable(mount, &e);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        failed.map_or(Ok(None), Err)
+    }
+}
+
 impl WithResources for CompositeServer {
     fn resources_list_changed(&self) -> bool {
         self.any_flag(|f| f.resources_list_changed)
@@ -1328,12 +1518,12 @@ impl WithResources for CompositeServer {
         self.any_flag(|f| f.resources_subscribe)
     }
 
-    async fn watch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
-        self.watch_everywhere(subscriber, uri, true).await;
+    async fn watch_resource(&self, ctx: &WatchContext, uri: String) {
+        self.watch_owner(ctx, uri).await;
     }
 
-    async fn unwatch_resource(&self, subscriber: &crate::Subscriber, uri: String) {
-        self.watch_everywhere(subscriber, uri, false).await;
+    async fn unwatch_resource(&self, subscriber: &Subscriber, uri: String) {
+        self.unwatch_owner(subscriber, uri).await;
     }
 
     async fn list_resources(
@@ -1539,36 +1729,21 @@ impl WithCompletions for CompositeServer {
                     None => Ok(neutral::CompleteResult::new(vec![])),
                 }
             }
-            // A resource-template reference names a URI template, which is not
-            // prefixed. Route directly to the mount that declares the template
-            // when possible, falling back to scanning completing mounts.
+            // A resource reference names a listed resource's URI or a
+            // template's exact `uriTemplate`, which aren't prefixed. It goes
+            // to the mount that declares it, found as the dispatcher found it
+            // when it judged the reference, and to no other: a mount that
+            // doesn't declare the template has no business answering for it,
+            // and may be one the caller can't see.
             neutral::CompletionReference::ResourceTemplate { uri, .. } => {
-                let template_uri = uri.clone();
-                for mount in &self.inner.mounts {
-                    if let Some(lookup) = mount.server.lookup_resource_template(
-                        ListResourceTemplatesContext::new(ctx.base.clone()),
-                        template_uri.clone(),
-                    ) && matches!(lookup.await, Ok(Some(_)))
-                    {
-                        return match mount.server.complete(ctx.clone(), params) {
-                            Some(fut) => fut.await,
-                            None => Ok(neutral::CompleteResult::new(vec![])),
-                        };
-                    }
+                let uri = uri.clone();
+                let Some(mount) = self.reference_owner(&ctx.base, &uri).await? else {
+                    return Ok(neutral::CompleteResult::new(vec![]));
+                };
+                match mount.server.complete(ctx.clone(), params) {
+                    Some(fut) => fut.await,
+                    None => Ok(neutral::CompleteResult::new(vec![])),
                 }
-                for mount in &self.inner.mounts {
-                    let Some(fut) = mount.server.complete(ctx.clone(), params.clone()) else {
-                        continue;
-                    };
-                    match fut.await {
-                        Ok(result) if !result.values.is_empty() => return Ok(result),
-                        Ok(_) => {}
-                        // Suggestions are optional: one mount that can't
-                        // offer them leaves the others to.
-                        Err(e) => unavailable(mount, &e),
-                    }
-                }
-                Ok(neutral::CompleteResult::new(vec![]))
             }
             // `CompletionReference` is `#[non_exhaustive]`. A kind added later
             // has no routing rule here yet, and an empty completion is always a

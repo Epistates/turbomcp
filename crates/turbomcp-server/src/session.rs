@@ -48,11 +48,12 @@ pub struct SessionState {
     pub owner: Option<String>,
     /// The protocol version the server answered with.
     pub version: ProtocolVersion,
-    /// The client's `clientInfo`.
-    pub client_info: Implementation,
+    /// The client's `clientInfo`, shared with every request's context.
+    pub client_info: Arc<Implementation>,
     /// The client's declared capabilities (kept as raw JSON; the dispatcher
-    /// injects it into [`turbomcp_core::RequestContext::client_capabilities`]).
-    pub client_capabilities: Value,
+    /// shares it with every request as
+    /// [`turbomcp_core::RequestContext::client_capabilities`]).
+    pub client_capabilities: Arc<Value>,
     /// The minimum severity the client opted into via `logging/setLevel`.
     /// `None` ⇒ no opt-in yet ⇒ this server sends no `notifications/message`
     /// (the spec leaves un-opted behavior to the server; we choose opt-in).
@@ -81,14 +82,14 @@ impl SessionState {
     #[must_use]
     pub fn new(
         version: ProtocolVersion,
-        client_info: Implementation,
-        client_capabilities: Value,
+        client_info: impl Into<Arc<Implementation>>,
+        client_capabilities: impl Into<Arc<Value>>,
     ) -> Self {
         Self {
             owner: None,
             version,
-            client_info,
-            client_capabilities,
+            client_info: client_info.into(),
+            client_capabilities: client_capabilities.into(),
             log_level: None,
             created_at: SystemTime::now(),
             peer_address: None,

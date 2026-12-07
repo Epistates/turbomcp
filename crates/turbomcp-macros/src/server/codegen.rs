@@ -121,15 +121,7 @@ pub(super) fn gen_tools_impl(target: &Target, tools: &[Handler]) -> TokenStream 
         .filter(|t| t.params.is_none())
         .map(|t| gen_args_struct(target, t));
     // One definition per tool, behind a hidden associated fn that both the
-    // list and the lookup use: on concrete servers its schema is generated
-    // once via `LazyLock`; on generic impls it builds directly to avoid E0401.
-    let tool_fn = |t: &Handler| {
-        format_ident!(
-            "__tmcp_tool_{}",
-            t.method.unraw(),
-            span = Span::mixed_site()
-        )
-    };
+    // list and the lookup use, its schema generated once (`built_once`).
     let definitions = tools.iter().map(|t| {
         let cfgs = &t.cfgs;
         let f = tool_fn(t);
@@ -308,6 +300,15 @@ pub(super) fn gen_args_struct(target: &Target, t: &Handler) -> TokenStream {
     }
 }
 
+/// The hidden associated fn that returns a tool's definition.
+fn tool_fn(t: &Handler) -> Ident {
+    format_ident!(
+        "__tmcp_tool_{}",
+        t.method.unraw(),
+        span = Span::mixed_site()
+    )
+}
+
 pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
     let self_ty = target.ty;
     let facade = target.facade();
@@ -390,38 +391,28 @@ pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
     let tags = t.tags_meta(facade);
     let scopes = t.scopes_meta(facade);
     let extras = t.icons_and_meta(facade);
-    // `schema_extend` is applied last so an explicit keyword wins over the
-    // derived one (including `additionalProperties`).
+    // `schema_extend` merges before the schema is closed, so an explicit
+    // `additionalProperties` or `unevaluatedProperties` wins, and a branch
+    // the extension adds is closed the way a derived one is.
     let schema_extend = t
         .schema_extend
         .as_ref()
         .map(|s| quote!(__schema = #facade::__macros::extend_object_schema(__schema, #s);));
     let build = quote! {
-        let mut __schema = #facade::__macros::close_object_schema(
-            #facade::__macros::normalize_input_schema(
-                #facade::__macros::serde_json::to_value(
-                    #facade::__macros::schemars::schema_for!(#input_ty)
-                ).unwrap_or_else(|_| #facade::__macros::serde_json::Value::Object(
-                    ::core::default::Default::default()
-                ))
-            )
+        let mut __schema = #facade::__macros::normalize_input_schema(
+            #facade::__macros::serde_json::to_value(
+                #facade::__macros::schemars::schema_for!(#input_ty)
+            ).unwrap_or_else(|_| #facade::__macros::serde_json::Value::Object(
+                ::core::default::Default::default()
+            ))
         );
         #schema_extend
+        __schema = #facade::__macros::close_object_schema(__schema);
         #(#header_marks)*
         ::std::sync::Arc::new(#facade::neutral::Tool::new(#name, __schema)
             #desc #title #annotations #output_schema #task_support #tags #scopes #extras)
     };
-    if target.is_generic() {
-        quote!({ #build })
-    } else {
-        quote! {
-            {
-                static __TOOL: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::Tool>> =
-                    ::std::sync::LazyLock::new(|| { #build });
-                ::std::sync::Arc::clone(&*__TOOL)
-            }
-        }
-    }
+    built_once(target, &quote!(#facade::neutral::Tool), &tool_fn(t), &build)
 }
 
 pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
@@ -454,6 +445,16 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
     } else {
         quote!(__args: #ident #ty_generics)
     };
+    // Spanned at the return type, so a value no conversion accepts is
+    // reported there rather than at `#[server]`.
+    let ret = t.ret_span();
+    let at_ret = respanned(facade, ret);
+    let convert = quote_spanned! {ret=>
+        #at_ret::IntoCallToolResult::into_call_tool_result_for(
+            self.#method(#(#call_args),*).await,
+            __tmcp_ctx,
+        )
+    };
     quote! {
         #(#cfgs)*
         #name => {
@@ -468,11 +469,47 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
                     );
                 }
             };
-            #facade::IntoCallToolResult::into_call_tool_result_for(
-                self.#method(#(#call_args),*).await,
-                __tmcp_ctx,
-            )
+            #convert
         }
+    }
+}
+
+/// `tokens` with every span set to `span`. The facade path is built at
+/// the call site; a conversion respans it so that rustc reports the whole
+/// call, not only its arguments, at the handler's return type.
+fn respanned(tokens: &TokenStream, span: Span) -> TokenStream {
+    tokens
+        .clone()
+        .into_iter()
+        .map(|mut t| {
+            t.set_span(span);
+            t
+        })
+        .collect()
+}
+
+/// The body of a hidden builder fn `f` that returns `Arc<#ty>` from
+/// `build`, an expression (or statements ending in one): built once and
+/// shared after, so that a lookup hands out the same `Arc` each time and the
+/// dispatcher's validator cache, keyed by pointer, holds. A concrete
+/// server keeps it in a `static`; a generic one can't (a `static` in a
+/// generic impl is one for every instantiation, and E0401 forbids naming the
+/// type parameters in it), so it keeps one per server type.
+fn built_once(target: &Target, ty: &TokenStream, f: &Ident, build: &TokenStream) -> TokenStream {
+    let facade = target.facade();
+    if target.is_generic() {
+        quote!({
+            #facade::__macros::built_once::<Self, #ty>(
+                ::core::stringify!(#f),
+                || { #build },
+            )
+        })
+    } else {
+        quote!({
+            static __BUILT: ::std::sync::LazyLock<::std::sync::Arc<#ty>> =
+                ::std::sync::LazyLock::new(|| { #build });
+            ::std::sync::Arc::clone(&*__BUILT)
+        })
     }
 }
 
@@ -502,15 +539,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         let meta = resource_metadata(r, facade);
         let build =
             quote!(::std::sync::Arc::new(#facade::neutral::Resource::new(#uri, #name) #meta));
-        let body = if target.is_generic() {
-            quote!({ #build })
-        } else {
-            quote!({
-                static __RES: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::Resource>> =
-                    ::std::sync::LazyLock::new(|| #build);
-                ::std::sync::Arc::clone(&*__RES)
-            })
-        };
+        let body = built_once(target, &quote!(#facade::neutral::Resource), &f, &build);
         quote! {
             #(#cfgs)*
             #[doc(hidden)]
@@ -527,15 +556,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         let meta = resource_metadata(r, facade);
         let build =
             quote!(::std::sync::Arc::new(#facade::neutral::ResourceTemplate::new(#uri, #name) #meta));
-        let body = if target.is_generic() {
-            quote!({ #build })
-        } else {
-            quote!({
-                static __TMPL: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::ResourceTemplate>> =
-                    ::std::sync::LazyLock::new(|| #build);
-                ::std::sync::Arc::clone(&*__TMPL)
-            })
-        };
+        let body = built_once(target, &quote!(#facade::neutral::ResourceTemplate), &f, &build);
         quote! {
             #(#cfgs)*
             #[doc(hidden)]
@@ -637,15 +658,20 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         let call_args = r.call_args(facade, |_| {
             quote!(::core::compile_error!("fixed resource takes no args"))
         });
+        let ret = r.ret_span();
+        let at_ret = respanned(facade, ret);
+        let convert = quote_spanned! {ret=>
+            #at_ret::IntoReadResourceResult::into_read_resource_result(
+                self.#method(#(#call_args),*).await,
+                #uri,
+            )
+        };
         let default_mime = declared_mime_default(r);
         quote! {
             #(#cfgs)*
             #uri => {
                 #scope_guard
-                return #facade::IntoReadResourceResult::into_read_resource_result(
-                    self.#method(#(#call_args),*).await,
-                    #uri,
-                ) #default_mime;
+                return #convert #default_mime;
             }
         }
     });
@@ -699,15 +725,20 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
             let f = &a.ident;
             quote!(#f)
         });
+        let ret = r.ret_span();
+        let at_ret = respanned(facade, ret);
+        let convert = quote_spanned! {ret=>
+            #at_ret::IntoReadResourceResult::into_read_resource_result(
+                self.#method(#(#call_args),*).await,
+                __uri,
+            )
+        };
         quote! {
             #(#cfgs)*
             #index => {
                 #(#extracts)*
                 #scope_guard
-                return #facade::IntoReadResourceResult::into_read_resource_result(
-                    self.#method(#(#call_args),*).await,
-                    __uri,
-                ) #default_mime;
+                return #convert #default_mime;
             }
         }
     });
@@ -884,15 +915,12 @@ pub(super) fn gen_prompts_impl(target: &Target, prompts: &[Handler]) -> TokenStr
         let cfgs = &p.cfgs;
         let f = prompt_fn(p);
         let entry = gen_prompt_list_entry(p, facade);
-        let body = if target.is_generic() {
-            quote!({ ::std::sync::Arc::new(#entry) })
-        } else {
-            quote!({
-                static __PROMPT: ::std::sync::LazyLock<::std::sync::Arc<#facade::neutral::Prompt>> =
-                    ::std::sync::LazyLock::new(|| ::std::sync::Arc::new(#entry));
-                ::std::sync::Arc::clone(&*__PROMPT)
-            })
-        };
+        let body = built_once(
+            target,
+            &quote!(#facade::neutral::Prompt),
+            &f,
+            &quote!(::std::sync::Arc::new(#entry)),
+        );
         quote! {
             #(#cfgs)*
             #[doc(hidden)]
@@ -1059,14 +1087,12 @@ pub(super) fn gen_prompt_get_arm(p: &Handler, facade: &TokenStream) -> TokenStre
             None,
         )
     });
-    // A `Params<T>` prompt: its string arguments, deserialized into `T`.
+    // A `Params<T>` prompt: its string arguments, each read as its field's
+    // type.
     let whole = p.params.as_ref().map(|ty| {
         quote! {
-            let __tmcp_whole: #ty = match #facade::__macros::decode_arguments(
-                ::core::iter::Iterator::collect(::core::iter::Iterator::map(
-                    __tmcp_params.arguments.into_iter(),
-                    |(k, v)| (k, #facade::__macros::serde_json::Value::String(v)),
-                ))
+            let __tmcp_whole: #ty = match #facade::__macros::decode_prompt_arguments(
+                __tmcp_params.arguments
             ) {
                 ::core::result::Result::Ok(w) => w,
                 ::core::result::Result::Err(e) => return ::core::result::Result::Err(
@@ -1091,15 +1117,20 @@ pub(super) fn gen_prompt_get_arm(p: &Handler, facade: &TokenStream) -> TokenStre
         let f = &a.ident;
         quote!(#f)
     });
+    let ret = p.ret_span();
+    let at_ret = respanned(facade, ret);
+    let convert = quote_spanned! {ret=>
+        #at_ret::IntoGetPromptResult::into_get_prompt_result(
+            self.#method(#(#call_args),*).await
+        )
+    };
     quote! {
         #(#cfgs)*
         #name => {
             #scope_guard
             #(#extracts)*
             #whole
-            #facade::IntoGetPromptResult::into_get_prompt_result(
-                self.#method(#(#call_args),*).await
-            )
+            #convert
         }
     }
 }
