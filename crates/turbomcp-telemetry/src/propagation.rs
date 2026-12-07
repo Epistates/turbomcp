@@ -134,6 +134,43 @@ pub fn extract_with_baggage(meta: &Map<String, Value>) -> Context {
     extract_with_options(meta, true)
 }
 
+/// Parent the span `span` that handles a request or notification on the
+/// trace context its sender put in `meta`, as `policy` allows. "MCP server
+/// instrumentation SHOULD, by default, use context extracted from MCP
+/// `params._meta` as a parent for MCP server span and SHOULD link current
+/// ambient context, if it's present." `set_parent` errors only when no
+/// `tracing-opentelemetry` layer is installed, which leaves nothing to
+/// parent.
+pub(crate) fn adopt_parent(
+    span: &tracing::Span,
+    meta: &Map<String, Value>,
+    policy: &crate::SpanPolicy,
+) {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    if policy.parent_policy == crate::ParentPolicy::Ignore {
+        return;
+    }
+    let parent = extract_with_options(meta, policy.extract_baggage);
+    if !parent.span().span_context().is_valid() {
+        return;
+    }
+    match policy.parent_policy {
+        crate::ParentPolicy::Trust => {
+            let ambient = tracing::Span::current().context();
+            let ambient = ambient.span().span_context().clone();
+            let _ = span.set_parent(parent);
+            if ambient.is_valid() {
+                span.add_link(ambient);
+            }
+        }
+        crate::ParentPolicy::LinkOnly => {
+            span.add_link(parent.span().span_context().clone());
+        }
+        crate::ParentPolicy::Ignore => {}
+    }
+}
+
 /// Extract a parent [`Context`] from `_meta`, optionally skipping untrusted
 /// `baggage` entries.
 pub(crate) fn extract_with_options(meta: &Map<String, Value>, allow_baggage: bool) -> Context {

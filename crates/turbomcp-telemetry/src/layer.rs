@@ -319,31 +319,8 @@ impl<S> TraceContextService<S> {
             );
         }
 
-        // "MCP server instrumentation SHOULD, by default, use context
-        // extracted from MCP `params._meta` as a parent for MCP server span
-        // and SHOULD link current ambient context, if it's present."
-        // `set_parent` errors only when no `tracing-opentelemetry` layer is
-        // installed, which leaves nothing to parent.
-        if self.policy.parent_policy != crate::ParentPolicy::Ignore
-            && let Some(meta) = request_meta(msg)
-        {
-            let parent = propagation::extract_with_options(meta, self.policy.extract_baggage);
-            if parent.span().span_context().is_valid() {
-                match self.policy.parent_policy {
-                    crate::ParentPolicy::Trust => {
-                        let ambient = tracing::Span::current().context();
-                        let ambient = ambient.span().span_context().clone();
-                        let _ = span.set_parent(parent);
-                        if ambient.is_valid() {
-                            span.add_link(ambient);
-                        }
-                    }
-                    crate::ParentPolicy::LinkOnly => {
-                        span.add_link(parent.span().span_context().clone());
-                    }
-                    crate::ParentPolicy::Ignore => {}
-                }
-            }
+        if let Some(meta) = request_meta(msg) {
+            propagation::adopt_parent(&span, meta, &self.policy);
         }
 
         if let Some(identity) = req
