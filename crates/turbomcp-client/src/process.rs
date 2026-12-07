@@ -107,6 +107,36 @@ impl ServerProcess {
         let _ = self.child.wait().await;
     }
 
+    /// If the process has exited (or does within a moment), how, with the
+    /// end of its stderr when that was piped: what a failed handshake
+    /// reports instead of a bare [`Closed`](crate::ClientError::Closed).
+    pub(crate) async fn exited(&mut self) -> Option<crate::ClientError> {
+        const SETTLE: Duration = Duration::from_millis(500);
+        const TAIL: usize = 4096;
+        let status = tokio::time::timeout(SETTLE, self.child.wait())
+            .await
+            .ok()?
+            .ok()?;
+        let mut stderr = None;
+        if let Some(pipe) = self.child.stderr.take() {
+            use tokio::io::AsyncReadExt as _;
+            let mut written = Vec::new();
+            // Something the server started may still hold the pipe open.
+            let _ = tokio::time::timeout(SETTLE, pipe.take(1024 * 1024).read_to_end(&mut written))
+                .await;
+            let text = String::from_utf8_lossy(&written);
+            let text = text.trim();
+            let start = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|&i| text.len() - i <= TAIL)
+                .unwrap_or(text.len());
+            let tail = sanitize_line(&text[start..]);
+            stderr = (!tail.is_empty()).then_some(tail);
+        }
+        Some(crate::ClientError::ServerExited { status, stderr })
+    }
+
     /// Signal the process group on Unix (see the type docs); elsewhere there
     /// is only killing the process.
     fn signal(&mut self, signal: Signal) {

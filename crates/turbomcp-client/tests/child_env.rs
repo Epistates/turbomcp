@@ -57,3 +57,47 @@ async fn a_command_that_passes_its_environment_keeps_it() {
     drop(process);
     assert_eq!(name, "turbomcp-client|absent|path");
 }
+
+/// A command that can't be started is a `Spawn` error carrying the I/O
+/// error, so a host can tell a bad command (`NotFound`) from a server that
+/// misbehaved. It used to be a `Protocol` string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_cannot_start_is_a_spawn_error() {
+    let err = connect_child(
+        ClientBuilder::new("env", "1.0.0"),
+        Command::new("/nonexistent/mcp-server"),
+    )
+    .await
+    .expect_err("there is no such program");
+    match err {
+        turbomcp_client::ClientError::Spawn(io) => {
+            assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+        }
+        other => panic!("expected a spawn error, got {other:?}"),
+    }
+}
+
+/// A server that dies during the handshake is reported with its exit
+/// status and, when its stderr was piped, the end of what it wrote there.
+/// It used to be a bare `Closed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_exits_during_the_handshake_says_why() {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("echo 'no config file at ~/.server.toml' >&2; exit 3")
+        .stderr(std::process::Stdio::piped());
+    let err = connect_child(
+        ClientBuilder::new("env", "1.0.0").with_connect_mode(ConnectMode::Stateful),
+        command,
+    )
+    .await
+    .expect_err("the server exits");
+    match err {
+        turbomcp_client::ClientError::ServerExited { status, stderr } => {
+            assert_eq!(status.code(), Some(3));
+            assert_eq!(stderr.as_deref(), Some("no config file at ~/.server.toml"));
+        }
+        other => panic!("expected the exit to be reported, got {other:?}"),
+    }
+}

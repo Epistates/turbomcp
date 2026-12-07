@@ -33,9 +33,10 @@ use crate::process::ServerProcess;
 /// `command.envs(std::env::vars_os())`.
 ///
 /// # Errors
-/// [`ClientError::Protocol`] if the process can't be spawned or its stdio pipes
-/// can't be captured; otherwise propagates the handshake failure, after
-/// killing the process.
+/// [`ClientError::Spawn`] if the process can't be started or its stdio pipes
+/// can't be captured, and [`ClientError::ServerExited`] if it exits before
+/// the handshake finishes; otherwise propagates the handshake failure,
+/// after killing the process.
 pub async fn connect_child(
     builder: ClientBuilder,
     mut command: Command,
@@ -46,24 +47,23 @@ pub async fn connect_child(
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|e| ClientError::Protocol(format!("failed to spawn server process: {e}")))?;
+    let mut child = command.spawn().map_err(ClientError::Spawn)?;
 
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ClientError::Protocol("child stdin not captured".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ClientError::Protocol("child stdout not captured".into()))?;
+    let not_captured =
+        |pipe| ClientError::Spawn(std::io::Error::other(format!("{pipe} not captured")));
+    let stdin = child.stdin.take().ok_or_else(|| not_captured("stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| not_captured("stdout"))?;
     // Owned from here, so a failed handshake (or a panic) kills it.
-    let process = ServerProcess::new(child);
+    let mut process = ServerProcess::new(child);
 
     let transport = LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec);
-    let client = builder.connect(transport).await?;
-    Ok((client, process))
+    match builder.connect(transport).await {
+        Ok(client) => Ok((client, process)),
+        // The connection closed under the handshake: a server that died
+        // explains it better than `Closed` does.
+        Err(ClientError::Closed) => Err(process.exited().await.unwrap_or(ClientError::Closed)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The variables a server child inherits from this process: the official

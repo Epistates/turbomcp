@@ -78,6 +78,25 @@ pub enum ClientError {
         reason: String,
     },
 
+    /// The server process could not be started: the command doesn't exist
+    /// (`NotFound`), isn't executable, or its stdio couldn't be piped.
+    #[error("could not start the server process: {0}")]
+    Spawn(#[source] std::io::Error),
+
+    /// The server process exited before the handshake finished. `stderr` is
+    /// the end of what it wrote there, when its stderr was piped (sanitized,
+    /// at most 4 KiB).
+    #[error(
+        "the server process exited during the handshake ({status}){}",
+        .stderr.as_deref().map(|tail| format!(": {tail}")).unwrap_or_default()
+    )]
+    ServerExited {
+        /// How the process ended.
+        status: std::process::ExitStatus,
+        /// The end of its stderr, if it was piped and said anything.
+        stderr: Option<String>,
+    },
+
     /// The client was configured inconsistently (two extensions claiming one
     /// notification, say), found before anything was sent.
     #[error("client configuration error: {0}")]
