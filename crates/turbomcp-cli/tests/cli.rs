@@ -158,6 +158,43 @@ fn a_bearer_in_the_environment_leaves_a_command_alone() {
     assert!(stdout(&output).contains("hello"));
 }
 
+/// `--env` gives a command server a variable `--inherit-env` doesn't pass;
+/// without it, a server that needs one fails, and the error says how to
+/// give it.
+#[cfg(unix)]
+#[test]
+fn env_gives_a_command_server_what_it_needs() {
+    let hello = hello();
+    let server = [
+        "sh",
+        "-c",
+        r#"[ "$SERVER_TOKEN" = s3cret ] && exec "$0""#,
+        &hello,
+    ];
+    let mut args = vec!["tools", "--timeout", "10", "--env", "SERVER_TOKEN"];
+    args.extend(server);
+    let given = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(&args)
+        .env("SERVER_TOKEN", "s3cret")
+        .output()
+        .expect("running turbomcp");
+    assert!(stdout(&given).contains("hello"));
+
+    let mut args = vec!["tools", "--timeout", "10"];
+    args.extend(server);
+    let missing = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(&args)
+        .env("SERVER_TOKEN", "s3cret")
+        .output()
+        .expect("running turbomcp");
+    assert_eq!(missing.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("\nhint: ") && stderr.contains("--env KEY"),
+        "{stderr}"
+    );
+}
+
 /// Options after a URL are refused, and the refusal repeats neither them
 /// (a `--bearer` token, most often) nor the URL (which can carry a key).
 #[test]

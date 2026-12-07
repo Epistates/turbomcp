@@ -155,8 +155,9 @@ WebSocket server (refused for a command, which takes credentials from its
 environment), `--bearer-stdin` and `--bearer-file` read the token rather than
 take it on the command line, and without any of them a server given by URL
 gets `TURBOMCP_BEARER` from the environment (a configured server keeps its
-own `auth`); `--inherit-env safe|all|none` says what a command inherits;
-`--timeout` bounds each request. Text a server sent is printed with control
+own `auth`); `--inherit-env safe|all|none` says what a command inherits,
+and `-e KEY=VALUE` (or `-e KEY`, to pass this environment's value) sets
+more, such as the token a server needs; `--timeout` bounds each request. Text a server sent is printed with control
 characters escaped.
 
 The exit status tells failures apart: `1` a tool that reported an error,

@@ -32,6 +32,17 @@ pub enum Failure {
     Tool,
 }
 
+/// A suggestion for what to do about a failure, attached as its outermost
+/// context: printed on its own line after the error, not as part of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Hint(pub &'static str);
+
+impl std::fmt::Display for Hint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 /// The exit status of a failure none of [`Failure`] names: `EX_SOFTWARE`
 /// from `sysexits.h`, kept apart from a tool's own error (`1`) so a script
 /// can tell "the tool said no" from "this command broke".
@@ -220,7 +231,17 @@ async fn main() -> ExitCode {
         Err(e) => {
             // Server text can reach the message; a terminal escape in it
             // must not reach the terminal as one.
-            eprintln!("error: {}", ops::shown(&format!("{e:#}")));
+            let hint = e.downcast_ref::<Hint>();
+            let message = e
+                .chain()
+                .skip(usize::from(hint.is_some()))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(": ");
+            eprintln!("error: {}", ops::shown(&message));
+            if let Some(hint) = hint {
+                eprintln!("hint: {hint}");
+            }
             // anyhow finds a context value through every layer above it.
             ExitCode::from(
                 e.downcast_ref::<Failure>()
