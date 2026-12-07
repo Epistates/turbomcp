@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 4.0.0-beta.3
+
+- **Internal errors are masked by default.** A client now gets
+  `internal error (ref: <id>; details in the server log)`, and the text goes
+  to `tracing`. Install a subscriber (on stderr for a stdio server) to read
+  it, or build with `.with_verbose_internal_errors()` while developing.
+- **Tools don't run as tasks unless they say so.** With `with_tasks()` on, a
+  tool with no `#[tool(task)]` is `forbidden` as a task. Mark the tools that
+  may run detached, or restore the beta.3 default with
+  `.with_undeclared_task_support(TaskSupport::Optional)`.
+- **Features moved behind defaults.** The facade's default is `["server"]`.
+  With `default-features = false`, add back what you use: `turbomcp-client`'s
+  `stdio`, `schema-validation` and `cache`, `turbomcp-server`'s
+  `schema-validation` and `uri-templates`, and `turbomcp-service`'s `stdio`.
+  The telemetry feature `otlp` is now `otlp-grpc` or `otlp-http`.
+- **Moved names.** `Http` and `HttpConfig` come from `turbomcp::http`, no
+  longer the prelude. `connect_http` is `turbomcp::client::connect_http`.
+  `CompositeServer::into_server` is gone: use `McpServerCore::register`.
+- **A loopback HTTP server checks `Host`.** Bound to a loopback address, it
+  refuses a request whose `Host` isn't loopback (DNS rebinding). Behind a
+  tunnel or a local proxy that rewrites `Host`, allow each host with
+  `HttpConfig::with_allowed_host`, or call `with_any_host_allowed()`.
+- **`HttpClientTransport::with_headers` refuses `Authorization`.** Give the
+  token with `with_bearer` (or `with_bearer_source`), which keeps the
+  cleartext guard.
+- **`McpError::with_data` keeps the error's variant.** Code that matched an
+  `McpError::Rpc` after attaching data matches `error.without_data()` now.
+
 ### Breaking Changes & Security Hardening
 
 - **Safe-by-default internal error masking**: `turbomcp_core::McpError::to_jsonrpc_error` now redacts `Internal(_)` details to `"Internal error"` by default (use `to_jsonrpc_error_verbose` when operator detail is needed). `ServerConfig::mask_internal_errors` now defaults to `true` (clients receive `"internal error (ref: <uuid>; details in the server log)"` while full details are logged through `tracing` under `error_ref`, so install a subscriber, on stderr for stdio); opt out in development/tests via `ServerBuilder::with_verbose_internal_errors()`.
