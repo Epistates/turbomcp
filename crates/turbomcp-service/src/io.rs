@@ -8,7 +8,6 @@
 //! specialize it to stdin/stdout; [`serve_stdio`] pairs it with a service (the
 //! dispatcher).
 
-use futures::stream::BoxStream;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Stdout};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -464,7 +463,51 @@ pub fn stdio() -> StdioTransport {
 /// client wrote another line or closed the pipe, so the client had to kill
 /// it. A plain thread holds nothing the runtime waits for: it stays blocked in
 /// its read and ends with the process.
-pub struct StdinReader(StreamReader<BoxStream<'static, std::io::Result<Bytes>>, Bytes>);
+///
+/// The thread is the process's, not the reader's: it starts with the first
+/// `StdinReader` and feeds every later one, one at a time. A dropped reader
+/// hands back what it had read and not yet passed on, so a server that stops
+/// serving stdio and serves it again carries on where it stopped. (A reader
+/// that owned its thread couldn't stop it, since the thread sits in a read
+/// that can't be interrupted, so the next reader was refused for as long as
+/// stdin stayed open, and the old thread dropped the first line it read.)
+pub struct StdinReader(Option<StreamReader<StdinChunks, Bytes>>);
+
+/// What the stdin thread has read, in order: a chunk a dropped reader
+/// handed back first, then the channel the thread writes to.
+struct StdinChunks {
+    front: Option<Bytes>,
+    chunks: mpsc::Receiver<std::io::Result<Bytes>>,
+}
+
+impl futures::Stream for StdinChunks {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(front) = self.front.take() {
+            return std::task::Poll::Ready(Some(Ok(front)));
+        }
+        self.chunks.poll_recv(cx)
+    }
+}
+
+/// The process's stdin: not read yet, waiting for a reader, or in one.
+enum Stdin {
+    Unread,
+    Idle(StdinChunks),
+    Reading,
+}
+
+static STDIN: std::sync::Mutex<Stdin> = std::sync::Mutex::new(Stdin::Unread);
+
+fn stdin_state() -> std::sync::MutexGuard<'static, Stdin> {
+    STDIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 impl core::fmt::Debug for StdinReader {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -473,74 +516,83 @@ impl core::fmt::Debug for StdinReader {
 }
 
 impl StdinReader {
-    /// Start reading the process's stdin, returning an I/O error if the OS
-    /// refuses to spawn the reader thread or if another [`StdinReader`] is
-    /// already active in this process.
+    /// Read the process's stdin from where the last reader stopped, starting
+    /// the thread that reads it on first use.
     ///
     /// # Errors
-    /// Returns [`std::io::ErrorKind::AlreadyExists`] if another `StdinReader`
-    /// is currently running, or the OS error if spawning the dedicated stdin
-    /// thread fails.
+    /// [`std::io::ErrorKind::AlreadyExists`] while another `StdinReader` is
+    /// alive (two readers would split stdin's lines between them), or the OS
+    /// error if the thread can't be started.
     pub fn try_new() -> std::io::Result<Self> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static STDIN_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-        struct ActiveGuard;
-        impl Drop for ActiveGuard {
-            fn drop(&mut self) {
-                STDIN_ACTIVE.store(false, Ordering::Release);
+        let mut state = stdin_state();
+        let chunks = match std::mem::replace(&mut *state, Stdin::Reading) {
+            Stdin::Idle(chunks) => chunks,
+            Stdin::Reading => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "a StdinReader is already active in this process",
+                ));
             }
-        }
-
-        if STDIN_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "a StdinReader is already active in this process",
-            ));
-        }
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
-        let spawn = std::thread::Builder::new()
-            .name("turbomcp-stdin".into())
-            .spawn(move || {
-                use std::io::Read as _;
-                let _guard = ActiveGuard;
-                let mut stdin = std::io::stdin().lock();
-                let mut buf = vec![0u8; 8192];
-                loop {
-                    let chunk = match stdin.read(&mut buf) {
-                        Ok(0) => break, // EOF: dropping `tx` ends the stream
-                        Ok(n) => Ok(Bytes::copy_from_slice(&buf[..n])),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => Err(e),
-                    };
-                    let failed = chunk.is_err();
-                    if tx.blocking_send(chunk).is_err() || failed {
-                        break;
-                    }
+            Stdin::Unread => match start_stdin_thread() {
+                Ok(chunks) => chunks,
+                Err(e) => {
+                    *state = Stdin::Unread;
+                    return Err(e);
                 }
-            });
-        if let Err(e) = spawn {
-            STDIN_ACTIVE.store(false, Ordering::Release);
-            return Err(e);
-        }
-        let chunks = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|chunk| (chunk, rx))
-        });
-        Ok(Self(StreamReader::new(Box::pin(chunks))))
+            },
+        };
+        Ok(Self(Some(StreamReader::new(chunks))))
     }
 
-    /// Start reading the process's stdin.
+    /// Read the process's stdin from where the last reader stopped.
     ///
     /// # Panics
-    /// If the OS refuses to start a thread; use [`try_new`](Self::try_new) to
-    /// handle that error without panicking.
+    /// While another `StdinReader` is alive, or if the OS refuses to start
+    /// the thread; use [`try_new`](Self::try_new) to handle those without
+    /// panicking.
     #[must_use]
     pub fn new() -> Self {
-        Self::try_new().expect("start the stdin reader thread")
+        Self::try_new().expect("start reading stdin")
+    }
+}
+
+/// Start the thread that reads stdin for the life of the process.
+fn start_stdin_thread() -> std::io::Result<StdinChunks> {
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
+    std::thread::Builder::new()
+        .name("turbomcp-stdin".into())
+        .spawn(move || {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let chunk = match stdin.read(&mut buf) {
+                    Ok(0) => break, // EOF: dropping `tx` ends the stream
+                    Ok(n) => Ok(Bytes::copy_from_slice(&buf[..n])),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => Err(e),
+                };
+                let failed = chunk.is_err();
+                // The receiver lives in `STDIN` between readers, so this
+                // fails only if the process is tearing down.
+                if tx.blocking_send(chunk).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+    Ok(StdinChunks {
+        front: None,
+        chunks: rx,
+    })
+}
+
+impl Drop for StdinReader {
+    fn drop(&mut self) {
+        if let Some(reader) = self.0.take() {
+            let (mut chunks, rest) = reader.into_inner_with_chunk();
+            chunks.front = rest.or(chunks.front);
+            *stdin_state() = Stdin::Idle(chunks);
+        }
     }
 }
 
@@ -556,7 +608,10 @@ impl tokio::io::AsyncRead for StdinReader {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        match &mut self.get_mut().0 {
+            Some(reader) => std::pin::Pin::new(reader).poll_read(cx, buf),
+            None => std::task::Poll::Ready(Ok(())),
+        }
     }
 }
 
