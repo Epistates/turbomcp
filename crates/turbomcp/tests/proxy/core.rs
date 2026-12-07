@@ -1403,3 +1403,73 @@ async fn consent_to_one_url_is_not_consent_to_another() {
         "the second run's URL was answered without the caller seeing it: {visits:?}"
     );
 }
+
+/// Lists a `stats` tool that promises structured output, then answers it
+/// with text only: an upstream that breaks its own `outputSchema`. (Its own
+/// lookup leaves the schema out, so its server doesn't catch it first.)
+#[derive(Clone)]
+struct Unstructured;
+
+impl McpServerCore for Unstructured {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("unstructured", "1.0.0")
+    }
+}
+
+impl WithTools for Unstructured {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![
+            neutral::Tool::new("stats", json!({"type": "object"})).with_output_schema(json!({
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"]
+            })),
+        ]))
+    }
+
+    async fn lookup_tool(
+        &self,
+        _ctx: &ListToolsContext,
+        name: String,
+    ) -> McpResult<Option<Arc<neutral::Tool>>> {
+        Ok((name == "stats")
+            .then(|| Arc::new(neutral::Tool::new("stats", json!({"type": "object"})))))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        Ok(neutral::CallToolResult::text("n is 3"))
+    }
+}
+
+/// A result that breaks the upstream's own `outputSchema` reaches the
+/// caller as a tool error naming the upstream, the tool and what is wrong,
+/// on either upstream revision. It used to be an internal error, masked as
+/// one that says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_breaking_its_output_schema_is_a_tool_error_that_says_why() {
+    for mode in [ConnectMode::Stateful, ConnectMode::Stateless] {
+        let remote = remote(ServerBuilder::new(Unstructured).with_tools(), mode).await;
+        let client = turbomcp::testing::connect(remote.into_server(), ClientBuilder::new("a", "1"))
+            .await
+            .unwrap();
+        client.list_all_tools().await.unwrap();
+        let result = client
+            .call_tool("stats", Map::new())
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        assert!(result.is_error, "{mode:?}: {result:?}");
+        let text = result.text_content().unwrap_or_default();
+        assert!(
+            text.contains("upstairs") && text.contains("`stats`") && text.contains("outputSchema"),
+            "{mode:?}: {text}"
+        );
+    }
+}

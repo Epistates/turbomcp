@@ -1250,9 +1250,35 @@ impl WithTools for RemoteServer {
     ) -> McpResult<neutral::CallToolResult> {
         let link = self.link(&ctx.base).await?;
         let forwarded = self.forwarded(&link, &ctx.base, &ctx.progress, &ctx.client);
+        let name = params.name.clone();
         let call = link
             .client
             .call_tool_with(params.name, params.arguments, &forwarded.options);
+        // A result the upstream's own outputSchema refuses, or one the
+        // gateway can't read, is that call's failure. The caller is told so
+        // as a tool error it can read (exempt from the schema, which the
+        // gateway, as a server, must otherwise honor), not as a masked
+        // internal error that says nothing.
+        let call = async {
+            let failed = |what: String| {
+                tracing::warn!(upstream = %self.inner.label, tool = %name, "{what}");
+                Ok(neutral::CallToolResult::error(format!(
+                    "upstream {}: {what}",
+                    self.inner.label
+                )))
+            };
+            match call.await {
+                Err(turbomcp_client::ClientError::OutputSchema { tool, reason }) => {
+                    failed(format!(
+                        "tool `{tool}` returned a result that breaks its outputSchema: {reason}"
+                    ))
+                }
+                Err(turbomcp_client::ClientError::Decode(why)) => failed(format!(
+                    "tool `{name}` returned a result that isn't a valid tool result: {why}"
+                )),
+                other => other,
+            }
+        };
         self.forward(&link, &forwarded, call).await
     }
 }
