@@ -422,7 +422,12 @@ impl EventStore for InMemoryEventStore {
                 self.make_room_for_a_stream(logs);
                 let created = logs.next_created;
                 logs.next_created += 1;
-                let log = StreamLog::new(created);
+                let mut log = StreamLog::new(created);
+                // A stream's events start at 1. One that arrives here later
+                // lost its log (evicted while running), and the events before
+                // this one with it: a resume from among them is refused, not
+                // served with a gap.
+                log.dropped_through = seq.saturating_sub(1);
                 // The session's key is allocated once, not with every stream.
                 match logs.sessions.get_mut(session) {
                     Some(streams) => {
@@ -1299,6 +1304,32 @@ mod tests {
         assert_eq!(held, 0, "{held} messages held for nobody");
         recorder.finish().await;
         assert_eq!(store.lock().streams, 0, "nor does the store");
+    }
+
+    /// A running stream evicted to make room, then recorded to again, starts
+    /// over in the store. A resume from before the eviction would skip what
+    /// went with it, so it is refused, as any other gap is.
+    #[tokio::test]
+    async fn a_stream_recreated_after_eviction_refuses_a_resume_across_the_gap() {
+        let store = InMemoryEventStore::new().with_max_streams(2);
+        for seq in 1..=10 {
+            store.append("s", "a", seq, &note(seq)).await.unwrap();
+        }
+        store.append("t", "x", 1, &note(1)).await.unwrap();
+        store.append("t", "y", 1, &note(1)).await.unwrap();
+        assert!(store.lock().get("s", "a").is_none(), "evicted");
+
+        store.append("s", "a", 11, &note(11)).await.unwrap();
+        assert!(
+            store.replay("s", "a", 5, u64::MAX).await.unwrap().is_none(),
+            "events 6 to 10 are gone"
+        );
+        let seqs = |events: Vec<StoredEvent>| events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(
+            seqs(store.replay("s", "a", 10, u64::MAX).await.unwrap().unwrap()),
+            [11],
+            "a client that saw 10 misses nothing"
+        );
     }
 
     /// A held stream reaches the store only once published, whether that
