@@ -62,6 +62,12 @@ pub struct HandlerContext {
     /// or the connection closes; the handler's future is dropped then too,
     /// so this is for work it spawned.
     pub cancellation: turbomcp_core::CancellationToken,
+    /// For a URL-mode elicitation, the URL the client checked, parsed (the
+    /// request's `url` is its canonical form). The spec asks a client to
+    /// show which domain the user is sent to and to warn about Punycode:
+    /// [`host_str`](url::Url::host_str) is that domain, and an
+    /// internationalized one is in Punycode, its labels starting `xn--`.
+    pub url: Option<url::Url>,
 }
 
 impl HandlerContext {
@@ -80,6 +86,7 @@ impl HandlerContext {
                 .cloned()
                 .unwrap_or_default(),
             cancellation,
+            url: None,
         }
     }
 
@@ -125,6 +132,20 @@ pub trait ElicitationHandler: Send + Sync + 'static {
     /// Present a URL-mode elicitation. Only called when
     /// [`supports_url_mode`](Self::supports_url_mode) is `true`; the default
     /// declines, which is the honest answer for a client that cannot navigate.
+    ///
+    /// `request.url` has been checked (an `http` or `https` URL with a host
+    /// and no credentials) and is in canonical form, and
+    /// [`ctx.url`](HandlerContext::url) is the same URL parsed: show the user
+    /// its domain, and warn when that is Punycode (`xn--`).
+    ///
+    /// When to return depends on the revision
+    /// ([`ctx.protocol_version`](HandlerContext::protocol_version)). On
+    /// `2026-07-28`, return once the user says they are done, not when the
+    /// browser opens: an `Accept` retries the call at once, and a server
+    /// whose interaction hasn't finished asks again, up to the client's
+    /// round limit. On `2025-11-25`, `Accept` says the user agreed to go,
+    /// and the server reports the end through
+    /// [`on_elicitation_complete`](Self::on_elicitation_complete).
     async fn elicit_url(
         &self,
         ctx: &HandlerContext,
@@ -543,8 +564,13 @@ async fn dispatch_server_request_inner(
                             "this client did not declare elicitation.url",
                         ));
                     }
+                    let (request, url) = parse_elicit_url_params(params, version)?;
+                    let ctx = HandlerContext {
+                        url: Some(url),
+                        ..ctx.clone()
+                    };
                     let outcome = handler
-                        .elicit_url(ctx, parse_elicit_url_params(params, version)?)
+                        .elicit_url(&ctx, request)
                         .await
                         .map_err(handler_error)?;
                     // A URL-mode answer carries no content: the form, if any,
@@ -647,10 +673,16 @@ fn not_supported(method: &str) -> JsonRpcError {
 /// fields `version`'s schema requires. `2025-11-25` requires `elicitationId`,
 /// which its `notifications/elicitation/complete` refers back to; the
 /// `2026-07-28` schema has neither, and `2025-06-18` has no URL mode at all.
+///
+/// The URL handed on is the one checked, in its canonical (WHATWG) form,
+/// with the parsed URL beside it. The raw string can read differently from
+/// what was checked: `https://evil.example\@good.example/` has the host
+/// `evil.example` (`\` is a path separator), and a person reads
+/// `@good.example`.
 fn parse_elicit_url_params(
     params: Option<Value>,
     version: &ProtocolVersion,
-) -> Result<neutral::ElicitUrlParams, JsonRpcError> {
+) -> Result<(neutral::ElicitUrlParams, url::Url), JsonRpcError> {
     if matches!(version, ProtocolVersion::V2025_06_18) {
         return Err(invalid_params(
             "2025-06-18 has no url-mode elicitation; its only mode is the form",
@@ -717,11 +749,12 @@ fn parse_elicit_url_params(
             "url-mode elicitation `url` must not contain embedded userinfo credentials",
         ));
     }
-    let request = neutral::ElicitUrlParams::new(message, url);
-    Ok(match id {
+    let request = neutral::ElicitUrlParams::new(message, parsed.as_str());
+    let request = match id {
         Some(id) => request.with_elicitation_id(id),
         None => request,
-    })
+    };
+    Ok((request, parsed))
 }
 
 /// Compile a schema a server sent: its regular expressions are held to the
@@ -1249,6 +1282,65 @@ mod must_tests {
             Some(&params),
         );
         assert!(!handlers.claim_elicitation("eid-1"));
+    }
+
+    /// The handler gets the URL that was validated, in its canonical form,
+    /// and the parsed URL to show the domain from. It used to get the raw
+    /// string: `https://evil.example\@good.example/` passes the userinfo
+    /// check (WHATWG reads `\` as `/`, so the host is `evil.example`), but a
+    /// person reads `@good.example` as where they are going.
+    #[tokio::test]
+    async fn a_url_elicitation_hands_over_the_url_that_was_checked() {
+        #[derive(Default)]
+        struct UrlSpy {
+            seen: Mutex<Option<(String, Option<String>)>>,
+        }
+        #[async_trait]
+        impl ElicitationHandler for UrlSpy {
+            async fn elicit(
+                &self,
+                _ctx: &HandlerContext,
+                _r: neutral::ElicitParams,
+            ) -> ClientResult<neutral::ElicitOutcome> {
+                unreachable!("url mode only")
+            }
+            fn supports_url_mode(&self) -> bool {
+                true
+            }
+            async fn elicit_url(
+                &self,
+                ctx: &HandlerContext,
+                request: neutral::ElicitUrlParams,
+            ) -> ClientResult<neutral::ElicitOutcome> {
+                let host = ctx
+                    .url
+                    .as_ref()
+                    .and_then(|u| u.host_str().map(str::to_owned));
+                *self.seen.lock() = Some((request.url, host));
+                Ok(neutral::ElicitOutcome::new(
+                    neutral::ElicitAction::Decline,
+                    Map::new(),
+                ))
+            }
+        }
+
+        let spy = Arc::new(UrlSpy::default());
+        let handlers = ClientHandlers {
+            elicitation: Some(Arc::clone(&spy) as Arc<dyn ElicitationHandler>),
+            ..ClientHandlers::default()
+        };
+        let params = json!({
+            "mode": "url",
+            "message": "Sign in",
+            "url": "https://Evil.Example\\@good.example/",
+            "elicitationId": "eid-3",
+        });
+        dispatch(&handlers, request::ELICITATION_CREATE, Some(params))
+            .await
+            .expect("answered");
+        let (url, host) = spy.seen.lock().take().expect("the handler ran");
+        assert_eq!(url, "https://evil.example/@good.example/");
+        assert_eq!(host.as_deref(), Some("evil.example"));
     }
 
     /// A client that declared no URL mode refuses URL-mode requests, so no
