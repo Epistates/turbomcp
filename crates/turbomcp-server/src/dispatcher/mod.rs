@@ -410,7 +410,7 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
         })
     }
     /// One ownership check and one read of the session, which the request
-    /// then carries (see [`AdmittedSession`]), where a separate ownership
+    /// then carries (an `AdmittedSession`), where a separate ownership
     /// check, version lookup and the request's own read took four.
     fn admit<'a>(
         &'a self,
