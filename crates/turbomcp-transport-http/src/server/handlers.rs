@@ -76,6 +76,14 @@ where
     if let Some(rejection) = enforce_rate_limit(&state, subject.as_deref(), client_ip).await {
         return rejection;
     }
+    // The caller's share of the admission pool, held with the request's
+    // slot: by a call that runs on after its client leaves too, so one
+    // caller's abandoned calls can't fill the pool.
+    let client = client_key(subject.as_deref(), client_ip);
+    match state.request_budget.admit(client.clone()) {
+        Ok(share) => admission.charge(share),
+        Err(rejection) => return *rejection,
+    }
 
     // Over `max_body_bytes`, or cut off: answered as JSON-RPC (a `2026-07-28`
     // client reads a non-JSON `4xx` as a legacy server), keeping the status.
@@ -239,18 +247,29 @@ where
     }
     let mut minted_session = None;
     if is_initialize {
-        let sid = uuid::Uuid::new_v4().to_string();
-        ext.insert(SessionId::new(sid.as_str()));
-        minted_session = Some(sid);
+        // A server that serves only `2026-07-28` has no session to give ("do
+        // not mint or echo session IDs"): the dispatcher refuses the
+        // handshake, naming the revisions it serves.
+        if state.serves_sessions() {
+            let sid = uuid::Uuid::new_v4().to_string();
+            ext.insert(SessionId::new(sid.as_str()));
+            minted_session = Some(sid);
+        }
     } else if let Some(sid) = session_header {
         let session = SessionId::new(sid);
-        if let Some(terminator) = &state.session_terminator {
-            match terminator.owns(&session, subject.as_deref()).await {
-                Ok(true) => {}
-                Ok(false) => return session_not_found(request_id(&msg).as_ref()),
+        // One call answers whether the caller owns the session and what it
+        // negotiated, and hands the request what the server read for it.
+        let stored = match &state.session_terminator {
+            Some(terminator) => match terminator.admit(&session, subject.as_deref()).await {
+                Ok(Some(view)) => {
+                    ext.extend(&view.extensions);
+                    view.version
+                }
+                Ok(None) => return session_not_found(request_id(&msg).as_ref()),
                 Err(e) => return protocol_error_response(&e, request_id(&msg)),
-            }
-        }
+            },
+            None => None,
+        };
         if !message_has_version(&msg) {
             // What this session actually negotiated, in preference order:
             //
@@ -267,10 +286,6 @@ where
             //    backend cannot look up.
             // 3. `2025-11-25`, which keeps tolerant clients (rmcp, Codex)
             //    working when neither is available.
-            let stored = match &state.session_terminator {
-                Some(t) => t.negotiated_version(&session).await,
-                None => None,
-            };
             let session_version = stored
                 .or_else(|| header_version.map(ProtocolVersion::from_wire))
                 .filter(ProtocolVersion::is_stateful)
@@ -290,6 +305,17 @@ where
         // gateway counts as a working call. `server/discover`, like
         // `initialize`, is how a client finds out which of the two it is
         // talking to, so it needs neither.
+        //
+        // An endpoint with no sessions to offer names what is actually
+        // missing: the header 2026-07-28 requires, a header-validation
+        // failure ("initialize a session" points a client at a handshake
+        // this server refuses).
+        if !state.serves_sessions() {
+            return header_mismatch_rejection(
+                request_id(&msg).as_ref(),
+                "missing required MCP-Protocol-Version header",
+            );
+        }
         return session_required_rejection(request_id(&msg).as_ref());
     }
 
@@ -316,7 +342,6 @@ where
         if lapsed {
             return lapsed_token_rejection(state.authenticator.as_deref());
         }
-        let client = client_key(subject.as_deref(), client_ip);
         return listen_sse(&state, request, client, expiry, &admission).await;
     }
 
@@ -753,11 +778,13 @@ where
 /// `GET` with `Last-Event-ID` on a session with an event store: replay the
 /// named stream after that event, then follow it live while its call (or,
 /// for the session's `GET` stream, the stream itself) runs. `slot` is the
-/// connection's place in the stream budget.
+/// connection's place in the stream budget. Polling cuts the connection only
+/// when `pollable`: a `2025-06-18` stream runs to its response.
 pub(super) async fn resume_stream<S>(
     state: &HttpState<S>,
     session: &str,
     last_event_id: &str,
+    pollable: bool,
     slot: StreamSlot,
 ) -> Response {
     let Some(store) = state.event_store.as_deref() else {
@@ -773,7 +800,7 @@ pub(super) async fn resume_stream<S>(
             false,
             events.into_iter().map(|e| (e.seq, e.message)).collect(),
             live,
-            (state.sse_keepalive, state.sse_polling),
+            (state.sse_keepalive, state.sse_polling.filter(|_| pollable)),
             Some(Box::new(slot)),
         ),
         Ok(None) => unknown_event_rejection(last_event_id),
@@ -848,16 +875,28 @@ where
     if state.authenticator.is_some() && state.session_terminator.is_none() {
         return sessions_need_an_owner();
     }
-    if let Some(terminator) = &state.session_terminator {
-        match terminator
-            .owns(&SessionId::new(sid), subject.as_deref())
+    let stored = match &state.session_terminator {
+        Some(terminator) => match terminator
+            .admit(&SessionId::new(sid), subject.as_deref())
             .await
         {
-            Ok(true) => {}
-            Ok(false) => return session_not_found(None),
+            Ok(Some(view)) => view.version,
+            Ok(None) => return session_not_found(None),
             Err(e) => return protocol_error_response(&e, None),
-        }
-    }
+        },
+        None => None,
+    };
+    // A `2025-06-18` stream is neither primed (its client may parse the
+    // empty `data` as JSON) nor cut for polling (that revision's streams run
+    // to their responses), by what the session negotiated, or failing that,
+    // what the header says.
+    let session_version = stored.or_else(|| {
+        version_header(&headers)
+            .ok()
+            .flatten()
+            .map(ProtocolVersion::from_wire)
+    });
+    let unprimed = session_version == Some(ProtocolVersion::V2025_06_18);
     let client = client_key(subject.as_deref(), client_ip);
     let slot = match state.stream_budget.admit(client.clone()) {
         Ok(slot) => slot,
@@ -878,18 +917,12 @@ where
             None => None,
         };
         admission.release();
+        let prime = !unprimed;
         return until(
             expiry,
             match last_event {
-                Some(last) => resume_stream(&state, sid, last, slot).await,
+                Some(last) => resume_stream(&state, sid, last, prime, slot).await,
                 None => {
-                    // Primed on `2025-11-25` only, as a POST's stream is.
-                    let prime = headers
-                        .get(&headers::PROTOCOL_VERSION)
-                        .and_then(|v| v.to_str().ok())
-                        .is_none_or(|v| {
-                            ProtocolVersion::from_wire(v) != ProtocolVersion::V2025_06_18
-                        });
                     resumable_get(&state, store, sid, subject.as_deref(), prime, slot, client).await
                 }
             },
@@ -1055,7 +1088,7 @@ pub(super) async fn resumable_get<S>(
         prime,
         Vec::new(),
         Some(events),
-        (state.sse_keepalive, state.sse_polling),
+        (state.sse_keepalive, state.sse_polling.filter(|_| prime)),
         Some(Box::new(slot)),
     )
 }

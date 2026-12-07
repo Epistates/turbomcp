@@ -3,6 +3,8 @@
 //! comments between (the "survives a buffering proxy" exit piece), JSON error
 //! bodies for rejected listens, and pruning when a stream is dropped.
 
+#![cfg(feature = "server")]
+
 use std::time::Duration;
 
 use axum::body::Body;
@@ -42,6 +44,20 @@ impl WithTools for Watched {
         _params: neutral::CallToolParams,
     ) -> McpResult<neutral::CallToolResult> {
         Ok(neutral::CallToolResult::text("ok"))
+    }
+}
+
+/// A server that serves only `2026-07-28`, which has no sessions.
+#[derive(Clone)]
+struct ModernOnly;
+
+impl McpServerCore for ModernOnly {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("modern-only", "0.1.0")
+    }
+
+    fn supported_versions(&self) -> &'static [ProtocolVersion] {
+        &[ProtocolVersion::V2026_07_28]
     }
 }
 
@@ -490,8 +506,10 @@ async fn get_without_session_header_stays_405() {
     let resp = app_dual.oneshot(req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    let (app_stateless, _notifier) =
-        app(HttpConfig::new().with_supported_versions(vec![ProtocolVersion::V2026_07_28]));
+    let app_stateless = service(
+        turbomcp_server::Server::new(VersionDispatcher::new(ModernOnly, MethodRouter::new())),
+        HttpConfig::new(),
+    );
     let resp = app_stateless.oneshot(req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }

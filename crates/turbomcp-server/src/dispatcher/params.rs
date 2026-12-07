@@ -44,8 +44,17 @@ pub(super) async fn legacy_context(
         return Ok(Err(JsonRpcResponse::error(req.id.clone(), err).into()));
     };
     let sid = session.as_str();
-    let Some(state) = sessions.get(session).await? else {
-        return Err(ProtocolError::UnknownSession(sid.to_owned()));
+    // The transport admitted the request on this session, and read it then.
+    let admitted = ext
+        .get::<super::AdmittedSession>()
+        .filter(|admitted| admitted.id == *session)
+        .map(|admitted| Arc::clone(&admitted.state));
+    let state = match admitted {
+        Some(state) => state,
+        None => match sessions.get(session).await? {
+            Some(state) => state,
+            None => return Err(ProtocolError::UnknownSession(sid.to_owned())),
+        },
     };
     let identity = ext.get::<Identity>().cloned().unwrap_or_default();
     if state.owner != identity.principal_key() {

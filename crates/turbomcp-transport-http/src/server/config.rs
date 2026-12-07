@@ -7,7 +7,6 @@ use axum::http::{HeaderValue, Method, header};
 use ipnet::IpNet;
 use tokio_util::task::TaskTracker;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
-use turbomcp_core::ProtocolVersion;
 use turbomcp_service::{AsyncRateLimiter, CancellationToken, HttpAuthenticator, SessionTerminator};
 
 #[cfg(any(feature = "websocket", feature = "websocket-server"))]
@@ -100,6 +99,7 @@ pub struct HttpConfig {
     pub(super) max_connections_per_ip: usize,
     pub(super) header_read_timeout: Duration,
     pub(super) max_concurrent_requests: usize,
+    pub(super) max_in_flight_per_client: usize,
     pub(super) max_streams: usize,
     pub(super) max_streams_per_client: usize,
     pub(super) max_detached_streams: usize,
@@ -117,7 +117,6 @@ pub struct HttpConfig {
     pub(super) ip_rate_limiter: Option<Arc<dyn AsyncRateLimiter>>,
     pub(super) session_terminator: Option<Arc<dyn SessionTerminator>>,
     pub(super) trusted_proxies: Vec<IpNet>,
-    pub(super) supported_versions: Option<Vec<ProtocolVersion>>,
     pub(super) health_path: Option<String>,
     pub(super) server_card: Option<turbomcp_protocol::server_card::ServerCard>,
     pub(super) calls: TaskTracker,
@@ -153,6 +152,7 @@ impl core::fmt::Debug for HttpConfig {
         let mut f = f.debug_struct("HttpConfig");
         f.field("path", &self.path)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_in_flight_per_client", &self.max_in_flight_per_client)
             .field("max_streams", &self.max_streams)
             .field("max_streams_per_client", &self.max_streams_per_client)
             .field("max_body_bytes", &self.max_body_bytes)
@@ -165,7 +165,6 @@ impl core::fmt::Debug for HttpConfig {
             .field("ip_rate_limiter", &self.ip_rate_limiter.is_some())
             .field("session_terminator", &self.session_terminator.is_some())
             .field("trusted_proxies", &self.trusted_proxies)
-            .field("supported_versions", &self.supported_versions)
             .field("health_path", &self.health_path)
             .field("event_store", &self.event_store.is_some())
             .field("sse_polling", &self.sse_polling)
@@ -183,6 +182,7 @@ impl Default for HttpConfig {
             max_connections_per_ip: 128,
             header_read_timeout: Duration::from_secs(30),
             max_concurrent_requests: 1024,
+            max_in_flight_per_client: 256,
             max_streams: 1024,
             max_streams_per_client: 64,
             max_detached_streams: 256,
@@ -200,7 +200,6 @@ impl Default for HttpConfig {
             ip_rate_limiter: None,
             session_terminator: None,
             trusted_proxies: Vec::new(),
-            supported_versions: None,
             health_path: None,
             server_card: None,
             calls: TaskTracker::new(),
@@ -217,20 +216,6 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
-    /// The revisions this endpoint serves, for the `MCP-Protocol-Version`
-    /// check: "if the server receives a request with an invalid **or
-    /// unsupported** `MCP-Protocol-Version`, it MUST respond with `400 Bad
-    /// Request`".
-    ///
-    /// Defaults to what the server serves, so `#[server(protocols("2025-06-18"))]`
-    /// refuses a `2025-11-25` header instead of advertising a version it does
-    /// not serve. Set it only to narrow the endpoint further.
-    #[must_use]
-    pub fn with_supported_versions(mut self, versions: Vec<ProtocolVersion>) -> Self {
-        self.supported_versions = Some(versions);
-        self
-    }
-
     /// Bound requests in flight (default 1024): from admission until the
     /// response has been sent, including a tool call whose response streams.
     /// Over it, a request gets `503` + `Retry-After`.
@@ -246,6 +231,26 @@ impl HttpConfig {
     #[must_use]
     pub fn with_max_in_flight(mut self, limit: usize) -> Self {
         self.max_concurrent_requests = limit.max(1);
+        self
+    }
+
+    /// Bound the `POST` requests one caller may have in flight (default
+    /// 256, a quarter of the [default pool](Self::with_max_in_flight)): per
+    /// authenticated subject, or per client IP for anonymous callers (an
+    /// IPv6 client by its `/64`; see
+    /// [`with_trusted_proxies`](Self::with_trusted_proxies)). Over it, a
+    /// request gets `429` + `Retry-After`. A call on a session that runs on
+    /// after its client hangs up keeps its place, so without this one client
+    /// could start slow calls, disconnect, and leave every other client
+    /// refused until they finished. A caller with neither an identity nor a
+    /// peer address is held to [`with_max_in_flight`](Self::with_max_in_flight)
+    /// only.
+    ///
+    /// Raise it for a caller that carries many users under one identity (a
+    /// gateway with a shared credential).
+    #[must_use]
+    pub fn with_max_in_flight_per_client(mut self, limit: usize) -> Self {
+        self.max_in_flight_per_client = limit.max(1);
         self
     }
 
@@ -344,8 +349,10 @@ impl HttpConfig {
     /// How long a connection may take to send a request's headers, counted
     /// from when it is ready for one, so it also bounds an idle keep-alive
     /// connection (default 30 s). A peer sending a byte every few seconds is
-    /// closed instead of holding a connection open indefinitely. Applies to
-    /// the listener [`Http`](crate::Http) runs.
+    /// closed instead of holding a connection open indefinitely. An HTTP/2
+    /// connection with no request open for this long is closed as well, and
+    /// one whose peer stops answering pings. Applies to the listener
+    /// [`Http`](crate::Http) runs.
     #[must_use]
     pub fn with_header_read_timeout(mut self, timeout: Duration) -> Self {
         self.header_read_timeout = timeout;
@@ -413,7 +420,9 @@ impl HttpConfig {
 
     /// Add an allowed `Host`: a host (`mcp.example.com`, `localhost`), which
     /// matches it on any port, or a host and port (`localhost:8080`), which
-    /// matches only that port. By default any `Host` is accepted; once at least one
+    /// matches only that port. By default, an endpoint that [`Http`](crate::Http)
+    /// serves on a loopback address accepts only `localhost`, `127.0.0.1` and
+    /// `[::1]`, and any other endpoint accepts any `Host`. Once at least one
     /// host is allow-listed, a request whose `Host` isn't listed is rejected
     /// with `403`. Combined with [`with_allowed_origin`](Self::with_allowed_origin) this
     /// hardens the server against DNS-rebinding (a spoofed `Host`/`Origin` from
@@ -560,8 +569,11 @@ impl HttpConfig {
     /// `{"status":"draining"}` once shutdown begins, so a load balancer stops
     /// sending new traffic before connections are closed. It needs no
     /// authentication and passes the Origin and Host checks untouched (a load
-    /// balancer sends neither), but it is still subject to the request
-    /// limit, so an endpoint too busy to admit it reads as unhealthy.
+    /// balancer sends neither). It also skips the per-IP rate limit, the
+    /// request pool and the request timeout, so an orchestrator's probes
+    /// still answer when the endpoint is saturated. A connection that carries
+    /// it still counts toward
+    /// [`with_max_connections_per_ip`](Self::with_max_connections_per_ip).
     #[must_use]
     pub fn with_health_check(mut self, path: impl Into<String>) -> Self {
         self.health_path = Some(path.into());

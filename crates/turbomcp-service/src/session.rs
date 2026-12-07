@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use turbomcp_core::{ProtocolVersion, SessionId};
+use turbomcp_core::{Extensions, ProtocolVersion, SessionId};
 
 use crate::ProtocolError;
 
@@ -21,9 +21,40 @@ use crate::ProtocolError;
 pub type TerminateFuture<'a> =
     Pin<Box<dyn Future<Output = Result<bool, ProtocolError>> + Send + 'a>>;
 
-/// Boxed future returned by [`SessionTerminator::negotiated_version`].
-pub type SessionVersionFuture<'a> =
-    Pin<Box<dyn Future<Output = Option<ProtocolVersion>> + Send + 'a>>;
+/// Boxed future returned by [`SessionTerminator::admit`]: `None` when the
+/// request may not use the session (it doesn't exist, or the caller doesn't
+/// own it). `Err` is the session store failing.
+pub type SessionAdmitFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<SessionView>, ProtocolError>> + Send + 'a>>;
+
+/// What a transport learns about a session when it admits a request on it.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct SessionView {
+    /// The revision the session negotiated at `initialize`, if it is known.
+    ///
+    /// The transports spec has the server fall back to assuming a version
+    /// only when it "has no other way to identify the version — for example,
+    /// by relying on the protocol version negotiated during initialization".
+    /// A live session *is* that other way, and it outranks the header: the
+    /// handshake is what the two ends agreed on.
+    pub version: Option<ProtocolVersion>,
+    /// What the server wants the request to carry about the session, opaque
+    /// to the transport, which attaches it to the request: what the server
+    /// read to admit it, so the request needn't read it again.
+    pub extensions: Extensions,
+}
+
+impl SessionView {
+    /// A session that negotiated `version`, if it is known.
+    #[must_use]
+    pub fn new(version: Option<ProtocolVersion>) -> Self {
+        Self {
+            version,
+            extensions: Extensions::new(),
+        }
+    }
+}
 
 /// Terminates a server session by id (backs HTTP `DELETE`). Implemented by the
 /// dispatcher (it drops the session state *and* its subscription routes);
@@ -45,17 +76,27 @@ pub trait SessionTerminator: Send + Sync {
     fn owns<'a>(&'a self, session_id: &'a SessionId, owner: Option<&'a str>)
     -> TerminateFuture<'a>;
 
-    /// The revision this session negotiated at `initialize`, if it is known.
+    /// Admit a request `owner` sent on `session_id`, as [`owns`](Self::owns)
+    /// does (a match keeps the session alive, a mismatch must not), and say
+    /// what the request should know of the session.
     ///
-    /// The transports spec has the server fall back to assuming a version only
-    /// when it "has no other way to identify the version — for example, by
-    /// relying on the protocol version negotiated during initialization". A
-    /// live session *is* that other way, and it outranks the header: the
-    /// handshake is what the two ends agreed on.
+    /// A transport calls this for each request on a session, in place of
+    /// separate ownership and version lookups: with a store across the
+    /// network, each lookup is a round trip.
     ///
-    /// Defaults to `None`, which leaves the header as the only signal.
-    fn negotiated_version<'a>(&'a self, session_id: &'a SessionId) -> SessionVersionFuture<'a> {
-        let _ = session_id;
-        Box::pin(async { None })
+    /// Defaults to [`owns`](Self::owns), knowing nothing more of the
+    /// session, which leaves the request's header as the only sign of its
+    /// revision.
+    fn admit<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        owner: Option<&'a str>,
+    ) -> SessionAdmitFuture<'a> {
+        Box::pin(async move {
+            Ok(self
+                .owns(session_id, owner)
+                .await?
+                .then(SessionView::default))
+        })
     }
 }

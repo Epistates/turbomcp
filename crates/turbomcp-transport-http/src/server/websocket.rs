@@ -171,9 +171,10 @@ impl WebSocketConfig {
         })
     }
 
-    /// Wait (up to `budget`) for every connection to finish draining.
-    pub(super) async fn drained(&self, budget: Duration) {
-        self.budget.drained(budget).await;
+    /// Wait, until `deadline` at the latest, for every connection to finish
+    /// draining.
+    pub(super) async fn drained_by(&self, deadline: tokio::time::Instant) {
+        self.budget.drained_by(deadline).await;
     }
 }
 

@@ -1,6 +1,8 @@
 //! SEP-2127: the Server Card at `GET {path}/server-card`, filled from the
 //! running server, open to every origin, cached and revalidated.
 
+#![cfg(feature = "server")]
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
