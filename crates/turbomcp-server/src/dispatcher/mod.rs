@@ -154,6 +154,8 @@ struct Shared {
     cancellation_grace: Option<std::time::Duration>,
     /// `2025-11-25` `execution.taskSupport` for a tool that declares none.
     undeclared_tasks: TaskSupport,
+    /// The server's identity as `2026-07-28` results carry it.
+    server_info: Arc<handshake::ServerInfoMeta>,
 }
 
 /// What a server runs when a client's roots change. See
@@ -621,6 +623,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
                 cancellation: config.cancellation,
                 cancellation_grace: config.cancellation_grace,
                 undeclared_tasks: config.undeclared_tasks,
+                server_info: Arc::default(),
             },
         };
         dispatcher.warn_on_public_per_caller_results();
@@ -837,6 +840,7 @@ async fn handle<S: McpServerCore>(
                 VersionRoute::Modern
             )
             .then(|| server.server_info());
+            let server_info = Arc::clone(&shared.server_info);
             // Everything the handler sends on the request's behalf (progress,
             // logs) stops when it is answered: see `RequestLifetime`.
             let (lifetime, _ended) = crate::subscriptions::RequestLifetime::start();
@@ -1001,7 +1005,7 @@ async fn handle<S: McpServerCore>(
                 return Ok(None);
             }
             let mut out = out?;
-            if let Some(identity) = identity {
+            if let Some(identity) = identity.and_then(|i| server_info.render(i)) {
                 handshake::stamp_server_info(&mut out, identity);
             }
             Ok(Some(out))

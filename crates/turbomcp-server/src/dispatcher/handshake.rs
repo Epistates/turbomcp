@@ -418,10 +418,29 @@ fn build_discover_result<S: McpServerCore>(
     }
 }
 
+/// The server's identity as a `2026-07-28` result's `_meta` carries it,
+/// rendered when it changes rather than for every result: the server's
+/// `server_info()` is asked each time, and its answer compared with the last.
+#[derive(Default)]
+pub(super) struct ServerInfoMeta(parking_lot::RwLock<Option<(Implementation, Value)>>);
+
+impl ServerInfoMeta {
+    pub(super) fn render(&self, identity: Implementation) -> Option<Value> {
+        if let Some((last, value)) = self.0.read().as_ref()
+            && *last == identity
+        {
+            return Some(value.clone());
+        }
+        let value = serde_json::to_value(to_draft_impl(identity.clone())).ok()?;
+        *self.0.write() = Some((identity, value.clone()));
+        Some(value)
+    }
+}
+
 /// Put the server's identity in a `2026-07-28` success result's `_meta`
 /// (`io.modelcontextprotocol/serverInfo`), unless the result already names
 /// one: a gateway relaying an upstream's result keeps the upstream's word.
-pub(super) fn stamp_server_info(msg: &mut JsonRpcMessage, identity: Implementation) {
+pub(super) fn stamp_server_info(msg: &mut JsonRpcMessage, identity: Value) {
     let JsonRpcMessage::Response(response) = msg else {
         return;
     };
@@ -433,7 +452,6 @@ pub(super) fn stamp_server_info(msg: &mut JsonRpcMessage, identity: Implementati
         .or_insert_with(|| Value::Object(Map::new()));
     if let Value::Object(meta) = meta
         && !meta.contains_key(meta::keys::SERVER_INFO)
-        && let Ok(identity) = serde_json::to_value(to_draft_impl(identity))
     {
         meta.insert(meta::keys::SERVER_INFO.to_owned(), identity);
     }
