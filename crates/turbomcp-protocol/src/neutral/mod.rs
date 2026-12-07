@@ -32,13 +32,15 @@ use crate::v2026_07_28::types as v0728;
 /// [`ProtocolVersion::SUPPORTED`] have a wire form here; any other version is
 /// an error, never a payload shaped for a revision the peer didn't agree to.
 pub trait WireType: Sized {
-    /// Render this neutral value to its JSON wire form for `version`.
+    /// Render this neutral value to its JSON wire form for `version`,
+    /// consuming it: the per-revision conversions take the value by move, so
+    /// a caller holding a reference clones only when it must.
     ///
     /// # Errors
     /// [`McpError::UnsupportedProtocolVersion`] for a version outside
     /// [`ProtocolVersion::SUPPORTED`], or [`McpError::Internal`] if
     /// serialization fails.
-    fn to_wire_value(&self, version: &ProtocolVersion) -> Result<Value, McpError>;
+    fn into_wire_value(self, version: &ProtocolVersion) -> Result<Value, McpError>;
 
     /// Parse a neutral value from its JSON wire form for `version`.
     ///
@@ -63,16 +65,16 @@ fn no_wire_form(version: &ProtocolVersion) -> McpError {
 macro_rules! impl_wire_type {
     ($neutral:ty, $wire:ident) => {
         impl WireType for $neutral {
-            fn to_wire_value(&self, version: &ProtocolVersion) -> Result<Value, McpError> {
+            fn into_wire_value(self, version: &ProtocolVersion) -> Result<Value, McpError> {
                 match version {
                     ProtocolVersion::V2025_06_18 => {
-                        serde_json::to_value(v06::$wire::from(self.clone())).map_err(Into::into)
+                        serde_json::to_value(v06::$wire::from(self)).map_err(Into::into)
                     }
                     ProtocolVersion::V2025_11_25 => {
-                        serde_json::to_value(legacy::$wire::from(self.clone())).map_err(Into::into)
+                        serde_json::to_value(legacy::$wire::from(self)).map_err(Into::into)
                     }
                     ProtocolVersion::V2026_07_28 => {
-                        serde_json::to_value(v0728::$wire::from(self.clone())).map_err(Into::into)
+                        serde_json::to_value(v0728::$wire::from(self)).map_err(Into::into)
                     }
                     other => Err(no_wire_form(other)),
                 }

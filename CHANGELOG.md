@@ -79,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`turbomcp_protocol::neutral::WireType`** (`turbomcp-protocol`). Renders a neutral tool, resource, prompt, content block or list and call result to its JSON for one supported revision with `into_wire_value(version)`, and reads one back with `from_wire_value(version, value)`, without naming the generated per-revision modules. A version outside `ProtocolVersion::SUPPORTED` is refused with `McpError::UnsupportedProtocolVersion`.
 - **At-most-once MRTR `requestState`, opt-in** (`turbomcp-server`). `ServerBuilder::with_request_state_redeemer` (and `ServerConfig::with_request_state_redeemer`) takes a `RequestStateRedeemer`, whose one method, `redeem(id, expires)`, records a state's id and says whether it is the first time. A state that comes back a second time is then refused with `-32602`, as an invalid one is. `LocalRedeemer` keeps the record in this process only; replicas need one they share (Redis `SET NX`, say). Without one, a state is accepted as often as it comes back until it expires, as in beta.3, so a client can retry with the same state after a lost answer or a failed call. Sealed states now carry a random id for this.
 
 ### Changed

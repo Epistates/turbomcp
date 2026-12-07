@@ -1544,7 +1544,7 @@ fn wire_type_refuses_a_version_it_has_no_wire_form_for() {
         ProtocolVersion::V2025_03_26,
         ProtocolVersion::from_wire("2099-01-01"),
     ] {
-        let err = tool.to_wire_value(&version).unwrap_err();
+        let err = tool.clone().into_wire_value(&version).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1564,7 +1564,7 @@ fn wire_type_refuses_a_version_it_has_no_wire_form_for() {
         );
     }
     for version in ProtocolVersion::SUPPORTED {
-        let wire = tool.to_wire_value(version).unwrap();
+        let wire = tool.clone().into_wire_value(version).unwrap();
         assert_eq!(Tool::from_wire_value(version, wire).unwrap().name, "echo");
     }
 }
