@@ -125,16 +125,18 @@ pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// Accepts `#[tool]`, `#[tool("description")]`, or a list of:
 /// `description = …`, `name = "…"`, `title = …`, `task` (or
-/// `task = "optional"` / `task = "required"`),
+/// `task = "optional"` / `task = "required"` / `task = "forbidden"`),
 /// `scopes("…", …)`, `tags("…", …)`, `icon(…)`, `meta("key" = …)`,
 /// `output_schema = T`, and the behavior hints `read_only` /
 /// `destructive` / `idempotent` / `open_world` (bare = true, or `= false` to
 /// declare the opposite — distinct from leaving a hint unset).
 ///
 /// `task` lets the tool run as a task (`taskSupport: optional`); `task =
-/// "required"` lets it run *only* as one. On `2025-11-25` that needs
-/// `ServerBuilder::with_tasks()`, and a required tool called without a task
-/// is `-32601`. On `2026-07-28` the Tasks extension (`turbomcp-ext-tasks`)
+/// "required"` lets it run *only* as one, and `task = "forbidden"` never.
+/// On `2025-11-25` that needs `ServerBuilder::with_tasks()`, a tool that
+/// says nothing gets `ServerBuilder::with_undeclared_task_support` (by
+/// default `forbidden`, the spec's default), and a required tool called
+/// without a task is `-32601`. On `2026-07-28` the Tasks extension (`turbomcp-ext-tasks`)
 /// taskifies the tool for a client that declares the extension, and refuses a
 /// required tool to one that doesn't with `-32021`. Running as a task, the
 /// handler reports through `ctx.task` (status message, polling interval), and

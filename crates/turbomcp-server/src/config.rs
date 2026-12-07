@@ -68,7 +68,7 @@ impl Default for ServerConfig {
             session_backend: None,
             tasks: false,
             task_backend: None,
-            undeclared_tasks: TaskSupport::Optional,
+            undeclared_tasks: TaskSupport::Forbidden,
             strict_elicitation_keys: false,
             extensions: Vec::new(),
             visibility: None,
@@ -177,9 +177,11 @@ impl ServerConfig {
     }
 
     /// The `2025-11-25` `execution.taskSupport` of a tool that declares none
-    /// once Tasks are on (default `optional`: every tool may run as a task).
-    /// [`TaskSupport::Forbidden`] makes tasks opt-in per tool
-    /// (`#[tool(task)]`), the spec's own default.
+    /// once Tasks are on. The default is [`TaskSupport::Forbidden`], the
+    /// spec's own: a tool runs as a task only when it opts in
+    /// (`#[tool(task)]`), so one that was never meant to outlive its caller
+    /// can't be started detached. [`TaskSupport::Optional`] lets every
+    /// undeclared tool run as a task.
     #[must_use]
     pub fn with_undeclared_task_support(mut self, support: TaskSupport) -> Self {
         self.undeclared_tasks = support;

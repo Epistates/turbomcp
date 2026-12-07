@@ -57,10 +57,13 @@ impl WithTools for Gated {
         _ctx: &ListToolsContext,
         _params: neutral::ListParams,
     ) -> McpResult<neutral::ListToolsResult> {
+        // Each opts in: a tool that says nothing is `forbidden` by default.
+        let optional = neutral::TaskSupport::Optional;
         Ok(neutral::ListToolsResult::new(vec![
-            neutral::Tool::new("fails", json!({"type":"object"})),
-            neutral::Tool::new("gated", json!({"type": "object", "properties": {}})),
-            neutral::Tool::new("reports", json!({"type": "object"})),
+            neutral::Tool::new("fails", json!({"type":"object"})).with_task_support(optional),
+            neutral::Tool::new("gated", json!({"type": "object", "properties": {}}))
+                .with_task_support(optional),
+            neutral::Tool::new("reports", json!({"type": "object"})).with_task_support(optional),
         ]))
     }
 
@@ -481,7 +484,6 @@ async fn declared() -> DeclaredSvc {
         ServerBuilder::new(Declared)
             .with_tools()
             .with_tasks()
-            .with_undeclared_task_support(turbomcp_protocol::neutral::TaskSupport::Forbidden)
             .build(),
     );
     let init = svc
@@ -514,8 +516,8 @@ async fn answer(svc: &mut DeclaredSvc, req: JsonRpcRequest) -> turbomcp_core::Js
 }
 
 /// tasks.mdx §Tool-Level Negotiation: a `required` tool called without a task
-/// MUST get `-32601`, and a `forbidden` one called as a task SHOULD. With
-/// tasks opt-in, an undeclared tool is `forbidden`, as `tools/list` says.
+/// MUST get `-32601`, and a `forbidden` one called as a task SHOULD. By
+/// default an undeclared tool is `forbidden`, as `tools/list` says.
 #[tokio::test]
 async fn task_support_is_enforced_as_advertised() {
     let mut svc = declared().await;

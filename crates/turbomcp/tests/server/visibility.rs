@@ -575,8 +575,8 @@ async fn with_tasks_on_the_2025_11_25_list_is_still_filtered() {
     assert_eq!(field(&tools, "tools", "name"), ["read", "wipe"]);
     for tool in tools["tools"].as_array().unwrap() {
         assert_eq!(
-            tool["execution"]["taskSupport"], "optional",
-            "Tasks on and no tool opting in individually: every tool may be a task"
+            tool["execution"]["taskSupport"], "forbidden",
+            "Tasks on and no tool opting in: none may be a task"
         );
     }
 }
