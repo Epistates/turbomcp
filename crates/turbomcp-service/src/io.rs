@@ -95,18 +95,30 @@ impl<R, W, C> core::fmt::Debug for LineTransport<R, W, C> {
     }
 }
 
-/// Aborts its `JoinHandle` if dropped before being explicitly awaited via
-/// [`into_inner`](Self::into_inner), so dropping a `LineTransport` never leaks
-/// a detached writer task.
+/// A task's `JoinHandle` that aborts the task when dropped, unless the task
+/// already ended. Awaiting it waits for the task; if that wait is itself
+/// cancelled (a drain deadline dropping `close`), the guard is dropped with it
+/// and the task is aborted, so a `LineTransport` never leaves a detached
+/// writer behind.
 struct AbortOnDrop<T>(Option<JoinHandle<T>>);
 
 impl<T> AbortOnDrop<T> {
     fn new(handle: JoinHandle<T>) -> Self {
         Self(Some(handle))
     }
+}
 
-    fn into_inner(mut self) -> JoinHandle<T> {
-        self.0.take().expect("handle not yet taken")
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let handle = self.0.as_mut().expect("polled after completion");
+        let out = std::task::ready!(std::pin::Pin::new(handle).poll(cx));
+        self.0 = None;
+        std::task::Poll::Ready(out)
     }
 }
 
@@ -156,7 +168,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Writer<W> {
         match std::mem::replace(self, Self::Stopped) {
             Self::Running { queue, task } => {
                 drop(queue);
-                match task.into_inner().await {
+                match task.await {
                     Ok(Err(e)) => StdioError::Io(e),
                     Ok(Ok(())) => writer_stopped(),
                     Err(join) => StdioError::Io(std::io::Error::other(join)),
@@ -422,7 +434,7 @@ where
             Writer::Idle(mut writer) => writer.flush().await?,
             Writer::Running { queue, task } => {
                 drop(queue);
-                task.into_inner().await.map_err(std::io::Error::other)??;
+                task.await.map_err(std::io::Error::other)??;
             }
             Writer::Stopped => {}
         }
@@ -580,6 +592,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
@@ -749,6 +762,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.lines().count(), 10);
+    }
+
+    /// A `close` cut short (the drain deadline dropping it) stops the writer
+    /// task rather than leaving it detached, blocked on a stalled stream for
+    /// as long as the process runs.
+    #[tokio::test]
+    async fn a_close_cut_short_stops_the_writer() {
+        struct Stalled(Arc<std::sync::atomic::AtomicBool>);
+        impl AsyncWrite for Stalled {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        impl Drop for Stalled {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut t = LineTransport::new(
+            BufReader::new(tokio::io::empty()),
+            Stalled(Arc::clone(&dropped)),
+            DefaultCodec,
+        );
+        t.send(turbomcp_core::JsonRpcRequest::new(1, "ping", None).into())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), t.close())
+                .await
+                .is_err(),
+            "the stream never takes a byte, so close can't finish"
+        );
+        for _ in 0..100 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the writer task outlived the close that gave up on it");
     }
 
     /// `recv` must be cancel safe, because both drivers poll it as one branch
