@@ -1147,9 +1147,12 @@ fn route_inbound(
             // `subscriptions/listen` is answered by its acknowledgement, not by
             // a JSON-RPC response (only failures answer in band), so the ack is
             // what completes the waiting request. It still reaches the handler
-            // below like any other notification.
+            // below like any other notification. Only a listen request is
+            // answered this way: an ack naming any other request of ours (a
+            // server echoing the wrong id) would resolve it with the ack.
             if n.method == notification::SUBSCRIPTIONS_ACKNOWLEDGED
                 && let Some(id) = acknowledged_subscription_id(n.params.as_ref())
+                && subscriptions.contains(&id)
             {
                 complete_pending_ok(&id, n.params.clone().unwrap_or(Value::Null), pending);
             }

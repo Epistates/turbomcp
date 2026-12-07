@@ -599,3 +599,37 @@ async fn a_server_teardown_ends_the_subscription() {
         Some(turbomcp_client::SubscriptionEnd::Closed)
     );
 }
+
+/// An acknowledgement that names a request which isn't a
+/// `subscriptions/listen` completes nothing: that request still gets its own
+/// answer. It used to be resolved with the acknowledgement as its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_acknowledgement_naming_another_request_completes_nothing() {
+    let client = connect(None, |method, frame| match method {
+        "tools/list" => vec![
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": { "io.modelcontextprotocol/subscriptionId": frame["id"] },
+                    "notifications": {}
+                }
+            }),
+            result_for(
+                frame,
+                json!({
+                    "tools": [{ "name": "a", "inputSchema": { "type": "object" } }],
+                    "resultType": "complete", "cacheScope": "private", "ttlMs": 0
+                }),
+            ),
+        ],
+        other => panic!("unexpected method {other}"),
+    })
+    .await;
+
+    let tools = client
+        .list_tools(None)
+        .await
+        .expect("the request's own answer");
+    assert_eq!(tools.tools.len(), 1);
+}
