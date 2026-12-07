@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0-beta.4] - 2026-12-07
+
+A security release: one crafted message could abort a TurboMCP server.
+beta.4 is beta.3 with only the `serde_json` minimum raised to the release
+that fixes it, so upgrading changes nothing else.
+
 ### Security
 
 - **One message could abort a TurboMCP server.** Before `serde_json`

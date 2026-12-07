@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "schemars",
  "serde",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-core"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "bytes",
  "hashbrown",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-macros"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-server"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "async-trait",
  "base64",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-service"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "base64",
  "futures",
