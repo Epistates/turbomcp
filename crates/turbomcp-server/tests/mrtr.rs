@@ -705,3 +705,93 @@ async fn a_re_encoded_retry_is_still_the_same_request() {
     .await;
     assert_eq!(second["resultType"], "complete", "{second}");
 }
+
+/// Round 1 of `guarded`: the `requestState` its `InputRequiredResult` carries.
+async fn guarded_state<S>(svc: &mut S) -> String
+where
+    S: Service<McpRequest, Response = Option<JsonRpcMessage>>,
+    S::Error: std::fmt::Debug,
+{
+    let first = call(
+        svc,
+        JsonRpcRequest::new(
+            1,
+            "tools/call",
+            Some(json!({ "name": "guarded", "arguments": {}, "_meta": meta() })),
+        ),
+    )
+    .await;
+    assert_eq!(first["resultType"], "input_required", "{first}");
+    first["requestState"].as_str().expect("a state").to_owned()
+}
+
+/// The retry that answers `guarded`, carrying `state`.
+fn guarded_retry(id: i64, state: &str) -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        id,
+        "tools/call",
+        Some(json!({
+            "name": "guarded", "arguments": {}, "_meta": meta(),
+            "inputResponses": { "confirm": accept() },
+            "requestState": state,
+        })),
+    )
+}
+
+/// By default a state is accepted as often as it comes back until it
+/// expires, so a retry is idempotent: a client whose answer was lost (a
+/// dropped connection), or whose call failed for a passing reason, retries
+/// with the same state and keeps every answer its user gave. The sealer used
+/// to spend the state as it opened it, before the handler ran, so that retry
+/// was refused with `-32602`.
+#[tokio::test]
+async fn a_retry_may_carry_the_same_state_again() {
+    let mut svc = dispatcher();
+    let state = guarded_state(&mut svc).await;
+    for id in 2..4 {
+        let out = call(&mut svc, guarded_retry(id, &state)).await;
+        assert_eq!(out["resultType"], "complete", "retry {id}: {out}");
+        assert_eq!(out["content"][0]["text"], "action=Accept state=42");
+    }
+}
+
+/// With a redeemer, a state is admitted once: the retry that carries it
+/// again is refused as an invalid state is.
+#[tokio::test]
+async fn a_redeemer_admits_a_state_once() {
+    let mut svc = Checked::new(dispatcher_with(
+        turbomcp_server::ServerConfig::new().with_request_state_redeemer(std::sync::Arc::new(
+            turbomcp_server::LocalRedeemer::new(),
+        )),
+    ));
+    let state = guarded_state(&mut svc).await;
+    let out = call(&mut svc, guarded_retry(2, &state)).await;
+    assert_eq!(out["resultType"], "complete", "{out}");
+    let again = call(&mut svc, guarded_retry(3, &state)).await;
+    assert_eq!(again["error"]["code"], -32602, "{again}");
+}
+
+/// Concurrent retries carrying one state: exactly one is admitted. The
+/// sealer's own check read and then wrote its record, so two retries racing
+/// could both get through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_retries_with_one_state_are_admitted_once() {
+    let svc = dispatcher_with(
+        turbomcp_server::ServerConfig::new().with_request_state_redeemer(std::sync::Arc::new(
+            turbomcp_server::LocalRedeemer::new(),
+        )),
+    );
+    let state = guarded_state(&mut svc.clone()).await;
+    let retries = (0..16).map(|id| {
+        let mut svc = svc.clone();
+        let retry = guarded_retry(100 + id, &state);
+        tokio::spawn(async move { call(&mut svc, retry).await })
+    });
+    let outcomes = futures::future::join_all(retries).await;
+    let complete = outcomes
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|out| out["resultType"] == "complete")
+        .count();
+    assert_eq!(complete, 1);
+}

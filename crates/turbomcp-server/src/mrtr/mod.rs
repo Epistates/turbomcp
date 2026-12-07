@@ -19,6 +19,10 @@
 //! defaults to a per-dispatcher secret; multi-replica deployments share keys,
 //! and rotate them, via
 //! [`ServerBuilder::with_state_keys`](crate::ServerBuilder::with_state_keys).
+//! A state is accepted as often as it comes back until it expires, so a
+//! retry is idempotent; a server that must act on a state at most once
+//! registers a [`RequestStateRedeemer`] via
+//! [`ServerBuilder::with_request_state_redeemer`](crate::ServerBuilder::with_request_state_redeemer).
 //!
 //! On `2025-11-25` the same handle calls go out as **inline bidirectional
 //! requests**: a real `elicitation/create` (etc.) JSON-RPC request is written
@@ -53,18 +57,20 @@ use crate::subscriptions::Route;
 /// so far rides the state into the next round, and one sampling answer alone
 /// can run to tens of kilobytes, so the cap has to hold a whole conversation.
 pub(crate) const DEFAULT_STATE_BYTES: usize = 256 * 1024;
-/// Default for how long an issued `requestState` stays redeemable (replay
-/// bound — the mrtr spec's SHOULD; single-use semantics, if needed, are the
-/// handler's job).
+/// Default for how long an issued `requestState` stays redeemable: the
+/// replay bound the mrtr spec asks for. At most once is opt-in, through a
+/// [`RequestStateRedeemer`].
 pub(crate) const DEFAULT_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 
 mod handle;
 mod pending;
+mod redeem;
 mod sealer;
 
 pub use handle::ClientHandle;
 pub(crate) use pending::{PendingGuard, PendingRequests, PendingScope};
-pub(crate) use sealer::StateSealer;
+pub use redeem::{LocalRedeemer, RequestStateRedeemer};
+pub(crate) use sealer::{StateSealer, rejected_state};
 
 /// What a typed elicitation ([`ClientHandle::elicit_as`]) came to.
 #[derive(Clone, Debug, PartialEq, Eq)]

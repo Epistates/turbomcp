@@ -54,6 +54,7 @@ pub struct ServerConfig {
     pub(crate) state_keys: Option<(StateKeyBytes, Vec<StateKeyBytes>)>,
     pub(crate) request_state_limit: Option<usize>,
     pub(crate) request_state_ttl: Option<Duration>,
+    pub(crate) request_state_redeemer: Option<Arc<dyn crate::RequestStateRedeemer>>,
     pub(crate) inline_request_timeout: Duration,
     /// The settings made, by name, in order: a builder about to be mounted
     /// (whose dispatcher is the composite's) must have made none.
@@ -84,6 +85,7 @@ impl Default for ServerConfig {
             state_keys: None,
             request_state_limit: None,
             request_state_ttl: None,
+            request_state_redeemer: None,
             inline_request_timeout: DEFAULT_INLINE_REQUEST_TIMEOUT,
             set: Vec::new(),
         }
@@ -416,6 +418,27 @@ impl ServerConfig {
     pub fn with_request_state_ttl(mut self, ttl: Duration) -> Self {
         self.request_state_ttl = Some(ttl);
         self.mark("with_request_state_ttl")
+    }
+
+    /// Accept each MRTR `requestState` at most once, as `redeemer` records:
+    /// a state that comes back a second time is refused with `-32602`, as
+    /// an invalid one is.
+    ///
+    /// Without this a state is accepted as often as it comes back until it
+    /// expires, so a client may retry with the same state (its answer was
+    /// lost, or the call failed for a passing reason) and keep every answer
+    /// its user gave. Turn it on when a handler acts on those answers and
+    /// must not act twice; a state is spent before its handler runs, so a
+    /// failed call's state is spent too. [`LocalRedeemer`](crate::LocalRedeemer)
+    /// keeps the record in this process only: replicas need one they share
+    /// (see [`RequestStateRedeemer`](crate::RequestStateRedeemer)).
+    #[must_use]
+    pub fn with_request_state_redeemer(
+        mut self,
+        redeemer: Arc<dyn crate::RequestStateRedeemer>,
+    ) -> Self {
+        self.request_state_redeemer = Some(redeemer);
+        self.mark("with_request_state_redeemer")
     }
 
     /// How long a handler's inline request to a `2025-*` client

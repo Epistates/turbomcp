@@ -278,12 +278,12 @@ pub use turbomcp_server::{
     GetPromptContext, Image, InitializeContext, InputWaiter, IntoCallToolResult,
     IntoGetPromptResult, IntoReadResourceResult, IntoServerBuilder, Json, LegacySessionAdapter,
     ListPromptsContext, ListResourceTemplatesContext, ListResourcesContext, ListToolsContext,
-    LocalBus, LogSender, McpServerCore, MethodRouter, NewTask, NotificationBus, Params,
-    ProgressReporter, ReadResourceContext, RootsChangedHandler, Server, ServerBuilder,
-    ServerConfig, ServerNotifier, SessionBackend, SessionError, SessionState, SessionStore,
-    TaskBackend, TaskError, TaskHandle, TaskLink, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,
-    TaskStore, TaskUpdate, UriTemplate, UriTemplateError, VersionDispatcher, WithCompletions,
-    WithPrompts, WithResources, WithTools,
+    LocalBus, LocalRedeemer, LogSender, McpServerCore, MethodRouter, NewTask, NotificationBus,
+    Params, ProgressReporter, ReadResourceContext, RequestStateRedeemer, RootsChangedHandler,
+    Server, ServerBuilder, ServerConfig, ServerNotifier, SessionBackend, SessionError,
+    SessionState, SessionStore, TaskBackend, TaskError, TaskHandle, TaskLink, TaskOutcome,
+    TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate, UriTemplateError,
+    VersionDispatcher, WithCompletions, WithPrompts, WithResources, WithTools,
 };
 
 /// Re-export of [`schemars`] for deriving `JsonSchema` on `#[tool]` argument

@@ -210,6 +210,10 @@ impl<S: McpServerCore> ServerBuilder<S> {
         with_request_state_ttl(ttl: std::time::Duration)
     );
     config_setting!(
+        /// Accept each MRTR `requestState` at most once.
+        with_request_state_redeemer(redeemer: Arc<dyn crate::RequestStateRedeemer>)
+    );
+    config_setting!(
         /// How long an inline request to a `2025-*` client waits.
         with_inline_request_timeout(timeout: std::time::Duration)
     );
