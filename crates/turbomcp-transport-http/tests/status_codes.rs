@@ -54,6 +54,26 @@ fn app(config: HttpConfig) -> turbomcp_transport_http::HttpService {
     )
 }
 
+/// A server that serves only `2026-07-28`, which has no sessions.
+#[derive(Clone)]
+struct ModernOnly;
+
+impl McpServerCore for ModernOnly {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("modern-only", "0.1.0")
+    }
+
+    fn supported_versions(&self) -> &'static [ProtocolVersion] {
+        &[ProtocolVersion::V2026_07_28]
+    }
+}
+
+fn modern_only_app() -> turbomcp_transport_http::HttpService {
+    let dispatcher =
+        turbomcp_server::Server::new(VersionDispatcher::new(ModernOnly, MethodRouter::new()));
+    service(dispatcher, HttpConfig::new())
+}
+
 fn post(body: Value, headers: &[(&str, &str)]) -> Request<Body> {
     let mut req = Request::builder()
         .method("POST")
@@ -125,7 +145,7 @@ async fn a_modern_request_ignores_a_stale_session_header() {
 /// body a modern client recognizes.
 #[tokio::test]
 async fn an_endpoint_without_sessions_refuses_get_and_delete_with_405() {
-    let app = app(HttpConfig::new().with_supported_versions(vec![ProtocolVersion::V2026_07_28]));
+    let app = modern_only_app();
     for method in ["GET", "DELETE"] {
         let req = Request::builder()
             .method(method)
@@ -140,6 +160,43 @@ async fn an_endpoint_without_sessions_refuses_get_and_delete_with_405() {
         let v = json_body(resp).await;
         assert!(v["error"]["code"].is_i64(), "{method}: {v}");
     }
+}
+
+/// A server that serves only `2026-07-28` refuses a legacy `initialize` at
+/// once, naming what it serves, and mints no session: the revision says
+/// "do not mint or echo session IDs". The endpoint takes its revisions from
+/// the server alone. `HttpConfig` could narrow them apart from the
+/// dispatcher, and then a legacy client completed a handshake the
+/// dispatcher negotiated, was handed a session, and had every later request
+/// refused with `400`.
+#[tokio::test]
+async fn a_modern_only_server_refuses_initialize_and_mints_no_session() {
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "legacy", "version": "1" },
+        }
+    });
+    let resp = modern_only_app().oneshot(post(init, &[])).await.unwrap();
+    assert!(
+        resp.headers().get("mcp-session-id").is_none(),
+        "no session is minted on an endpoint without sessions"
+    );
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], 1);
+    assert_eq!(
+        v["error"]["code"],
+        codes::UNSUPPORTED_PROTOCOL_VERSION,
+        "{v}"
+    );
+    assert_eq!(
+        v["error"]["data"]["supported"],
+        json!(["2026-07-28"]),
+        "the refusal names what the server serves: {v}"
+    );
 }
 
 /// Neither a session nor the stateless envelope: `400`, echoing the id. It

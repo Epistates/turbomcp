@@ -205,10 +205,10 @@ impl<S> HttpState<S> {
     /// What every request on the endpoint for `server`, configured by
     /// `config`, shares.
     fn new<H: ServerHandle<Service = S>>(server: &H, config: &HttpConfig) -> Self {
-        let supported_versions = config
-            .supported_versions
-            .clone()
-            .unwrap_or_else(|| server.supported_versions());
+        // The server's own set, never one the endpoint narrows: an endpoint
+        // that refused a revision its dispatcher still negotiated handed a
+        // legacy client a session every later request was refused on.
+        let supported_versions = server.supported_versions();
         let session_terminator = config
             .session_terminator
             .clone()

@@ -7,7 +7,6 @@ use axum::http::{HeaderValue, Method, header};
 use ipnet::IpNet;
 use tokio_util::task::TaskTracker;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
-use turbomcp_core::ProtocolVersion;
 use turbomcp_service::{AsyncRateLimiter, CancellationToken, HttpAuthenticator, SessionTerminator};
 
 #[cfg(any(feature = "websocket", feature = "websocket-server"))]
@@ -117,7 +116,6 @@ pub struct HttpConfig {
     pub(super) ip_rate_limiter: Option<Arc<dyn AsyncRateLimiter>>,
     pub(super) session_terminator: Option<Arc<dyn SessionTerminator>>,
     pub(super) trusted_proxies: Vec<IpNet>,
-    pub(super) supported_versions: Option<Vec<ProtocolVersion>>,
     pub(super) health_path: Option<String>,
     pub(super) server_card: Option<turbomcp_protocol::server_card::ServerCard>,
     pub(super) calls: TaskTracker,
@@ -165,7 +163,6 @@ impl core::fmt::Debug for HttpConfig {
             .field("ip_rate_limiter", &self.ip_rate_limiter.is_some())
             .field("session_terminator", &self.session_terminator.is_some())
             .field("trusted_proxies", &self.trusted_proxies)
-            .field("supported_versions", &self.supported_versions)
             .field("health_path", &self.health_path)
             .field("event_store", &self.event_store.is_some())
             .field("sse_polling", &self.sse_polling)
@@ -200,7 +197,6 @@ impl Default for HttpConfig {
             ip_rate_limiter: None,
             session_terminator: None,
             trusted_proxies: Vec::new(),
-            supported_versions: None,
             health_path: None,
             server_card: None,
             calls: TaskTracker::new(),
@@ -217,20 +213,6 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
-    /// The revisions this endpoint serves, for the `MCP-Protocol-Version`
-    /// check: "if the server receives a request with an invalid **or
-    /// unsupported** `MCP-Protocol-Version`, it MUST respond with `400 Bad
-    /// Request`".
-    ///
-    /// Defaults to what the server serves, so `#[server(protocols("2025-06-18"))]`
-    /// refuses a `2025-11-25` header instead of advertising a version it does
-    /// not serve. Set it only to narrow the endpoint further.
-    #[must_use]
-    pub fn with_supported_versions(mut self, versions: Vec<ProtocolVersion>) -> Self {
-        self.supported_versions = Some(versions);
-        self
-    }
-
     /// Bound requests in flight (default 1024): from admission until the
     /// response has been sent, including a tool call whose response streams.
     /// Over it, a request gets `503` + `Retry-After`.

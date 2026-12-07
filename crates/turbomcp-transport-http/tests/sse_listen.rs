@@ -45,6 +45,20 @@ impl WithTools for Watched {
     }
 }
 
+/// A server that serves only `2026-07-28`, which has no sessions.
+#[derive(Clone)]
+struct ModernOnly;
+
+impl McpServerCore for ModernOnly {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("modern-only", "0.1.0")
+    }
+
+    fn supported_versions(&self) -> &'static [ProtocolVersion] {
+        &[ProtocolVersion::V2026_07_28]
+    }
+}
+
 /// One app + the notifier that publishes into it.
 fn app(config: HttpConfig) -> (turbomcp_transport_http::HttpService, ServerNotifier) {
     let dispatcher = VersionDispatcher::new(Watched, MethodRouter::new().with_tools());
@@ -490,8 +504,10 @@ async fn get_without_session_header_stays_405() {
     let resp = app_dual.oneshot(req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    let (app_stateless, _notifier) =
-        app(HttpConfig::new().with_supported_versions(vec![ProtocolVersion::V2026_07_28]));
+    let app_stateless = service(
+        turbomcp_server::Server::new(VersionDispatcher::new(ModernOnly, MethodRouter::new())),
+        HttpConfig::new(),
+    );
     let resp = app_stateless.oneshot(req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }

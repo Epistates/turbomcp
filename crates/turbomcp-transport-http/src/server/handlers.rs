@@ -239,9 +239,14 @@ where
     }
     let mut minted_session = None;
     if is_initialize {
-        let sid = uuid::Uuid::new_v4().to_string();
-        ext.insert(SessionId::new(sid.as_str()));
-        minted_session = Some(sid);
+        // A server that serves only `2026-07-28` has no session to give ("do
+        // not mint or echo session IDs"): the dispatcher refuses the
+        // handshake, naming the revisions it serves.
+        if state.serves_sessions() {
+            let sid = uuid::Uuid::new_v4().to_string();
+            ext.insert(SessionId::new(sid.as_str()));
+            minted_session = Some(sid);
+        }
     } else if let Some(sid) = session_header {
         let session = SessionId::new(sid);
         if let Some(terminator) = &state.session_terminator {

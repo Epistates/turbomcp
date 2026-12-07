@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cleartext guard.
 - **`McpError::with_data` keeps the error's variant.** Code that matched an
   `McpError::Rpc` after attaching data matches `error.without_data()` now.
+- **`HttpConfig::with_supported_versions` is gone.** The endpoint serves the
+  revisions its server serves. Narrow them on the server, with
+  `#[server(protocols(...))]` or `McpServerCore::supported_versions`. An
+  endpoint narrowed apart from its server handed a legacy client a session
+  that every later request was refused on.
 
 ### Breaking Changes & Security Hardening
 
