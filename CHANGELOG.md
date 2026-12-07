@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **One message could abort a server.** `serde_json` before 1.0.157 let
+  `RawValue` wrappers nested inside one another get past its depth limit
+  of 128 ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)).
+  TurboMCP enables `serde_json`'s `raw_value` feature, and every transport
+  parses each incoming message with it, so a single crafted message from a
+  client (on stdio, TCP, Unix sockets, WebSocket or HTTP) overflowed the
+  stack and aborted the whole process, with every session it served.
+  TurboMCP now requires 1.0.157, which refuses such a message as invalid
+  JSON.
+- **The same release fixes RUSTSEC-2026-0649.** Versions 1.0.131 to 1.0.156
+  let a `RawValue` deserialized from a `Map` hold more than one JSON value,
+  which can inject fields into the document it is written into
+  ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)).
+  TurboMCP's own `RawValue` use parses from bytes, which isn't affected;
+  code of yours that deserializes a `RawValue` from a `Value` or `Map` was.
+
 ## [3.7.2] - 2026-11-30
 
 A security patch: a web page could run a local server's tools. Any page can

@@ -955,6 +955,43 @@ mod tests {
         assert!(output.contains("\"id\":2"), "and reading goes on: {output}");
     }
 
+    /// RUSTSEC-2026-0650: with `serde_json`'s `raw_value` feature on (the
+    /// workspace enables it), `RawValue` wrappers nested inside one another
+    /// got past the parser's depth limit of 128. One such line overflowed
+    /// the stack, which aborts the whole process, every session with it.
+    /// On `serde_json` 1.0.156 this test aborts; from 1.0.157 the line is
+    /// refused like any other bad JSON and reading goes on.
+    #[tokio::test]
+    async fn nested_raw_value_wrappers_are_refused_without_overflowing() {
+        fn payload(layers: usize) -> String {
+            let mut nested = "1".to_string();
+            for _ in 0..layers {
+                let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                    .replace('\\', "\\u005c")
+                    .replace('"', "\\u0022");
+                nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+            }
+            nested
+        }
+        let runner = LineTransportRunner::new(TestHandler);
+        let input = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}\n",
+            payload(200)
+        );
+        let reader = BufReader::new(Cursor::new(input));
+        let mut output = Vec::new();
+
+        runner
+            .run(reader, &mut output, RequestContext::stdio)
+            .await
+            .unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("-32700"), "a parse error: {output}");
+        assert!(output.contains("\"id\":2"), "and reading goes on: {output}");
+    }
+
     /// A handler that is still emitting when the client disconnects.
     #[derive(Clone)]
     struct Chatty;

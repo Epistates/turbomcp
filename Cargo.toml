@@ -101,7 +101,7 @@ tempfile = "3.27"
 
 # Serialization with performance focus
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["raw_value", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }
 msgpacker = { version = "0.7", features = ["derive"] }  # MessagePack for binary efficiency
 sonic-rs = "0.5.12"   # High-performance JSON
 
