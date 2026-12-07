@@ -937,6 +937,8 @@ pub(crate) struct Route {
     peer: Option<Peer>,
     session: Option<(SessionStreams, SessionId)>,
     lifetime: Option<CancellationToken>,
+    /// The request's time limit, stopped while it waits on its client.
+    clock: Option<crate::clock::CallClock>,
 }
 
 /// How long a request's notifications may be sent: from dispatch until it is
@@ -981,6 +983,7 @@ impl Route {
             peer: ext.get::<Peer>().cloned(),
             session,
             lifetime: ext.get::<RequestLifetime>().map(|l| l.0.clone()),
+            clock: ext.get::<crate::clock::CallClock>().cloned(),
         }
     }
 
@@ -991,6 +994,7 @@ impl Route {
             peer: Some(peer),
             session: None,
             lifetime: None,
+            clock: None,
         }
     }
 
@@ -1009,6 +1013,12 @@ impl Route {
             .as_ref()
             .map(|(_, session)| session.as_str().to_owned())
             .or_else(|| self.peer.as_ref().map(|p| p.id().as_str().to_owned()))
+    }
+
+    /// Stop the request's time limit while it waits on its client, until
+    /// the returned guard drops.
+    pub(crate) fn waiting_on_client(&self) -> Option<crate::clock::Stopped> {
+        self.clock.as_ref().map(crate::clock::CallClock::stop)
     }
 
     /// The live stream to write to right now, if any.

@@ -823,7 +823,11 @@ async fn send_and_await(
         .await
         .map_err(|_| McpError::transport("server→client channel closed"))?;
 
-    let response = match tokio::time::timeout(pending.timeout, rx).await {
+    // A person may be answering: that time isn't the handler's.
+    let waiting = route.waiting_on_client();
+    let answered = tokio::time::timeout(pending.timeout, rx).await;
+    drop(waiting);
+    let response = match answered {
         Ok(answer) => answer.map_err(|_| McpError::transport("server→client request dropped"))?,
         Err(_) => {
             // "When the request has not received a success or error response

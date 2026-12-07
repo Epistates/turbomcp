@@ -34,6 +34,7 @@ mod adapter;
 mod builder;
 pub mod bus;
 mod catalog;
+mod clock;
 mod composite;
 mod config;
 mod context;

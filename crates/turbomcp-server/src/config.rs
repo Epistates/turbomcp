@@ -273,7 +273,11 @@ impl ServerConfig {
     /// [`with_cancellation_grace`](Self::with_cancellation_grace)). Per request: a
     /// multi-round (`2026-07-28`) call gets `limit` per round, and a
     /// task-augmented call to return its task, not for the task's work
-    /// (bounded by its TTL). Default: no limit.
+    /// (bounded by its TTL). The limit is the handler's own time: on the
+    /// `2025-*` wires it stops while the call waits for the client to answer
+    /// an inline request (an elicitation a person is filling in), which
+    /// [`with_inline_request_timeout`](Self::with_inline_request_timeout)
+    /// bounds instead. Default: no limit.
     #[must_use]
     pub fn with_call_timeout(mut self, limit: Duration) -> Self {
         self.call_timeout = Some(limit);
@@ -449,8 +453,10 @@ impl ServerConfig {
     /// (elicitation, sampling, roots, sent as a request on the session)
     /// waits for the answer before failing with a timeout (default two
     /// minutes). An elicitation waits on a person: raise it for forms that
-    /// take a while to fill in. (On `2026-07-28` the client answers by
-    /// retrying the call, and `with_request_state_ttl` bounds that.)
+    /// take a while to fill in. The wait doesn't count against
+    /// [`with_call_timeout`](Self::with_call_timeout). (On `2026-07-28` the
+    /// client answers by retrying the call, and `with_request_state_ttl`
+    /// bounds that.)
     #[must_use]
     pub fn with_inline_request_timeout(mut self, timeout: Duration) -> Self {
         self.inline_request_timeout = timeout;

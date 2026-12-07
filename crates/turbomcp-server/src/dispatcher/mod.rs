@@ -831,7 +831,7 @@ async fn handle<S: McpServerCore>(
             // Everything the handler sends on the request's behalf (progress,
             // logs) stops when it is answered: see `RequestLifetime`.
             let (lifetime, _ended) = crate::subscriptions::RequestLifetime::start();
-            let ext = ext.with(lifetime);
+            let mut ext = ext.with(lifetime);
             // A handshake abandoned after it made its session (its call timed
             // out, or its client hung up, as it finished) leaves a session no
             // client was told the id of; see `handshake::abandon`.
@@ -839,7 +839,11 @@ async fn handle<S: McpServerCore>(
                 .then(|| ext.get::<SessionId>().cloned())
                 .flatten();
             let shared_for_handshake = shared.clone();
-            let call_timeout = shared.call_timeout;
+            // Stopped while the call waits on its client: see `clock`.
+            let clock = shared.call_timeout.map(crate::clock::CallClock::start);
+            if let Some(clock) = &clock {
+                ext.insert(clock.clone());
+            }
             let abort_on_cancel = shared.cancellation == Cancellation::Abort;
             let admission = ext.get::<turbomcp_service::spi::Admission>().cloned();
             let grace = shared.cancellation_grace;
@@ -939,9 +943,9 @@ async fn handle<S: McpServerCore>(
             // the limit passes: `select!` drops `dispatch` before running the
             // branch, which fires the token.
             let limit = async {
-                match call_timeout {
-                    Some(limit) => {
-                        tokio::time::sleep(limit).await;
+                match &clock {
+                    Some(clock) => {
+                        clock.run_out().await;
                         cancel.is_cancelled()
                     }
                     None => std::future::pending().await,
