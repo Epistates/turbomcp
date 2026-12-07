@@ -223,11 +223,15 @@ pub(super) async fn handle_subscriptions_listen<S: McpServerCore>(
         &peer,
         &id,
         agreed,
-        crate::Subscriber::of(&ctx),
+        crate::WatchContext::of(&ctx),
         slot,
         ack.into(),
     ) {
         return Ok(Some(error_response(id, &e)));
+    }
+    // The subscription lasts as long as the connection that carries it.
+    if let Some(closed) = ext.get::<turbomcp_core::ConnectionClosed>() {
+        subs.end_with(peer.id().as_str(), &closed.0);
     }
     for (extension, accepted) in &accepted_by {
         extension.activate(&peer, &id, accepted, &ctx).await;

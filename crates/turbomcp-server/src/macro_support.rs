@@ -5,6 +5,11 @@ pub use schemars;
 pub use serde;
 pub use serde_json;
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::RwLock;
 use serde_json::Value;
 
 /// A prompt argument or template capture as a handler's parameter type:
@@ -24,6 +29,38 @@ where
         .map_err(|e| turbomcp_core::McpError::invalid_params(format!("argument `{name}`: {e}")))
 }
 
+/// A tool, resource, template or prompt definition of a generic `#[server]`
+/// impl, built once per server type and shared after.
+///
+/// A concrete server keeps each definition in a `static`, but a `static`
+/// inside a generic impl is one for every instantiation, so it can't hold a
+/// definition whose schema depends on the type parameters. Without this,
+/// every `tools/call` on a generic server re-ran schemars for its tool, and
+/// the fresh `Arc` missed the validator cache, which is keyed by pointer.
+/// `key` names the definition within the server type (the macro passes the
+/// name of its hidden builder fn).
+pub fn built_once<S: 'static, T: Send + Sync + 'static>(
+    key: &'static str,
+    build: impl FnOnce() -> Arc<T>,
+) -> Arc<T> {
+    type Built = HashMap<(TypeId, TypeId, &'static str), Arc<dyn Any + Send + Sync>>;
+    static BUILT: LazyLock<RwLock<Built>> = LazyLock::new(Default::default);
+    let key = (TypeId::of::<S>(), TypeId::of::<T>(), key);
+    let found = BUILT.read().get(&key).cloned();
+    // The key holds `T`'s id, so the downcast can't fail; a miss builds.
+    if let Some(Ok(done)) = found.map(Arc::downcast::<T>) {
+        return done;
+    }
+    let made = build();
+    let kept = Arc::clone(
+        BUILT
+            .write()
+            .entry(key)
+            .or_insert_with(|| Arc::clone(&made) as Arc<dyn Any + Send + Sync>),
+    );
+    kept.downcast::<T>().unwrap_or(made)
+}
+
 /// Deserialize a JSON argument map into `T`, keeping the offending field
 /// path in the error message (via `serde_path_to_error`).
 ///
@@ -35,6 +72,164 @@ pub fn decode_arguments<T: serde::de::DeserializeOwned>(
     serde_path_to_error::deserialize(Value::Object(arguments)).map_err(|e| e.to_string())
 }
 
+/// Deserialize a prompt's arguments into `T` (a prompt's `Params<T>`),
+/// keeping the offending field path in the error message.
+///
+/// Prompt arguments are all strings, so each is read as the field it lands
+/// in asks: a number, `bool` or `char` field parses the string (`"3"` reads
+/// as a `u8`, as a per-argument `n: u8` does); a string field and a unit
+/// enum variant take it as it is; a sequence, map or struct field parses it
+/// as JSON. A field of a type with no string form fails with its path.
+///
+/// # Errors
+/// A formatted error string naming the field path when deserialization fails.
+pub fn decode_prompt_arguments<T: serde::de::DeserializeOwned>(
+    arguments: std::collections::BTreeMap<String, String>,
+) -> Result<T, String> {
+    let fields: serde::de::value::MapDeserializer<'_, _, serde::de::value::Error> =
+        serde::de::value::MapDeserializer::new(
+            arguments
+                .into_iter()
+                .map(|(name, value)| (name, prompt_value::Arg(value))),
+        );
+    serde_path_to_error::deserialize(fields).map_err(|e| e.to_string())
+}
+
+mod prompt_value {
+    use serde::de::{self, IntoDeserializer, Visitor};
+    use serde::forward_to_deserialize_any;
+
+    /// One prompt argument's string, read as the type that receives it.
+    pub(super) struct Arg(pub(super) String);
+
+    impl<'de> IntoDeserializer<'de, de::value::Error> for Arg {
+        type Deserializer = Self;
+
+        fn into_deserializer(self) -> Self {
+            self
+        }
+    }
+
+    /// `visit_$ty(self.0.parse()?)` for each scalar the string's text
+    /// parses to.
+    macro_rules! parsed {
+        ($($deserialize:ident => $visit:ident),* $(,)?) => {$(
+            fn $deserialize<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                match self.0.trim().parse() {
+                    Ok(v) => visitor.$visit(v),
+                    Err(_) => Err(de::Error::invalid_value(
+                        de::Unexpected::Str(&self.0),
+                        &visitor,
+                    )),
+                }
+            }
+        )*};
+    }
+
+    impl Arg {
+        /// The string parsed as JSON, for a structured field.
+        fn json(&self) -> Result<serde_json::Value, de::value::Error> {
+            serde_json::from_str(&self.0).map_err(de::Error::custom)
+        }
+    }
+
+    impl<'de> de::Deserializer<'de> for Arg {
+        type Error = de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_string(self.0)
+        }
+
+        parsed!(
+            deserialize_bool => visit_bool,
+            deserialize_i8 => visit_i8,
+            deserialize_i16 => visit_i16,
+            deserialize_i32 => visit_i32,
+            deserialize_i64 => visit_i64,
+            deserialize_i128 => visit_i128,
+            deserialize_u8 => visit_u8,
+            deserialize_u16 => visit_u16,
+            deserialize_u32 => visit_u32,
+            deserialize_u64 => visit_u64,
+            deserialize_u128 => visit_u128,
+            deserialize_f32 => visit_f32,
+            deserialize_f64 => visit_f64,
+            deserialize_char => visit_char,
+        );
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_some(self)
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_newtype_struct(self)
+        }
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            // A unit variant by its name; anything with data as JSON.
+            match self.json() {
+                Ok(value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => value
+                    .deserialize_enum(name, variants, visitor)
+                    .map_err(de::Error::custom),
+                _ => self
+                    .0
+                    .into_deserializer()
+                    .deserialize_enum(name, variants, visitor),
+            }
+        }
+
+        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_seq(self.json()?, visitor).map_err(de::Error::custom)
+        }
+
+        fn deserialize_tuple<V: Visitor<'de>>(
+            self,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_tuple(self.json()?, len, visitor)
+                .map_err(de::Error::custom)
+        }
+
+        fn deserialize_tuple_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_tuple_struct(self.json()?, name, len, visitor)
+                .map_err(de::Error::custom)
+        }
+
+        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_map(self.json()?, visitor).map_err(de::Error::custom)
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_struct(self.json()?, name, fields, visitor)
+                .map_err(de::Error::custom)
+        }
+
+        forward_to_deserialize_any! {
+            str string bytes byte_buf unit unit_struct identifier ignored_any
+        }
+    }
+}
+
 /// What a prompt argument or template capture can be: parsed from its
 /// string form.
 #[diagnostic::on_unimplemented(
@@ -43,6 +238,9 @@ pub fn decode_arguments<T: serde::de::DeserializeOwned>(
     note = "take a `String` and convert it yourself, or use `Params<T>` (prompts) for a structured input"
 )]
 pub trait ArgumentType: core::str::FromStr<Err: core::fmt::Display> {}
+// Without `do_not_recommend`, rustc reports the blanket impl's unmet
+// bound (`FromStr`, or `Display` on its error) instead of the message above.
+#[diagnostic::do_not_recommend]
 impl<T: core::str::FromStr<Err: core::fmt::Display>> ArgumentType for T {}
 
 /// A prompt's arguments from the properties of `schema` (a
@@ -213,23 +411,101 @@ pub fn normalize_input_schema(mut v: Value) -> Value {
     v
 }
 
-/// Close a generated object schema to additional properties. A tool
-/// `inputSchema` forbids unknown arguments — the function-calling norm (it
+/// Close a generated object schema to properties it doesn't declare. A tool
+/// `inputSchema` forbids unknown arguments: the function-calling norm (it
 /// keeps models from inventing parameters) and what the official MCP
 /// conformance suite's json-schema-2020-12 scenario checks. The
 /// dispatcher validates arguments against this schema, so an unknown
 /// argument is answered as invalid arguments (a tool error the model can
-/// correct), not silently dropped. No-op unless the root is an `object`
-/// that hasn't already set `additionalProperties`.
+/// correct), not silently dropped.
+///
+/// A root gets `additionalProperties: false`, the keyword every
+/// function-calling host understands, unless one of its applicators
+/// (`allOf`, `anyOf`, `oneOf`, `$ref`, `if`/`then`/`else`,
+/// `dependentSchemas`) declares a property the root's own `properties`
+/// doesn't, as a `#[serde(flatten)]` enum's branches do. That root gets
+/// `unevaluatedProperties: false` instead: `additionalProperties` sees only
+/// the sibling `properties`, so it would refuse every field only a branch
+/// declares, while `unevaluatedProperties` counts what the matching
+/// branches evaluated. Branches that only constrain the root's own fields
+/// (a `required` choice, an `if` on a value) keep `additionalProperties`;
+/// a field named only by an `if` is a test, not a declaration.
+///
+/// No-op unless the root is an `object` that sets neither keyword itself.
 #[must_use]
 pub fn close_object_schema(mut v: Value) -> Value {
-    if let Some(obj) = v.as_object_mut()
+    if let Some(obj) = v.as_object()
         && obj.get("type").and_then(Value::as_str) == Some("object")
         && !obj.contains_key("additionalProperties")
+        && !obj.contains_key("unevaluatedProperties")
     {
-        obj.insert("additionalProperties".into(), Value::Bool(false));
+        let keyword = if branches_declare_more(obj, obj, 0) {
+            "unevaluatedProperties"
+        } else {
+            "additionalProperties"
+        };
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(keyword.into(), Value::Bool(false));
+        }
     }
     v
+}
+
+/// Whether an applicator under `schema` declares a property (or a property
+/// pattern) that `root`'s own `properties` doesn't. A `$ref` into the
+/// root's `$defs` is followed; any other `$ref`, or one nested past a
+/// sane depth, counts as declaring more, since what it admits can't be
+/// seen from here.
+fn branches_declare_more(
+    root: &serde_json::Map<String, Value>,
+    schema: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> bool {
+    const MAX_DEPTH: usize = 16;
+    let declared_by_root = |name: &String| {
+        root.get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(name))
+    };
+    let declares_more = |branch: &Value| -> bool {
+        let Some(branch) = branch.as_object() else {
+            return false;
+        };
+        if depth >= MAX_DEPTH || branch.contains_key("patternProperties") {
+            return true;
+        }
+        let own = branch
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.keys().any(|name| !declared_by_root(name)));
+        own || branches_declare_more(root, branch, depth + 1)
+    };
+    if let Some(reference) = schema.get("$ref") {
+        let target = reference
+            .as_str()
+            .and_then(|r| r.strip_prefix("#/$defs/"))
+            .and_then(|name| root.get("$defs")?.get(name));
+        match target {
+            Some(target) if declares_more(target) => return true,
+            Some(_) => {}
+            None => return true,
+        }
+    }
+    ["allOf", "anyOf", "oneOf"]
+        .iter()
+        .filter_map(|k| schema.get(*k)?.as_array())
+        .flatten()
+        // `if` only tests the instance; a field it names is admitted by
+        // whatever declares it, so it doesn't count here.
+        .chain(["then", "else"].iter().filter_map(|k| schema.get(*k)))
+        .chain(
+            schema
+                .get("dependentSchemas")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|m| m.values()),
+        )
+        .any(declares_more)
 }
 
 /// Merge the `#[tool(schema_extend = "…")]` keywords into a generated
@@ -242,8 +518,7 @@ pub fn close_object_schema(mut v: Value) -> Value {
 /// wins at the leaves, so `{"properties":{"age":{"minimum":18}}}` adds a
 /// bound to `age` and keeps every other property. (A top-level replace
 /// used to swap out the whole `properties` map, leaving the others
-/// required but forbidden by `additionalProperties: false`: a tool no
-/// call could satisfy.) `required` is the union of both lists. The macro
+/// required but forbidden as unknown: a tool no call could satisfy.) `required` is the union of both lists. The macro
 /// already parsed `extra` at compile time, so a parse failure here is
 /// unreachable and leaves the schema as-is rather than panicking in a
 /// handler's list path.
@@ -364,4 +639,166 @@ pub fn mark_mcp_header(schema: &mut Value, property: &str) {
 #[must_use]
 pub fn match_uri_template(template: &str, uri: &str) -> Option<Vec<(String, String)>> {
     crate::UriTemplate::cached(template).ok()?.matches(uri)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::decode_prompt_arguments;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Mode {
+        Quick,
+        Deep,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Window {
+        from: u32,
+        to: u32,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Review {
+        path: String,
+        depth: u8,
+        strict: bool,
+        ratio: Option<f64>,
+        mode: Mode,
+        lines: Option<Window>,
+        tags: Option<Vec<String>>,
+        note: Option<String>,
+    }
+
+    fn args(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    /// Every argument arrives as a string, and each reads as its field's type.
+    #[test]
+    fn a_prompt_argument_reads_as_the_type_of_its_field() {
+        let review: Review = decode_prompt_arguments(args(&[
+            ("path", "007"),
+            ("depth", "3"),
+            ("strict", "true"),
+            ("ratio", "0.5"),
+            ("mode", "deep"),
+            ("lines", r#"{"from": 1, "to": 9}"#),
+            ("tags", r#"["a", "b"]"#),
+        ]))
+        .unwrap();
+        assert_eq!(
+            review,
+            Review {
+                path: "007".into(),
+                depth: 3,
+                strict: true,
+                ratio: Some(0.5),
+                mode: Mode::Deep,
+                lines: Some(Window { from: 1, to: 9 }),
+                tags: Some(vec!["a".into(), "b".into()]),
+                note: None,
+            }
+        );
+        let quick: Review = decode_prompt_arguments(args(&[
+            ("path", "p"),
+            ("depth", "0"),
+            ("strict", "false"),
+            ("mode", "quick"),
+        ]))
+        .unwrap();
+        assert_eq!(quick.mode, Mode::Quick);
+    }
+
+    /// A value that isn't its field's type is refused, naming the field.
+    #[test]
+    fn a_bad_argument_names_its_field() {
+        let err = decode_prompt_arguments::<Review>(args(&[
+            ("path", "p"),
+            ("depth", "deep"),
+            ("strict", "true"),
+            ("mode", "quick"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("depth"), "{err}");
+        let err = decode_prompt_arguments::<Review>(args(&[
+            ("path", "p"),
+            ("depth", "1"),
+            ("strict", "true"),
+            ("mode", "sideways"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("mode"), "{err}");
+    }
+
+    /// The keyword `close_object_schema` picks for a root with these extra
+    /// keywords beside `properties: { name, phone, email }`.
+    fn closing_keyword(extra: serde_json::Value) -> &'static str {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "properties": { "name": {}, "phone": {}, "email": {} },
+        });
+        schema
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let closed = super::close_object_schema(schema);
+        match (
+            closed.get("additionalProperties"),
+            closed.get("unevaluatedProperties"),
+        ) {
+            (Some(_), None) => "additionalProperties",
+            (None, Some(_)) => "unevaluatedProperties",
+            other => panic!("closed with {other:?}"),
+        }
+    }
+
+    #[test]
+    fn branches_that_only_constrain_the_roots_fields_keep_additional_properties() {
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({
+                "allOf": [{ "anyOf": [{ "required": ["phone"] }, { "required": ["email"] }] }],
+                "if": { "properties": { "kind": { "const": "x" } } },
+                "then": { "required": ["phone"] },
+                "else": { "required": ["email"] },
+            }),
+            serde_json::json!({
+                "$defs": { "contact": { "properties": { "phone": {} } } },
+                "oneOf": [{ "$ref": "#/$defs/contact" }],
+            }),
+        ] {
+            assert_eq!(
+                closing_keyword(extra.clone()),
+                "additionalProperties",
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_declaring_its_own_field_switches_to_unevaluated_properties() {
+        for extra in [
+            serde_json::json!({ "oneOf": [{ "properties": { "steps": {} } }] }),
+            serde_json::json!({ "allOf": [{ "anyOf": [{ "properties": { "steps": {} } }] }] }),
+            serde_json::json!({ "then": { "patternProperties": { "^x-": {} } } }),
+            serde_json::json!({ "dependentSchemas": { "name": { "properties": { "nick": {} } } } }),
+            serde_json::json!({
+                "$defs": { "walk": { "properties": { "steps": {} } } },
+                "anyOf": [{ "$ref": "#/$defs/walk" }],
+            }),
+            serde_json::json!({ "$ref": "https://example.com/elsewhere.json" }),
+        ] {
+            assert_eq!(
+                closing_keyword(extra.clone()),
+                "unevaluatedProperties",
+                "{extra}"
+            );
+        }
+    }
 }

@@ -32,6 +32,7 @@ use crate::context::{
     ListResourceTemplatesContext, ListResourcesContext, ListToolsContext, ReadResourceContext,
 };
 use crate::intercept::{Interceptor, hooks};
+use crate::subscriptions::WatchEvent;
 use crate::traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 
 /// The answer to a call whose caller lacks `scopes`: a tool error the model
@@ -45,6 +46,36 @@ pub(crate) fn scope_refusal(
         challenge.demand(&scopes);
     }
     neutral::CallToolResult::error(McpError::InsufficientScope(scopes).to_string())
+}
+
+/// Where this request's step-up challenge goes, when its transport takes one.
+fn scope_challenge(
+    ctx: &turbomcp_core::RequestContext,
+) -> Option<turbomcp_service::ScopeChallenge> {
+    ctx.extensions
+        .get::<turbomcp_service::ScopeChallenge>()
+        .cloned()
+}
+
+/// `op`, filling `challenge` with the scopes an
+/// [`InsufficientScope`](McpError::InsufficientScope) it fails with names,
+/// so the HTTP transport answers with the step-up challenge.
+fn challenging<R: Send + 'static>(
+    challenge: Option<turbomcp_service::ScopeChallenge>,
+    op: BoxFuture<'static, McpResult<R>>,
+) -> BoxFuture<'static, McpResult<R>> {
+    let Some(challenge) = challenge else {
+        return op;
+    };
+    Box::pin(async move {
+        let out = op.await;
+        if let Err(e) = &out
+            && let McpError::InsufficientScope(scopes) = e.without_data()
+        {
+            challenge.demand(scopes);
+        }
+        out
+    })
 }
 
 /// A type-erased `Fn(S, Ctx, Params) -> BoxFuture<Result>` handler.
@@ -187,10 +218,8 @@ pub struct MethodRouter<S> {
     interceptors: Arc<[Arc<dyn Interceptor>]>,
 }
 
-/// Starts (`true`) or stops (`false`) watching a resource URI for a
-/// subscriber.
-type WatchHandler<S> =
-    Arc<dyn Fn(S, crate::Subscriber, String, bool) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Starts or stops watching a resource URI for a subscriber.
+type WatchHandler<S> = Arc<dyn Fn(S, WatchEvent) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Per capability, how to ask the server whether it announces changes.
 struct Flags<S> {
@@ -398,12 +427,13 @@ impl<S: McpServerCore> MethodRouter<S> {
         }));
         self.flags.resources_list_changed = Some(|server: &S| server.resources_list_changed());
         self.flags.resources_subscribe = Some(|server: &S| server.resources_subscribe());
-        self.watch = Some(Arc::new(|server: S, subscriber, uri, start| {
+        self.watch = Some(Arc::new(|server: S, event| {
             Box::pin(async move {
-                if start {
-                    server.watch_resource(&subscriber, uri).await;
-                } else {
-                    server.unwatch_resource(&subscriber, uri).await;
+                match event {
+                    WatchEvent::Start(ctx, uri) => server.watch_resource(&ctx, uri).await,
+                    WatchEvent::Stop(subscriber, uri) => {
+                        server.unwatch_resource(&subscriber, uri).await;
+                    }
                 }
             })
         }));
@@ -465,18 +495,13 @@ impl<S: McpServerCore> MethodRouter<S> {
         }
     }
 
-    /// Start (`start`) or stop watching `uri` on `server`, when it serves
-    /// resources.
+    /// Start or stop a watch on `server`, when it serves resources.
     pub(crate) fn dispatch_watch(
         &self,
         server: S,
-        subscriber: crate::Subscriber,
-        uri: String,
-        start: bool,
+        event: WatchEvent,
     ) -> Option<BoxFuture<'static, ()>> {
-        self.watch
-            .as_ref()
-            .map(|watch| watch(server, subscriber, uri, start))
+        self.watch.as_ref().map(|watch| watch(server, event))
     }
 
     /// Whether `tools/*` is served (drives capability advertisement).
@@ -558,14 +583,25 @@ impl<S: McpServerCore> MethodRouter<S> {
         neutral::ListParams,
         neutral::ListResourcesResult
     );
-    intercepted_fn!(
-        dispatch_read_resource,
-        read_resource,
-        read_resource,
-        ReadResourceContext,
-        neutral::ReadResourceParams,
-        neutral::ReadResourceResult
-    );
+    /// Run a `resources/read` through the interceptors to the handler.
+    /// Missing scopes stay a protocol error, and also fill the step-up
+    /// challenge, as a tool's do.
+    pub(crate) fn dispatch_read_resource(
+        &self,
+        server: S,
+        ctx: ReadResourceContext,
+        params: neutral::ReadResourceParams,
+    ) -> Option<BoxFuture<'static, McpResult<neutral::ReadResourceResult>>> {
+        let challenge = scope_challenge(&ctx.base);
+        let read = self.intercept(
+            &self.read_resource,
+            hooks::read_resource,
+            server,
+            ctx,
+            params,
+        )?;
+        Some(challenging(challenge, read))
+    }
     intercepted_fn!(
         dispatch_list_resource_templates,
         list_resource_templates,
@@ -582,14 +618,18 @@ impl<S: McpServerCore> MethodRouter<S> {
         neutral::ListParams,
         neutral::ListPromptsResult
     );
-    intercepted_fn!(
-        dispatch_get_prompt,
-        get_prompt,
-        get_prompt,
-        GetPromptContext,
-        neutral::GetPromptParams,
-        neutral::GetPromptResult
-    );
+    /// Run a `prompts/get` through the interceptors to the handler, filling
+    /// the step-up challenge as [`dispatch_read_resource`](Self::dispatch_read_resource) does.
+    pub(crate) fn dispatch_get_prompt(
+        &self,
+        server: S,
+        ctx: GetPromptContext,
+        params: neutral::GetPromptParams,
+    ) -> Option<BoxFuture<'static, McpResult<neutral::GetPromptResult>>> {
+        let challenge = scope_challenge(&ctx.base);
+        let get = self.intercept(&self.get_prompt, hooks::get_prompt, server, ctx, params)?;
+        Some(challenging(challenge, get))
+    }
     intercepted_fn!(
         dispatch_complete,
         complete,

@@ -5,10 +5,11 @@
 //!
 //! The framing lives in [`LineTransport`], generic over any async byte streams,
 //! so it is unit-testable over an in-memory pipe. [`StdioTransport`]/[`stdio`]
-//! specialize it to stdin/stdout; [`serve_stdio`] pairs it with a service (the
-//! dispatcher).
+//! specialize it to stdin/stdout. A server serves it with
+//! `server.serve(stdio())`, which wires the session adapter and closes listen
+//! streams at shutdown; a transport author drives a bare service with
+//! [`serve_with`](crate::serve_with)`(stdio(), service, config)`.
 
-use futures::stream::BoxStream;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Stdout};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -16,7 +17,7 @@ use tokio_util::io::StreamReader;
 use turbomcp_core::codec::{Bytes, Codec, CodecError, DefaultCodec, decode_message};
 use turbomcp_core::{InvalidFrame, JsonRpcMessage};
 
-use crate::{McpService, ProtocolError, ServeConfig, Transport};
+use crate::Transport;
 
 /// Failures from the line transport.
 #[derive(Debug, thiserror::Error)]
@@ -95,18 +96,30 @@ impl<R, W, C> core::fmt::Debug for LineTransport<R, W, C> {
     }
 }
 
-/// Aborts its `JoinHandle` if dropped before being explicitly awaited via
-/// [`into_inner`](Self::into_inner), so dropping a `LineTransport` never leaks
-/// a detached writer task.
+/// A task's `JoinHandle` that aborts the task when dropped, unless the task
+/// already ended. Awaiting it waits for the task; if that wait is itself
+/// cancelled (a drain deadline dropping `close`), the guard is dropped with it
+/// and the task is aborted, so a `LineTransport` never leaves a detached
+/// writer behind.
 struct AbortOnDrop<T>(Option<JoinHandle<T>>);
 
 impl<T> AbortOnDrop<T> {
     fn new(handle: JoinHandle<T>) -> Self {
         Self(Some(handle))
     }
+}
 
-    fn into_inner(mut self) -> JoinHandle<T> {
-        self.0.take().expect("handle not yet taken")
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let handle = self.0.as_mut().expect("polled after completion");
+        let out = std::task::ready!(std::pin::Pin::new(handle).poll(cx));
+        self.0 = None;
+        std::task::Poll::Ready(out)
     }
 }
 
@@ -156,7 +169,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Writer<W> {
         match std::mem::replace(self, Self::Stopped) {
             Self::Running { queue, task } => {
                 drop(queue);
-                match task.into_inner().await {
+                match task.await {
                     Ok(Err(e)) => StdioError::Io(e),
                     Ok(Ok(())) => writer_stopped(),
                     Err(join) => StdioError::Io(std::io::Error::other(join)),
@@ -422,7 +435,7 @@ where
             Writer::Idle(mut writer) => writer.flush().await?,
             Writer::Running { queue, task } => {
                 drop(queue);
-                task.into_inner().await.map_err(std::io::Error::other)??;
+                task.await.map_err(std::io::Error::other)??;
             }
             Writer::Stopped => {}
         }
@@ -452,7 +465,51 @@ pub fn stdio() -> StdioTransport {
 /// client wrote another line or closed the pipe, so the client had to kill
 /// it. A plain thread holds nothing the runtime waits for: it stays blocked in
 /// its read and ends with the process.
-pub struct StdinReader(StreamReader<BoxStream<'static, std::io::Result<Bytes>>, Bytes>);
+///
+/// The thread is the process's, not the reader's: it starts with the first
+/// `StdinReader` and feeds every later one, one at a time. A dropped reader
+/// hands back what it had read and not yet passed on, so a server that stops
+/// serving stdio and serves it again carries on where it stopped. (A reader
+/// that owned its thread couldn't stop it, since the thread sits in a read
+/// that can't be interrupted, so the next reader was refused for as long as
+/// stdin stayed open, and the old thread dropped the first line it read.)
+pub struct StdinReader(Option<StreamReader<StdinChunks, Bytes>>);
+
+/// What the stdin thread has read, in order: a chunk a dropped reader
+/// handed back first, then the channel the thread writes to.
+struct StdinChunks {
+    front: Option<Bytes>,
+    chunks: mpsc::Receiver<std::io::Result<Bytes>>,
+}
+
+impl futures::Stream for StdinChunks {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(front) = self.front.take() {
+            return std::task::Poll::Ready(Some(Ok(front)));
+        }
+        self.chunks.poll_recv(cx)
+    }
+}
+
+/// The process's stdin: not read yet, waiting for a reader, or in one.
+enum Stdin {
+    Unread,
+    Idle(StdinChunks),
+    Reading,
+}
+
+static STDIN: std::sync::Mutex<Stdin> = std::sync::Mutex::new(Stdin::Unread);
+
+fn stdin_state() -> std::sync::MutexGuard<'static, Stdin> {
+    STDIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 impl core::fmt::Debug for StdinReader {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -461,74 +518,83 @@ impl core::fmt::Debug for StdinReader {
 }
 
 impl StdinReader {
-    /// Start reading the process's stdin, returning an I/O error if the OS
-    /// refuses to spawn the reader thread or if another [`StdinReader`] is
-    /// already active in this process.
+    /// Read the process's stdin from where the last reader stopped, starting
+    /// the thread that reads it on first use.
     ///
     /// # Errors
-    /// Returns [`std::io::ErrorKind::AlreadyExists`] if another `StdinReader`
-    /// is currently running, or the OS error if spawning the dedicated stdin
-    /// thread fails.
+    /// [`std::io::ErrorKind::AlreadyExists`] while another `StdinReader` is
+    /// alive (two readers would split stdin's lines between them), or the OS
+    /// error if the thread can't be started.
     pub fn try_new() -> std::io::Result<Self> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static STDIN_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-        struct ActiveGuard;
-        impl Drop for ActiveGuard {
-            fn drop(&mut self) {
-                STDIN_ACTIVE.store(false, Ordering::Release);
+        let mut state = stdin_state();
+        let chunks = match std::mem::replace(&mut *state, Stdin::Reading) {
+            Stdin::Idle(chunks) => chunks,
+            Stdin::Reading => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "a StdinReader is already active in this process",
+                ));
             }
-        }
-
-        if STDIN_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "a StdinReader is already active in this process",
-            ));
-        }
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
-        let spawn = std::thread::Builder::new()
-            .name("turbomcp-stdin".into())
-            .spawn(move || {
-                use std::io::Read as _;
-                let _guard = ActiveGuard;
-                let mut stdin = std::io::stdin().lock();
-                let mut buf = vec![0u8; 8192];
-                loop {
-                    let chunk = match stdin.read(&mut buf) {
-                        Ok(0) => break, // EOF: dropping `tx` ends the stream
-                        Ok(n) => Ok(Bytes::copy_from_slice(&buf[..n])),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => Err(e),
-                    };
-                    let failed = chunk.is_err();
-                    if tx.blocking_send(chunk).is_err() || failed {
-                        break;
-                    }
+            Stdin::Unread => match start_stdin_thread() {
+                Ok(chunks) => chunks,
+                Err(e) => {
+                    *state = Stdin::Unread;
+                    return Err(e);
                 }
-            });
-        if let Err(e) = spawn {
-            STDIN_ACTIVE.store(false, Ordering::Release);
-            return Err(e);
-        }
-        let chunks = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|chunk| (chunk, rx))
-        });
-        Ok(Self(StreamReader::new(Box::pin(chunks))))
+            },
+        };
+        Ok(Self(Some(StreamReader::new(chunks))))
     }
 
-    /// Start reading the process's stdin.
+    /// Read the process's stdin from where the last reader stopped.
     ///
     /// # Panics
-    /// If the OS refuses to start a thread; use [`try_new`](Self::try_new) to
-    /// handle that error without panicking.
+    /// While another `StdinReader` is alive, or if the OS refuses to start
+    /// the thread; use [`try_new`](Self::try_new) to handle those without
+    /// panicking.
     #[must_use]
     pub fn new() -> Self {
-        Self::try_new().expect("start the stdin reader thread")
+        Self::try_new().expect("start reading stdin")
+    }
+}
+
+/// Start the thread that reads stdin for the life of the process.
+fn start_stdin_thread() -> std::io::Result<StdinChunks> {
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
+    std::thread::Builder::new()
+        .name("turbomcp-stdin".into())
+        .spawn(move || {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let chunk = match stdin.read(&mut buf) {
+                    Ok(0) => break, // EOF: dropping `tx` ends the stream
+                    Ok(n) => Ok(Bytes::copy_from_slice(&buf[..n])),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => Err(e),
+                };
+                let failed = chunk.is_err();
+                // The receiver lives in `STDIN` between readers, so this
+                // fails only if the process is tearing down.
+                if tx.blocking_send(chunk).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+    Ok(StdinChunks {
+        front: None,
+        chunks: rx,
+    })
+}
+
+impl Drop for StdinReader {
+    fn drop(&mut self) {
+        if let Some(reader) = self.0.take() {
+            let (mut chunks, rest) = reader.into_inner_with_chunk();
+            chunks.front = rest.or(chunks.front);
+            *stdin_state() = Stdin::Idle(chunks);
+        }
     }
 }
 
@@ -544,42 +610,16 @@ impl tokio::io::AsyncRead for StdinReader {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        match &mut self.get_mut().0 {
+            Some(reader) => std::pin::Pin::new(reader).poll_read(cx, buf),
+            None => std::task::Poll::Ready(Ok(())),
+        }
     }
-}
-
-/// Serve `service` over stdin/stdout until the peer closes stdin, exactly as
-/// given. For a stateful (`initialize`-handshake) client to work, `service`
-/// has to be wrapped in the server's `LegacySessionAdapter`, which stamps the
-/// connection's session onto every later request; the facade's
-/// `ServerBuilder::serve(stdio())` does that for you.
-///
-/// # Errors
-/// Propagates transport and service errors from the driver loop.
-pub async fn serve_stdio<S>(service: S) -> Result<(), ProtocolError>
-where
-    S: McpService + Clone,
-    S::Future: Send + 'static,
-{
-    crate::serve(stdio(), service).await
-}
-
-/// Serve `service` over stdin/stdout with explicit [`ServeConfig`] — the entry
-/// point when you need a shutdown token, drain timeout, or concurrency bound.
-///
-/// # Errors
-/// Propagates transport and service errors from the driver loop.
-pub async fn serve_stdio_with<S>(service: S, config: ServeConfig) -> Result<(), ProtocolError>
-where
-    S: McpService + Clone,
-    S::Future: Send + 'static,
-{
-    let transport = stdio().with_write_timeout(Some(config.write_timeout));
-    crate::serve_with(transport, service, config).await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
@@ -749,6 +789,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.lines().count(), 10);
+    }
+
+    /// A `close` cut short (the drain deadline dropping it) stops the writer
+    /// task rather than leaving it detached, blocked on a stalled stream for
+    /// as long as the process runs.
+    #[tokio::test]
+    async fn a_close_cut_short_stops_the_writer() {
+        struct Stalled(Arc<std::sync::atomic::AtomicBool>);
+        impl AsyncWrite for Stalled {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        impl Drop for Stalled {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut t = LineTransport::new(
+            BufReader::new(tokio::io::empty()),
+            Stalled(Arc::clone(&dropped)),
+            DefaultCodec,
+        );
+        t.send(turbomcp_core::JsonRpcRequest::new(1, "ping", None).into())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), t.close())
+                .await
+                .is_err(),
+            "the stream never takes a byte, so close can't finish"
+        );
+        for _ in 0..100 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the writer task outlived the close that gave up on it");
     }
 
     /// `recv` must be cancel safe, because both drivers poll it as one branch

@@ -6,8 +6,23 @@
 //! handler sees: a typed context and neutral params going in, a neutral
 //! result coming out, identical on every revision. It runs on every path a
 //! call takes (plain, task-augmented, MRTR retries, a mounted
-//! [`Composite`](crate::Composite) child), so a redaction or authorization
-//! rule written once can't be bypassed per tool or per revision.
+//! [`Composite`](crate::Composite) child), so a rule written once for an
+//! operation holds for that operation on every tool and every revision.
+//!
+//! # A hook covers its own operation, nothing else
+//!
+//! A list hook shapes what a listing shows; it doesn't stop anyone using
+//! what it leaves out. `tools/call` finds its tool by name
+//! ([`WithTools::lookup_tool`](crate::WithTools::lookup_tool)), which no
+//! interceptor sees, so a tool an `on_list_tools` filter removed can still
+//! be called by a client that knows its name. Likewise `resources/read`,
+//! `resources/subscribe`, a `subscriptions/listen` filter and
+//! `completion/complete` each find their component without going through a
+//! list hook. To gate execution, intercept the operation that executes
+//! (`call_tool`, `get_prompt`, `read_resource`). To hide a component from a
+//! caller everywhere at once, which is what an authorization rule usually
+//! means, use a [`VisibilityPolicy`](crate::VisibilityPolicy): it governs
+//! the listings and every path that addresses the component by name or URI.
 //!
 //! Each hook receives the request and a [`Next`]; call
 //! [`next.run(ctx, params)`](Next::run) to continue (with the context and
@@ -163,7 +178,8 @@ pub trait Interceptor: Send + Sync + 'static {
         next.run(ctx, params).await
     }
 
-    /// `tools/list`, one page.
+    /// `tools/list`, one page. Shapes the listing only: a tool left out
+    /// here can still be called by name (see [the module docs](self)).
     async fn list_tools(
         &self,
         ctx: ListToolsContext,

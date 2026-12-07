@@ -337,8 +337,21 @@ impl UriTemplate {
                 break;
             }
             let close = rest.find('}').unwrap_or(rest.len());
-            compile_expression(&rest[1..close], &mut pattern, &mut captures, &mut group)?;
-            rest = &rest[close + 1..];
+            // A reserved `{+var}` may hold `?` and `#`, so matched greedily it
+            // swallows a query or fragment expression after it, which then
+            // matches empty: `{+path}{?rev}` read `a?rev=1` as the path.
+            // Before one of those it takes the shortest match instead, so
+            // the query or fragment binds to its own variables.
+            let after = &rest[close + 1..];
+            let yields = ["{?", "{&", "{#"].iter().any(|op| after.contains(op));
+            compile_expression(
+                &rest[1..close],
+                yields,
+                &mut pattern,
+                &mut captures,
+                &mut group,
+            )?;
+            rest = after;
         }
         pattern.push('$');
         let regex = Regex::new(&pattern).map_err(|e| UriTemplateError(e.to_string()))?;
@@ -469,10 +482,12 @@ impl UriTemplate {
 }
 
 /// One `{…}` expression: an optional operator and a comma-separated list of
-/// variable specs.
+/// variable specs. `yields`: a query or fragment expression follows, which a
+/// reserved variable must leave to it.
 #[cfg(feature = "uri-templates")]
 fn compile_expression(
     body: &str,
+    yields: bool,
     pattern: &mut String,
     captures: &mut Vec<Capture>,
     group: &mut usize,
@@ -520,7 +535,8 @@ fn compile_expression(
             Some('+') => {
                 let sep = if i == 0 { "" } else { "," };
                 let class = if many { "[^,]+" } else { ".+" };
-                format!("{sep}({class})")
+                let lazy = if yields { "?" } else { "" };
+                format!("{sep}({class}{lazy})")
             }
             Some('#') => {
                 let lead = if i == 0 { "#" } else { "," };
@@ -780,6 +796,39 @@ mod tests {
             Some(pairs(&[("q", "a"), ("page", "2")]))
         );
         assert!(m("search://items{?q}", "search://items?other=1").is_none());
+    }
+
+    /// A reserved variable leaves a query or fragment after it to that
+    /// expression, rather than taking it into its own value.
+    #[test]
+    fn a_reserved_variable_leaves_the_query_and_fragment_alone() {
+        assert_eq!(
+            m("file:///{+path}{?rev}", "file:///src/lib.rs?rev=abc"),
+            Some(pairs(&[("path", "src/lib.rs"), ("rev", "abc")]))
+        );
+        assert_eq!(
+            m("file:///{+path}{?q,lang}", "file:///a/b?q=x&lang=en"),
+            Some(pairs(&[("path", "a/b"), ("q", "x"), ("lang", "en")]))
+        );
+        assert_eq!(
+            m("file:///{+path}{#f}", "file:///a/b#top"),
+            Some(pairs(&[("path", "a/b"), ("f", "top")]))
+        );
+        assert_eq!(
+            m("file:///{+path}{?rev}", "file:///src/lib.rs"),
+            Some(pairs(&[("path", "src/lib.rs")])),
+            "the query stays optional"
+        );
+        assert_eq!(
+            m("file:///{+path}{?rev}", "file:///what?.txt"),
+            Some(pairs(&[("path", "what?.txt")])),
+            "a `?` that starts no declared query is the path's"
+        );
+        assert_eq!(
+            m("repo://{+owner}/{+path}", "repo://a/b/c"),
+            Some(pairs(&[("owner", "a/b"), ("path", "c")])),
+            "with no query or fragment after it, a reserved variable is as greedy as before"
+        );
     }
 
     #[test]

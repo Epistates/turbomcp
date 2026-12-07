@@ -67,7 +67,7 @@ impl Closing {
     /// How to wind down the endpoint `config` sets up for `server`.
     pub(super) fn new<H: ServerHandle>(server: H, config: &HttpConfig) -> Self {
         Self {
-            close_subscriptions: Box::new(move || server.close_subscriptions()),
+            close_subscriptions: Box::new(move || server.close_subscriptions(None)),
             shutdown: config.shutdown.clone(),
             drain: config.shutdown_timeout,
             remaining: Remaining::of(config),

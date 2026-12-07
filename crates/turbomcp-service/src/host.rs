@@ -17,11 +17,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use turbomcp_core::ProtocolVersion;
+use turbomcp_core::{ConnectionId, ProtocolVersion};
 
 use crate::{
     CancellationToken, McpService, ProtocolError, ServeConfig, SessionTerminator, Transport,
-    serve_with,
 };
 
 /// A server, as the transports that run it see it.
@@ -59,10 +58,13 @@ pub trait ServerHandle: Clone + Send + Sync + 'static {
     /// supports that.
     fn session_terminator(&self) -> Option<Arc<dyn SessionTerminator>>;
 
-    /// Answer every live `subscriptions/listen` with its closing response.
-    /// Called at shutdown *before* transports start draining, while the
-    /// streams can still carry it.
-    fn close_subscriptions(&self) -> BoxFuture<'static, ()>;
+    /// Answer the live `subscriptions/listen` streams of `connection`, or of
+    /// every connection for `None`, with their closing response. Called at
+    /// shutdown *before* transports start draining, while the streams can
+    /// still carry it: a [`Pipe`] closes its own connection's, since its
+    /// shutdown token may end that one connection of many, and a listener
+    /// shutting down as a whole closes everyone's.
+    fn close_subscriptions(&self, connection: Option<&ConnectionId>) -> BoxFuture<'static, ()>;
 }
 
 /// A bare service is a server with nothing to wire: every revision, no
@@ -93,7 +95,7 @@ where
         None
     }
 
-    fn close_subscriptions(&self) -> BoxFuture<'static, ()> {
+    fn close_subscriptions(&self, _connection: Option<&ConnectionId>) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
 }
@@ -140,14 +142,24 @@ impl<T: Transport> Serve for Pipe<T> {
     async fn serve<H: ServerHandle>(self, server: H) -> Result<(), ProtocolError> {
         let Self { transport, config } = self;
         let requested = config.shutdown.clone();
-        let (driver, closing) = close_then_shut_down(&server, requested, config.drain_timeout);
-        let serving = serve_with(
+        // Named here so that a shutdown closes this connection's listens
+        // alone: the token may be this connection's, in an accept loop that
+        // serves one server over many.
+        let connection = crate::serve::next_connection_id();
+        let (driver, closing) = close_then_shut_down(
+            &server,
+            requested,
+            config.drain_timeout,
+            Some(connection.clone()),
+        );
+        let serving = crate::serve::serve_connection(
             transport,
             server.connection(),
             ServeConfig {
                 shutdown: driver,
                 ..config
             },
+            connection,
         );
         tokio::pin!(serving);
         tokio::select! {
@@ -168,9 +180,9 @@ impl<T: Transport> Serve for T {
 }
 
 /// The shutdown a transport should drive by, and the task that fires it: when
-/// `requested` fires, close the server's listen streams first (bounded by
-/// `budget`), then cancel the returned token. Poll the task alongside the
-/// transport; it never completes.
+/// `requested` fires, close the listen streams of `connection` (every
+/// connection's for `None`) first, bounded by `budget`, then cancel the
+/// returned token. Poll the task alongside the transport; it never completes.
 ///
 /// Cancelling the transport on the same token raced the closing responses
 /// against the drain, which unregisters the writer they go out on.
@@ -178,13 +190,15 @@ pub fn close_then_shut_down<H: ServerHandle>(
     server: &H,
     requested: CancellationToken,
     budget: std::time::Duration,
+    connection: Option<ConnectionId>,
 ) -> (CancellationToken, impl Future<Output = ()> + Send + 'static) {
     let driver = CancellationToken::new();
     let fire = driver.clone();
     let server = server.clone();
     let task = async move {
         requested.cancelled().await;
-        let _ = tokio::time::timeout(budget, server.close_subscriptions()).await;
+        let close = server.close_subscriptions(connection.as_ref());
+        let _ = tokio::time::timeout(budget, close).await;
         fire.cancel();
         std::future::pending::<()>().await;
     };

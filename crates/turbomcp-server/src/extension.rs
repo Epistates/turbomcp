@@ -69,6 +69,7 @@ pub struct CallRunner {
     future: BoxFuture<'static, Result<Value, JsonRpcError>>,
     cancel: CancellationToken,
     task: TaskSlot,
+    grace: Option<std::time::Duration>,
 }
 
 impl core::fmt::Debug for CallRunner {
@@ -92,7 +93,25 @@ impl CallRunner {
             future,
             cancel,
             task: TaskSlot::default(),
+            grace: Some(crate::config::DEFAULT_CANCELLATION_GRACE),
         }
+    }
+
+    /// The server's cancellation grace, for the call it prepares.
+    #[must_use]
+    pub(crate) fn with_cancellation_grace(mut self, grace: Option<std::time::Duration>) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    /// How long the call's handler has to stop its own way once its token
+    /// fires, as the server gives every handler (see
+    /// [`ServerConfig::with_cancellation_grace`](crate::ServerConfig::with_cancellation_grace);
+    /// zero under [`Cancellation::Abort`](crate::Cancellation::Abort)). Hand
+    /// it to [`TaskWork::with_cancellation_grace`](crate::TaskWork::with_cancellation_grace).
+    #[must_use]
+    pub fn cancellation_grace(&self) -> Option<std::time::Duration> {
+        self.grace
     }
 
     /// Share the slot already wired into the call's context.

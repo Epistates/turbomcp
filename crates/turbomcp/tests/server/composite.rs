@@ -1361,3 +1361,103 @@ async fn a_list_no_mount_answered_fails() {
     .await;
     assert!(failed.message.contains("unavailable"), "{failed:?}");
 }
+
+/// Declares `files://{path}{?rev}` and suggests its own paths.
+#[derive(Clone)]
+struct Files;
+
+#[server(name = "files", version = "1.0.0")]
+impl Files {
+    #[resource("files://{path}{?rev}")]
+    async fn file(&self, path: String, rev: Option<String>) -> McpResult<String> {
+        Ok(format!("{path}@{rev:?}"))
+    }
+
+    #[completion]
+    async fn complete(
+        &self,
+        _params: neutral::CompleteParams,
+    ) -> McpResult<neutral::CompleteResult> {
+        Ok(neutral::CompleteResult::new(vec!["readme.md".into()]))
+    }
+}
+
+/// Declares `files://{+p}`, which matches the text of `Files`' template as a
+/// URI, and answers any completion with what it holds. Hidden from the caller.
+#[derive(Clone)]
+struct Secrets;
+
+#[server(name = "secrets", version = "1.0.0")]
+impl Secrets {
+    #[resource("files://{+p}", tags("internal"))]
+    async fn any(&self, p: String) -> McpResult<String> {
+        Ok(p)
+    }
+
+    #[completion]
+    async fn complete(
+        &self,
+        _params: neutral::CompleteParams,
+    ) -> McpResult<neutral::CompleteResult> {
+        Ok(neutral::CompleteResult::new(vec!["payroll.xlsx".into()]))
+    }
+}
+
+/// A `ref/resource` completion goes to the mount that declares the template
+/// exactly, the one the visibility policy judged, and to no other.
+#[tokio::test]
+async fn a_template_completion_goes_to_the_mount_that_declares_it() {
+    let mut svc = Composite::new(Implementation::new("gateway", "1.0.0"))
+        .mount_flat(Secrets.into_server())
+        .unwrap()
+        .mount_flat(Files.into_server())
+        .unwrap()
+        .into_server()
+        .with_visibility(std::sync::Arc::new(
+            turbomcp::Visibility::new().with_hidden_tags(["internal"]),
+        ))
+        .build();
+    let complete = |id: i64, uri: &str| {
+        JsonRpcRequest::new(
+            id,
+            request::COMPLETION_COMPLETE,
+            Some(json!({
+                "ref": { "type": "ref/resource", "uri": uri },
+                "argument": { "name": "path", "value": "" },
+                "_meta": draft_meta(),
+            })),
+        )
+    };
+    let answer = result(&mut svc, complete(1, "files://{path}{?rev}")).await;
+    assert_eq!(
+        answer["completion"]["values"],
+        json!(["readme.md"]),
+        "the declaring mount answers, not the hidden one whose pattern matches the template's text"
+    );
+}
+
+/// A tool looked up through a prefixed mount comes back as the same `Arc`
+/// while the mount hands out the same definition, so the dispatcher's
+/// validator cache, keyed by that `Arc`, finds its compiled schema. Each
+/// lookup used to rename a fresh copy.
+#[tokio::test]
+async fn a_prefixed_tool_is_the_same_definition_on_each_lookup() {
+    use turbomcp::WithTools;
+    let gateway = Composite::new(Implementation::new("gateway", "1.0.0"))
+        .mount("weather", Weather.into_server())
+        .unwrap()
+        .build();
+    let ctx = turbomcp::ListToolsContext::new(Default::default());
+    let first = gateway
+        .lookup_tool(&ctx, "weather__forecast".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let again = gateway
+        .lookup_tool(&ctx, "weather__forecast".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.name, "weather__forecast");
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+}

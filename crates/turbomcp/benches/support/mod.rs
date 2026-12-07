@@ -92,6 +92,31 @@ impl BenchServer {
     }
 }
 
+/// [`BenchServer`]'s wide tool on a server generic over `T`, whose tools
+/// the macro can't keep in a `static` of one type.
+pub struct GenericBench<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<T> Clone for GenericBench<T> {
+    fn clone(&self) -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<T> GenericBench<T> {
+    pub fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+#[server(name = "bench-generic", version = "1.0.0")]
+impl<T: 'static> GenericBench<T> {
+    /// Take a wide input.
+    #[tool]
+    async fn wide(&self, Params(w): Params<Wide>) -> String {
+        w.id
+    }
+}
+
 /// A `tools/call` for `add`, stamped with the draft protocol version so it takes
 /// the modern dispatch path (mirrors the macro server tests).
 pub fn tools_call() -> JsonRpcRequest {
@@ -109,15 +134,55 @@ pub fn tools_call() -> JsonRpcRequest {
 
 /// A `tools/call` for `wide`, the tool with the large input schema.
 pub fn wide_call() -> JsonRpcRequest {
+    wide_call_named("wide")
+}
+
+/// [`wide_call`] by another name: the name `wide` has where it's mounted.
+pub fn wide_call_named(name: &str) -> JsonRpcRequest {
     JsonRpcRequest::new(
         1,
         "tools/call",
         Some(json!({
-            "name": "wide",
+            "name": name,
             "arguments": { "id": "x", "f00": "a", "f10": 3, "f20": ["b"] },
             "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {} },
         })),
+    )
+}
+
+/// An `initialize` for the `2025-11-25` wire, from a client that says what
+/// real ones say about themselves.
+pub fn legacy_initialize() -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        0,
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {
+                "roots": { "listChanged": true },
+                "sampling": { "context": {}, "tools": {} },
+                "elicitation": { "form": {}, "url": {} },
+                "experimental": { "vendor.example/feature": { "enabled": true, "modes": ["a", "b", "c"] } },
+            },
+            "clientInfo": {
+                "name": "bench-client",
+                "title": "Bench Client",
+                "version": "1.2.3",
+                "description": "A client whose handshake carries what real ones carry.",
+                "websiteUrl": "https://client.example.com",
+            },
+        })),
+    )
+}
+
+/// [`tools_call`] on a `2025-11-25` session: no `_meta`, the session says
+/// which revision it is.
+pub fn legacy_tools_call() -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        1,
+        "tools/call",
+        Some(json!({ "name": "add", "arguments": { "a": 2.0, "b": 40.0 } })),
     )
 }
 

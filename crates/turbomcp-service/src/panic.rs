@@ -98,8 +98,15 @@ pub(crate) fn panic_reply(id: Option<RequestId>, detail: &str) -> Option<JsonRpc
                 request_id = ?id,
                 "handler panicked; answering -32603"
             );
-            let err = ProtocolError::Internal("handler panicked".to_owned());
-            Some(err.into_response(id).into())
+            // Built here rather than from a `ProtocolError`, whose internal
+            // detail never reaches the client: that the handler panicked is
+            // the whole message, and the client is owed it.
+            let error = turbomcp_core::JsonRpcError {
+                code: turbomcp_core::codes::INTERNAL_ERROR,
+                message: "internal error: handler panicked".to_owned(),
+                data: None,
+            };
+            Some(turbomcp_core::JsonRpcResponse::error(id, error).into())
         }
         None => {
             tracing::error!(panic = detail, "handler panicked on a notification");

@@ -316,3 +316,36 @@ async fn a_url_only_client_is_not_sent_a_form() {
     drop(p.in_tx);
     p.driver.await.unwrap().expect("clean shutdown");
 }
+
+/// A person answering an elicitation is not the handler running: the call's
+/// time limit stops while the call waits for its client, so a form that
+/// takes longer to fill in than the limit doesn't cancel the call under
+/// the person filling it in. The time the handler itself runs still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_call_limit_stops_while_the_client_answers() {
+    let mut p = spawn_pipe_with(ServerConfig::new().with_call_timeout(Duration::from_millis(200)));
+    handshake(&mut p, json!({ "elicitation": {} })).await;
+    p.in_tx.send(call_frame(2)).await.unwrap();
+    let JsonRpcMessage::Request(elicit) = recv(&mut p.out_rx).await else {
+        panic!("expected the server-initiated elicitation request");
+    };
+    // Longer than the limit: the person reads the question.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let answer = JsonRpcResponse::success(
+        elicit.id.clone(),
+        json!({ "action": "accept", "content": { "ok": true } }),
+    );
+    p.in_tx.send(answer.into()).await.unwrap();
+    let JsonRpcMessage::Response(done) = recv(&mut p.out_rx).await else {
+        panic!("expected the tools/call response");
+    };
+    assert_eq!(done.id, Some(RequestId::from(2i64)));
+    assert!(done.error.is_none(), "{:?}", done.error);
+    assert_eq!(
+        done.result.expect("tool result")["content"][0]["text"],
+        "confirmed=true"
+    );
+
+    drop(p.in_tx);
+    p.driver.await.unwrap().expect("clean shutdown");
+}

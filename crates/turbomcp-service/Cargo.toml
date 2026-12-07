@@ -31,7 +31,7 @@ tokio-util = { workspace = true, features = ["io"], optional = true }
 [features]
 default = ["stdio"]
 # Newline-delimited JSON-RPC over async byte streams and process stdin/stdout
-# (`io::LineTransport`, `io::StdioTransport`, `io::stdio`, `io::serve_stdio`).
+# (`io::LineTransport`, `io::StdioTransport`, `io::stdio`).
 stdio = ["tokio/io-std", "tokio/io-util", "dep:tokio-util"]
 # `GovernorRateLimiter`, the in-process rate limiter the HTTP transport's
 # `server` feature turns on. Stdio is never rate limited, so a stdio-only

@@ -24,6 +24,8 @@ struct Tools;
 /// Set when the `held` handler starts, and when its future is dropped.
 static HELD_STARTED: AtomicBool = AtomicBool::new(false);
 static HELD_DROPPED: AtomicBool = AtomicBool::new(false);
+/// Set when the `tidy` handler finishes cleaning up after its cancel.
+static TIDIED: AtomicBool = AtomicBool::new(false);
 
 struct SetOnDrop(&'static AtomicBool);
 
@@ -51,15 +53,23 @@ impl WithTools for Tools {
             neutral::Tool::new("boom", json!({"type": "object"})),
             neutral::Tool::new("held", json!({"type": "object"})),
             neutral::Tool::new("lengthy", json!({"type": "object"})),
+            neutral::Tool::new("tidy", json!({"type": "object"})),
         ]))
     }
 
     async fn call_tool(
         &self,
-        _ctx: &CallToolContext,
+        ctx: &CallToolContext,
         params: neutral::CallToolParams,
     ) -> McpResult<neutral::CallToolResult> {
         match params.name.as_str() {
+            // Waits for its cancel, then takes 400 ms to clean up.
+            "tidy" => {
+                ctx.base.cancellation.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                TIDIED.store(true, Ordering::SeqCst);
+                Ok(neutral::CallToolResult::text("tidied"))
+            }
             "echo" => Ok(neutral::CallToolResult::text("echoed")),
             "slow" => {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -92,11 +102,18 @@ fn dispatcher_polled_every(poll_interval_ms: Option<i64>) -> VersionDispatcher<T
 }
 
 fn dispatcher_with(tasks: TasksExtension) -> VersionDispatcher<Tools> {
+    configured(tasks, turbomcp_server::ServerConfig::new())
+}
+
+fn configured(
+    tasks: TasksExtension,
+    config: turbomcp_server::ServerConfig,
+) -> VersionDispatcher<Tools> {
     VersionDispatcher::with_config(
         Tools,
         MethodRouter::new().with_tools(),
-        turbomcp_server::ServerConfig::new().with_extension(Arc::new(
-            tasks.with_task_tools(["echo", "slow", "boom", "held", "lengthy"]),
+        config.with_extension(Arc::new(
+            tasks.with_task_tools(["echo", "slow", "boom", "held", "lengthy", "tidy"]),
         )),
     )
 }
@@ -291,9 +308,40 @@ async fn cancel_transitions_to_cancelled() {
 
 /// A cancelled task's handler is dropped, not left running to a result no
 /// one can see — even one that never looks at its cancellation token.
-#[tokio::test]
-async fn cancel_drops_the_handler() {
+/// A cancelled task's handler has the server's cancellation grace to stop its
+/// own way, as a call's handler has.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_handler_gets_the_cancellation_grace() {
     let mut svc = dispatcher();
+    let created = call_tool(&mut svc, 1, "tidy").await;
+    let task_id = created["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    call(
+        &mut svc,
+        JsonRpcRequest::new(
+            2,
+            "tasks/cancel",
+            Some(json!({ "taskId": task_id, "_meta": draft_meta() })),
+        ),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        TIDIED.load(Ordering::SeqCst),
+        "the handler finished its cleanup"
+    );
+}
+
+/// One that ignores its token is dropped once the grace runs out.
+#[tokio::test]
+async fn cancel_drops_the_handler_after_its_grace() {
+    let mut svc = configured(
+        TasksExtension::new().with_poll_interval_ms(Some(10)),
+        turbomcp_server::ServerConfig::new()
+            .with_cancellation_grace(Some(Duration::from_millis(50))),
+    );
     let created = call_tool(&mut svc, 1, "held").await;
     let task_id = created["result"]["taskId"]
         .as_str()

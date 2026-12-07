@@ -7,7 +7,7 @@ use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use turbomcp_core::codec::{Codec, DefaultCodec};
-use turbomcp_core::{ConnectionId, JsonRpcMessage, McpRequest, RequestId};
+use turbomcp_core::{ConnectionId, DropGuard, JsonRpcMessage, McpRequest, RequestId};
 use turbomcp_service::spi::StreamGuard;
 use turbomcp_service::{CancellationToken, Peer, ProtocolError};
 
@@ -27,6 +27,11 @@ pub(super) struct Outlet {
     pub(super) _tx: tokio::sync::mpsc::Sender<JsonRpcMessage>,
     pub(super) _guard: Option<StreamGuard>,
     pub(super) _slot: Option<StreamSlot>,
+    /// For a listen stream, fires the [`ConnectionClosed`] its request
+    /// carried, so the subscription ends with the stream.
+    ///
+    /// [`ConnectionClosed`]: turbomcp_core::ConnectionClosed
+    pub(super) _closed: Option<DropGuard>,
 }
 
 impl Outlet {
@@ -45,6 +50,7 @@ impl Outlet {
                 _tx: tx,
                 _guard: None,
                 _slot: None,
+                _closed: None,
             },
             rx,
         )
@@ -216,6 +222,7 @@ mod tests {
             _tx: tx.clone(),
             _guard: None,
             _slot: None,
+            _closed: None,
         };
         let flood = tokio::spawn(async move {
             loop {

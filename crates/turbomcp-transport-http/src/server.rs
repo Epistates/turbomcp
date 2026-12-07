@@ -447,7 +447,7 @@ async fn serve_listener<H: ServerHandle>(
     let requested = config.shutdown.clone();
     let deadline = Deadline::new(config.shutdown_timeout);
     let (shutdown, closing) =
-        close_then_shut_down(&server, requested.clone(), config.shutdown_timeout);
+        close_then_shut_down(&server, requested.clone(), config.shutdown_timeout, None);
     config.shutdown = shutdown.clone();
     let remaining = Remaining::of(&config);
     let limits = Limits {

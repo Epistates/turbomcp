@@ -1,7 +1,8 @@
 //! How `#[server]` reads its markers and what they put in a tool's schema:
 //! qualified marker paths register, `schema_extend` merges instead of
 //! replacing, and an optional `#[mcp_header]` parameter is typed as the plain
-//! primitive a strict client accepts.
+//! primitive a strict client accepts. A schema that puts some of its
+//! properties in branches is closed without refusing them.
 
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -12,6 +13,22 @@ use turbomcp as mcp;
 
 #[derive(Clone)]
 struct Markers;
+
+/// A move whose kind decides its other fields: schemars puts the root's
+/// `label` in `properties` and each kind's fields in `oneOf` branches.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Step {
+    label: String,
+    #[serde(flatten)]
+    kind: Kind,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Kind {
+    Walk { steps: u32 },
+    Turn { degrees: i32 },
+}
 
 #[mcp::server(name = "markers", version = "1.0.0")]
 impl Markers {
@@ -33,21 +50,31 @@ impl Markers {
     }
 
     #[tool]
+    async fn step(&self, turbomcp::Params(step): turbomcp::Params<Step>) -> String {
+        match step.kind {
+            Kind::Walk { steps } => format!("{}: walk {steps}", step.label),
+            Kind::Turn { degrees } => format!("{}: turn {degrees}", step.label),
+        }
+    }
+
+    /// The extension adds a property only a branch declares.
+    #[tool(schema_extend = r#"{"anyOf":[{"properties":{"note":{"type":"string"}}}]}"#)]
+    async fn tagged(&self, name: String) -> String {
+        name
+    }
+
+    #[tool]
     async fn locate(&self, city: String, #[mcp_header] zone: Option<String>) -> String {
         format!("{city}@{zone:?}")
     }
 }
 
-async fn tools() -> Vec<Value> {
-    let msg: JsonRpcMessage = JsonRpcRequest::new(
-        1,
-        "tools/list",
-        Some(json!({ "_meta": {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {}
-        }})),
-    )
-    .into();
+async fn rpc(method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let msg: JsonRpcMessage = JsonRpcRequest::new(1, method, Some(params)).into();
     let reply = Markers
         .into_server()
         .build()
@@ -55,7 +82,11 @@ async fn tools() -> Vec<Value> {
         .await
         .unwrap()
         .unwrap();
-    serde_json::to_value(reply).unwrap()["result"]["tools"]
+    serde_json::to_value(reply).unwrap()
+}
+
+async fn tools() -> Vec<Value> {
+    rpc("tools/list", json!({})).await["result"]["tools"]
         .as_array()
         .unwrap()
         .clone()
@@ -119,4 +150,58 @@ async fn an_optional_header_param_is_typed_as_its_primitive() {
     let zone = &tool(&tools, "locate")["inputSchema"]["properties"]["zone"];
     assert_eq!(zone["type"], "string", "{zone}");
     assert_eq!(zone["x-mcp-header"], "zone");
+}
+
+/// `additionalProperties: false` sees only the root's own `properties`, so
+/// it refused every field a flattened enum's branch declares, and no call
+/// could succeed. Such a root is closed with `unevaluatedProperties: false`,
+/// which counts what the branch that matched evaluated, and an argument no
+/// branch declares is still refused.
+#[tokio::test]
+async fn a_schema_with_branches_admits_their_fields_and_nothing_else() {
+    let tools = tools().await;
+    let schema = &tool(&tools, "step")["inputSchema"];
+    assert_eq!(schema["unevaluatedProperties"], false, "{schema}");
+    assert!(schema.get("additionalProperties").is_none(), "{schema}");
+
+    let call = |arguments: Value| {
+        rpc(
+            "tools/call",
+            json!({ "name": "step", "arguments": arguments }),
+        )
+    };
+    let walk = call(json!({ "label": "a", "kind": "walk", "steps": 3 })).await;
+    assert_eq!(walk["result"]["content"][0]["text"], "a: walk 3", "{walk}");
+    let turn = call(json!({ "label": "b", "kind": "turn", "degrees": -90 })).await;
+    assert_eq!(
+        turn["result"]["content"][0]["text"], "b: turn -90",
+        "{turn}"
+    );
+
+    // A field of the other branch, or of none, is still an unknown argument.
+    for stray in [
+        json!({ "label": "a", "kind": "walk", "steps": 3, "degrees": 5 }),
+        json!({ "label": "a", "kind": "walk", "steps": 3, "speed": 2 }),
+    ] {
+        let reply = call(stray.clone()).await;
+        assert!(
+            reply["result"]["isError"] == true || reply.get("error").is_some(),
+            "{stray} was accepted: {reply}"
+        );
+    }
+}
+
+/// A `schema_extend` that adds a branch is closed the same way: the rule is
+/// applied to the schema the tool advertises, not to the derived one.
+#[tokio::test]
+async fn an_extended_schema_with_a_branch_admits_its_fields() {
+    let tools = tools().await;
+    let schema = &tool(&tools, "tagged")["inputSchema"];
+    assert_eq!(schema["unevaluatedProperties"], false, "{schema}");
+    let reply = rpc(
+        "tools/call",
+        json!({ "name": "tagged", "arguments": { "name": "x", "note": "y" } }),
+    )
+    .await;
+    assert_eq!(reply["result"]["content"][0]["text"], "x", "{reply}");
 }

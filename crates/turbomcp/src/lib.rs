@@ -286,7 +286,8 @@ pub use turbomcp_server::{
     Server, ServerBuilder, ServerConfig, ServerNotifier, SessionBackend, SessionError,
     SessionState, SessionStore, Subscriber, TaskBackend, TaskError, TaskHandle, TaskLink,
     TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate,
-    UriTemplateError, VersionDispatcher, WithCompletions, WithPrompts, WithResources, WithTools,
+    UriTemplateError, VersionDispatcher, WatchContext, WithCompletions, WithPrompts, WithResources,
+    WithTools,
 };
 
 /// Re-export of [`schemars`] for deriving `JsonSchema` on `#[tool]` argument
@@ -671,9 +672,10 @@ pub mod __macros {
     pub use turbomcp_core::{McpError, McpResult};
     pub use turbomcp_protocol::neutral;
     pub use turbomcp_server::__macro_support::{
-        assert_header_param, close_object_schema, decode_arguments, doc_description,
-        extend_object_schema, mark_mcp_header, match_uri_template, normalize_input_schema,
-        parse_argument, prompt_arguments, validate_uri_template, with_server_icons,
+        assert_header_param, built_once, close_object_schema, decode_arguments,
+        decode_prompt_arguments, doc_description, extend_object_schema, mark_mcp_header,
+        match_uri_template, normalize_input_schema, parse_argument, prompt_arguments,
+        validate_uri_template, with_server_icons,
     };
 }
 

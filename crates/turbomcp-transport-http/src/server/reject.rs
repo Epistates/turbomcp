@@ -420,18 +420,13 @@ pub(super) fn invalid_frame_response(bad: &InvalidFrame) -> Response {
 /// internal transport/backend details (hostnames, connection strings) while
 /// logging the full error for operators. Shared by plain-JSON and SSE paths.
 pub(super) fn redacted_protocol_error(err: &ProtocolError) -> turbomcp_core::JsonRpcError {
-    let mut error = err.to_jsonrpc_error();
-    let generic = match err {
-        ProtocolError::Transport(_) => Some("transport error"),
-        ProtocolError::Unavailable(_) => Some("service temporarily unavailable"),
-        ProtocolError::Internal(_) => Some("internal error"),
-        _ => None,
-    };
-    if let Some(generic) = generic {
+    if matches!(
+        err,
+        ProtocolError::Transport(_) | ProtocolError::Unavailable(_) | ProtocolError::Internal(_)
+    ) {
         tracing::warn!(error = %err, "answered with a transport-level error");
-        error.message = generic.to_owned();
     }
-    error
+    err.to_jsonrpc_error()
 }
 
 /// Map a service/transport [`ProtocolError`] to an HTTP status + JSON-RPC error

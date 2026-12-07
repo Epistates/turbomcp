@@ -837,7 +837,11 @@ async fn send_and_await(
         return Err(error);
     }
 
-    let response = match tokio::time::timeout(pending.timeout, rx).await {
+    // A person may be answering: that time isn't the handler's.
+    let waiting = route.waiting_on_client();
+    let answered = tokio::time::timeout(pending.timeout, rx).await;
+    drop(waiting);
+    let response = match answered {
         Ok(Ok(answer)) => answer,
         Ok(Err(_)) => {
             let error = McpError::transport("server→client request dropped");

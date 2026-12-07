@@ -19,8 +19,12 @@
 //!   learns what happened; a finished task is kept for one more TTL after
 //!   finishing, then deleted ("servers MAY mark a task as `failed` at any
 //!   point after the TTL elapses, and subsequently delete it");
-//! - a full registry makes room by dropping the oldest finished task, never a
-//!   running one, and one owner can hold only so many running tasks.
+//! - one owner can hold only so many running tasks, and keeps only so many
+//!   finished ones and so many bytes of their results: past those, its own
+//!   oldest finished task makes room. A full registry makes room the same
+//!   way, and refuses a new task rather than drop another owner's result
+//!   before its TTL lapses. A task whose work goes on after it was cancelled
+//!   still runs until the work stops.
 //!
 //! Every read and write but [`complete`](TaskBackend::complete) and
 //! [`request_input`](TaskBackend::request_input), which come from the task's
@@ -246,58 +250,141 @@ pub async fn ttl_elapsed(max_run_ms: Option<i64>) {
     }
 }
 
-/// Spawn background work for a task with unified cancellation, a time limit
-/// (`max_run_ms`, `None` for none), panic catching, completion recording,
-/// and status notification.
+/// A task's work, ready to run in the background with unified cancellation,
+/// a time limit, panic catching, completion recording and status
+/// notification.
 ///
 /// Both `2025-11-25` core Tasks and `2026-07-28` `turbomcp-ext-tasks` run
-/// detached tool calls through this helper so time limits, panic handling,
+/// detached tool calls through this so time limits, panic handling,
 /// `tracing` span parenting, and terminal notifications stay identical across
 /// protocol revisions.
-pub fn spawn_task_work<F, M, N, NFut>(
+#[must_use = "a task's work runs only once it is spawned"]
+pub struct TaskWork {
     store: Arc<dyn TaskBackend>,
     task_id: String,
-    max_run_ms: Option<i64>,
     cancel: CancellationToken,
-    work: F,
-    map_result: M,
-    on_terminal: N,
-) -> tokio::task::JoinHandle<()>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-    M: FnOnce(Result<F::Output, String>) -> TaskOutcome + Send + 'static,
-    N: FnOnce(String) -> NFut + Send + 'static,
-    NFut: Future<Output = ()> + Send + 'static,
-{
-    let span = tracing::info_span!("turbomcp.task", "turbomcp.task.id" = %task_id);
-    let fut = async move {
-        let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
-        let outcome = tokio::select! {
-            // `tasks/cancel`, expiry purge in `TaskStore::live()`, or session
-            // teardown already transitioned the record; notify subscribers
-            // immediately and give the handler a short cooperative grace window
-            // to unwind cleanly before dropping it.
-            () = cancel.cancelled() => {
-                on_terminal(task_id).await;
-                let _ = tokio::time::timeout(Duration::from_millis(250), work).await;
-                return;
+    max_run_ms: Option<i64>,
+    grace: Option<Duration>,
+}
+
+impl core::fmt::Debug for TaskWork {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TaskWork")
+            .field("task_id", &self.task_id)
+            .field("max_run_ms", &self.max_run_ms)
+            .field("grace", &self.grace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TaskWork {
+    /// The work of `task_id`, which `store` holds and `cancel` stops (the
+    /// token the task was created with). No time limit until
+    /// [`with_max_run_ms`](Self::with_max_run_ms) sets one, and the server's
+    /// default cancellation grace (30 s) until
+    /// [`with_cancellation_grace`](Self::with_cancellation_grace) sets
+    /// another.
+    pub fn new(
+        store: Arc<dyn TaskBackend>,
+        task_id: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            store,
+            task_id: task_id.into(),
+            cancel,
+            max_run_ms: None,
+            grace: Some(crate::config::DEFAULT_CANCELLATION_GRACE),
+        }
+    }
+
+    /// Stop the work and fail the task once it has run `max_run_ms` (`None`
+    /// for no limit).
+    pub fn with_max_run_ms(mut self, max_run_ms: Option<i64>) -> Self {
+        self.max_run_ms = max_run_ms;
+        self
+    }
+
+    /// How long the work has to stop its own way once the task is cancelled
+    /// (`None`: as long as it takes), as a call's handler has (see
+    /// [`ServerConfig::with_cancellation_grace`](crate::ServerConfig::with_cancellation_grace)).
+    /// Work still running then is dropped at its next `.await`. A front-end
+    /// running a call as a task passes the server's, which
+    /// [`CallRunner::cancellation_grace`](crate::CallRunner::cancellation_grace)
+    /// carries to an extension.
+    pub fn with_cancellation_grace(mut self, grace: Option<Duration>) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    /// Spawn `work`. `map_result` turns how it ended (its output, or the
+    /// panic message) into the task's outcome, which is recorded in the
+    /// store; `on_terminal` then hears the task's id, to tell its
+    /// subscribers. A task cancelled from outside (`tasks/cancel`, the
+    /// store's expiry, its session ending) is already terminal: `on_terminal`
+    /// hears it at once, and nothing is recorded.
+    pub fn spawn<F, M, N, NFut>(
+        self,
+        work: F,
+        map_result: M,
+        on_terminal: N,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+        M: FnOnce(Result<F::Output, String>) -> TaskOutcome + Send + 'static,
+        N: FnOnce(String) -> NFut + Send + 'static,
+        NFut: Future<Output = ()> + Send + 'static,
+    {
+        let Self {
+            store,
+            task_id,
+            cancel,
+            max_run_ms,
+            grace,
+        } = self;
+        let span = tracing::info_span!("turbomcp.task", "turbomcp.task.id" = %task_id);
+        let fut = async move {
+            store.work_started(&task_id).await;
+            {
+                let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
+                let outcome = tokio::select! {
+                    // `tasks/cancel`, expiry purge in `TaskStore::live()`, or
+                    // session teardown already transitioned the record.
+                    () = cancel.cancelled() => None,
+                    // Out of time: stop the work and fail the task now.
+                    () = ttl_elapsed(max_run_ms) => {
+                        cancel.cancel();
+                        Some(TaskOutcome::expired(max_run_ms.unwrap_or_default()))
+                    }
+                    // Catch panics so a panicking handler never leaves the
+                    // task permanently `working`.
+                    out = &mut work => Some(map_result(out)),
+                };
+                match outcome {
+                    Some(outcome) => {
+                        store.complete(&task_id, outcome).await;
+                        on_terminal(task_id.clone()).await;
+                    }
+                    // Notify subscribers at once, then give the handler its
+                    // grace to stop its own way before dropping it.
+                    None => {
+                        on_terminal(task_id.clone()).await;
+                        match grace {
+                            Some(grace) => {
+                                let _ = tokio::time::timeout(grace, work).await;
+                            }
+                            None => {
+                                let _ = work.await;
+                            }
+                        }
+                    }
+                }
             }
-            // Out of time: stop the work and fail the task now.
-            () = ttl_elapsed(max_run_ms) => {
-                cancel.cancel();
-                TaskOutcome::expired(max_run_ms.unwrap_or_default())
-            }
-            // Catch panics so a panicking handler never leaves the task
-            // permanently `working`.
-            out = &mut work => {
-                map_result(out)
-            }
+            store.work_ended(&task_id).await;
         };
-        store.complete(&task_id, outcome).await;
-        on_terminal(task_id).await;
-    };
-    tokio::spawn(tracing::Instrument::instrument(fut, span))
+        tokio::spawn(tracing::Instrument::instrument(fut, span))
+    }
 }
 
 /// Resolves to the client's answer to one input request (its result, or the
@@ -441,6 +528,19 @@ pub trait TaskBackend: Send + Sync {
     /// of them. The default does nothing, which suits a backend whose tasks
     /// outlive sessions by design.
     async fn end_session(&self, _session_id: &SessionId) {}
+
+    /// The task's work has started ([`TaskWork`] says so first thing). A
+    /// backend that limits how many tasks an owner runs counts the task
+    /// against that limit until [`work_ended`](Self::work_ended), even once
+    /// it is terminal: a handler that goes on after `tasks/cancel`, while it
+    /// unwinds, still runs, and a client that cancels a task to start
+    /// another mustn't run more at once than the limit. The default does
+    /// nothing.
+    async fn work_started(&self, _task_id: &str) {}
+
+    /// The task's work has ended: it returned, or it was dropped once it ran
+    /// out of time or past its cancellation grace. The default does nothing.
+    async fn work_ended(&self, _task_id: &str) {}
 }
 
 /// A task's in-execution input state: what its work is waiting on.
@@ -483,6 +583,13 @@ struct Entry {
     /// Serialized byte size of `outcome` (for global `max_total_bytes` budget).
     outcome_bytes: usize,
     cancel: CancellationToken,
+    /// Its work has started and not yet ended (see
+    /// [`TaskBackend::work_started`]): the task holds its running slot, and
+    /// stays, however it finished.
+    work_running: bool,
+    /// Its session ended while its work ran: kept only to hold its slot,
+    /// and gone when the work ends.
+    forgotten: bool,
     /// Wakes `wait_result` on every transition; dropped with the entry.
     notify: watch::Sender<()>,
     inputs: Inputs,
@@ -524,9 +631,21 @@ impl Entry {
         !self.status.is_terminal() && self.deadline().is_some_and(|deadline| now >= deadline)
     }
 
+    /// Counts against its owner's running limit: not yet finished, or its
+    /// work still unwinding after it was.
+    fn holds_slot(&self) -> bool {
+        !self.status.is_terminal() || self.work_running
+    }
+
+    /// When it finished, if it did and its work is over, so only a stored
+    /// result is left of it.
+    fn settled_at(&self) -> Option<Instant> {
+        self.finished.filter(|_| !self.work_running)
+    }
+
     /// Finished, and kept for a full TTL since.
     fn collectable(&self, now: Instant) -> bool {
-        match (self.finished, self.ttl()) {
+        match (self.settled_at(), self.ttl()) {
             (Some(finished), Some(ttl)) => now.duration_since(finished) > ttl,
             _ => false,
         }
@@ -615,6 +734,10 @@ pub struct TaskStore {
     poll_interval_ms: Option<i64>,
     max_result_bytes: usize,
     max_total_bytes: usize,
+    /// Finished tasks one owner keeps; `None`: an eighth of the capacity.
+    owner_retention: Option<usize>,
+    /// Result bytes one owner keeps; `None`: an eighth of the total.
+    owner_max_bytes: Option<usize>,
     ids: IdGenerator,
 }
 
@@ -626,6 +749,8 @@ impl core::fmt::Debug for TaskStore {
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("max_result_bytes", &self.max_result_bytes)
             .field("max_total_bytes", &self.max_total_bytes)
+            .field("owner_retention", &self.owner_retention())
+            .field("owner_max_bytes", &self.owner_max_bytes())
             .field("live", &self.inner.lock().len())
             .finish_non_exhaustive()
     }
@@ -644,6 +769,8 @@ impl Default for TaskStore {
             poll_interval_ms: Some(Self::DEFAULT_POLL_INTERVAL_MS),
             max_result_bytes: Self::DEFAULT_MAX_RESULT_BYTES,
             max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
+            owner_retention: None,
+            owner_max_bytes: None,
             ids: Arc::new(|| uuid::Uuid::new_v4().to_string()),
         }
     }
@@ -676,24 +803,59 @@ impl TaskStore {
 
     /// Cap the cumulative serialized result bytes retained across all finished
     /// tasks in this store (default: [`Self::DEFAULT_MAX_TOTAL_BYTES`]). When a
-    /// newly completed task would push the store over this budget, the oldest
-    /// finished tasks are evicted first to make room.
+    /// newly completed task would push the store over this budget, its
+    /// owner's oldest finished tasks make room; if they can't, the task fails
+    /// with an error saying so rather than drop another owner's result.
     #[must_use]
     pub fn with_max_total_bytes(mut self, bytes: usize) -> Self {
         self.max_total_bytes = bytes;
         self
     }
 
-    /// Hold at most `capacity` tasks. When full, the oldest finished task makes
-    /// room; a store full of running tasks refuses new ones.
+    /// Hold at most `capacity` tasks. When full, the oldest finished task of
+    /// the owner starting a new one makes room; one with none finished is
+    /// refused, and so another owner's result is kept until its TTL lapses.
     #[must_use]
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity.max(1);
         self
     }
 
+    /// Let one owner keep at most `tasks` finished tasks (default: an eighth
+    /// of the [capacity](Self::with_capacity), at least one): starting
+    /// another past that drops its oldest finished one. An owner's results
+    /// wait for it to fetch them, so this is what keeps one owner that never
+    /// does from filling the store and leaving no room for everyone else.
+    #[must_use]
+    pub fn with_owner_retention(mut self, tasks: usize) -> Self {
+        self.owner_retention = Some(tasks.max(1));
+        self
+    }
+
+    /// Let one owner's finished tasks keep at most `bytes` of serialized
+    /// result between them (default: an eighth of
+    /// [`with_max_total_bytes`](Self::with_max_total_bytes)). A result that
+    /// would take it over drops the owner's oldest finished tasks to make
+    /// room, and one larger than `bytes` on its own fails its task, as one
+    /// over [`with_max_result_bytes`](Self::with_max_result_bytes) does.
+    #[must_use]
+    pub fn with_owner_max_bytes(mut self, bytes: usize) -> Self {
+        self.owner_max_bytes = Some(bytes);
+        self
+    }
+
+    fn owner_retention(&self) -> usize {
+        self.owner_retention.unwrap_or(self.capacity / 8).max(1)
+    }
+
+    fn owner_max_bytes(&self) -> usize {
+        self.owner_max_bytes.unwrap_or(self.max_total_bytes / 8)
+    }
+
     /// Let one owner have at most `limit` tasks running at once ("Enforce
-    /// limits on concurrent tasks per requestor").
+    /// limits on concurrent tasks per requestor"). A cancelled task whose
+    /// handler is still unwinding counts until it stops (see
+    /// [`TaskBackend::work_started`]).
     #[must_use]
     pub fn with_owner_limit(mut self, limit: usize) -> Self {
         self.owner_limit = limit.max(1);
@@ -818,6 +980,40 @@ fn serialized_size_capped(value: &Value, limit: usize) -> Option<usize> {
         .map(|()| sink.written)
 }
 
+/// Whose limits a task counts against: its quota key when it has one (an
+/// anonymous caller's address), else its owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Account<'a> {
+    Key(&'a str),
+    Owner(&'a TaskOwner),
+}
+
+impl<'a> Account<'a> {
+    fn of(quota_key: Option<&'a str>, owner: &'a TaskOwner) -> Self {
+        quota_key.map_or(Self::Owner(owner), Self::Key)
+    }
+}
+
+impl Entry {
+    fn account(&self) -> Account<'_> {
+        Account::of(self.quota_key.as_deref(), &self.owner)
+    }
+}
+
+/// `account`'s oldest settled task, other than `except`, and its result's
+/// size.
+fn oldest_settled(
+    map: &HashMap<String, Entry>,
+    account: Account<'_>,
+    except: Option<&str>,
+) -> Option<(String, usize)> {
+    map.iter()
+        .filter(|(id, e)| Some(id.as_str()) != except && e.account() == account)
+        .filter_map(|(id, e)| e.settled_at().map(|at| (at, id, e.outcome_bytes)))
+        .min()
+        .map(|(_, id, bytes)| (id.clone(), bytes))
+}
+
 /// `id`'s entry, if `owner` holds it.
 fn owned<'a>(
     map: &'a mut HashMap<String, Entry>,
@@ -825,7 +1021,7 @@ fn owned<'a>(
     id: &str,
 ) -> Result<&'a mut Entry, TaskError> {
     match map.get_mut(id) {
-        Some(entry) if &entry.owner == owner => Ok(entry),
+        Some(entry) if &entry.owner == owner && !entry.forgotten => Ok(entry),
         _ => Err(TaskError::NotFound),
     }
 }
@@ -839,31 +1035,27 @@ impl TaskBackend for TaskStore {
         cancel: CancellationToken,
     ) -> Result<TaskSnapshot, TaskError> {
         let mut map = self.live();
-        let running = map
-            .values()
-            .filter(|e| !e.status.is_terminal())
-            .filter(|e| match &task.quota_key {
-                Some(key) => e.quota_key.as_ref() == Some(key),
-                None => &e.owner == owner,
-            })
-            .count();
+        let account = Account::of(task.quota_key.as_deref(), owner);
+        let (mut running, mut settled) = (0, 0);
+        for entry in map.values().filter(|e| e.account() == account) {
+            running += usize::from(entry.holds_slot());
+            settled += usize::from(entry.settled_at().is_some());
+        }
         if running >= self.owner_limit {
             return Err(TaskError::OwnerLimitReached);
         }
+        // The account's oldest finished tasks make room, for its retention
+        // budget and in a full store. Running tasks, and other accounts'
+        // results, are never evicted.
+        while settled >= self.owner_retention() || map.len() >= self.capacity {
+            let Some((id, _)) = oldest_settled(&map, account, None) else {
+                break;
+            };
+            map.remove(&id);
+            settled -= 1;
+        }
         if map.len() >= self.capacity {
-            // A finished task is only waiting to be collected; the oldest one
-            // makes room. Running tasks are never evicted.
-            let oldest_finished = map
-                .iter()
-                .filter_map(|(id, e)| e.finished.map(|at| (at, id.clone())))
-                .min()
-                .map(|(_, id)| id);
-            match oldest_finished {
-                Some(id) => {
-                    map.remove(&id);
-                }
-                None => return Err(TaskError::CapacityExhausted),
-            }
+            return Err(TaskError::CapacityExhausted);
         }
         let id = (self.ids)();
         if map.contains_key(&id) {
@@ -895,6 +1087,8 @@ impl TaskBackend for TaskStore {
             cancel,
             notify: watch::channel(()).0,
             inputs: Inputs::default(),
+            work_running: false,
+            forgotten: false,
         };
         let snapshot = entry.snapshot(&id);
         map.insert(id, entry);
@@ -905,7 +1099,10 @@ impl TaskBackend for TaskStore {
         // Measure serialized result size *before* acquiring the global mutex
         // using a zero-allocation counting sink that aborts immediately past
         // the effective limit.
-        let single_cap = self.max_result_bytes.min(self.max_total_bytes);
+        let single_cap = self
+            .max_result_bytes
+            .min(self.max_total_bytes)
+            .min(self.owner_max_bytes());
         let measured = match &outcome {
             TaskOutcome::Completed(v) | TaskOutcome::FailedResult { result: v, .. } => {
                 serialized_size_capped(v, single_cap)
@@ -939,22 +1136,48 @@ impl TaskBackend for TaskStore {
         if map.get(task_id).is_none_or(|e| e.status.is_terminal()) {
             return;
         }
-        // Evict oldest finished tasks to stay within `max_total_bytes`.
-        let mut total: usize = map.values().map(|e| e.outcome_bytes).sum();
-        while total.saturating_add(outcome_bytes) > self.max_total_bytes {
-            let oldest = map
-                .iter()
-                .filter(|(id, e)| id.as_str() != task_id && e.finished.is_some())
-                .min_by_key(|(_, e)| e.finished)
-                .map(|(id, e)| (id.clone(), e.outcome_bytes));
-            match oldest {
-                Some((evict_id, freed)) => {
-                    map.remove(&evict_id);
-                    total = total.saturating_sub(freed);
-                }
-                None => break,
+        // The account's oldest finished tasks make room, for its share of
+        // the bytes and then for the store's; another account's results are
+        // never evicted, so a result there is no room for fails its task.
+        let (quota_key, owner) = match map.get(task_id) {
+            Some(entry) => (entry.quota_key.clone(), entry.owner.clone()),
+            None => return,
+        };
+        let account = Account::of(quota_key.as_deref(), &owner);
+        let mut total = 0usize;
+        let mut own = 0usize;
+        for entry in map.values() {
+            total = total.saturating_add(entry.outcome_bytes);
+            if entry.account() == account {
+                own = own.saturating_add(entry.outcome_bytes);
             }
         }
+        while own.saturating_add(outcome_bytes) > self.owner_max_bytes()
+            || total.saturating_add(outcome_bytes) > self.max_total_bytes
+        {
+            let Some((id, freed)) = oldest_settled(&map, account, Some(task_id)) else {
+                break;
+            };
+            map.remove(&id);
+            own = own.saturating_sub(freed);
+            total = total.saturating_sub(freed);
+        }
+        let (status, message, outcome, outcome_bytes) =
+            if total.saturating_add(outcome_bytes) > self.max_total_bytes {
+                let error = JsonRpcError {
+                    code: turbomcp_core::codes::INTERNAL_ERROR,
+                    message: "the task store has no room left for the task's result".to_owned(),
+                    data: None,
+                };
+                (
+                    TaskStatus::Failed,
+                    Some(error.message.clone()),
+                    Err(error),
+                    0,
+                )
+            } else {
+                (status, message, outcome, outcome_bytes)
+            };
         if let Some(entry) = map.get_mut(task_id) {
             entry.finish(status, message, outcome, outcome_bytes);
         }
@@ -1010,7 +1233,7 @@ impl TaskBackend for TaskStore {
         let key = |id: &String, e: &Entry| (e.seq, id.clone());
         let mut all: Vec<((u64, String), &Entry)> = map
             .iter()
-            .filter(|(_, e)| &e.owner == owner)
+            .filter(|(_, e)| &e.owner == owner && !e.forgotten)
             .map(|(id, e)| (key(id, e), e))
             .filter(|(k, _)| after.as_ref().is_none_or(|after| k > after))
             .collect();
@@ -1165,8 +1388,26 @@ impl TaskBackend for TaskStore {
             if !e.status.is_terminal() {
                 e.cancel.cancel();
             }
-            false
+            // Work still unwinding keeps its slot (see `work_started`).
+            e.forgotten = true;
+            e.work_running
         });
+    }
+
+    async fn work_started(&self, task_id: &str) {
+        if let Some(entry) = self.lock().get_mut(task_id) {
+            entry.work_running = true;
+        }
+    }
+
+    async fn work_ended(&self, task_id: &str) {
+        let mut map = self.lock();
+        if let Some(entry) = map.get_mut(task_id) {
+            entry.work_running = false;
+            if entry.forgotten {
+                map.remove(task_id);
+            }
+        }
     }
 }
 
@@ -1187,6 +1428,80 @@ mod tests {
         s.create(owner, NewTask::new(ttl_ms), CancellationToken::new())
             .await
             .unwrap()
+    }
+
+    /// Spawn work for `task_id` that has started when this returns, ignores
+    /// its token, and ends when the returned sender fires.
+    async fn stubborn_work(
+        s: &Arc<TaskStore>,
+        task_id: &str,
+        cancel: CancellationToken,
+    ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (started_tx, started) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let store: Arc<dyn TaskBackend> = s.clone();
+        let work = TaskWork::new(store, task_id, cancel).spawn(
+            async move {
+                let _ = started_tx.send(());
+                let _ = released.await;
+            },
+            |_| TaskOutcome::Completed(json!({})),
+            |_| async {},
+        );
+        started.await.unwrap();
+        (release, work)
+    }
+
+    /// A handler going on after `tasks/cancel` still runs, so its task keeps
+    /// its owner's running slot until it stops: cancelling a task to start
+    /// another can't run more at once than the limit.
+    #[tokio::test]
+    async fn a_cancelled_task_holds_its_slot_while_its_work_unwinds() {
+        let s = Arc::new(TaskStore::default().with_owner_limit(1));
+        let cancel = CancellationToken::new();
+        let task = s
+            .create(&sess(), NewTask::new(None), cancel.clone())
+            .await
+            .unwrap();
+        let (release, work) = stubborn_work(&s, &task.task_id, cancel).await;
+        s.cancel(&sess(), &task.task_id).await.unwrap();
+        assert!(matches!(
+            s.create(&sess(), NewTask::new(None), CancellationToken::new())
+                .await,
+            Err(TaskError::OwnerLimitReached)
+        ));
+        release.send(()).unwrap();
+        work.await.unwrap();
+        create(&s, &sess(), None).await;
+    }
+
+    /// A session that ends while a task's work unwinds leaves nothing anyone
+    /// can read, but the task keeps its slot under its caller's quota key
+    /// until the work stops, and is gone then.
+    #[tokio::test]
+    async fn an_ended_sessions_unwinding_task_holds_its_quota_slot() {
+        let s = Arc::new(TaskStore::default().with_owner_limit(1));
+        let at = || NewTask::new(None).with_quota_key(Some("192.0.2.1".to_owned()));
+        let cancel = CancellationToken::new();
+        let task = s.create(&session("a"), at(), cancel.clone()).await.unwrap();
+        let (release, work) = stubborn_work(&s, &task.task_id, cancel).await;
+        s.end_session(&"a".into()).await;
+        assert!(matches!(
+            s.get(&session("a"), &task.task_id).await,
+            Err(TaskError::NotFound)
+        ));
+        assert!(s.list(&session("a"), None, 10).await.unwrap().0.is_empty());
+        assert!(matches!(
+            s.create(&session("b"), at(), CancellationToken::new())
+                .await,
+            Err(TaskError::OwnerLimitReached)
+        ));
+        release.send(()).unwrap();
+        work.await.unwrap();
+        s.create(&session("b"), at(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(s.lock().len(), 1);
     }
 
     /// A result over the byte bound fails its task with an error saying so,
@@ -1492,14 +1807,91 @@ mod tests {
                 .await,
             Err(TaskError::CapacityExhausted)
         );
-        // Once one finishes, it makes room.
+        // Once one finishes, it makes room for its owner, not another.
         s.complete(&a1.task_id, TaskOutcome::Completed(json!(1)))
             .await;
-        create(&s, &session("c"), None).await;
+        assert_eq!(
+            s.create(&session("c"), NewTask::new(None), CancellationToken::new())
+                .await,
+            Err(TaskError::CapacityExhausted)
+        );
+        create(&s, &session("a"), None).await;
         assert_eq!(
             s.get(&session("a"), &a1.task_id).await,
             Err(TaskError::NotFound)
         );
+    }
+
+    /// A result is its owner's until its TTL lapses: one owner finishing
+    /// task after task, and never fetching them, makes room among its own
+    /// results, not by dropping another owner's.
+    #[tokio::test]
+    async fn one_owners_results_never_push_out_anothers() {
+        let s = TaskStore::default().with_capacity(8).with_owner_limit(2);
+        let b = TaskOwner::Principal("b".into());
+        let kept = create(&s, &b, None).await;
+        s.complete(&kept.task_id, TaskOutcome::Completed(json!("b's")))
+            .await;
+        for _ in 0..20 {
+            let task = create(&s, &session("a"), None).await;
+            s.complete(&task.task_id, TaskOutcome::Completed(json!("a's")))
+                .await;
+        }
+        let got = s.get(&b, &kept.task_id).await.unwrap();
+        assert_eq!(got.outcome, Some(Ok(json!("b's"))));
+    }
+
+    /// The same holds for the bytes the store keeps: one owner's results go
+    /// over its share by dropping its own oldest ones.
+    #[tokio::test]
+    async fn one_owners_bytes_never_push_out_anothers_results() {
+        let s = TaskStore::default().with_max_total_bytes(1600);
+        let big = || json!("x".repeat(90));
+        let b = TaskOwner::Principal("b".into());
+        let kept = create(&s, &b, None).await;
+        s.complete(&kept.task_id, TaskOutcome::Completed(big()))
+            .await;
+        let mut last = None;
+        for _ in 0..40 {
+            let task = create(&s, &session("a"), None).await;
+            s.complete(&task.task_id, TaskOutcome::Completed(big()))
+                .await;
+            last = Some(task.task_id);
+        }
+        let got = s.get(&b, &kept.task_id).await.unwrap();
+        assert_eq!(got.outcome, Some(Ok(big())));
+        // The newest of the other owner's results is the one it keeps.
+        let newest = s.get(&session("a"), &last.unwrap()).await.unwrap();
+        assert_eq!(newest.outcome, Some(Ok(big())));
+    }
+
+    /// A result the store has no room for, once its owner's own results
+    /// have made what room they can, fails its task rather than drop another
+    /// owner's.
+    #[tokio::test]
+    async fn a_result_with_no_room_left_fails_its_task() {
+        let s = TaskStore::default()
+            .with_max_total_bytes(200)
+            .with_owner_max_bytes(200);
+        let big = || json!("x".repeat(90));
+        let mut kept = Vec::new();
+        for owner in ["b", "c"] {
+            let owner = TaskOwner::Principal(owner.into());
+            let task = create(&s, &owner, None).await;
+            s.complete(&task.task_id, TaskOutcome::Completed(big()))
+                .await;
+            kept.push((owner, task.task_id));
+        }
+        let task = create(&s, &session("a"), None).await;
+        s.complete(&task.task_id, TaskOutcome::Completed(big()))
+            .await;
+        let got = s.get(&session("a"), &task.task_id).await.unwrap();
+        assert_eq!(got.status, TaskStatus::Failed);
+        assert!(matches!(got.outcome, Some(Err(e)) if e.message.contains("no room")));
+        for (owner, id) in kept {
+            let got = s.get(&owner, &id).await.unwrap();
+            assert_eq!(got.outcome, Some(Ok(big())));
+        }
     }
 
     /// A task given a time limit apart from its TTL (none, here) runs past

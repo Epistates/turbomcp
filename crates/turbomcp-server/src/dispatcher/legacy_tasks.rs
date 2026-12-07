@@ -77,6 +77,8 @@ pub(super) struct LegacyTaskCall {
     pub(super) params: neutral::CallToolParams,
     pub(super) validators: Arc<crate::catalog::Validators>,
     pub(super) output_schema: Option<Value>,
+    /// How long a cancelled task's handler has to stop.
+    pub(super) grace: Option<std::time::Duration>,
 }
 
 /// `tools/call` with a `task` field: validate, register the task, spawn the
@@ -97,6 +99,7 @@ pub(super) async fn task_augmented_call<S: McpServerCore>(
         params,
         validators,
         output_schema,
+        grace,
     } = call;
     let contract = (validators, output_schema);
     let task_meta: RawTaskMetadata = match req
@@ -211,53 +214,53 @@ pub(super) async fn task_augmented_call<S: McpServerCore>(
         fut.await
     };
     let task_id_for_log = task_id.clone();
-    crate::tasks::spawn_task_work(
-        store,
-        task_id,
-        ttl,
-        token,
-        work,
-        move |out| match out {
-            Ok(Ok(result)) => {
-                let failed = result.is_error;
-                match serde_json::to_value(legacy::CallToolResult::from(result)) {
-                    // "when the tool result has `isError` set to `true`,
-                    // the task should reach `failed` status."
-                    Ok(v) if failed => {
-                        TaskOutcome::failed_result(v, Some("the tool reported an error".to_owned()))
+    crate::tasks::TaskWork::new(store, task_id, token)
+        .with_max_run_ms(ttl)
+        .with_cancellation_grace(grace)
+        .spawn(
+            work,
+            move |out| match out {
+                Ok(Ok(result)) => {
+                    let failed = result.is_error;
+                    match serde_json::to_value(legacy::CallToolResult::from(result)) {
+                        // "when the tool result has `isError` set to `true`,
+                        // the task should reach `failed` status."
+                        Ok(v) if failed => TaskOutcome::failed_result(
+                            v,
+                            Some("the tool reported an error".to_owned()),
+                        ),
+                        Ok(v) => TaskOutcome::Completed(v),
+                        Err(e) => TaskOutcome::Error(crate::masking::mask_jsonrpc_error(
+                            JsonRpcError {
+                                code: turbomcp_core::codes::INTERNAL_ERROR,
+                                message: format!("serialize result: {e}"),
+                                data: None,
+                            },
+                            mask,
+                        )),
                     }
-                    Ok(v) => TaskOutcome::Completed(v),
-                    Err(e) => TaskOutcome::Error(crate::masking::mask_jsonrpc_error(
-                        JsonRpcError {
-                            code: turbomcp_core::codes::INTERNAL_ERROR,
-                            message: format!("serialize result: {e}"),
-                            data: None,
-                        },
-                        mask,
-                    )),
                 }
-            }
-            Ok(Err(e)) => TaskOutcome::Error(crate::masking::mask_jsonrpc_error(
-                e.to_jsonrpc_error_verbose(&VERSION),
-                mask,
-            )),
-            Err(panic) => {
-                tracing::error!(panic, task = %task_id_for_log, "task handler panicked");
-                TaskOutcome::Error(JsonRpcError {
-                    code: turbomcp_core::codes::INTERNAL_ERROR,
-                    message: "handler panicked".to_owned(),
-                    data: None,
-                })
-            }
-        },
-        move |id| async move {
-            // Keep the relay registration and request lifetime alive until
-            // after the terminal status notification is sent.
-            let _tracked = tracked;
-            let _ended = ended;
-            status.send(&id).await;
-        },
-    );
+                Ok(Err(e)) => TaskOutcome::Error(crate::masking::mask_jsonrpc_error(
+                    e.to_jsonrpc_error_verbose(&VERSION),
+                    mask,
+                )),
+                Err(panic) => {
+                    tracing::error!(panic, task = %task_id_for_log, "task handler panicked");
+                    TaskOutcome::Error(JsonRpcError {
+                        code: turbomcp_core::codes::INTERNAL_ERROR,
+                        message: "handler panicked".to_owned(),
+                        data: None,
+                    })
+                }
+            },
+            move |id| async move {
+                // Keep the relay registration and request lifetime alive until
+                // after the terminal status notification is sent.
+                let _tracked = tracked;
+                let _ended = ended;
+                status.send(&id).await;
+            },
+        );
 
     ok_value(
         id,

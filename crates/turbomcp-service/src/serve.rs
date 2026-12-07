@@ -264,9 +264,36 @@ where
 /// # Panics
 /// Never: the control budget is never closed while the driver runs.
 pub async fn serve_with<T, S>(
+    transport: T,
+    service: S,
+    config: ServeConfig,
+) -> Result<(), ProtocolError>
+where
+    T: Transport,
+    S: McpService + Clone,
+    S::Future: Send + 'static,
+{
+    serve_connection(transport, service, config, next_connection_id()).await
+}
+
+/// A connection id unique in this process. It never leaves the process, so
+/// a counter beats a uuid.
+pub(crate) fn next_connection_id() -> ConnectionId {
+    static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+    ConnectionId::new(format!(
+        "conn-{}",
+        NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// [`serve_with`], as the connection `connection_id`: what a runner that
+/// needs to name the connection afterwards (to close its subscriptions)
+/// calls.
+pub(crate) async fn serve_connection<T, S>(
     mut transport: T,
     service: S,
     config: ServeConfig,
+    connection_id: ConnectionId,
 ) -> Result<(), ProtocolError>
 where
     T: Transport,
@@ -289,15 +316,6 @@ where
     // can take every permit back at once: `usize::MAX` reads as no limit.
     let capacity = max_in_flight.clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
     let network = transport.capabilities().network;
-
-    // In-process connection identity: lets the dispatcher scope in-flight
-    // request cancellation to this connection. Needs only process-uniqueness
-    // (it never leaves the process), so a counter beats a uuid.
-    static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
-    let connection_id = ConnectionId::new(format!(
-        "conn-{}",
-        NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)
-    ));
 
     let (tx, mut rx) = mpsc::channel::<JsonRpcMessage>(capacity);
     // Server-initiated messages (subscription pushes, inline requests) ride the
