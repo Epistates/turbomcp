@@ -26,18 +26,17 @@
 //! caller abandons (dropped, cancelled) records `error.type = cancelled`.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use opentelemetry::metrics::Histogram;
 use opentelemetry::{KeyValue, global};
 use serde_json::{Map, Value};
 use tracing::field::Empty;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 use turbomcp_client::{
     ClientError, InboundRequest, InboundScope, OutboundRequest, RequestObserver, RequestScope,
 };
 use turbomcp_core::JsonRpcError;
 
+use crate::outbound::{self, OperationScope};
 use crate::propagation;
 use crate::semconv::{self, DURATION_BOUNDARIES, Outcome, Target};
 
@@ -144,98 +143,17 @@ impl ClientTelemetry {
 
 impl RequestObserver for ClientTelemetry {
     fn start(&self, request: &OutboundRequest<'_>) -> Box<dyn RequestScope> {
-        let method = semconv::method_label(request.method, &self.extra_methods);
-        let target = Target::from_parts(request.method, request.params);
-        let name = match target.as_ref().and_then(Target::span_suffix) {
-            Some(suffix) => format!("{method} {suffix}"),
-            None => method.to_string(),
-        };
-        let span = tracing::info_span!(
-            "mcp.client",
-            otel.name = name.as_str(),
-            otel.kind = "client",
-            otel.status_code = Empty,
-            otel.status_description = Empty,
-            "mcp.method.name" = method.as_ref(),
-            "mcp.protocol.version" = Empty,
-            "mcp.resource.uri" = Empty,
-            "jsonrpc.request.id" = Empty,
-            "gen_ai.tool.name" = Empty,
-            "gen_ai.prompt.name" = Empty,
-            "gen_ai.operation.name" = Empty,
-            "error.type" = Empty,
-            "rpc.status_code" = Empty,
-            "network.transport" = Empty,
-            "network.protocol.name" = Empty,
-            "network.protocol.version" = Empty,
-            "server.address" = Empty,
-            "server.port" = Empty,
-        );
-        if let Some(id) = request.id {
-            span.record(semconv::JSONRPC_REQUEST_ID, semconv::request_id(id));
-        }
-        let mut base = vec![KeyValue::new(
-            semconv::MCP_METHOD_NAME,
-            method.clone().into_owned(),
-        )];
-        if let Some(network) = request.network {
-            for label in peer_labels(network, true) {
-                match &label.value {
-                    opentelemetry::Value::I64(port) => span.record(label.key.as_str(), *port),
-                    value => span.record(label.key.as_str(), value.as_str().as_ref()),
-                };
-            }
-            base.extend(peer_labels(network, self.include_server_address_metrics));
-        }
-        if let Some(version) = request.protocol_version {
-            let version = semconv::version_label(version);
-            span.record(semconv::MCP_PROTOCOL_VERSION, version);
-            base.push(KeyValue::new(semconv::MCP_PROTOCOL_VERSION, version));
-        }
-        match &target {
-            Some(Target::Tool(name)) => {
-                span.record(semconv::GEN_AI_TOOL_NAME, name.as_str());
-                span.record(semconv::GEN_AI_OPERATION_NAME, "execute_tool");
-            }
-            Some(Target::Prompt(name)) => {
-                span.record(semconv::GEN_AI_PROMPT_NAME, name.as_str());
-            }
-            Some(Target::Resource(uri)) => match self.policy.resource_uri {
-                crate::ResourceUriPolicy::Sanitized => {
-                    let sanitized = semconv::sanitize_uri(uri);
-                    span.record(semconv::MCP_RESOURCE_URI, sanitized.as_ref());
-                }
-                crate::ResourceUriPolicy::Redacted => {
-                    span.record(
-                        semconv::MCP_RESOURCE_URI,
-                        self.policy.key.redact("uri", uri),
-                    );
-                }
-                crate::ResourceUriPolicy::Raw => {
-                    span.record(semconv::MCP_RESOURCE_URI, uri.as_str());
-                }
+        Box::new(outbound::start(
+            request,
+            &self.extra_methods,
+            &self.policy,
+            outbound::Recorded {
+                traced: true,
+                server_address: true,
+                duration: Some(self.duration.clone()),
+                server_address_on_metrics: self.include_server_address_metrics,
             },
-            None => {}
-        }
-        // "Instrumentations SHOULD propagate context ... by injecting it into
-        // the MCP request `params._meta`": this span's, so the server's span
-        // is its child.
-        let mut meta = Map::new();
-        if self.policy.inject_baggage {
-            propagation::inject_with_baggage(&span.context(), &mut meta);
-        } else {
-            propagation::inject(&span.context(), &mut meta);
-        }
-        Box::new(ClientScope {
-            span,
-            meta,
-            base,
-            target,
-            duration: self.duration.clone(),
-            start: Instant::now(),
-            record_error_descriptions: self.policy.record_error_descriptions,
-            finished: false,
-        })
+        ))
     }
 
     fn receive(&self, request: &InboundRequest<'_>) -> Box<dyn InboundScope> {
@@ -278,16 +196,14 @@ impl RequestObserver for ClientTelemetry {
         {
             propagation::adopt_parent(&span, meta, &self.policy);
         }
-        Box::new(ClientScope {
+        Box::new(OperationScope::new(
             span,
-            meta: Map::new(),
+            Map::new(),
             base,
-            target: None,
-            duration: self.served.clone(),
-            start: Instant::now(),
-            record_error_descriptions: self.policy.record_error_descriptions,
-            finished: false,
-        })
+            None,
+            Some(self.served.clone()),
+            self.policy.record_error_descriptions,
+        ))
     }
 
     fn closed(&self, session: &turbomcp_client::ClosedSession<'_>) {
@@ -298,7 +214,10 @@ impl RequestObserver for ClientTelemetry {
             if let Some(name) = network.protocol_name {
                 labels.push(KeyValue::new(semconv::NETWORK_PROTOCOL_NAME, name));
             }
-            labels.extend(server_labels(network, self.include_server_address_metrics));
+            labels.extend(outbound::server_labels(
+                network,
+                self.include_server_address_metrics,
+            ));
         }
         if let Some(version) = session.protocol_version {
             labels.push(KeyValue::new(
@@ -308,83 +227,6 @@ impl RequestObserver for ClientTelemetry {
         }
         self.session_duration
             .record(session.duration.as_secs_f64(), &labels);
-    }
-}
-
-/// The network labels and optionally the server's address.
-fn peer_labels(network: &turbomcp_service::NetworkFacts, include_peer: bool) -> Vec<KeyValue> {
-    let mut labels = semconv::network_labels(network);
-    labels.extend(server_labels(network, include_peer));
-    labels
-}
-
-/// The server's address and port, when `include` and the transport knows
-/// them.
-fn server_labels(network: &turbomcp_service::NetworkFacts, include: bool) -> Vec<KeyValue> {
-    let mut labels = Vec::new();
-    if include && let Some(address) = &network.peer_address {
-        labels.push(KeyValue::new(semconv::SERVER_ADDRESS, address.clone()));
-        if let Some(port) = network.peer_port {
-            labels.push(KeyValue::new(semconv::SERVER_PORT, i64::from(port)));
-        }
-    }
-    labels
-}
-
-struct ClientScope {
-    span: tracing::Span,
-    meta: Map<String, Value>,
-    base: Vec<KeyValue>,
-    target: Option<Target>,
-    duration: Histogram<f64>,
-    start: Instant,
-    record_error_descriptions: bool,
-    finished: bool,
-}
-
-impl ClientScope {
-    fn record(&mut self, outcome: &Outcome) {
-        self.finished = true;
-        if let Some(code) = outcome.status_code {
-            self.span.record(semconv::RPC_STATUS_CODE, code.to_string());
-        }
-        if let Some(error_type) = &outcome.error_type {
-            self.span.record(semconv::ERROR_TYPE, error_type.as_ref());
-            self.span.record("otel.status_code", "ERROR");
-            if self.record_error_descriptions
-                && let Some(message) = &outcome.message
-            {
-                self.span
-                    .record("otel.status_description", message.as_str());
-            }
-        }
-        let mut labels = std::mem::take(&mut self.base);
-        match &self.target {
-            Some(Target::Tool(name)) => {
-                labels.push(KeyValue::new(
-                    semconv::GEN_AI_OPERATION_NAME,
-                    "execute_tool",
-                ));
-                if !outcome.unknown_target {
-                    labels.push(KeyValue::new(semconv::GEN_AI_TOOL_NAME, name.clone()));
-                }
-            }
-            Some(Target::Prompt(name)) if !outcome.unknown_target => {
-                labels.push(KeyValue::new(semconv::GEN_AI_PROMPT_NAME, name.clone()));
-            }
-            _ => {}
-        }
-        if let Some(error_type) = &outcome.error_type {
-            labels.push(KeyValue::new(semconv::ERROR_TYPE, error_type.to_string()));
-        }
-        if let Some(code) = outcome.status_code {
-            labels.push(KeyValue::new(
-                semconv::RPC_STATUS_CODE,
-                semconv::status_code_label(code).into_owned(),
-            ));
-        }
-        self.duration
-            .record(self.start.elapsed().as_secs_f64(), &labels);
     }
 }
 
@@ -420,7 +262,7 @@ fn outcome_of(target: Option<&Target>, outcome: Result<&Value, &ClientError>) ->
     }
 }
 
-impl RequestScope for ClientScope {
+impl RequestScope for OperationScope {
     fn meta(&self) -> Map<String, Value> {
         self.meta.clone()
     }
@@ -434,7 +276,7 @@ impl RequestScope for ClientScope {
 /// What the client answered a request from the server, classified as the
 /// receiver of a request classifies it: a code that says the sender erred is
 /// not the receiver's failure.
-impl InboundScope for ClientScope {
+impl InboundScope for OperationScope {
     fn span(&self) -> tracing::Span {
         self.span.clone()
     }
@@ -445,14 +287,6 @@ impl InboundScope for ClientScope {
             Err(error) => Outcome::rpc_error(error.code, &error.message),
         };
         self.record(&outcome);
-    }
-}
-
-impl Drop for ClientScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.record(&Outcome::unanswered("cancelled"));
-        }
     }
 }
 

@@ -76,6 +76,8 @@
 mod combined;
 mod layer;
 mod metrics;
+#[cfg(feature = "client")]
+mod outbound;
 mod propagation;
 mod semconv;
 
