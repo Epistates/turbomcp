@@ -57,7 +57,7 @@ pub use middleware::{
 };
 pub use network::NetworkFacts;
 pub use observe::{OutboundRequest, PeerObserver, PeerScope};
-pub use peer::{Delivery, Peer, PeerClosed, Reserved};
+pub use peer::{Delivery, Peer, PeerClosed, Reserved, Unsent};
 #[cfg(feature = "governor")]
 #[cfg_attr(docsrs, doc(cfg(feature = "governor")))]
 pub use ratelimit::GovernorRateLimiter;

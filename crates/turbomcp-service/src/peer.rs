@@ -183,21 +183,20 @@ impl Peer {
     pub fn offer(&self, msg: JsonRpcMessage) -> Delivery {
         match self.offer_or_return(msg) {
             Ok(d) => d,
-            Err(_) => Delivery::Dropped,
+            // Dropping it ends its observers' scope as dropped.
+            Err(_unsent) => Delivery::Dropped,
         }
     }
 
-    /// Like [`offer`](Self::offer), but returns `Err(Box::new(msg))` when the
-    /// queue is full so callers that want to retry or fall back do not have to
-    /// clone large messages before offering them.
+    /// Like [`offer`](Self::offer), but a message the full queue has no room
+    /// for comes back as [`Unsent`], for a caller that must not lose it to
+    /// retry with [`send_unsent`](Self::send_unsent). Its observers see one
+    /// message whichever way it goes, ending with what finally happened to
+    /// it.
     ///
     /// # Errors
-    /// Returns the unsent message boxed when the connection's outbound queue
-    /// is at capacity.
-    pub fn offer_or_return(
-        &self,
-        mut msg: JsonRpcMessage,
-    ) -> Result<Delivery, Box<JsonRpcMessage>> {
+    /// The message as [`Unsent`] when the connection's queue is full.
+    pub fn offer_or_return(&self, mut msg: JsonRpcMessage) -> Result<Delivery, Unsent> {
         let scope = watch_notification(self.watch.as_ref(), &mut msg);
         let Some(tx) = self.tx.upgrade() else {
             ended(scope, Delivery::Closed);
@@ -211,16 +210,80 @@ impl Peer {
             Err(mpsc::error::TrySendError::Full(unsent)) => {
                 tracing::warn!(
                     connection = %self.id,
-                    "connection is not reading its stream; dropped a broadcast notification for it"
+                    "connection is not reading its stream; its queue had no room for a broadcast notification"
                 );
-                ended(scope, Delivery::Dropped);
-                Err(Box::new(unsent))
+                Err(Unsent {
+                    msg: Box::new(unsent),
+                    scope: Pending(scope),
+                })
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 ended(scope, Delivery::Closed);
                 Ok(Delivery::Closed)
             }
         }
+    }
+
+    /// Send a message [`offer_or_return`](Self::offer_or_return) handed
+    /// back, waiting for queue space as [`send`](Self::send) does. Its
+    /// observers' scope, opened when it was offered, ends here: queued, or
+    /// closed. If this future is dropped first (a caller's timeout), the
+    /// message ends as dropped.
+    ///
+    /// # Errors
+    /// [`PeerClosed`] when the connection has gone.
+    pub async fn send_unsent(&self, unsent: Unsent) -> Result<(), PeerClosed> {
+        let Unsent { msg, scope } = unsent;
+        let sent = match self.tx.upgrade() {
+            Some(tx) => tx.send(*msg).await.map_err(|_| PeerClosed),
+            None => Err(PeerClosed),
+        };
+        scope.end(if sent.is_ok() {
+            Delivery::Queued
+        } else {
+            Delivery::Closed
+        });
+        sent
+    }
+}
+
+/// A broadcast notification [`Peer::offer_or_return`] could not queue. Retry
+/// it with [`Peer::send_unsent`]; dropping it drops the message, and its
+/// observers see it end as dropped.
+pub struct Unsent {
+    msg: Box<JsonRpcMessage>,
+    scope: Pending,
+}
+
+impl Unsent {
+    /// The message, as it will be sent (with its observers' `_meta`).
+    #[must_use]
+    pub fn message(&self) -> &JsonRpcMessage {
+        &self.msg
+    }
+}
+
+impl core::fmt::Debug for Unsent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Unsent")
+            .field("message", &self.msg)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An offered notification's observer scope, still open while it waits for
+/// a retry. One that never gets an outcome ends as dropped.
+struct Pending(Option<Box<dyn PeerScope>>);
+
+impl Pending {
+    fn end(mut self, delivery: Delivery) {
+        ended(self.0.take(), delivery);
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        ended(self.0.take(), Delivery::Dropped);
     }
 }
 
@@ -575,6 +638,59 @@ mod tests {
         );
         assert!(!seen.iter().any(|s| s.contains("(response)")), "{seen:#?}");
         assert_eq!(seen.len(), 2 * 2 * 6, "{seen:#?}");
+    }
+
+    /// A notification handed back by a full queue is one message to its
+    /// observers: nothing ends when it is handed back, and it ends once,
+    /// with what finally happened to it.
+    #[tokio::test]
+    async fn a_returned_notification_ends_once_with_its_final_outcome() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, mut rx) = mpsc::channel(1);
+        let peer =
+            Peer::new("conn", &tx).observed_by(Arc::new(Recorder(seen.clone(), "a")), None, None);
+        // One notification handed back by a full queue, the queue emptied.
+        let full = |peer: &Peer, rx: &mut mpsc::Receiver<JsonRpcMessage>| {
+            assert_eq!(peer.offer(note()), Delivery::Queued);
+            let unsent = peer.offer_or_return(note()).expect_err("the queue is full");
+            rx.try_recv().expect("the first one");
+            unsent
+        };
+
+        // Retried and queued: one span, ending well.
+        let unsent = full(&peer, &mut rx);
+        assert_eq!(unsent.message().method(), Some("ping"));
+        peer.send_unsent(unsent).await.expect("open");
+        let JsonRpcMessage::Notification(sent) = rx.recv().await.unwrap() else {
+            panic!("a notification")
+        };
+        assert_eq!(sent.params.unwrap()["_meta"]["by"], "a ping -");
+        // Given up on: it ends as dropped.
+        drop(full(&peer, &mut rx));
+        // Retried, but the retry gave up waiting: dropped too.
+        let unsent = full(&peer, &mut rx);
+        assert_eq!(peer.offer(note()), Delivery::Queued);
+        let retry = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            peer.send_unsent(unsent),
+        );
+        assert!(retry.await.is_err(), "the queue stayed full");
+        rx.try_recv().unwrap();
+        // Retried after the connection closed.
+        let unsent = full(&peer, &mut rx);
+        drop(tx);
+        drop(rx);
+        assert_eq!(peer.send_unsent(unsent).await, Err(PeerClosed));
+
+        let seen = seen.lock().clone();
+        let starts = seen.iter().filter(|s| s.starts_with("start")).count();
+        let ends = seen.iter().filter(|s| s.starts_with("end")).count();
+        assert_eq!(starts, ends, "{seen:#?}");
+        // Five offered and queued, and the retried one: six ended well; the
+        // dropped, the timed-out and the closed: three not.
+        let ok = seen.iter().filter(|s| *s == "end a ping - ok").count();
+        let failed = seen.iter().filter(|s| *s == "end a ping - failed").count();
+        assert_eq!((ok, failed), (6, 3), "{seen:#?}");
     }
 
     /// A stream handed out by an observed registry is observed.
