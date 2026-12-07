@@ -65,7 +65,7 @@ use reject::{
 };
 use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, empty_stream, request_stream, sse_response};
 use streams::{StreamBudget, StreamSlot};
-use turbomcp_service::spi::Admission;
+use turbomcp_service::spi::{Admission, StreamGuard};
 use validate::{
     declared_version, message_has_version, request_id, validate_request_headers, version_header,
 };
@@ -134,8 +134,9 @@ struct HttpShared<S> {
     sse_polling: Option<SsePolling>,
     /// How long a detached resumable `GET` stream waits to be resumed.
     detached_stream_ttl: Duration,
-    /// Bounded task budget for detached resumable `GET` background tasks.
-    detached_budget: Arc<tokio::sync::Semaphore>,
+    /// What resumable `GET` streams with no connection attached may hold
+    /// while they wait to be resumed.
+    detached_budget: StreamBudget,
     /// Maximum POST request body bytes, enforced *after* auth and rate limits.
     max_body_bytes: usize,
 }
@@ -196,44 +197,60 @@ pub fn service<H: ServerHandle>(server: H, config: HttpConfig) -> HttpService {
 
 /// The axum [`Router`] [`service`] wraps and the listener serves.
 fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
-    let supported_versions = config
-        .supported_versions
-        .clone()
-        .unwrap_or_else(|| server.supported_versions());
+    let state = HttpState::new(&server, &config);
+    routes(server, state, &config)
+}
+
+impl<S> HttpState<S> {
+    /// What every request on the endpoint for `server`, configured by
+    /// `config`, shares.
+    fn new<H: ServerHandle<Service = S>>(server: &H, config: &HttpConfig) -> Self {
+        let supported_versions = config
+            .supported_versions
+            .clone()
+            .unwrap_or_else(|| server.supported_versions());
+        let session_terminator = config
+            .session_terminator
+            .clone()
+            .or_else(|| server.session_terminator());
+        Self(Arc::new(HttpShared {
+            service: server.service(),
+            codec: DefaultCodec,
+            origins: config.origins.clone(),
+            hosts: config.hosts.clone(),
+            sse_keepalive: config.sse_keepalive,
+            sse_upgrade_after: config.sse_upgrade_after,
+            authenticator: config.authenticator.clone(),
+            rate_limiter: config.rate_limiter.clone(),
+            session_terminator,
+            trusted_proxies: config.trusted_proxies.clone().into(),
+            streams: SessionStreams::new(),
+            supported_versions: supported_versions.into(),
+            shutdown: config.shutdown.clone(),
+            stream_budget: StreamBudget::new(config.max_streams, config.max_streams_per_client),
+            calls: config.calls.clone(),
+            event_store: config.event_store.clone(),
+            resumable: resume::ResumableStreams::default(),
+            sse_polling: config.sse_polling,
+            detached_stream_ttl: config.detached_stream_ttl,
+            detached_budget: StreamBudget::new(
+                config.max_detached_streams,
+                config.max_streams_per_client,
+            ),
+            max_body_bytes: config.max_body_bytes,
+        }))
+    }
+}
+
+/// The endpoint's routes for `server`, sharing `state`.
+fn routes<H: ServerHandle>(server: H, state: HttpState<H::Service>, config: &HttpConfig) -> Router {
     let server_info = server.server_info();
-    let supported_for_card = supported_versions.clone();
-    let session_terminator = config
-        .session_terminator
-        .clone()
-        .or_else(|| server.session_terminator());
+    let supported_for_card = Arc::clone(&state.supported_versions);
     let admission = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_requests));
     let request_timeout = config.request_timeout;
     let ip_rate_limiter = config.ip_rate_limiter.clone();
     let health_path = config.health_path.clone();
     let gate_proxies: Arc<[IpNet]> = config.trusted_proxies.clone().into();
-    let state = HttpState(Arc::new(HttpShared {
-        service: server.service(),
-        codec: DefaultCodec,
-        origins: config.origins.clone(),
-        hosts: config.hosts.clone(),
-        sse_keepalive: config.sse_keepalive,
-        sse_upgrade_after: config.sse_upgrade_after,
-        authenticator: config.authenticator.clone(),
-        rate_limiter: config.rate_limiter.clone(),
-        session_terminator,
-        trusted_proxies: config.trusted_proxies.clone().into(),
-        streams: SessionStreams::new(),
-        supported_versions: supported_versions.into(),
-        shutdown: config.shutdown.clone(),
-        stream_budget: StreamBudget::new(config.max_streams, config.max_streams_per_client),
-        calls: config.calls.clone(),
-        event_store: config.event_store.clone(),
-        resumable: resume::ResumableStreams::default(),
-        sse_polling: config.sse_polling,
-        detached_stream_ttl: config.detached_stream_ttl,
-        detached_budget: Arc::new(tokio::sync::Semaphore::new(config.max_detached_streams)),
-        max_body_bytes: config.max_body_bytes,
-    }));
     let mut app = Router::new().route(
         &config.path,
         post(mcp_post::<H::Service>)
@@ -268,7 +285,7 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
     let mut app = app.with_state(state.clone());
     #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     if let Some(ws) = &config.websocket {
-        app = app.merge(websocket::routes(server, state, &config, ws));
+        app = app.merge(websocket::routes(server, state, config, ws));
     }
     #[cfg(not(any(feature = "websocket", feature = "websocket-server")))]
     drop((server, state));
@@ -278,7 +295,7 @@ fn router<H: ServerHandle>(server: H, config: HttpConfig) -> Router {
     };
     // Outside the endpoint's CORS policy (a card is for every origin), inside
     // the per-IP gate and the admission pool.
-    let app = match card_routes(server_info.as_ref(), &supported_for_card, &config) {
+    let app = match card_routes(server_info.as_ref(), &supported_for_card, config) {
         Some(card) => app.merge(card),
         None => app,
     };
@@ -436,6 +453,7 @@ async fn serve_listener<H: ServerHandle>(
     let limits = Limits {
         connections: config.max_connections,
         connections_per_ip: config.max_connections_per_ip,
+        trusted_proxies: config.trusted_proxies.clone().into(),
         header_read_timeout: config.header_read_timeout,
     };
     if let Ok(addr) = listener.local_addr() {
@@ -484,44 +502,72 @@ async fn serve_listener<H: ServerHandle>(
 struct Limits {
     connections: usize,
     connections_per_ip: usize,
+    trusted_proxies: Arc<[IpNet]>,
     header_read_timeout: std::time::Duration,
 }
 
-/// Per-IP concurrent connection tracker with RAII release on connection close.
-#[derive(Clone, Default)]
+/// How many connections each client has open.
+type ConnectionCounts = Arc<parking_lot::Mutex<std::collections::HashMap<RateKey, usize>>>;
+
+/// Open connections per client, each counted until it closes.
+///
+/// A client is its address as every per-client limit counts it
+/// ([`RateKey::client`]: an IPv6 address by its `/64`, which one host can
+/// rotate through). A trusted proxy is no one client: its connections carry
+/// every client behind it, whose fairness the request limits keep, by the
+/// address it forwards. Counting it as one capped the whole server at the
+/// per-IP limit, with the proxy dropping the rest.
+#[derive(Clone)]
 struct PerIpConnections {
-    counts: Arc<parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    counts: ConnectionCounts,
+    trusted_proxies: Arc<[IpNet]>,
 }
 
+/// One connection's place in [`PerIpConnections`], given back when it
+/// closes. A trusted proxy's connection holds none.
 struct IpConnGuard {
-    counts: Arc<parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
-    ip: std::net::IpAddr,
+    counted: Option<(ConnectionCounts, RateKey)>,
 }
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
-        let mut map = self.counts.lock();
-        if let Some(n) = map.get_mut(&self.ip) {
+        let Some((counts, client)) = self.counted.take() else {
+            return;
+        };
+        let mut map = counts.lock();
+        if let Some(n) = map.get_mut(&client) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                map.remove(&self.ip);
+                map.remove(&client);
             }
         }
     }
 }
 
 impl PerIpConnections {
-    fn try_acquire(&self, ip: std::net::IpAddr, limit: usize) -> Option<IpConnGuard> {
-        let ip = ip.to_canonical();
+    fn new(trusted_proxies: Arc<[IpNet]>) -> Self {
+        Self {
+            counts: Arc::default(),
+            trusted_proxies,
+        }
+    }
+
+    /// A place for one more connection from `peer`, or `None` when its
+    /// client already has `limit` open.
+    fn try_acquire(&self, peer: std::net::IpAddr, limit: usize) -> Option<IpConnGuard> {
+        let peer = peer.to_canonical();
+        if self.trusted_proxies.iter().any(|net| net.contains(&peer)) {
+            return Some(IpConnGuard { counted: None });
+        }
+        let client = RateKey::client(peer);
         let mut map = self.counts.lock();
-        let count = map.entry(ip).or_insert(0);
+        let count = map.entry(client.clone()).or_insert(0);
         if *count >= limit {
             return None;
         }
         *count += 1;
         Some(IpConnGuard {
-            counts: Arc::clone(&self.counts),
-            ip,
+            counted: Some((Arc::clone(&self.counts), client)),
         })
     }
 }
@@ -601,7 +647,7 @@ async fn accept(
     use tower::ServiceExt as _;
 
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
-    let per_ip = PerIpConnections::default();
+    let per_ip = PerIpConnections::new(Arc::clone(&limits.trusted_proxies));
     let connections = TaskTracker::new();
     // Auto HTTP/1.1 + HTTP/2: browsers and HTTP/2 clients multiplex SSE,
     // `subscriptions/listen`, and POSTs over one connection without hitting
@@ -726,4 +772,124 @@ async fn accept(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+    use turbomcp_server::{McpServerCore, MethodRouter, VersionDispatcher};
+
+    #[derive(Clone)]
+    struct Empty;
+
+    impl McpServerCore for Empty {
+        fn server_info(&self) -> turbomcp_core::Implementation {
+            turbomcp_core::Implementation::new("empty", "0.1.0")
+        }
+    }
+
+    fn post(session: Option<&str>, body: &serde_json::Value) -> axum::extract::Request {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(session) = session {
+            request = request
+                .header("mcp-session-id", session)
+                .header("mcp-protocol-version", "2025-11-25");
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn ip(addr: &str) -> std::net::IpAddr {
+        addr.parse().unwrap()
+    }
+
+    /// An IPv6 host counts by its `/64`, as for every other per-client
+    /// limit: keyed by the full address, one host walked past the cap by
+    /// rotating through its `/64`.
+    #[test]
+    fn connections_are_counted_per_client_and_a_trusted_proxy_is_not() {
+        let per_ip = PerIpConnections::new(Arc::from(["10.0.0.0/8".parse::<IpNet>().unwrap()]));
+        let _held = per_ip.try_acquire(ip("2001:db8:1:2::1"), 1).unwrap();
+        assert!(per_ip.try_acquire(ip("2001:db8:1:2::2"), 1).is_none());
+        assert!(per_ip.try_acquire(ip("2001:db8:1:3::1"), 1).is_some());
+
+        let v4 = per_ip.try_acquire(ip("203.0.113.7"), 1).unwrap();
+        assert!(
+            per_ip.try_acquire(ip("::ffff:203.0.113.7"), 1).is_none(),
+            "an IPv4-mapped peer is its IPv4 client"
+        );
+        drop(v4);
+        assert!(per_ip.try_acquire(ip("203.0.113.7"), 1).is_some());
+
+        let _proxied: Vec<_> = (0..10)
+            .map(|_| per_ip.try_acquire(ip("10.1.2.3"), 1).unwrap())
+            .collect();
+        assert!(
+            !per_ip
+                .counts
+                .lock()
+                .contains_key(&RateKey::client(ip("10.1.2.3"))),
+            "nothing is counted for the proxy"
+        );
+    }
+
+    /// Ending a session is the dispatcher's to signal, and it does: it
+    /// cancels the session's calls and closes its `GET` stream. The endpoint
+    /// also kept a cancellation token of its own for every session id a
+    /// request carried, real or made up, and only `DELETE` removed one, so
+    /// the map grew with every session that idled out and every id a client
+    /// invented, and past 4,096 entries it scanned itself on each new one.
+    #[tokio::test]
+    async fn the_endpoint_keeps_only_sessions_with_something_running() {
+        let dispatcher = VersionDispatcher::new(Empty, MethodRouter::new());
+        let config = HttpConfig::new();
+        let state = HttpState::new(&dispatcher, &config);
+        let app = routes(dispatcher, state.clone(), &config);
+
+        let init = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            }
+        });
+        let resp = app.clone().oneshot(post(None, &init)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sid = resp.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        let resp = app.clone().oneshot(post(Some(&sid), &ping)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let get = axum::http::Request::builder()
+            .method("GET")
+            .uri("/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .header("mcp-session-id", &sid)
+            .body(Body::empty())
+            .unwrap();
+        let stream = app.clone().oneshot(get).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        drop(stream);
+
+        // Ids a client made up, on a service with no terminator to vouch
+        // for them.
+        for n in 0..100 {
+            let made_up = format!("made-up-{n}");
+            let _ = app
+                .clone()
+                .oneshot(post(Some(&made_up), &ping))
+                .await
+                .unwrap();
+        }
+        // The one session with something running: its `GET` stream, which
+        // (with the default event store) waits to be resumed.
+        assert_eq!(state.resumable.sessions_held(), 1);
+    }
 }

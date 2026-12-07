@@ -310,18 +310,31 @@ impl HttpConfig {
         self
     }
 
-    /// The most concurrent TCP connections accepted from any single peer IP
-    /// (default 128). Over it, new connections from that IP are immediately
-    /// closed so a single host cannot starve the listener's connection slots.
+    /// The most concurrent TCP connections accepted from any one client
+    /// (default 128). Over it, a new connection from that client is closed at
+    /// once, so a single host cannot starve the listener's connection slots.
+    /// A client is its socket peer's address, an IPv6 one by its `/64`.
+    ///
+    /// A peer listed in [`with_trusted_proxies`](Self::with_trusted_proxies)
+    /// is not held to this: its connections carry every client behind it,
+    /// and the request and stream limits count those by the address it
+    /// forwards. Behind a reverse proxy, list it there, or the whole server
+    /// is capped at this many connections. Applies to the listener
+    /// [`Http`](crate::Http) runs.
     #[must_use]
     pub fn with_max_connections_per_ip(mut self, limit: usize) -> Self {
         self.max_connections_per_ip = limit.max(1);
         self
     }
 
-    /// Bound detached resumable `GET` background tasks waiting for a client to
-    /// reconnect (default 256). Over it, opening a new resumable `GET` stream
-    /// answers `503 Service Unavailable`.
+    /// Bound the session `GET` streams waiting, with no connection attached,
+    /// for their clients to resume them (default 256; needs an
+    /// [event store](Self::with_event_store)). Each caller may hold its
+    /// [per-client share](Self::with_max_streams_per_client) of them. A
+    /// stream that loses its connection when there is no room ends instead
+    /// of waiting, and its client opens a fresh one. A stream with a
+    /// connection attached doesn't count: those are bounded by
+    /// [`with_max_streams`](Self::with_max_streams).
     #[must_use]
     pub fn with_max_detached_streams(mut self, limit: usize) -> Self {
         self.max_detached_streams = limit.max(1);
