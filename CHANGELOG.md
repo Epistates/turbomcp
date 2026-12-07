@@ -62,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `serde_json::Map`; they are now any `Serialize` value. A call that relied
   on the parameter's type to infer its argument (`Default::default()`,
   `iter.collect()`) names the type now.
+- **`turbomcp-core` has no `test-util` feature.** `RequestContext::test_default()`
+  is always available now, so remove `test-util` from the crate's `features`
+  in your `Cargo.toml`; Cargo refuses a feature that doesn't exist.
 - **Builder methods renamed to `with_*`.** `Visibility::hiding_tagged` is
   `with_hidden_tags`, `TasksExtension::task_tools` and `task_policy` are
   `with_task_tools` and `with_task_policy`, `Composite::separator` is
@@ -106,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - **Contradictory `ProtocolVersion` constants** (`turbomcp-core`). `STATEFUL` listed the two stateful revisions this build supports, while `is_stateful()` is also true of `2024-11-05` and `2025-03-26`, so the two answered "is this version stateful?" differently. The constant is now `SUPPORTED_STATEFUL`, which says what it lists. `STATELESS` (always `[V2026_07_28]`, the same as `is_stateless()`) and `is_recognized()` (nothing read it) are removed.
+- **The `test-util` feature** (`turbomcp-core`). It only made `RequestContext::test_default()` available, which it now always is.
 - **`JsonRpcMessage::from_value` and `InvalidFrame::invalid`** (`turbomcp-core`). They decoded a frame that was already a `serde_json::Value`, where a key given twice has already collapsed into one, so they accepted frames that `decode_message` and every transport refuse. Decode from bytes with `codec::decode_message`, which says which error a bad frame is owed.
 
 ### Fixed
