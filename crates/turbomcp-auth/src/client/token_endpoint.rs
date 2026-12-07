@@ -133,6 +133,10 @@ impl ClientAuth<'_> {
 #[derive(Deserialize)]
 pub(crate) struct TokenResponse {
     pub(crate) access_token: Zeroizing<String>,
+    /// RFC 6749 §5.1 makes it REQUIRED; servers that leave it out exist, and
+    /// mean `Bearer`.
+    #[serde(default)]
+    pub(crate) token_type: Option<String>,
     #[serde(default)]
     pub(crate) issued_token_type: Option<String>,
     #[serde(default)]
@@ -147,7 +151,19 @@ impl TokenResponse {
     /// The token set it grants; `requested` stands for the scopes when the
     /// server didn't say which it granted (RFC 6749 §5.1: it need not when
     /// they are the requested ones).
-    pub(crate) fn into_token_set(self, requested: &[String]) -> TokenSet {
+    ///
+    /// # Errors
+    /// [`OAuthClientError::UnsupportedTokenType`] when the access token isn't
+    /// a `Bearer` token (RFC 6750): this client presents tokens no other way,
+    /// and a DPoP-bound token sent as a bearer is only refused by the server.
+    pub(crate) fn into_token_set(self, requested: &[String]) -> Result<TokenSet, OAuthClientError> {
+        if let Some(token_type) = &self.token_type
+            && !token_type.eq_ignore_ascii_case("bearer")
+        {
+            return Err(OAuthClientError::UnsupportedTokenType(
+                turbomcp_core::budget::shortened(token_type, 64).into_owned(),
+            ));
+        }
         let expires_at_epoch_secs = self.expires_in.map(|ttl| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -155,14 +171,14 @@ impl TokenResponse {
                 .as_secs()
                 .saturating_add(ttl)
         });
-        TokenSet {
+        Ok(TokenSet {
             access_token: self.access_token,
             refresh_token: self.refresh_token,
             expires_at_epoch_secs,
             scopes: self
                 .scope
                 .map_or_else(|| requested.to_vec(), |s| split_scopes(&s)),
-        }
+        })
     }
 }
 

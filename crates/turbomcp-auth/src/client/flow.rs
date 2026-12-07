@@ -673,7 +673,7 @@ impl OAuthClient {
             .unless_client_rejected(token, &discovered.server.issuer)
             .await?;
 
-        let tokens = token.into_token_set(&pending.scopes);
+        let tokens = token.into_token_set(&pending.scopes)?;
         self.save_tokens(discovered, &tokens).await?;
         Ok(tokens)
     }
@@ -806,7 +806,7 @@ impl OAuthClient {
             let _ = self.store.refresh_rejected(issuer, &self.resource).await;
         }
         let token = token?;
-        let mut rotated = token.into_token_set(&tokens.scopes);
+        let mut rotated = token.into_token_set(&tokens.scopes)?;
         // An AS that doesn't rotate the refresh token keeps the old one live.
         if rotated.refresh_token.is_none() {
             rotated.refresh_token = tokens.refresh_token.clone();

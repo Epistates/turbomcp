@@ -372,7 +372,7 @@ impl EnterpriseAuthorization {
                 form,
             )
             .await?;
-        Ok(response.into_token_set(id_jag.scopes.as_deref().unwrap_or_default()))
+        response.into_token_set(id_jag.scopes.as_deref().unwrap_or_default())
     }
 
     /// The whole flow: discover, exchange `assertion` for an ID-JAG, and the

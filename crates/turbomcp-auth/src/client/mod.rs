@@ -165,6 +165,12 @@ pub enum OAuthClientError {
         /// The `error_description`, if given.
         description: Option<String>,
     },
+    /// The token endpoint issued an access token of a type this client
+    /// can't present: it sends tokens as `Bearer` (RFC 6750) only. A
+    /// DPoP-bound token (`DPoP`, RFC 9449), sent as a bearer, would only be
+    /// refused by the server.
+    #[error("the authorization server issued a `{0}` token; only Bearer tokens are supported")]
+    UnsupportedTokenType(String),
     /// The [`CredentialStore`] couldn't read or write, so the flow stopped
     /// rather than guess: a failed read isn't "nothing stored", and acting
     /// as if it were would register a second client or redeem a refresh

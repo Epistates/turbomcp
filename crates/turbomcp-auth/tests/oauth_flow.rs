@@ -58,6 +58,9 @@ struct MockState {
     token_endpoint_override: Option<String>,
     /// Point the resource's `authorization_servers` at another host.
     authorization_servers_override: Option<Vec<String>>,
+    /// The `token_type` the code exchange answers with: `None` leaves it out.
+    /// Defaults to `bearer` (see [`spawn_mock`]).
+    token_type: Option<Option<String>>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -208,14 +211,21 @@ async fn token(
         )
             .into_response();
     }
-    axum::Json(json!({
+    let mut body = json!({
         "access_token": "access-1",
         "token_type": "bearer",
         "expires_in": 3600,
         "refresh_token": "refresh-1",
         "scope": "mcp:tools",
-    }))
-    .into_response()
+    });
+    match s.token_type.clone() {
+        Some(Some(token_type)) => body["token_type"] = json!(token_type),
+        Some(None) => {
+            body.as_object_mut().unwrap().remove("token_type");
+        }
+        None => {}
+    }
+    axum::Json(body).into_response()
 }
 
 fn urlencode(s: &str) -> String {
@@ -1171,4 +1181,40 @@ async fn a_client_the_store_cant_save_is_handed_back() {
         panic!("expected ClientNotSaved, got {err:?}");
     };
     assert_eq!(credentials.client_id, "dyn-client-1");
+}
+
+/// An access token this client can't present as a `Bearer` (a DPoP-bound
+/// one, say) is refused by name, not sent as a bearer for the server to
+/// reject in a 401 loop. `Bearer` in any case, or none at all, is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_isnt_a_bearer_token_is_refused() {
+    for (token_type, accepted) in [
+        (Some("DPoP"), false),
+        (Some("N_A"), false),
+        (Some("Bearer"), true),
+        (Some("BEARER"), true),
+        (None, true),
+    ] {
+        let state = Shared::default();
+        state.lock().unwrap().token_type = Some(token_type.map(str::to_owned));
+        let base = spawn_mock(Arc::clone(&state)).await;
+        let engine = engine(&base);
+        let discovered = engine.discover(None).await.unwrap();
+        let credentials = engine.credentials(&discovered).await.unwrap();
+        let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+        let callback = browser(&pending.authorize_url).await;
+        let result = engine
+            .complete(&discovered, &credentials, pending, &callback)
+            .await;
+        if accepted {
+            assert_eq!(result.unwrap().access_token.as_str(), "access-1");
+        } else {
+            let err = result.expect_err("a token that isn't a bearer token");
+            assert!(
+                err.to_string().contains(token_type.unwrap()),
+                "{token_type:?}: {err}"
+            );
+            assert!(engine.stored_tokens(&discovered).await.unwrap().is_none());
+        }
+    }
 }
