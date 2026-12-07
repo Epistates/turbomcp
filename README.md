@@ -10,8 +10,10 @@ zero-boilerplate surface and strict spec compliance as a feature.
 
 > **Status: `4.0.0-beta.3` — the API we intend to ship as `4.0.0`.** v4 is a
 > from-scratch rewrite of TurboMCP; the stable line is `3.x`. Edition 2024,
-> MSRV 1.95. It interoperates with the official Rust, TypeScript, Python and Go
-> SDKs in both directions, on both revisions, and both halves are scored against the official MCP conformance
+> MSRV 1.95. It interoperates in both directions, on `2025-11-25` and
+> `2026-07-28`, with the official SDKs: tool calls with the Rust, TypeScript,
+> Python and Go SDKs, resources and prompts with the Rust SDK, and elicitation,
+> progress and cancellation with the TypeScript SDK. Both halves are scored against the official MCP conformance
 > suite: 232 successful server assertions and 534 distinct successful client
 > scenario/check pairs using pinned client fixture corrections, with zero failures, skips, or warnings. All three advertised revisions (`2025-06-18`, `2025-11-25`,
 > `2026-07-28`) are dated and frozen; `2026-07-28` is generated from the
@@ -36,8 +38,8 @@ zero-boilerplate surface and strict spec compliance as a feature.
   sessions, `DELETE` and graceful shutdown, with or without middleware.
   WebSocket rides the HTTP endpoint as a route, behind the same guards.
 - **The client too.** A typed `Client` runs the handshake, negotiates the
-  version, and speaks the same neutral API — interoperating with the official
-  Rust SDK (rmcp) in both directions.
+  version, and speaks the same neutral API, tested against the official SDKs'
+  servers (see the cross-SDK interop tests below).
 - **Production seams.** OAuth 2.1 on both halves (resource-server bearer
   validation and the client auth-code + PKCE flow), identity-keyed rate
   limiting, OpenTelemetry tracing + metrics, progress/logging, subscriptions,
@@ -148,9 +150,12 @@ Compliance is tested, not asserted:
   failure waivers (`crates/turbomcp-conformance`).
 - **Cross-SDK interop** — a TurboMCP client drives an official-Rust-SDK
   (rmcp 3.11) server and vice-versa, in-process, on `2025-11-25` *and* the
-  stateless `2026-07-28`; and over Streamable HTTP the same, both ways and both
-  eras, against the official TypeScript (v2.3), Python (2.3) and Go (1.8) SDKs
-  (`crates/turbomcp-interop`, `sdks/`).
+  stateless `2026-07-28`, calling tools, reading resources and getting prompts;
+  and over Streamable HTTP the same, both ways and both eras, against the
+  official TypeScript (2.4), Python (2.3) and Go (1.8) SDKs, calling a tool.
+  Against the TypeScript SDK, both ways and both eras, the server-to-client
+  paths run too: an elicitation answered mid-call, progress reported and
+  received, and a running call cancelled (`crates/turbomcp-interop`, `sdks/`).
 - **Workspace regression tests** (also run against the
   `no_std` foundation configs) — dual-version dispatch, transport hardening
   (Origin/auth/size caps/idle reaping), handler-panic containment, MRTR

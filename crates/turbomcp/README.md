@@ -8,10 +8,11 @@ zero-boilerplate surface and strict spec compliance as a feature.
 > ground-up rewrite of `turbomcp` for the v4 major version; the stable line is
 > `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP conformance
 > suite with zero failures, skips, or warnings using pinned client fixture
-> corrections, and interoperate
-> with the official Rust SDK (rmcp 3.x) in-process and with the official
-> TypeScript, Python and Go SDKs over Streamable HTTP, in both directions on
-> both revisions, verified in-repo. All three
+> corrections. They interoperate in both directions, on `2025-11-25` and
+> `2026-07-28`, with the official SDKs: tool calls with the Rust (rmcp 3.x,
+> in-process), TypeScript, Python and Go SDKs (over Streamable HTTP),
+> resources and prompts with the Rust SDK, and elicitation, progress and
+> cancellation with the TypeScript SDK, verified in-repo. All three
 > advertised revisions (`2025-06-18`, `2025-11-25`, `2026-07-28`) are dated and
 > frozen; `2026-07-28` is generated from the released `schema/2026-07-28/`,
 > not the RC.
@@ -35,8 +36,8 @@ zero-boilerplate surface and strict spec compliance as a feature.
   middleware. WebSocket is a route on the HTTP endpoint, behind its guards:
   `HttpConfig::new().with_websocket(WebSocketConfig::new("/ws"))`.
 - **The client too.** A typed `Client` runs the handshake, negotiates the
-  version, and speaks the same neutral API — interoperating with the official
-  Rust SDK (rmcp) both directions. `call_tool` transparently drives task-shaped
+  version, and speaks the same neutral API, tested against the official SDKs'
+  servers. `call_tool` transparently drives task-shaped
   results (including mid-task `input_required`) to completion. Giving up on a
   call — `with_timeout(…)` elapsing, or your own `select!` dropping the future —
   cancels it on the server rather than only locally, in whichever way the
