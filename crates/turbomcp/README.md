@@ -239,7 +239,8 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 
 | Feature | Enables |
 |---|---|
-| *(default)* | stdio transport (always linked) |
+| *(default)* | `server` and `schema-validation` |
+| `server` | the server framework: `ServerBuilder`, the `#[server]` macros, stdio, RFC 6570 resource templates |
 | `schema-validation` | JSON Schema checks (jsonschema): a server checks tool arguments against `inputSchema`, a client checks `structuredContent` against `outputSchema` |
 | `http-server` | Streamable HTTP server endpoint (axum); no HTTP client unless `client` is on |
 | `http-client` | Streamable HTTP client transport (reqwest), without pulling in axum (implies `client`) |
@@ -249,6 +250,8 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | `websocket` | both halves: `websocket-server`, plus the client transport when `client` is on (implies `http`) |
 | `client` | the typed `Client` + `ConnectMode` negotiation, `client::connect_child` (stdio), SEP-2549 response caching |
 | `auth` | OAuth 2.1 resource-server auth (bearer validation, RFC 9728 metadata) |
+| `auth-jwks` | JWT validation against keys fetched from a JWKS URL (`auth::HttpJwks`; implies `auth`) |
+| `auth-introspection` | opaque access tokens checked by RFC 7662 introspection (`auth::IntrospectionValidator`; implies `auth`) |
 | `client-oauth` | the OAuth 2.1 *client* flow (auth-code + PKCE, discovery, registration, refresh) → `turbomcp::client::oauth::OAuthSession` |
 | `telemetry` | OpenTelemetry tracing + metrics (`TraceContextLayer`, `MetricsLayer`, W3C `_meta` propagation, PII-safe spans) |
 | `otlp-grpc` | OpenTelemetry OTLP export (traces + metrics) over gRPC (implies `telemetry`) |
