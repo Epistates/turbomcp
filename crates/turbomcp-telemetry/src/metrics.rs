@@ -128,9 +128,11 @@ impl Default for MetricsLayer {
     }
 }
 
-/// `mcp.server.session.duration`, for each stateful session that ends:
-/// register the layer with `ServerBuilder::with_session_observer` as well as
-/// composing it.
+/// `mcp.server.session.duration`, for each stateful session that ends,
+/// labelled with `mcp.protocol.version`, the `network.protocol.name` of the
+/// connection that opened it, and `error.type = connection_lost` when its
+/// connection failed under it: register the layer with
+/// `ServerBuilder::with_session_observer` as well as composing it.
 ///
 /// ```ignore
 /// let metrics = MetricsLayer::new();
@@ -140,13 +142,25 @@ impl Default for MetricsLayer {
 /// ```
 impl turbomcp_service::SessionObserver for MetricsLayer {
     fn session_ended(&self, session: &turbomcp_service::EndedSession<'_>) {
-        self.instruments.session_duration.record(
-            session.duration.as_secs_f64(),
-            &[KeyValue::new(
-                semconv::MCP_PROTOCOL_VERSION,
-                semconv::version_label(session.protocol_version),
-            )],
-        );
+        let mut labels = vec![KeyValue::new(
+            semconv::MCP_PROTOCOL_VERSION,
+            semconv::version_label(session.protocol_version),
+        )];
+        if let Some(name) = session.network_protocol_name {
+            labels.push(KeyValue::new(
+                semconv::NETWORK_PROTOCOL_NAME,
+                name.to_owned(),
+            ));
+        }
+        // "If and only if session ends with an error": a client's `DELETE`,
+        // its closing the connection, and idling out are how sessions end;
+        // a connection that failed under it is the error.
+        if session.reason == turbomcp_service::SessionEndReason::Failed {
+            labels.push(KeyValue::new(semconv::ERROR_TYPE, "connection_lost"));
+        }
+        self.instruments
+            .session_duration
+            .record(session.duration.as_secs_f64(), &labels);
     }
 }
 

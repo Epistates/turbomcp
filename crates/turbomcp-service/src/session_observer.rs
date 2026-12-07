@@ -44,6 +44,30 @@ pub enum SessionEndReason {
     Closed,
     /// It sat idle past the store's timeout.
     Expired,
+    /// Its connection failed: a transport error (or the service's own
+    /// readiness error) ended it, not the peer closing its end (a stdio or
+    /// WebSocket session).
+    Failed,
+}
+
+/// Set by the serve driver when the connection a request arrived on ends in
+/// failure rather than closing cleanly, before the connection's service is
+/// dropped: a session tied to the connection then ends as
+/// [`SessionEndReason::Failed`]. Clones share the one flag.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionFailed(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ConnectionFailed {
+    /// Record that the connection failed.
+    pub fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the connection failed.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// A stateful session that has ended.
@@ -58,6 +82,9 @@ pub struct EndedSession<'a> {
     pub protocol_version: &'a ProtocolVersion,
     /// How it ended.
     pub reason: SessionEndReason,
+    /// `network.protocol.name` of the connection that opened it (`http`,
+    /// `websocket`), when it had one.
+    pub network_protocol_name: Option<&'a str>,
 }
 
 impl<'a> EndedSession<'a> {
@@ -75,7 +102,15 @@ impl<'a> EndedSession<'a> {
             duration,
             protocol_version,
             reason,
+            network_protocol_name: None,
         }
+    }
+
+    /// The `network.protocol.name` of the connection that opened it.
+    #[must_use]
+    pub fn with_network_protocol_name(mut self, name: Option<&'a str>) -> Self {
+        self.network_protocol_name = name;
+        self
     }
 }
 

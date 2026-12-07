@@ -90,6 +90,7 @@ pub mod spi {
     };
     pub use crate::peer::{SessionStreams, StreamGuard};
     pub use crate::serve::ReplyQueued;
+    pub use crate::session_observer::ConnectionFailed;
     pub use crate::target::TargetFound;
 }
 

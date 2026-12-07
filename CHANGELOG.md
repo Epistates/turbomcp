@@ -81,6 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the prompt is answered; otherwise the span is `tools/call` or
   `prompts/get`. Queries that need every call to one tool or prompt should
   filter on `gen_ai.tool.name` or `gen_ai.prompt.name`.
+- **A session whose connection failed ends as `SessionEndReason::Failed`.**
+  A `SessionObserver` saw `Closed` for every stdio or WebSocket session
+  whose connection went away; one that a transport error ended is now
+  `Failed`. Treat both as the end of the connection if you matched
+  `Closed` alone.
 
 ### Breaking Changes & Security Hardening
 
@@ -108,6 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **At-most-once MRTR `requestState`, opt-in** (`turbomcp-server`). `ServerBuilder::with_request_state_redeemer` (and `ServerConfig::with_request_state_redeemer`) takes a `RequestStateRedeemer`, whose one method, `redeem(id, expires)`, records a state's id and says whether it is the first time. A state that comes back a second time is then refused with `-32602`, as an invalid one is. `LocalRedeemer` keeps the record in this process only; replicas need one they share (Redis `SET NX`, say). Without one, a state is accepted as often as it comes back until it expires, as in beta.3, so a client can retry with the same state after a lost answer or a failed call. Sealed states now carry a random id for this.
 - **`methods::notification::ALL`** (`turbomcp-protocol`). Every notification method, in both directions, as `methods::request::ALL` lists the requests.
+- **`SessionEndReason::Failed`** (`turbomcp-service`). A session tied to a connection (stdio, WebSocket) whose connection failed, rather than closed, now ends with this reason. The serve driver says so through the new `spi::ConnectionFailed`, which it attaches to each request. `EndedSession::network_protocol_name` (set with `with_network_protocol_name`) carries the protocol of the connection that opened the session, which `SessionState::network_protocol` (`turbomcp-server`) records at `initialize`.
 
 ### Changed
 
@@ -147,6 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A client counts every JSON-RPC error as a failed call** (`turbomcp-telemetry`). `ClientTelemetry` classified error responses by the server's rule, under which `-32700`, `-32600`, `-32601`, `-32602` and `-32002` are the caller's mistakes rather than failures. On the client those are failed calls, as the conventions say, so a call to a tool the model made up (`-32602`) left the span's status unset and no `error.type` on `mcp.client.operation.duration`, and the client's error rate missed exactly those calls. Every error response now sets `error.type` to its code and the span's status to `ERROR`. An HTTP response that ends a call without a JSON-RPC error now sets `error.type` to its status code (`503`) where it was `_OTHER`.
 - **A tool name the server doesn't have stays out of the span name** (`turbomcp-telemetry`). Server spans were named `tools/call <name>` from the name in the request, before anything checked it, so a fuzzer, a confused model or a hostile client calling random tool names created a new operation per name in the trace backend's index. A span now starts as `tools/call` and takes the tool's name once the server has found the tool or the call succeeded, the same signal that already guarded metric labels; a prompt's span takes its name once the prompt is answered. `gen_ai.tool.name` and `gen_ai.prompt.name` still carry the requested name. `TraceContextLayer` and `MetricsLayer` now share that signal whichever is stacked outside.
 - **Notifications are named and measured** (`turbomcp-telemetry`). The server's spans labelled every notification's `mcp.method.name` as `_OTHER`, since only request methods were known by name, and `mcp.server.operation.duration` measured requests only, though the conventions measure "request or notification duration". A notification such as `notifications/cancelled` or `notifications/initialized` now carries its own name on its span and is measured like a request, with `mcp.protocol.version` when its `_meta` declares one. Methods outside the spec are still `_OTHER`.
+- **The server's session duration says how the session ended** (`turbomcp-telemetry`, `turbomcp-server`, `turbomcp-service`). `mcp.server.session.duration` carried only `mcp.protocol.version`, so a session that died with its connection looked like one the client closed, and sessions couldn't be split by transport. It now carries the `network.protocol.name` of the connection that opened it (`http`, `websocket`; none over stdio) and, when a transport error ended the connection under it, `error.type = connection_lost`, as the conventions ask ("if and only if session ends with an error"). A client's `DELETE`, its closing the connection, and idling out are not errors.
 
 ## [4.0.0-beta.3] - 2026-11-30
 
