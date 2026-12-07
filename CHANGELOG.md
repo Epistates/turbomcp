@@ -63,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `turbomcp.*`.** `mcp.identity.sub` is `turbomcp.identity.sub` and
   `mcp.identity.claims` is `turbomcp.identity.claims`. Update dashboards and
   queries that read them.
+- **A redacted client address is `turbomcp.client.address_hash`.** With the
+  default `SpanPolicy`, server spans no longer carry `client.address`; the
+  keyed hash that was there is in `turbomcp.client.address_hash`. With
+  `SpanPolicy::unredacted()`, `client.address` and `client.port` are as
+  before.
 
 ### Breaking Changes & Security Hardening
 
@@ -96,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A server started by `connect_child` gets a safe environment** (`turbomcp-client`). It inherited every variable of the host, cloud credentials and API keys included, though a stdio server is often a third-party package fetched at launch. It now gets only the variables the official MCP SDKs pass on (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`, and a Windows set), never one holding an exported shell function, plus whatever the `Command` sets or removes itself, as the gateway's stdio upstreams already did.
 - **Token and registration answers are wiped from memory** (`turbomcp-auth`). The parsed tokens and client secret were already wiped on drop, but the raw response body they were parsed from, holding the same access token, refresh token or client secret, was an ordinary buffer, as were the buffers it outgrew while being read. Every buffer the client reads such an answer into is now wiped when dropped.
 - **Identity attributes are named in TurboMCP's namespace** (`turbomcp-telemetry`). Server spans recorded the caller's subject and claim keys as `mcp.identity.sub` and `mcp.identity.claims`, inside the namespace the OpenTelemetry MCP conventions own, where an attribute they define later could mean something else. They are now `turbomcp.identity.sub` and `turbomcp.identity.claims`.
+- **`client.address` holds only an address** (`turbomcp-telemetry`). With the client address redacted (the default), server spans put the keyed hash of the IP in `client.address`, a field backends parse as an address for geo-IP lookups and service maps. The hash now goes in `turbomcp.client.address_hash`, and `client.address` is left unset.
 
 ### Fixed
 

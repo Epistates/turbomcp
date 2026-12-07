@@ -100,6 +100,9 @@ pub(crate) const NETWORK_PROTOCOL_NAME: &str = "network.protocol.name";
 pub(crate) const NETWORK_PROTOCOL_VERSION: &str = "network.protocol.version";
 pub(crate) const CLIENT_ADDRESS: &str = "client.address";
 pub(crate) const CLIENT_PORT: &str = "client.port";
+/// The client's address as a keyed hash, when the policy redacts it: in
+/// place of `client.address`, which holds addresses.
+pub(crate) const TURBOMCP_CLIENT_ADDRESS_HASH: &str = "turbomcp.client.address_hash";
 /// The caller's subject (`sub`), as a keyed hash unless the policy says
 /// otherwise. Not an MCP convention attribute, so in this crate's own
 /// namespace: `mcp.*` is the conventions', and an attribute they add later

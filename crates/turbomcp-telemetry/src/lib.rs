@@ -43,8 +43,9 @@
 //!
 //! ## Redaction
 //!
-//! By default a span records the caller's subject, its IP address and the
-//! session id as keyed hashes (HMAC-SHA256 under a [`RedactionKey`], random
+//! By default a span records the caller's subject, its IP address (in
+//! `turbomcp.client.address_hash`, not `client.address`) and the session id
+//! as keyed hashes (HMAC-SHA256 under a [`RedactionKey`], random
 //! per process unless you share one), and the claim *keys* only, never claim
 //! values. An unkeyed hash
 //! of an email is reversible with a dictionary by anyone who can read the
@@ -146,9 +147,10 @@ pub struct SpanPolicy {
     /// Record the set of claim *keys* (never values) on the span (default
     /// `true`).
     pub record_claim_keys: bool,
-    /// Record `client.address` as a keyed hash rather than the raw IP, and
-    /// leave `client.port` out (default `true`). An IP address is personal
-    /// data under GDPR, like the subject.
+    /// Record the client's IP as a keyed hash in
+    /// `turbomcp.client.address_hash`, leaving `client.address` and
+    /// `client.port` out (default `true`). An IP address is personal data
+    /// under GDPR, like the subject.
     pub redact_client_address: bool,
     /// How `mcp.resource.uri` is recorded on spans (default:
     /// [`ResourceUriPolicy::Sanitized`]).

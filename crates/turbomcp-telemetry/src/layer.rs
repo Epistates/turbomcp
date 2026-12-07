@@ -222,6 +222,7 @@ impl<S> TraceContextService<S> {
             "network.protocol.version" = Empty,
             "client.address" = Empty,
             "client.port" = Empty,
+            turbomcp.client.address_hash = Empty,
             turbomcp.identity.sub = Empty,
             turbomcp.identity.claims = Empty,
         );
@@ -267,8 +268,10 @@ impl<S> TraceContextService<S> {
             }
             if let Some(address) = &network.peer_address {
                 if self.policy.redact_client_address {
+                    // A digest is no address: backends parse `client.address`
+                    // (geo-IP lookups, service maps), so it stays unset.
                     span.record(
-                        semconv::CLIENT_ADDRESS,
+                        semconv::TURBOMCP_CLIENT_ADDRESS_HASH,
                         self.policy.key.redact("ip", address),
                     );
                 } else {
