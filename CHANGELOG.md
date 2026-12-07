@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server's `elicitation/create`, `sampling/createMessage` or `roots/list` is
   cancelled after `ClientBuilder::with_input_timeout` (default 10 minutes),
   and the server gets `-32603`. Raise it if your users take longer.
+- **`connect_child` no longer passes the whole environment.** The server
+  gets `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` (a Windows
+  equivalent there) plus what the `Command` sets. Set the variables a server
+  needs on the `Command`, or pass everything with
+  `command.envs(std::env::vars_os())`.
 
 ### Breaking Changes & Security Hardening
 
@@ -68,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`GovernorRateLimiter` makes room for new callers in a full table** (`turbomcp-service`). In beta.3, once the table held `with_max_keys` callers, every new caller shared one overflow bucket until the periodic reclaim freed a place. The table is now split into 16 shards: a new caller in a full shard takes the place of a caller whose bucket has refilled completely, and only when none has does it share that shard's overflow bucket. A caller whose bucket hasn't refilled keeps it, however many new callers arrive. Shards are picked with a hash seeded per limiter, so which callers share a shard can't be predicted from outside.
+- **A server started by `connect_child` gets a safe environment** (`turbomcp-client`). It inherited every variable of the host, cloud credentials and API keys included, though a stdio server is often a third-party package fetched at launch. It now gets only the variables the official MCP SDKs pass on (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`, and a Windows set), never one holding an exported shell function, plus whatever the `Command` sets or removes itself, as the gateway's stdio upstreams already did.
 
 ### Fixed
 
