@@ -148,6 +148,12 @@ futures = { workspace = true }
 # Raw WebSocket peers: handshake refusals, subprotocols, close codes.
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 
+# Instruction counts under Valgrind (`benches/dispatch_instructions.rs`),
+# which only runs on Linux.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gungraun = { workspace = true }
+bytes = { workspace = true }
+
 [[example]]
 name = "hello_world"
 required-features = ["server"]
@@ -235,6 +241,11 @@ required-features = ["server", "client"]
 
 [[bench]]
 name = "dispatch"
+harness = false
+required-features = ["server"]
+
+[[bench]]
+name = "dispatch_instructions"
 harness = false
 required-features = ["server"]
 

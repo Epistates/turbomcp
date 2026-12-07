@@ -812,12 +812,31 @@ coverage-tarpaulin:
 # Benchmarking
 # =============================================================================
 
-# Run performance benchmarks
+# Run the wall-clock benchmarks (instruction counts are `bench-instructions`)
 [group: 'bench']
 benchmarks:
   @echo "Running benchmarks..."
-  cargo bench --workspace
+  cargo bench -p turbomcp --bench dispatch
   @echo "Benchmarks completed"
+
+# Instruction counts for the dispatch hot path, under Valgrind (Linux only),
+# with a 5% budget over the baseline compared with. Needs valgrind and
+# gungraun-runner at the version the workspace pins. Options go to gungraun:
+# `just bench-instructions --save-baseline=main` on main, then
+# `just bench-instructions --baseline=main` on a change. CI does the same with
+# the change's base revision.
+[group: 'bench']
+bench-instructions *args:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  want=$(sed -n 's/^gungraun = "=\(.*\)"$/\1/p' Cargo.toml)
+  have=$(gungraun-runner --version 2>/dev/null | awk '{print $2}' || true)
+  if [ "$have" != "$want" ]; then
+    echo "error: needs gungraun-runner $want (found: ${have:-none})." >&2
+    echo "       cargo install gungraun-runner --version $want --locked" >&2
+    exit 1
+  fi
+  cargo bench -p turbomcp --bench dispatch_instructions --locked -- {{args}}
 
 # The performance sweep: the dispatch benchmark,
 # the turbomcp/rmcp comparison (pipe and HTTP), and the load test, with the

@@ -163,6 +163,9 @@ governor = { version = "0.10.4", default-features = false, features = ["std", "q
 
 # Development and testing
 criterion = { version = "0.8.2", features = ["html_reports"] }
+# Instruction-count benchmarks under Valgrind. `gungraun-runner` must be
+# installed at exactly this version (`just bench-instructions` checks).
+gungraun = "=0.20.1"
 trybuild = "1.0"
 insta = { version = "1.49", features = ["json", "redactions"] }
 
