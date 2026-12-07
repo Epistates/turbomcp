@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Upgrading from 4.0.0-beta.3
+### Upgrading from 4.0.0-beta.4
 
 - **Internal errors are masked by default.** A client now gets
   `internal error (ref: <id>; details in the server log)`, and the text goes
@@ -211,7 +211,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-proxy` prevents upstream `insufficient_scope` scope widening past configured scopes, binds URL `elicitationId` exclusively, blocks `Authorization` and hop-by-hop/framing headers in `Upstream::with_header` consistently across HTTP and WebSocket upstreams, fails closed on WebSocket + dynamic OAuth, adds `RemoteServerBuilder::with_name` and `connect_with_policy`.
   - `turbomcp-cli` adds `ping` (a `server/discover` round trip on `2026-07-28`, which removed `ping`), `--bearer-stdin`, `--bearer-file`, `--network-policy`, config size cap, nested `${FOO:-${BAR}}` / `$$${VAR}` interpolation, Unicode BiDi escaping, and `-32601` tolerance on `resources/templates/list`.
   - `turbomcp-cli` server entries keep working with the `"Authorization": "Bearer …"` header hosts write: it becomes that server's bearer token, as `"turbomcp": {"auth": {"bearer": …}}` does, so it gets the gateway's cleartext and redaction guards. An entry with both, two spellings of the header, or another scheme (`Basic`, which beta.3 sent as is) is skipped with its reason. `--header "Authorization: …"` on the one-shot commands is a usage error pointing at `--bearer`, and `turbomcp proxy` logs a server whose entry it can't use as misconfigured rather than unreachable.
-- **`serde_json` 1.0.157 or later** (`turbomcp-core` and the workspace). Before 1.0.157, one crafted message could abort a TurboMCP server on any transport: nested `$serde_json::private::RawValue` wrappers each restarted the 128-level nesting limit, so parsing it overflowed the stack ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)). Versions 1.0.131 to 1.0.156 also let a `RawValue` deserialized from a `Map` hold more than one JSON value ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)). Both need `serde_json`'s `raw_value` feature, which every 4.0 prerelease through beta.3 turned on. TurboMCP no longer enables it (nothing in TurboMCP uses `RawValue`), and the minimum it accepts is now the fixed release, so an application that enables `raw_value` itself is covered too.
+- **TurboMCP no longer turns on `serde_json`'s `raw_value` feature** (the workspace). The crafted message that could abort a server before `serde_json` 1.0.157 ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650), fixed in beta.4) reaches the parser only through that feature, which every 4.0 prerelease through beta.4 turned on. Nothing in TurboMCP uses `RawValue`, so it's off now, and the 1.0.157 minimum from beta.4 still covers an application that enables it itself.
 
 ### Added
 
@@ -331,6 +331,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A service error reaches a stdio, WebSocket or `Pipe` client without its detail** (`turbomcp-service`). An error a tower layer or a custom service returned went to the client as `internal error: <its text>`, which for a layer wrapping a database or an upstream call can carry a connection string or a hostname. HTTP already answered with a generic message; `ProtocolError::to_jsonrpc_error` (and so `into_response`) now does for every transport: an internal error, a transport error or an unavailable dependency gets `internal error`, `transport error` or `service temporarily unavailable`, with its code, and the driver logs the detail. A handler that panics is still answered `internal error: handler panicked`.
 - **Serving stdio again in the same process reads on where the last server stopped** (`turbomcp-service`). Each `StdinReader` started its own thread, which sat in a read of stdin it couldn't be stopped from, so after a server stopped serving stdio (its shutdown token fired) while stdin was still open, the next `stdio()` panicked ("a StdinReader is already active"), and the old thread dropped the first line it read once its reader was gone. Stdin now has one reader thread for the process, which each `StdinReader` takes over in turn, along with anything the last one had read and not passed on. `StdinReader::try_new` refuses only while another reader is alive.
 - **A call's time limit stops while the call waits on its client** (`turbomcp-server`). On the `2025-*` wires an elicitation, sampling or roots request inside a tool call goes to the client and waits for its answer, and `with_call_timeout` counted that wait: with a 30 s limit, a person who took longer to fill in a form had the call cancelled under them, and their answer arrived for a call that no longer existed. The limit now counts only the time the handler runs; `with_inline_request_timeout` bounds each wait on the client.
+
+## [4.0.0-beta.4] - 2026-12-07
+
+A security release: one crafted message could abort a TurboMCP server.
+beta.4 is beta.3 with only the `serde_json` minimum raised to the release
+that fixes it, so upgrading changes nothing else.
+
+### Security
+
+- **One message could abort a TurboMCP server.** Before `serde_json`
+  1.0.157, nested `$serde_json::private::RawValue` wrappers each restarted
+  the 128-level nesting limit, so a single crafted message overflowed the
+  stack and aborted the process, on every transport
+  ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)).
+  The path needs `serde_json`'s `raw_value` feature, which TurboMCP turns
+  on. TurboMCP now requires `serde_json` 1.0.157 or later.
+- The same release fixes
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649): in
+  1.0.131 to 1.0.156 a `RawValue` deserialized from a `Map` could hold more
+  than one JSON value. TurboMCP itself never deserializes a `RawValue`.
 
 ## [4.0.0-beta.3] - 2026-11-30
 
