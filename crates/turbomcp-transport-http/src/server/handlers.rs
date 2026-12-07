@@ -76,6 +76,14 @@ where
     if let Some(rejection) = enforce_rate_limit(&state, subject.as_deref(), client_ip).await {
         return rejection;
     }
+    // The caller's share of the admission pool, held with the request's
+    // slot: by a call that runs on after its client leaves too, so one
+    // caller's abandoned calls can't fill the pool.
+    let client = client_key(subject.as_deref(), client_ip);
+    match state.request_budget.admit(client.clone()) {
+        Ok(share) => admission.charge(share),
+        Err(rejection) => return *rejection,
+    }
 
     // Over `max_body_bytes`, or cut off: answered as JSON-RPC (a `2026-07-28`
     // client reads a non-JSON `4xx` as a legacy server), keeping the status.
@@ -334,7 +342,6 @@ where
         if lapsed {
             return lapsed_token_rejection(state.authenticator.as_deref());
         }
-        let client = client_key(subject.as_deref(), client_ip);
         return listen_sse(&state, request, client, expiry, &admission).await;
     }
 

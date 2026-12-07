@@ -7,6 +7,9 @@
 //! pool, one client could open enough idle ones to refuse every request from
 //! everyone. They now draw on a separate pool, capped per client too, and
 //! give their request slot back the moment they become a stream.
+//!
+//! The same per-caller count keeps requests in flight fair: one caller may
+//! hold only its share of the request admission pool.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,32 +20,50 @@ use axum::response::Response;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turbomcp_service::RateKey;
 
-use super::reject::{service_unavailable, too_many_streams};
+use super::reject::{service_unavailable, too_many_for_client};
 
 /// How many streams each caller has open.
 type OpenCounts = Arc<Mutex<HashMap<RateKey, usize>>>;
 
 /// Open long-lived streams: at most `max` in all and `per_client` for any one
 /// caller. The endpoint keeps a second one for resumable `GET` streams
-/// waiting, with no connection attached, to be resumed.
+/// waiting, with no connection attached, to be resumed, and one for
+/// requests in flight, per caller only.
 #[derive(Clone)]
 pub(super) struct StreamBudget {
-    slots: Arc<Semaphore>,
+    /// The endpoint-wide limit, unless another pool keeps it.
+    slots: Option<Arc<Semaphore>>,
     /// The slots in all, for a WebSocket drain to wait for every one.
     #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     max: usize,
     per_client: usize,
     open: OpenCounts,
+    /// What it counts, for its refusals ("open streams").
+    what: &'static str,
 }
 
 impl StreamBudget {
     pub(super) fn new(max: usize, per_client: usize) -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(max)),
+            slots: Some(Arc::new(Semaphore::new(max))),
             #[cfg(any(feature = "websocket", feature = "websocket-server"))]
             max,
             per_client,
             open: Arc::default(),
+            what: "open streams",
+        }
+    }
+
+    /// Requests in flight, `per_client` for any one caller. The endpoint-wide
+    /// limit is the admission pool's.
+    pub(super) fn requests(per_client: usize) -> Self {
+        Self {
+            slots: None,
+            #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+            max: 0,
+            per_client,
+            open: Arc::default(),
+            what: "requests in flight",
         }
     }
 
@@ -50,8 +71,11 @@ impl StreamBudget {
     /// every stream admitted has ended.
     #[cfg(any(feature = "websocket", feature = "websocket-server"))]
     pub(super) async fn drained_by(&self, deadline: tokio::time::Instant) {
+        let Some(slots) = &self.slots else {
+            return;
+        };
         let all = u32::try_from(self.max).unwrap_or(u32::MAX);
-        let _ = tokio::time::timeout_at(deadline, self.slots.acquire_many(all)).await;
+        let _ = tokio::time::timeout_at(deadline, slots.acquire_many(all)).await;
     }
 
     /// A slot for one more stream from `client`, or the response refusing it:
@@ -62,10 +86,17 @@ impl StreamBudget {
     /// connect info) is held only to the endpoint-wide limit, since a
     /// per-client cap would be shared by everyone.
     pub(super) fn admit(&self, client: RateKey) -> Result<StreamSlot, Box<Response>> {
-        let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
-            return Err(Box::new(service_unavailable(
-                "too many open streams on this endpoint",
-            )));
+        let permit = match &self.slots {
+            Some(slots) => match Arc::clone(slots).try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return Err(Box::new(service_unavailable(&format!(
+                        "too many {} on this endpoint",
+                        self.what
+                    ))));
+                }
+            },
+            None => None,
         };
         let counted = if client == RateKey::Global {
             None
@@ -73,7 +104,7 @@ impl StreamBudget {
             let mut open = self.open.lock();
             let count = open.entry(client.clone()).or_default();
             if *count >= self.per_client {
-                return Err(Box::new(too_many_streams()));
+                return Err(Box::new(too_many_for_client(self.what)));
             }
             *count += 1;
             Some((Arc::clone(&self.open), client))
@@ -88,7 +119,7 @@ impl StreamBudget {
 /// One open stream's share of the [`StreamBudget`], returned when the stream
 /// ends (it travels inside the stream's state).
 pub(super) struct StreamSlot {
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
     counted: Option<(OpenCounts, RateKey)>,
 }
 

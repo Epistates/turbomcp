@@ -124,6 +124,8 @@ struct HttpShared<S> {
     shutdown: CancellationToken,
     /// What open long-lived streams may hold.
     stream_budget: StreamBudget,
+    /// Each caller's share of the request admission pool.
+    request_budget: StreamBudget,
     /// Every request's call, each on a task of its own; graceful shutdown
     /// waits for them.
     calls: TaskTracker,
@@ -228,6 +230,7 @@ impl<S> HttpState<S> {
             supported_versions: supported_versions.into(),
             shutdown: config.shutdown.clone(),
             stream_budget: StreamBudget::new(config.max_streams, config.max_streams_per_client),
+            request_budget: StreamBudget::requests(config.max_in_flight_per_client),
             calls: config.calls.clone(),
             event_store: config.event_store.clone(),
             resumable: resume::ResumableStreams::default(),

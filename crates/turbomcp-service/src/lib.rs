@@ -78,7 +78,7 @@ pub use turbomcp_core::CancellationToken;
 /// exact same admission, panic-containment, stream-registry, and mirrored-header
 /// helpers.
 pub mod spi {
-    pub use crate::admission::{Admission, ReleaseOnDrop};
+    pub use crate::admission::{Admission, AdmissionSlot, ReleaseOnDrop};
     pub use crate::host::close_then_shut_down;
     /// `Mcp-Param-*` / `x-mcp-header` mirror encoding and validation (SEP-2243).
     pub mod mcp_headers {

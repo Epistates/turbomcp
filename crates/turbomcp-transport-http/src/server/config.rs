@@ -99,6 +99,7 @@ pub struct HttpConfig {
     pub(super) max_connections_per_ip: usize,
     pub(super) header_read_timeout: Duration,
     pub(super) max_concurrent_requests: usize,
+    pub(super) max_in_flight_per_client: usize,
     pub(super) max_streams: usize,
     pub(super) max_streams_per_client: usize,
     pub(super) max_detached_streams: usize,
@@ -151,6 +152,7 @@ impl core::fmt::Debug for HttpConfig {
         let mut f = f.debug_struct("HttpConfig");
         f.field("path", &self.path)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_in_flight_per_client", &self.max_in_flight_per_client)
             .field("max_streams", &self.max_streams)
             .field("max_streams_per_client", &self.max_streams_per_client)
             .field("max_body_bytes", &self.max_body_bytes)
@@ -180,6 +182,7 @@ impl Default for HttpConfig {
             max_connections_per_ip: 128,
             header_read_timeout: Duration::from_secs(30),
             max_concurrent_requests: 1024,
+            max_in_flight_per_client: 256,
             max_streams: 1024,
             max_streams_per_client: 64,
             max_detached_streams: 256,
@@ -228,6 +231,26 @@ impl HttpConfig {
     #[must_use]
     pub fn with_max_in_flight(mut self, limit: usize) -> Self {
         self.max_concurrent_requests = limit.max(1);
+        self
+    }
+
+    /// Bound the `POST` requests one caller may have in flight (default
+    /// 256, a quarter of the [default pool](Self::with_max_in_flight)): per
+    /// authenticated subject, or per client IP for anonymous callers (an
+    /// IPv6 client by its `/64`; see
+    /// [`with_trusted_proxies`](Self::with_trusted_proxies)). Over it, a
+    /// request gets `429` + `Retry-After`. A call on a session that runs on
+    /// after its client hangs up keeps its place, so without this one client
+    /// could start slow calls, disconnect, and leave every other client
+    /// refused until they finished. A caller with neither an identity nor a
+    /// peer address is held to [`with_max_in_flight`](Self::with_max_in_flight)
+    /// only.
+    ///
+    /// Raise it for a caller that carries many users under one identity (a
+    /// gateway with a shared credential).
+    #[must_use]
+    pub fn with_max_in_flight_per_client(mut self, limit: usize) -> Self {
+        self.max_in_flight_per_client = limit.max(1);
         self
     }
 
