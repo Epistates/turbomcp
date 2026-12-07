@@ -502,23 +502,7 @@ impl Client {
         // Stamped before asking: a change announced while the list is in
         // flight leaves what it says already out of date.
         let generation = self.conn.tools_generation();
-        let v = self
-            .cached_request(request::TOOLS_LIST, list_params(cursor), cursor, per)
-            .await?;
-        let mut result: neutral::ListToolsResult =
-            self.decode_list::<v0728::ListToolsResult, legacy::ListToolsResult, v0728::Tool, legacy::Tool, _>(
-                v,
-                request::TOOLS_LIST,
-                "tools",
-            )?;
-        // `x-mcp-header` exists on 2026-07-28 Streamable HTTP only: "Clients
-        // using other transports (e.g., stdio) MAY ignore `x-mcp-header`
-        // annotations entirely", and earlier revisions never defined it.
-        // Where it applies, a tool whose annotations break the constraints
-        // MUST be excluded (with a warning) so one bad definition doesn't
-        // block the rest. Applying that everywhere dropped perfectly good
-        // tools over stdio. (Last-seen page wins; tools paginate cleanly.)
-        let mirrors_headers = self.version.is_stateless() && self.conn.carries_headers();
+        let mut result = self.tools_page(cursor, per).await?;
         // Snapshot previous compiled schemas under the lock, then validate
         // headers and compile any changed schemas *outside* the lock so slow
         // schema compilation never blocks concurrent tool calls.
@@ -531,9 +515,58 @@ impl Client {
                 catalog.previous.clone()
             }
         };
-        let mut learned: Vec<(String, ToolFacts)> = Vec::with_capacity(result.tools.len());
-        let mut rejected: Vec<String> = Vec::new();
-        result.tools.retain(|tool| {
+        let (learned, rejected) =
+            self.learn_tools(std::mem::take(&mut result.tools), &prev_snapshot);
+        let mut catalog = self.tools.lock();
+        if reset || catalog.generation != generation {
+            catalog.previous = std::mem::take(&mut catalog.facts);
+        }
+        catalog.generation = generation;
+        for name in rejected {
+            catalog.facts.remove(&name);
+        }
+        for (tool, facts) in learned {
+            catalog.facts.insert(tool.name.clone(), facts);
+            result.tools.push(tool);
+        }
+        Ok(result)
+    }
+
+    /// One `tools/list` page, decoded.
+    async fn tools_page(
+        &self,
+        cursor: Option<&str>,
+        per: Option<&Prepared>,
+    ) -> ClientResult<neutral::ListToolsResult> {
+        let v = self
+            .cached_request(request::TOOLS_LIST, list_params(cursor), cursor, per)
+            .await?;
+        self.decode_list::<v0728::ListToolsResult, legacy::ListToolsResult, v0728::Tool, legacy::Tool, _>(
+            v,
+            request::TOOLS_LIST,
+            "tools",
+        )
+    }
+
+    /// What a page of tools teaches: each tool kept with its facts, and the
+    /// names of the tools left out.
+    ///
+    /// `x-mcp-header` exists on 2026-07-28 Streamable HTTP only: "Clients
+    /// using other transports (e.g., stdio) MAY ignore `x-mcp-header`
+    /// annotations entirely", and earlier revisions never defined it. Where
+    /// it applies, a tool whose annotations break the constraints MUST be
+    /// excluded (with a warning) so one bad definition doesn't block the
+    /// rest. Applying that everywhere dropped perfectly good tools over
+    /// stdio.
+    fn learn_tools(
+        &self,
+        tools: Vec<neutral::Tool>,
+        previous: &HashMap<String, ToolFacts>,
+    ) -> (Vec<(neutral::Tool, ToolFacts)>, Vec<String>) {
+        let mirrors_headers = self.version.is_stateless() && self.conn.carries_headers();
+        let mut learned = Vec::with_capacity(tools.len());
+        let mut rejected = Vec::new();
+        for tool in tools {
             let headers = if mirrors_headers {
                 match header_params_from_schema(&tool.input_schema) {
                     Ok(headers) => headers,
@@ -543,31 +576,17 @@ impl Client {
                             %reason,
                             "rejecting tool definition: invalid x-mcp-header annotation"
                         );
-                        rejected.push(tool.name.clone());
-                        return false;
+                        rejected.push(tool.name);
+                        continue;
                     }
                 }
             } else {
                 Vec::new()
             };
-            let facts = ToolFacts::learn(tool, headers, prev_snapshot.get(&tool.name));
-            learned.push((tool.name.clone(), facts));
-            true
-        });
-        {
-            let mut catalog = self.tools.lock();
-            if reset || catalog.generation != generation {
-                catalog.previous = std::mem::take(&mut catalog.facts);
-            }
-            catalog.generation = generation;
-            for name in rejected {
-                catalog.facts.remove(&name);
-            }
-            for (name, facts) in learned {
-                catalog.facts.insert(name, facts);
-            }
+            let facts = ToolFacts::learn(&tool, headers, previous.get(&tool.name));
+            learned.push((tool, facts));
         }
-        Ok(result)
+        (learned, rejected)
     }
 
     /// Every tool the server offers, following pagination to the last page.
@@ -577,54 +596,19 @@ impl Client {
     /// with only the *first* page, which is easy to mistake for the whole set.
     ///
     /// # Errors
-    /// Propagates RPC and decode failures, and rejects a server whose cursor
-    /// doesn't advance (see [`ClientError::Protocol`]).
+    /// [`ClientError::Protocol`] if the server never declared `tools`, or
+    /// its cursor doesn't advance; otherwise propagates RPC and decode
+    /// failures.
     pub async fn list_all_tools(&self) -> ClientResult<Vec<neutral::Tool>> {
+        self.require_server_capability("tools", request::TOOLS_LIST)?;
         let generation = self.conn.tools_generation();
         let prev_snapshot: HashMap<String, ToolFacts> = self.tools.lock().facts.clone();
-        let mirrors_headers = self.version.is_stateless() && self.conn.carries_headers();
         let pairs = self
             .collect_pages(request::TOOLS_LIST, |cursor| {
                 let prev_snapshot = &prev_snapshot;
                 async move {
-                    let v = self
-                        .cached_request(
-                            request::TOOLS_LIST,
-                            list_params(cursor.as_deref()),
-                            cursor.as_deref(),
-                            None,
-                        )
-                        .await?;
-                    let page: neutral::ListToolsResult =
-                        self.decode_list::<v0728::ListToolsResult, legacy::ListToolsResult, v0728::Tool, legacy::Tool, _>(
-                            v,
-                            request::TOOLS_LIST,
-                            "tools",
-                        )?;
-                    let learned = page
-                        .tools
-                        .into_iter()
-                        .filter_map(|tool| {
-                            let headers = if mirrors_headers {
-                                match header_params_from_schema(&tool.input_schema) {
-                                    Ok(headers) => headers,
-                                    Err(reason) => {
-                                        tracing::warn!(
-                                            tool = %tool.name,
-                                            %reason,
-                                            "rejecting tool definition: invalid x-mcp-header annotation"
-                                        );
-                                        return None;
-                                    }
-                                }
-                            } else {
-                                Vec::new()
-                            };
-                            let facts =
-                                ToolFacts::learn(&tool, headers, prev_snapshot.get(&tool.name));
-                            Some((tool, facts))
-                        })
-                        .collect();
+                    let page = self.tools_page(cursor.as_deref(), None).await?;
+                    let (learned, _) = self.learn_tools(page.tools, prev_snapshot);
                     Ok((learned, page.next_cursor))
                 }
             })
