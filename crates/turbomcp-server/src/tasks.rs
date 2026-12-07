@@ -246,58 +246,110 @@ pub async fn ttl_elapsed(max_run_ms: Option<i64>) {
     }
 }
 
-/// Spawn background work for a task with unified cancellation, a time limit
-/// (`max_run_ms`, `None` for none), panic catching, completion recording,
-/// and status notification.
+/// A task's work, ready to run in the background with unified cancellation,
+/// a time limit, panic catching, completion recording and status
+/// notification.
 ///
 /// Both `2025-11-25` core Tasks and `2026-07-28` `turbomcp-ext-tasks` run
-/// detached tool calls through this helper so time limits, panic handling,
+/// detached tool calls through this so time limits, panic handling,
 /// `tracing` span parenting, and terminal notifications stay identical across
 /// protocol revisions.
-pub fn spawn_task_work<F, M, N, NFut>(
+#[must_use = "a task's work runs only once it is spawned"]
+pub struct TaskWork {
     store: Arc<dyn TaskBackend>,
     task_id: String,
-    max_run_ms: Option<i64>,
     cancel: CancellationToken,
-    work: F,
-    map_result: M,
-    on_terminal: N,
-) -> tokio::task::JoinHandle<()>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-    M: FnOnce(Result<F::Output, String>) -> TaskOutcome + Send + 'static,
-    N: FnOnce(String) -> NFut + Send + 'static,
-    NFut: Future<Output = ()> + Send + 'static,
-{
-    let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
-    let fut = async move {
-        let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
-        let outcome = tokio::select! {
-            // `tasks/cancel`, expiry purge in `TaskStore::live()`, or session
-            // teardown already transitioned the record; notify subscribers
-            // immediately and give the handler a short cooperative grace window
-            // to unwind cleanly before dropping it.
-            () = cancel.cancelled() => {
-                on_terminal(task_id).await;
-                let _ = tokio::time::timeout(Duration::from_millis(250), work).await;
-                return;
-            }
-            // Out of time: stop the work and fail the task now.
-            () = ttl_elapsed(max_run_ms) => {
-                cancel.cancel();
-                TaskOutcome::expired(max_run_ms.unwrap_or_default())
-            }
-            // Catch panics so a panicking handler never leaves the task
-            // permanently `working`.
-            out = &mut work => {
-                map_result(out)
-            }
+    max_run_ms: Option<i64>,
+}
+
+impl core::fmt::Debug for TaskWork {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TaskWork")
+            .field("task_id", &self.task_id)
+            .field("max_run_ms", &self.max_run_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TaskWork {
+    /// The work of `task_id`, which `store` holds and `cancel` stops (the
+    /// token the task was created with). No time limit until
+    /// [`with_max_run_ms`](Self::with_max_run_ms) sets one.
+    pub fn new(
+        store: Arc<dyn TaskBackend>,
+        task_id: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            store,
+            task_id: task_id.into(),
+            cancel,
+            max_run_ms: None,
+        }
+    }
+
+    /// Stop the work and fail the task once it has run `max_run_ms` (`None`
+    /// for no limit).
+    pub fn with_max_run_ms(mut self, max_run_ms: Option<i64>) -> Self {
+        self.max_run_ms = max_run_ms;
+        self
+    }
+
+    /// Spawn `work`. `map_result` turns how it ended (its output, or the
+    /// panic message) into the task's outcome, which is recorded in the
+    /// store; `on_terminal` then hears the task's id, to tell its
+    /// subscribers. A task cancelled from outside (`tasks/cancel`, the
+    /// store's expiry, its session ending) is already terminal: `on_terminal`
+    /// hears it at once, and nothing is recorded.
+    pub fn spawn<F, M, N, NFut>(
+        self,
+        work: F,
+        map_result: M,
+        on_terminal: N,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+        M: FnOnce(Result<F::Output, String>) -> TaskOutcome + Send + 'static,
+        N: FnOnce(String) -> NFut + Send + 'static,
+        NFut: Future<Output = ()> + Send + 'static,
+    {
+        let Self {
+            store,
+            task_id,
+            cancel,
+            max_run_ms,
+        } = self;
+        let span = tracing::info_span!("mcp.task", "mcp.task.id" = %task_id);
+        let fut = async move {
+            let mut work = std::pin::pin!(turbomcp_service::spi::catch_panic(work));
+            let outcome = tokio::select! {
+                // `tasks/cancel`, expiry purge in `TaskStore::live()`, or
+                // session teardown already transitioned the record; notify
+                // subscribers immediately and give the handler a short
+                // cooperative grace window to unwind cleanly before dropping
+                // it.
+                () = cancel.cancelled() => {
+                    on_terminal(task_id).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(250), work).await;
+                    return;
+                }
+                // Out of time: stop the work and fail the task now.
+                () = ttl_elapsed(max_run_ms) => {
+                    cancel.cancel();
+                    TaskOutcome::expired(max_run_ms.unwrap_or_default())
+                }
+                // Catch panics so a panicking handler never leaves the task
+                // permanently `working`.
+                out = &mut work => {
+                    map_result(out)
+                }
+            };
+            store.complete(&task_id, outcome).await;
+            on_terminal(task_id).await;
         };
-        store.complete(&task_id, outcome).await;
-        on_terminal(task_id).await;
-    };
-    tokio::spawn(tracing::Instrument::instrument(fut, span))
+        tokio::spawn(tracing::Instrument::instrument(fut, span))
+    }
 }
 
 /// Resolves to the client's answer to one input request (its result, or the

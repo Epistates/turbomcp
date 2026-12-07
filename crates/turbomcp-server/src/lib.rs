@@ -95,7 +95,7 @@ pub use subscriptions::{ServerNotifier, Subscriber};
 pub use task_handle::{TaskHandle, TaskLink};
 pub use tasks::{
     InputWaiter, NewTask, TaskBackend, TaskError, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,
-    TaskStore, TaskUpdate, quota_key, spawn_task_work,
+    TaskStore, TaskUpdate, TaskWork, quota_key,
 };
 pub use traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 pub use uri_template::{UriTemplate, UriTemplateError};

@@ -125,7 +125,7 @@ impl TaskSubscriptions {
     /// Atomically claim and remove the listed subscribers from `task_id` when
     /// delivering a terminal status, returning only the subset still registered.
     /// Prevents concurrent terminal pushes (e.g., `tasks/cancel` racing
-    /// `spawn_task_work`) from delivering duplicate terminal notifications.
+    /// `TaskWork`) from delivering duplicate terminal notifications.
     fn claim_terminal(&self, task_id: &str, candidates: &[Subscriber]) -> Vec<Subscriber> {
         let mut map = self.lock();
         let Some(topic) = map.get_mut(task_id) else {
@@ -237,7 +237,7 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
     };
     let terminal = snapshot.status.is_terminal();
     // For terminal states, atomically claim subscribers before sending so two
-    // concurrent terminal notifications (e.g. `tasks/cancel` + `spawn_task_work`)
+    // concurrent terminal notifications (e.g. `tasks/cancel` + `TaskWork`)
     // never push duplicate terminal events to the same subscriber.
     let subscribers = if terminal {
         subs.claim_terminal(task_id, &subscribers)

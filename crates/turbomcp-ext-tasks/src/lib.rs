@@ -605,11 +605,9 @@ impl Extension for TasksExtension {
         let task_id_for_log = task_id.clone();
         // A tool-level `isError: true` is still a `completed` task here,
         // unlike on `2025-11-25`.
-        turbomcp_server::spawn_task_work(
-            store,
-            task_id,
-            self.max_run_ms,
-            cancel,
+        turbomcp_server::TaskWork::new(store, task_id, cancel)
+            .with_max_run_ms(self.max_run_ms)
+            .spawn(
             run.run(),
             move |out| match out {
                 Ok(Ok(result)) => TaskOutcome::Completed(result),
