@@ -1,25 +1,24 @@
 //! In-flight request registry: `notifications/cancelled` → token.
 //!
-//! Each request arriving on an identified connection (a
+//! Each request arriving with a scope (its session, else the
 //! [`ConnectionId`](turbomcp_core::ConnectionId) its transport attached) is
-//! registered here for
-//! the duration of its dispatch. A later `notifications/cancelled` *from the
-//! same connection* fires the request's [`CancellationToken`]; the dispatcher
-//! then drops the handler future and suppresses the response (cancellation
-//! spec: "stop processing … not send a response").
+//! registered here for the duration of its dispatch. A later
+//! `notifications/cancelled` *from the same scope* fires the request's
+//! [`CancellationToken`]; the dispatcher then drops the handler future and
+//! suppresses the response (cancellation spec: "stop processing … not send a
+//! response").
 //!
-//! Keys are `(connection, request id)`, so one client can never cancel
-//! another's work.
+//! Keys are `(scope, request id)`, so one client can never cancel another's
+//! work: a connection is one client's, and a session is one client's too
+//! (the transport admits a request on a session only for the caller that
+//! owns it).
 //!
-//! On Streamable HTTP that scoping makes the notification unreachable by
-//! construction: every POST is its own connection, so a `notifications/cancelled`
-//! arriving on a POST of its own can never name a request registered under a
-//! different one. That is by design rather than a gap — HTTP's cancellation
-//! signal is the client closing the request's response stream, which drops the
-//! call future directly (transports spec: "the server MUST treat a client
-//! disconnect as cancellation of that request"), and our HTTP *client*
-//! transport turns an abandoned request into exactly that disconnect. Entries
-//! are still registered on HTTP, and still deregistered when dispatch ends.
+//! The scope is the session when there is one because on Streamable HTTP
+//! every POST is its own connection: a client's `notifications/cancelled`
+//! arrives on a different POST than the request it names, and on the
+//! `2025-*` wires a disconnect is not a cancellation, so the notification is
+//! the only signal there is. Without a session (stdio, WebSocket, the
+//! stateless wire) the scope is the connection.
 //!
 //! Size is bounded by the serve driver's `max_in_flight` semaphore per
 //! connection (entries live exactly as long as their dispatch), so the
