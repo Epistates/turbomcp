@@ -112,6 +112,9 @@ clap = { version = "4.6", features = ["derive", "env"] }
 # `.env` file.
 jsonc-parser = { version = "0.34.2", features = ["serde"] }
 dotenvy = "0.15.7"
+# A stdio upstream's command on Windows, found through `PATHEXT` (`npx` is
+# `npx.cmd`), which `std::process::Command` doesn't consult.
+which = "8.0.7"
 
 # Observability and monitoring
 tracing = "0.1.44"

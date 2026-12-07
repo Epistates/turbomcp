@@ -1156,3 +1156,30 @@ fn ctrl_c_stops_the_command_server_too() {
     assert!(!survived, "the command server outlived Ctrl-C");
     assert_eq!(status.code(), Some(130), "{status:?}");
 }
+
+/// A command named without its extension starts as Windows' own shell
+/// would start it, through `PATHEXT`: `npx` in a host's configuration is
+/// `npx.cmd`, which used to be reported as not found.
+#[cfg(windows)]
+#[test]
+fn a_cmd_shim_starts_by_its_bare_name() {
+    let dir = std::env::temp_dir().join(format!("turbomcp-shim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hello-shim.cmd"),
+        format!("@\"{}\" %*\r\n", hello()),
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .env("PATH", &path)
+        .args(["tools", "hello-shim"])
+        .output()
+        .expect("running turbomcp");
+    let _ = std::fs::remove_dir_all(&dir);
+    let listed = stdout(&output);
+    assert!(listed.contains("hello"), "{listed}");
+}
