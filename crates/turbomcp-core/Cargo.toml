@@ -16,7 +16,7 @@ categories = ["no-std", "encoding"]
 serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
 # `float_roundtrip`: correctly rounded float parsing, so the codec does not
 # gain an ulp on values like 2.5e-308 (the workspace build enables it anyway).
-serde_json = { version = "1.0.154", default-features = false, features = ["alloc", "float_roundtrip"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "float_roundtrip"] }
 bytes = { version = "1.12.2", default-features = false }
 # std-only: CancellationToken integration lives behind the `std` feature.
 tokio-util = { workspace = true, optional = true }
@@ -26,7 +26,7 @@ tokio-util = { workspace = true, optional = true }
 sonic-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = { version = "1.0.154", features = ["std"] }
+serde_json = { version = "1.0.157", features = ["std"] }
 
 [features]
 default = ["std"]
