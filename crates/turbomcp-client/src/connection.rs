@@ -235,6 +235,7 @@ impl Connection {
                 inbound: inbound_tx,
                 input: Arc::clone(&input),
                 tools_generation: Arc::clone(&tools_generation),
+                input_timeout,
             },
             (shutdown.clone(), done.clone()),
         ));
@@ -667,6 +668,8 @@ struct SessionState {
     input: Arc<InputRoutes>,
     /// See `Inner::tools_generation`.
     tools_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The longest a handler may take to answer one server→client request.
+    input_timeout: Duration,
 }
 
 async fn actor<T>(
@@ -1111,6 +1114,7 @@ fn route_inbound(
         inbound: _,
         input,
         tools_generation,
+        input_timeout,
     } = state;
     match msg {
         JsonRpcMessage::Response(resp) => {
@@ -1371,27 +1375,33 @@ fn route_inbound(
                     let ctx =
                         HandlerContext::new(version.clone(), req.params.as_ref(), cancel.clone())
                             .with_request_id(req.id.clone());
+                    let input_timeout = *input_timeout;
                     let task =
                         dispatch.requests.spawn(async move {
                             let id = req.id.clone();
-                            // A user handler that panics used to take the reply down
-                            // with it: the task unwound before the send below, and the
-                            // server sat out its own 120s timeout with no way to tell a
-                            // buggy client from a slow human. Every request gets an
-                            // answer, even a `-32603` one.
-                            let outcome = turbomcp_service::spi::catch_panic(
+                            // `dispatch_server_request` answers a panicking
+                            // handler with `-32603` itself. A handler that never
+                            // answers (a dialog nobody sees) held one of the
+                            // `MAX_INBOUND_REQUESTS` slots until the server
+                            // thought to cancel, which it only SHOULD: past the
+                            // input timeout it is stopped and the server told.
+                            let outcome = tokio::time::timeout(
+                                input_timeout,
                                 dispatch_server_request(&handlers, &ctx, &req.method, req.params),
                             )
                             .await
-                            .unwrap_or_else(|detail| {
-                                tracing::error!(
-                                    panic = detail,
+                            .unwrap_or_else(|_elapsed| {
+                                ctx.cancellation.cancel();
+                                tracing::warn!(
                                     method = %req.method,
-                                    "client handler panicked; answering -32603"
+                                    "client handler did not answer within the input timeout; answering -32603"
                                 );
                                 Err(JsonRpcError {
                                     code: turbomcp_core::codes::INTERNAL_ERROR,
-                                    message: "client handler panicked".to_owned(),
+                                    message: format!(
+                                        "the client did not answer {} within {input_timeout:?}",
+                                        req.method
+                                    ),
                                     data: None,
                                 })
                             });

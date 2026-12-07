@@ -241,6 +241,11 @@ impl ClientBuilder {
     /// answers a server request that belongs to it (an elicitation a person
     /// is reading, say; default 10 minutes). Past it the request times out
     /// as usual: an unanswered prompt can't hold a call forever.
+    ///
+    /// It also bounds each handler: one that hasn't answered a server
+    /// request in this time is cancelled
+    /// ([`HandlerContext::cancellation`](crate::HandlerContext::cancellation)),
+    /// and the server gets a `-32603` error.
     #[must_use]
     pub fn with_input_timeout(mut self, timeout: Duration) -> Self {
         self.input_timeout = timeout;

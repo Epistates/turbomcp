@@ -1385,3 +1385,58 @@ async fn a_task_route_does_not_answer_another_callers_question() {
     task.abort();
     assert_eq!(result.text_content().as_deref(), Some("global"));
 }
+
+/// A handler that never answers holds one of the client's few slots for
+/// server requests. Past the input timeout the server gets `-32603` and the
+/// handler is stopped, rather than the slot staying taken until the server
+/// thinks to cancel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_request_unanswered_past_the_input_timeout_is_refused() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let answered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    {
+        let answered = Arc::clone(&answered);
+        tokio::spawn(async move {
+            let (rd, mut wr) = split(server_io);
+            let mut lines = BufReader::new(rd).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                match frame.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": frame["id"], "result": {
+                            "protocolVersion": "2025-11-25", "capabilities": {},
+                            "serverInfo": { "name": "s", "version": "1" }
+                        }});
+                        wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                    Some("notifications/initialized") => {
+                        let ask = json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "elicitation/create",
+                            "params": { "mode": "form", "message": "?",
+                                "requestedSchema": { "type": "object", "properties": {} } } });
+                        wr.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+                    }
+                    None if frame.get("id").is_some() => answered.lock().unwrap().push(frame),
+                    _ => {}
+                }
+            }
+        });
+    }
+    let hangs = Hangs::default();
+    let _client = ClientBuilder::new("impatient", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_input_timeout(Duration::from_millis(200))
+        .with_elicitation(hangs.clone())
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while answered.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let answered = answered.lock().unwrap().clone();
+    assert_eq!(answered.len(), 1, "the server gets an answer");
+    assert_eq!(answered[0]["id"], "srv-1");
+    assert_eq!(answered[0]["error"]["code"], -32603);
+    assert_eq!(hangs.started.load(SeqCst), 1, "the handler ran");
+    assert_eq!(hangs.finished.load(SeqCst), 0, "and was stopped");
+}

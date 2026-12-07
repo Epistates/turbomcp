@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cleartext guard.
 - **`McpError::with_data` keeps the error's variant.** Code that matched an
   `McpError::Rpc` after attaching data matches `error.without_data()` now.
+- **Client handlers have the input timeout.** A handler answering a
+  server's `elicitation/create`, `sampling/createMessage` or `roots/list` is
+  cancelled after `ClientBuilder::with_input_timeout` (default 10 minutes),
+  and the server gets `-32603`. Raise it if your users take longer.
 
 ### Breaking Changes & Security Hardening
 
@@ -77,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A task's input handlers no longer answer another caller's question** (`turbomcp-client`). On stdio and WebSocket, a server request with nothing tying it to a call went to the one call with its own handlers when one request was in flight. A call that had become a `2025-11-25` task held such a route while it polled, with nothing in flight, so the question of another caller's plain call reached the task's handlers: one user saw another's elicitation, or one caller's model answered another's sampling request. The single-call rule now applies only when the request in flight is the call holding the route; anything else goes to the client's own handlers.
 - **A `subscriptions/acknowledged` completes only a listen request** (`turbomcp-client`). An acknowledgement naming any request of the client's resolved that request with the acknowledgement as its result, so a server echoing the wrong id made a `ping` succeed and most other calls fail to decode. It now completes only an open `subscriptions/listen`; any other request waits for its own answer.
 - **A `listen` whose acknowledgement doesn't decode ends the subscription** (`turbomcp-client`). The acknowledgement had already opened the subscription on the server when the client failed to read its `notifications`, and `listen` returned the error without telling the server, which kept the stream (stdio) or the `POST` (HTTP) open for nothing. The client now sends `notifications/cancelled` for the listen request before returning the error.
+- **A client handler that never answers a server request no longer holds its slot forever** (`turbomcp-client`). On `2025-06-18` and `2025-11-25`, a server request (`elicitation/create`, `sampling/createMessage`, `roots/list`) whose handler never returned held one of the client's 64 slots for server requests until the server sent `notifications/cancelled`, which it only SHOULD. After 64 such requests, every later one was refused as "client is busy". The handler is now cancelled once `ClientBuilder::with_input_timeout` (default 10 minutes) passes, and the server gets a `-32603` error, as the MRTR and task input paths already did.
 
 ## [4.0.0-beta.3] - 2026-11-30
 
