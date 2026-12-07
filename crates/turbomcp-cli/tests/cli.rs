@@ -1086,3 +1086,73 @@ fn a_server_that_needs_credentials_says_so_at_once() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// Ctrl-C during an operation stops its command server too, even one that
+/// ignores the signal and would outlive its closed stdin: the server is in
+/// a process group of its own, which the signal never reaches, and the
+/// signal used to end `turbomcp` without stopping it.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_the_command_server_too() {
+    use std::time::{Duration, Instant};
+    let alive = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let dir = std::env::temp_dir().join(format!("turbomcp-sigint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = dir.join("server.pid");
+    // A server that never answers and ignores the polite signals.
+    let script = format!(
+        "echo $$ > {}; trap '' INT TERM; exec sleep 1000",
+        pidfile.display()
+    );
+    let mut gateway = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .args(["tools", "sh", "-c", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("running turbomcp");
+    let started = Instant::now();
+    let server = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pidfile)
+            && !pid.trim().is_empty()
+        {
+            break pid.trim().to_owned();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the server never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Command::new("kill")
+        .args(["-INT", &gateway.id().to_string()])
+        .status()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = gateway.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = gateway.kill();
+            panic!("turbomcp ignored Ctrl-C");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Reaped by whoever adopted it, so give it a moment to go.
+    let stopped = Instant::now();
+    while alive(&server) && stopped.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let survived = alive(&server);
+    if survived {
+        let _ = Command::new("kill").args(["-KILL", &server]).status();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!survived, "the command server outlived Ctrl-C");
+    assert_eq!(status.code(), Some(130), "{status:?}");
+}

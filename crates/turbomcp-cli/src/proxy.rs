@@ -340,7 +340,7 @@ fn refused_credentials(error: ProxyError) -> ProxyError {
 /// is first polled: called first thing, a signal that lands after the
 /// listener is bound but before serving is polled is a shutdown, where it
 /// used to take the default action and kill the process without draining.
-fn terminated() -> impl std::future::Future<Output = ()> {
+pub(crate) fn terminated() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

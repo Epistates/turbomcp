@@ -171,8 +171,8 @@ characters escaped.
 
 The exit status tells failures apart: `1` a tool that reported an error,
 `2` a usage or configuration error, `3` a server that couldn't be reached
-or started, `4` a server that answered with an error, and `70` anything
-else.
+or started, `4` a server that answered with an error, `130` Ctrl-C or
+`SIGTERM` (which also stops a command server), and `70` anything else.
 
 Logs go to stderr (`RUST_LOG` sets the level, default `warn`): under
 `proxy` over stdio, stdout is the protocol.
