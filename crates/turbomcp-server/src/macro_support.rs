@@ -419,41 +419,93 @@ pub fn normalize_input_schema(mut v: Value) -> Value {
 /// argument is answered as invalid arguments (a tool error the model can
 /// correct), not silently dropped.
 ///
-/// A root that declares all its properties itself gets
-/// `additionalProperties: false`, the keyword every function-calling host
-/// understands. A root that also has applicators (`allOf`, `anyOf`,
-/// `oneOf`, `$ref`, `if`/`then`/`else`, `dependentSchemas`), as a
-/// `#[serde(flatten)]` enum produces, gets `unevaluatedProperties: false`
-/// instead: `additionalProperties` sees only the sibling `properties`, so
-/// it would refuse every field a branch declares, while
-/// `unevaluatedProperties` counts what the matching branches evaluated.
+/// A root gets `additionalProperties: false`, the keyword every
+/// function-calling host understands, unless one of its applicators
+/// (`allOf`, `anyOf`, `oneOf`, `$ref`, `if`/`then`/`else`,
+/// `dependentSchemas`) declares a property the root's own `properties`
+/// doesn't, as a `#[serde(flatten)]` enum's branches do. That root gets
+/// `unevaluatedProperties: false` instead: `additionalProperties` sees only
+/// the sibling `properties`, so it would refuse every field only a branch
+/// declares, while `unevaluatedProperties` counts what the matching
+/// branches evaluated. Branches that only constrain the root's own fields
+/// (a `required` choice, an `if` on a value) keep `additionalProperties`;
+/// a field named only by an `if` is a test, not a declaration.
 ///
 /// No-op unless the root is an `object` that sets neither keyword itself.
 #[must_use]
 pub fn close_object_schema(mut v: Value) -> Value {
-    const APPLICATORS: [&str; 8] = [
-        "allOf",
-        "anyOf",
-        "oneOf",
-        "$ref",
-        "if",
-        "then",
-        "else",
-        "dependentSchemas",
-    ];
-    if let Some(obj) = v.as_object_mut()
+    if let Some(obj) = v.as_object()
         && obj.get("type").and_then(Value::as_str) == Some("object")
         && !obj.contains_key("additionalProperties")
         && !obj.contains_key("unevaluatedProperties")
     {
-        let keyword = if APPLICATORS.iter().any(|k| obj.contains_key(*k)) {
+        let keyword = if branches_declare_more(obj, obj, 0) {
             "unevaluatedProperties"
         } else {
             "additionalProperties"
         };
-        obj.insert(keyword.into(), Value::Bool(false));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(keyword.into(), Value::Bool(false));
+        }
     }
     v
+}
+
+/// Whether an applicator under `schema` declares a property (or a property
+/// pattern) that `root`'s own `properties` doesn't. A `$ref` into the
+/// root's `$defs` is followed; any other `$ref`, or one nested past a
+/// sane depth, counts as declaring more, since what it admits can't be
+/// seen from here.
+fn branches_declare_more(
+    root: &serde_json::Map<String, Value>,
+    schema: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> bool {
+    const MAX_DEPTH: usize = 16;
+    let declared_by_root = |name: &String| {
+        root.get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(name))
+    };
+    let declares_more = |branch: &Value| -> bool {
+        let Some(branch) = branch.as_object() else {
+            return false;
+        };
+        if depth >= MAX_DEPTH || branch.contains_key("patternProperties") {
+            return true;
+        }
+        let own = branch
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.keys().any(|name| !declared_by_root(name)));
+        own || branches_declare_more(root, branch, depth + 1)
+    };
+    if let Some(reference) = schema.get("$ref") {
+        let target = reference
+            .as_str()
+            .and_then(|r| r.strip_prefix("#/$defs/"))
+            .and_then(|name| root.get("$defs")?.get(name));
+        match target {
+            Some(target) if declares_more(target) => return true,
+            Some(_) => {}
+            None => return true,
+        }
+    }
+    ["allOf", "anyOf", "oneOf"]
+        .iter()
+        .filter_map(|k| schema.get(*k)?.as_array())
+        .flatten()
+        // `if` only tests the instance; a field it names is admitted by
+        // whatever declares it, so it doesn't count here.
+        .chain(["then", "else"].iter().filter_map(|k| schema.get(*k)))
+        .chain(
+            schema
+                .get("dependentSchemas")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|m| m.values()),
+        )
+        .any(declares_more)
 }
 
 /// Merge the `#[tool(schema_extend = "…")]` keywords into a generated
@@ -682,5 +734,71 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.contains("mode"), "{err}");
+    }
+
+    /// The keyword `close_object_schema` picks for a root with these extra
+    /// keywords beside `properties: { name, phone, email }`.
+    fn closing_keyword(extra: serde_json::Value) -> &'static str {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "properties": { "name": {}, "phone": {}, "email": {} },
+        });
+        schema
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let closed = super::close_object_schema(schema);
+        match (
+            closed.get("additionalProperties"),
+            closed.get("unevaluatedProperties"),
+        ) {
+            (Some(_), None) => "additionalProperties",
+            (None, Some(_)) => "unevaluatedProperties",
+            other => panic!("closed with {other:?}"),
+        }
+    }
+
+    #[test]
+    fn branches_that_only_constrain_the_roots_fields_keep_additional_properties() {
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({
+                "allOf": [{ "anyOf": [{ "required": ["phone"] }, { "required": ["email"] }] }],
+                "if": { "properties": { "kind": { "const": "x" } } },
+                "then": { "required": ["phone"] },
+                "else": { "required": ["email"] },
+            }),
+            serde_json::json!({
+                "$defs": { "contact": { "properties": { "phone": {} } } },
+                "oneOf": [{ "$ref": "#/$defs/contact" }],
+            }),
+        ] {
+            assert_eq!(
+                closing_keyword(extra.clone()),
+                "additionalProperties",
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_declaring_its_own_field_switches_to_unevaluated_properties() {
+        for extra in [
+            serde_json::json!({ "oneOf": [{ "properties": { "steps": {} } }] }),
+            serde_json::json!({ "allOf": [{ "anyOf": [{ "properties": { "steps": {} } }] }] }),
+            serde_json::json!({ "then": { "patternProperties": { "^x-": {} } } }),
+            serde_json::json!({ "dependentSchemas": { "name": { "properties": { "nick": {} } } } }),
+            serde_json::json!({
+                "$defs": { "walk": { "properties": { "steps": {} } } },
+                "anyOf": [{ "$ref": "#/$defs/walk" }],
+            }),
+            serde_json::json!({ "$ref": "https://example.com/elsewhere.json" }),
+        ] {
+            assert_eq!(
+                closing_keyword(extra.clone()),
+                "unevaluatedProperties",
+                "{extra}"
+            );
+        }
     }
 }

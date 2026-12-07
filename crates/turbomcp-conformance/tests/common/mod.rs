@@ -237,15 +237,15 @@ impl Everything {
     ///
     /// The composition and conditional keywords express a cross-field rule no
     /// Rust signature can (“give a phone or an email, and whichever one
-    /// `contactMethod` names”), so they are declared with `schemars(extend)`
+    /// `contact_method` names”), so they are declared with `schemars(extend)`
     /// rather than derived. That is exactly the case the SEP exists for: the
     /// server must not rewrite or drop a schema it does not itself interpret.
     #[tool(
         description = "Tool with JSON Schema 2020-12 features",
         schema_extend = r#"{
             "allOf": [{ "anyOf": [{ "required": ["phone"] }, { "required": ["email"] }] }],
-            "if": { "properties": { "contactMethod": { "const": "phone" } },
-                    "required": ["contactMethod"] },
+            "if": { "properties": { "contact_method": { "const": "phone" } },
+                    "required": ["contact_method"] },
             "then": { "required": ["phone"] },
             "else": { "required": ["email"] }
         }"#
