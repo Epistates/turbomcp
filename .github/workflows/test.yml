@@ -461,7 +461,7 @@ jobs:
           --ignore-filename-regex "$IGNORE_RE" | jq -r '.data[0].totals.lines.percent')
         echo "Line coverage: ${COVERAGE}%"
 
-        if ! printf '%s' "$COVERAGE" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+        if ! grep -Eq '^[0-9]+(\.[0-9]+)?$' <<<"$COVERAGE"; then
           echo "::error::could not parse a coverage percentage (got '${COVERAGE}')"
           exit 1
         fi
