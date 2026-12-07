@@ -449,14 +449,12 @@ fn an_expired_state_is_rejected_and_a_live_one_is_not() {
         sealer.open("tools/call", None, &crafted(&sealer, &payload(1))),
         "expired in 1970",
     );
-    // A century from now: far, and on every platform's clock.
-    let far = u64::try_from(
-        (std::time::SystemTime::now() + std::time::Duration::from_secs(100 * 365 * 86_400))
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap();
+    // A century from now, in seconds as `exp` is: far, and on every
+    // platform's clock.
+    let far = (std::time::SystemTime::now() + std::time::Duration::from_secs(100 * 365 * 86_400))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     assert_eq!(
         sealer
             .open("tools/call", None, &crafted(&sealer, &payload(far)))
