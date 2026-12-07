@@ -383,6 +383,21 @@ impl Pool {
                 self.linker.label
             )));
         }
+        // A caller with no subject would share the one connection every such
+        // caller shares, and that connection's exchanged identity is whichever
+        // of them called last: one caller would reach the upstream as another.
+        if self.for_callers && base.identity.principal_key().is_none() {
+            tracing::warn!(
+                upstream = %self.linker.label,
+                "a caller with a token but no subject: the gateway's authenticator must name \
+                 each caller for token exchange"
+            );
+            return Err(McpError::internal(format!(
+                "upstream {} acts for its caller, and the gateway can't tell this caller apart \
+                 from others",
+                self.linker.label
+            )));
+        }
         if let Some(backoff) = self.backoff.get(&key) {
             let wait = backoff
                 .retry
