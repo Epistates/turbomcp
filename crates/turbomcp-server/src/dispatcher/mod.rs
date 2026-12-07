@@ -1709,9 +1709,33 @@ fn collect_header_params(schema: &Value, path: &mut Vec<String>, out: &mut Vec<H
     }
 }
 
+/// Whether `schema` declares any `x-mcp-header` parameter: what
+/// [`collect_header_params`] would find something in, without building
+/// anything.
+fn declares_header_params(schema: &Value, depth: usize) -> bool {
+    if depth >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    properties.values().any(|subschema| {
+        subschema
+            .get("x-mcp-header")
+            .and_then(Value::as_str)
+            .is_some_and(|header| !header.is_empty())
+            || declares_header_params(subschema, depth + 1)
+    })
+}
+
 /// Read the value a [`HeaderParam`] mirrors out of a call's `arguments`.
-fn argument_at<'a>(arguments: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter().try_fold(arguments, |v, key| v.get(key))
+fn argument_at<'a>(
+    arguments: &'a serde_json::Map<String, Value>,
+    path: &[String],
+) -> Option<&'a Value> {
+    let (first, rest) = path.split_first()?;
+    rest.iter()
+        .try_fold(arguments.get(first)?, |v, key| v.get(key))
 }
 
 /// SEP-2575 `-32602` for a malformed `2026-07-28` request envelope, naming the

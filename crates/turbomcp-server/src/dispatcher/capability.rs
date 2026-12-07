@@ -39,7 +39,10 @@ use super::params::{
     parse_call_tool_params, parse_complete_params, parse_get_prompt_params, parse_list_params,
     parse_read_resource_params,
 };
-use super::{Shared, argument_at, collect_header_params, error_response_for, ok_value};
+use super::{
+    Shared, argument_at, collect_header_params, declares_header_params, error_response_for,
+    ok_value,
+};
 use crate::subscriptions::Route;
 
 /// The context a list request's handler gets: `ctx`, carrying the cache
@@ -238,12 +241,13 @@ pub(crate) fn check_header_mirrors(
     params: &neutral::CallToolParams,
     tool: &neutral::Tool,
 ) -> McpResult<()> {
-    let Some(observed) = observed else {
+    // Most tools declare no header parameter: find that out without
+    // allocating.
+    let Some(observed) = observed.filter(|_| declares_header_params(&tool.input_schema, 0)) else {
         return Ok(());
     };
     let mut declared = Vec::new();
     collect_header_params(&tool.input_schema, &mut Vec::new(), &mut declared);
-    let arguments = Value::Object(params.arguments.clone());
     for param in declared {
         let header = &param.header;
         let mismatch = |why: &str| {
@@ -253,7 +257,7 @@ pub(crate) fn check_header_mirrors(
         };
         // A `null` value has no header: "Client MUST omit the header … Server
         // MUST NOT expect the header", the same as an absent argument.
-        let body = argument_at(&arguments, &param.path).filter(|v| !v.is_null());
+        let body = argument_at(&params.arguments, &param.path).filter(|v| !v.is_null());
         // A value no header can carry (an integer past the safe range, a
         // composite) breaks the annotation's own constraint: the arguments
         // are invalid, and "header is missing" would blame the client's
