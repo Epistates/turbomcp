@@ -44,7 +44,7 @@ pub use machine::MachineAuthorization;
 pub use registration::{
     ApplicationType, ClientCredentials, DynamicRegistration, RegistrationStrategy,
 };
-pub use store::{CredentialStore, MemoryCredentialStore};
+pub use store::{CredentialStore, CredentialStoreError, MemoryCredentialStore, StoreResult};
 #[cfg(feature = "jwt")]
 pub use token_endpoint::ClientAssertion;
 
@@ -164,6 +164,35 @@ pub enum OAuthClientError {
         error: String,
         /// The `error_description`, if given.
         description: Option<String>,
+    },
+    /// The [`CredentialStore`] couldn't read or write, so the flow stopped
+    /// rather than guess: a failed read isn't "nothing stored", and acting
+    /// as if it were would register a second client or redeem a refresh
+    /// token another process may already have rotated.
+    #[error("credential store failed: {0}")]
+    Store(CredentialStoreError),
+    /// The client registered, but the [`CredentialStore`] couldn't save its
+    /// credentials. They work: use them, and save them again with
+    /// [`OAuthClient::save_client`]. Until they are saved, the next run
+    /// registers another client.
+    #[error("the registered client's credentials could not be saved: {error}")]
+    ClientNotSaved {
+        /// The credentials the authorization server issued.
+        credentials: Box<ClientCredentials>,
+        /// Why the store couldn't save them.
+        error: CredentialStoreError,
+    },
+    /// The authorization server issued new tokens, but the
+    /// [`CredentialStore`] couldn't save them. They are good: use them, and
+    /// save them again with [`OAuthClient::save_tokens`]. After a refresh a
+    /// rotating server has already retired the refresh token these replace,
+    /// so a run that loses them has to sign in again.
+    #[error("the new tokens could not be saved: {error}")]
+    TokensNotSaved {
+        /// The tokens the authorization server issued.
+        tokens: Box<TokenSet>,
+        /// Why the store couldn't save them.
+        error: CredentialStoreError,
     },
 }
 

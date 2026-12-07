@@ -355,7 +355,11 @@ impl OAuthClient {
     ///
     /// # Errors
     /// Registration failures ([`OAuthClientError::Registration`] /
-    /// [`OAuthClientError::IssuerChanged`]).
+    /// [`OAuthClientError::IssuerChanged`]);
+    /// [`OAuthClientError::Store`] when the store can't be read (nothing is
+    /// registered then: a failed read isn't an empty store);
+    /// [`OAuthClientError::ClientNotSaved`], carrying the credentials, when
+    /// the client registered but the store couldn't save it.
     pub async fn credentials(
         &self,
         discovered: &Discovered,
@@ -372,7 +376,11 @@ impl OAuthClient {
         // A stored secret past its `client_secret_expires_at` is registered
         // again rather than presented.
         if !configured
-            && let Some(stored) = self.store.load_client(&discovered.server.issuer).await
+            && let Some(stored) = self
+                .store
+                .load_client(&discovered.server.issuer)
+                .await
+                .map_err(OAuthClientError::Store)?
             && !stored.is_expired()
         {
             return Ok(stored);
@@ -384,10 +392,48 @@ impl OAuthClient {
             &self.network,
         )
         .await?;
-        self.store
-            .store_client(&discovered.server.issuer, &credentials)
-            .await;
+        self.save_client(discovered, &credentials).await?;
         Ok(credentials)
+    }
+
+    /// Save `credentials` as this client's at the discovered server, as
+    /// [`credentials`](Self::credentials) does after registering: to try
+    /// again after [`OAuthClientError::ClientNotSaved`].
+    ///
+    /// # Errors
+    /// [`OAuthClientError::ClientNotSaved`] when the store can't save them.
+    pub async fn save_client(
+        &self,
+        discovered: &Discovered,
+        credentials: &ClientCredentials,
+    ) -> Result<(), OAuthClientError> {
+        self.store
+            .store_client(&discovered.server.issuer, credentials)
+            .await
+            .map_err(|error| OAuthClientError::ClientNotSaved {
+                credentials: Box::new(credentials.clone()),
+                error,
+            })
+    }
+
+    /// Save `tokens` as this resource's at the discovered server, as
+    /// [`complete`](Self::complete) and [`refresh`](Self::refresh) do: to try
+    /// again after [`OAuthClientError::TokensNotSaved`].
+    ///
+    /// # Errors
+    /// [`OAuthClientError::TokensNotSaved`] when the store can't save them.
+    pub async fn save_tokens(
+        &self,
+        discovered: &Discovered,
+        tokens: &TokenSet,
+    ) -> Result<(), OAuthClientError> {
+        self.store
+            .store_tokens(&discovered.server.issuer, &self.resource, tokens)
+            .await
+            .map_err(|error| OAuthClientError::TokensNotSaved {
+                tokens: Box::new(tokens.clone()),
+                error,
+            })
     }
 
     /// Compute the scope set to request, per the spec's selection strategy:
@@ -519,7 +565,9 @@ impl OAuthClient {
     ///
     /// # Errors
     /// [`OAuthClientError::Authorization`] on state/iss/error-response
-    /// failures; [`OAuthClientError::TokenExchange`] when the exchange fails.
+    /// failures; [`OAuthClientError::TokenExchange`] when the exchange fails;
+    /// [`OAuthClientError::TokensNotSaved`], carrying the tokens, when they
+    /// were issued but the store couldn't save them.
     pub async fn complete(
         &self,
         discovered: &Discovered,
@@ -626,9 +674,7 @@ impl OAuthClient {
             .await?;
 
         let tokens = token.into_token_set(&pending.scopes);
-        self.store
-            .store_tokens(&discovered.server.issuer, &self.resource, &tokens)
-            .await;
+        self.save_tokens(discovered, &tokens).await?;
         Ok(tokens)
     }
 
@@ -644,7 +690,10 @@ impl OAuthClient {
         if let Err(e) = &result
             && e.is_invalid_client()
         {
-            self.store.clear(issuer).await;
+            // The server's answer is the error to report. A store that
+            // couldn't forget the client presents it again next time, gets
+            // the same answer, and forgets it then.
+            let _ = self.store.clear(issuer).await;
         }
         result
     }
@@ -654,7 +703,11 @@ impl OAuthClient {
     ///
     /// # Errors
     /// [`OAuthClientError::TokenExchange`] when the refresh is rejected
-    /// (fall back to a fresh interactive authorization).
+    /// (fall back to a fresh interactive authorization);
+    /// [`OAuthClientError::Store`] when the store can't be locked or read,
+    /// before anything is redeemed; [`OAuthClientError::TokensNotSaved`],
+    /// carrying the new tokens, when the store couldn't save them. Keep
+    /// using those: the server has retired the refresh token they replace.
     pub async fn refresh(
         &self,
         discovered: &Discovered,
@@ -679,14 +732,21 @@ impl OAuthClient {
             )
         };
         let _in_proc_guard = in_proc_lock.lock().await;
-        let _guard = self.store.refresh_guard(issuer, &self.resource).await;
+        let _guard = self
+            .store
+            .refresh_guard(issuer, &self.resource)
+            .await
+            .map_err(OAuthClientError::Store)?;
         // Another task or process sharing the store may have refreshed this
         // token while we waited for the guard: its set is the live one. Check
         // both `refresh_token` (rotation) and `access_token` (non-rotating AS).
+        // A store that can't be read can't say, and redeeming a token it may
+        // have rotated could cost the whole token family.
         let newer = self
             .store
             .load_tokens(issuer, &self.resource)
             .await
+            .map_err(OAuthClientError::Store)?
             .filter(|stored| {
                 stored.refresh_token.as_ref().map(|t| t.as_str())
                     != tokens.refresh_token.as_ref().map(|t| t.as_str())
@@ -741,7 +801,9 @@ impl OAuthClient {
         if let Err(e) = &token
             && e.is_invalid_grant()
         {
-            self.store.refresh_rejected(issuer, &self.resource).await;
+            // As for `clear`: the dead token, still stored, gets the same
+            // `invalid_grant` next time.
+            let _ = self.store.refresh_rejected(issuer, &self.resource).await;
         }
         let token = token?;
         let mut rotated = token.into_token_set(&tokens.scopes);
@@ -749,17 +811,22 @@ impl OAuthClient {
         if rotated.refresh_token.is_none() {
             rotated.refresh_token = tokens.refresh_token.clone();
         }
-        self.store
-            .store_tokens(&discovered.server.issuer, &self.resource, &rotated)
-            .await;
+        self.save_tokens(discovered, &rotated).await?;
         Ok(rotated)
     }
 
     /// The stored token set for the discovered issuer + this resource.
-    pub async fn stored_tokens(&self, discovered: &Discovered) -> Option<TokenSet> {
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Store`] when the store can't be read.
+    pub async fn stored_tokens(
+        &self,
+        discovered: &Discovered,
+    ) -> Result<Option<TokenSet>, OAuthClientError> {
         self.store
             .load_tokens(&discovered.server.issuer, &self.resource)
             .await
+            .map_err(OAuthClientError::Store)
     }
 }
 

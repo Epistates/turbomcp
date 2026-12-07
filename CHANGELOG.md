@@ -47,6 +47,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be started is `ClientError::Spawn` (it was `ClientError::Protocol`), and a
   server that exits during the handshake is `ClientError::ServerExited`
   (it was `ClientError::Closed`).
+- **`CredentialStore` methods return a `Result`.** Every method returns
+  `BoxFuture<'_, StoreResult<T>>` (`Result<T, CredentialStoreError>`). In
+  your own store, return `Ok(..)` where you returned the value, and
+  `Err(CredentialStoreError::new(e))` where a read or write failed. Don't
+  answer a failed read with `Ok(None)`. `OAuthClient::stored_tokens` returns
+  `Result<Option<TokenSet>, OAuthClientError>`. A match on `OAuthClientError`
+  meets three new variants: `Store`, `ClientNotSaved` and `TokensNotSaved`.
+  The last two carry credentials or tokens that are good to use; save them
+  again with `OAuthClient::save_client` or `OAuthClient::save_tokens`.
 
 ### Breaking Changes & Security Hardening
 
@@ -99,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A stale `outputSchema` no longer fails valid results forever** (`turbomcp-client`). The client learned each tool's `outputSchema` from `tools/list` and dropped it only on `notifications/tools/list_changed`, which a `2026-07-28` server sends only to a client that asked, and a stateful server need not send at all. After a server was redeployed with a new schema, every call to that tool failed with `ClientError::OutputSchema` until someone listed the tools again. A result that breaks the schema now makes the client list the tools again (once, shared by concurrent calls) and check the same result against the current schema; the tool is not called again. A schema that listing again doesn't change is refused at once from then on.
 - **`connect_child` says why a server didn't start** (`turbomcp-client`). A command that couldn't be spawned was a `ClientError::Protocol` string, so a host couldn't tell a missing program from a server that misbehaved, and a server that died during the handshake was a bare `ClientError::Closed`. These are now `ClientError::Spawn`, carrying the `std::io::Error` (`NotFound` for a missing program), and `ClientError::ServerExited`, carrying the exit status and, when the server's stderr was piped, the end of what it wrote there.
 - **A URL-mode elicitation hands the handler the URL that was checked** (`turbomcp-client`). The client validated the server's `url` with a WHATWG parser and then passed the raw string on. The two can read differently: `https://evil.example\@good.example/` passes the check with the host `evil.example`, but a person reads `@good.example` as the destination. `ElicitUrlParams::url` is now the canonical form of the URL checked, and the new `HandlerContext::url` carries it parsed, for showing its domain and spotting Punycode as the spec asks. `ElicitationHandler::elicit_url` now documents when to return on each revision.
+- **A credential store can report a failure** (`turbomcp-auth`). `CredentialStore` had no way to say a read or write failed. A store over a file or a keychain answered a failed read with "nothing stored", so `OAuthClient` registered a new client, leaving the stored one orphaned at the authorization server, and swallowed a failed write after a refresh, so the next run presented a refresh token the server had already rotated away and could answer by revoking the whole token family. Each method now returns a `Result`. A failed read stops the flow with `OAuthClientError::Store` before anything is registered or redeemed. A failed write returns `OAuthClientError::TokensNotSaved` or `ClientNotSaved` carrying what the server issued, to keep using and save again with `OAuthClient::save_tokens` or `save_client`. `OAuthSession` (`turbomcp-transport-http`) keeps using such tokens and saves them before it next presents the token.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

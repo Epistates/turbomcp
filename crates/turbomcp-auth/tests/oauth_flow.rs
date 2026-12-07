@@ -469,6 +469,7 @@ async fn full_flow_discovery_registration_pkce_exchange_refresh() {
             .stored_tokens(&discovered)
             .await
             .unwrap()
+            .unwrap()
             .access_token
             .as_str(),
         "access-2"
@@ -756,6 +757,7 @@ async fn a_non_rotating_refresh_keeps_the_existing_token() {
             .stored_tokens(&discovered)
             .await
             .unwrap()
+            .unwrap()
             .refresh_token
             .as_deref()
             .map(String::as_str),
@@ -978,4 +980,195 @@ async fn a_private_resource_metadata_url_is_refused() {
         let err = engine.discover(Some(&challenge)).await.unwrap_err();
         assert!(err.to_string().contains("NetworkPolicy"), "{url}: {err}");
     }
+}
+
+/// A store over [`MemoryCredentialStore`] whose reads or writes fail on
+/// demand, as a file on a full disk or a keychain locked after sleep does.
+#[derive(Default)]
+struct FailingStore {
+    inner: turbomcp_auth::client::MemoryCredentialStore,
+    fail_reads: std::sync::atomic::AtomicBool,
+    fail_writes: std::sync::atomic::AtomicBool,
+}
+
+impl FailingStore {
+    fn check(
+        &self,
+        flag: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), turbomcp_auth::client::CredentialStoreError> {
+        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(turbomcp_auth::client::CredentialStoreError::new(
+                "the keychain is locked",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl turbomcp_auth::client::CredentialStore for FailingStore {
+    fn load_client<'a>(
+        &'a self,
+        issuer: &'a str,
+    ) -> futures::future::BoxFuture<
+        'a,
+        turbomcp_auth::client::StoreResult<Option<turbomcp_auth::client::ClientCredentials>>,
+    > {
+        Box::pin(async move {
+            self.check(&self.fail_reads)?;
+            self.inner.load_client(issuer).await
+        })
+    }
+
+    fn store_client<'a>(
+        &'a self,
+        issuer: &'a str,
+        credentials: &'a turbomcp_auth::client::ClientCredentials,
+    ) -> futures::future::BoxFuture<'a, turbomcp_auth::client::StoreResult<()>> {
+        Box::pin(async move {
+            self.check(&self.fail_writes)?;
+            self.inner.store_client(issuer, credentials).await
+        })
+    }
+
+    fn load_tokens<'a>(
+        &'a self,
+        issuer: &'a str,
+        resource: &'a str,
+    ) -> futures::future::BoxFuture<
+        'a,
+        turbomcp_auth::client::StoreResult<Option<turbomcp_auth::client::TokenSet>>,
+    > {
+        Box::pin(async move {
+            self.check(&self.fail_reads)?;
+            self.inner.load_tokens(issuer, resource).await
+        })
+    }
+
+    fn store_tokens<'a>(
+        &'a self,
+        issuer: &'a str,
+        resource: &'a str,
+        tokens: &'a turbomcp_auth::client::TokenSet,
+    ) -> futures::future::BoxFuture<'a, turbomcp_auth::client::StoreResult<()>> {
+        Box::pin(async move {
+            self.check(&self.fail_writes)?;
+            self.inner.store_tokens(issuer, resource, tokens).await
+        })
+    }
+
+    fn clear<'a>(
+        &'a self,
+        issuer: &'a str,
+    ) -> futures::future::BoxFuture<'a, turbomcp_auth::client::StoreResult<()>> {
+        Box::pin(async move {
+            self.check(&self.fail_writes)?;
+            self.inner.clear(issuer).await
+        })
+    }
+}
+
+fn set(flag: &std::sync::atomic::AtomicBool, on: bool) {
+    flag.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A store that can't be read isn't an empty one: the flow stops with the
+/// store's error instead of registering a second client (orphaning the
+/// stored one) or redeeming a refresh token another process may have
+/// rotated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_cant_be_read_stops_the_flow() {
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let store = Arc::new(FailingStore::default());
+    let engine = engine(&base).with_store(store.clone());
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().registrations.len(), 1);
+
+    set(&store.fail_reads, true);
+    let err = engine.credentials(&discovered).await.unwrap_err();
+    assert!(
+        matches!(err, turbomcp_auth::client::OAuthClientError::Store(_)),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("keychain is locked"), "{err}");
+    assert_eq!(
+        state.lock().unwrap().registrations.len(),
+        1,
+        "registered again over a store it couldn't read"
+    );
+    let err = engine
+        .refresh(&discovered, &credentials, &tokens)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, turbomcp_auth::client::OAuthClientError::Store(_)),
+        "{err:?}"
+    );
+    assert_eq!(state.lock().unwrap().refreshes, 0, "redeemed blind");
+    assert!(engine.stored_tokens(&discovered).await.is_err());
+}
+
+/// The server rotates the refresh token, and the store can't save the new
+/// set. The refresh says so and hands back the new tokens, the only live
+/// ones now, so the caller keeps using them and saves them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_the_store_cant_save_are_handed_back() {
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let store = Arc::new(FailingStore::default());
+    let engine = engine(&base).with_store(store.clone());
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap();
+
+    set(&store.fail_writes, true);
+    let err = engine
+        .refresh(&discovered, &credentials, &tokens)
+        .await
+        .unwrap_err();
+    let turbomcp_auth::client::OAuthClientError::TokensNotSaved {
+        tokens: rotated, ..
+    } = err
+    else {
+        panic!("expected TokensNotSaved, got {err:?}");
+    };
+    assert_eq!(rotated.access_token.as_str(), "access-2");
+    assert_eq!(
+        rotated.refresh_token.as_deref().map(String::as_str),
+        Some("refresh-2")
+    );
+
+    // Saved again once the store works, the next run finds them.
+    set(&store.fail_writes, false);
+    engine.save_tokens(&discovered, &rotated).await.unwrap();
+    let stored = engine.stored_tokens(&discovered).await.unwrap().unwrap();
+    assert_eq!(stored.access_token.as_str(), "access-2");
+}
+
+/// A client the store can't save is still registered: `credentials` says so
+/// and hands it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_the_store_cant_save_is_handed_back() {
+    let base = spawn_mock(Shared::default()).await;
+    let store = Arc::new(FailingStore::default());
+    set(&store.fail_writes, true);
+    let engine = engine(&base).with_store(store.clone());
+    let discovered = engine.discover(None).await.unwrap();
+    let err = engine.credentials(&discovered).await.unwrap_err();
+    let turbomcp_auth::client::OAuthClientError::ClientNotSaved { credentials, .. } = err else {
+        panic!("expected ClientNotSaved, got {err:?}");
+    };
+    assert_eq!(credentials.client_id, "dyn-client-1");
 }
