@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-cli` adds `ping` (a `server/discover` round trip on `2026-07-28`, which removed `ping`), `--bearer-stdin`, `--bearer-file`, `--network-policy`, config size cap, nested `${FOO:-${BAR}}` / `$$${VAR}` interpolation, Unicode BiDi escaping, and `-32601` tolerance on `resources/templates/list`.
   - `turbomcp-cli` server entries keep working with the `"Authorization": "Bearer …"` header hosts write: it becomes that server's bearer token, as `"turbomcp": {"auth": {"bearer": …}}` does, so it gets the gateway's cleartext and redaction guards. An entry with both, two spellings of the header, or another scheme (`Basic`, which beta.3 sent as is) is skipped with its reason. `--header "Authorization: …"` on the one-shot commands is a usage error pointing at `--bearer`, and `turbomcp proxy` logs a server whose entry it can't use as misconfigured rather than unreachable.
 
+### Changed
+
+- **`GovernorRateLimiter` makes room for new callers in a full table** (`turbomcp-service`). In beta.3, once the table held `with_max_keys` callers, every new caller shared one overflow bucket until the periodic reclaim freed a place. The table is now split into 16 shards: a new caller in a full shard takes the place of a caller whose bucket has refilled completely, and only when none has does it share that shard's overflow bucket. A caller whose bucket hasn't refilled keeps it, however many new callers arrive. Shards are picked with a hash seeded per limiter, so which callers share a shard can't be predicted from outside.
+
 ### Fixed
 
 - **`TURBOMCP_BEARER` goes only to a server given by URL** (`turbomcp-cli`). It was the default for `--bearer` on every target, so with it exported, every command server was refused with a usage error, and a `--config --server` entry's own `auth` was replaced by it, which sent the token to that server's host. It now applies when no `--bearer`, `--bearer-stdin` or `--bearer-file` is given and the server is a URL on the command line. `probe` also reads `--bearer-stdin` once for its three connections, where it read stdin again for each and failed.

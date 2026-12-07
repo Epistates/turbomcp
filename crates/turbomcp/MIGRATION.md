@@ -529,8 +529,9 @@ differently:
   as the proxy's address and shares those 64
   (`WebSocketConfig::with_max_connections_per_client` raises it). A
   connection holds at most 64 `subscriptions/listen` subscriptions. And
-  `GovernorRateLimiter` gives at most 65,536 callers a bucket of their own,
-  the rest sharing one (`with_max_keys`).
+  `GovernorRateLimiter` gives at most 65,536 callers a bucket of their own
+  (`with_max_keys`); past that, a new caller takes the place of one whose
+  bucket has refilled, or shares an overflow bucket with the others.
 - **Redacted span values change.** Subjects, addresses and session ids hash
   to new values under the same `RedactionKey`. A dashboard or join that
   matches hashes across the upgrade needs to start from the new ones.
