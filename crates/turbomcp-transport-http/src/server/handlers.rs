@@ -890,7 +890,7 @@ where
                         .is_none_or(|v| {
                             ProtocolVersion::from_wire(v) != ProtocolVersion::V2025_06_18
                         });
-                    resumable_get(&state, store, sid, prime, slot, client)
+                    resumable_get(&state, store, sid, subject.as_deref(), prime, slot, client).await
                 }
             },
         );
@@ -903,7 +903,10 @@ where
     // dispatcher's idle sweep, through `SessionStreams::close`), or at
     // shutdown.
     let close = state.shutdown.child_token();
-    let guard = state.streams.register(sid, peer, close.clone());
+    let guard = match register_get_stream(&state, sid, subject.as_deref(), peer, &close).await {
+        Ok(guard) => guard,
+        Err(rejection) => return *rejection,
+    };
     let outlet = Outlet {
         _tx: tx,
         _guard: Some(guard),
@@ -914,6 +917,32 @@ where
         expiry,
         sse_response(state.codec, rx, outlet, state.sse_keepalive, close),
     )
+}
+
+/// Make `peer` the session's `GET` stream, ended by `close`, once the session
+/// is known to still exist.
+///
+/// The ownership check ran before this, and a `DELETE` landing between the
+/// two closed the session's streams before this one was registered, so
+/// nothing would ever have closed it. Asking again after registering covers
+/// every order: a `DELETE` that removed the session first fails this check,
+/// and one that comes after it finds the registration to close.
+async fn register_get_stream<S>(
+    state: &HttpState<S>,
+    session: &str,
+    owner: Option<&str>,
+    peer: Peer,
+    close: &CancellationToken,
+) -> Result<StreamGuard, Box<Response>> {
+    let guard = state.streams.register(session, peer, close.clone());
+    if let Some(terminator) = &state.session_terminator {
+        match terminator.owns(&SessionId::new(session), owner).await {
+            Ok(true) => {}
+            Ok(false) => return Err(Box::new(session_not_found(None))),
+            Err(e) => return Err(Box::new(protocol_error_response(&e, None))),
+        }
+    }
+    Ok(guard)
 }
 
 /// `response` with its body ended at `deadline`, if there is one.
@@ -963,10 +992,11 @@ pub(super) fn until_then(
 /// connection when there is no place for it ends at once, as at its TTL:
 /// one caller hanging up on stream after stream can wait out only its own
 /// share, not the endpoint's.
-pub(super) fn resumable_get<S>(
+pub(super) async fn resumable_get<S>(
     state: &HttpState<S>,
     store: Arc<dyn resume::EventStore>,
     session: &str,
+    owner: Option<&str>,
     prime: bool,
     slot: StreamSlot,
     client: RateKey,
@@ -974,7 +1004,10 @@ pub(super) fn resumable_get<S>(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<JsonRpcMessage>(SSE_CHANNEL_CAPACITY);
     let peer = Peer::new(format!("http-get-{}", uuid::Uuid::new_v4()), &tx);
     let close = state.shutdown.child_token();
-    let guard = state.streams.register(session, peer, close.clone());
+    let guard = match register_get_stream(state, session, owner, peer, &close).await {
+        Ok(guard) => guard,
+        Err(rejection) => return *rejection,
+    };
     let (attached, events) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
     let recorder = state.resumable.open(store, session, attached);
     let stream = recorder.id().to_owned();

@@ -65,7 +65,7 @@ use reject::{
 };
 use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, empty_stream, request_stream, sse_response};
 use streams::{StreamBudget, StreamSlot};
-use turbomcp_service::spi::Admission;
+use turbomcp_service::spi::{Admission, StreamGuard};
 use validate::{
     declared_version, message_has_version, request_id, validate_request_headers, version_header,
 };

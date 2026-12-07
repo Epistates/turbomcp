@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`TURBOMCP_BEARER` goes only to a server given by URL** (`turbomcp-cli`). It was the default for `--bearer` on every target, so with it exported, every command server was refused with a usage error, and a `--config --server` entry's own `auth` was replaced by it, which sent the token to that server's host. It now applies when no `--bearer`, `--bearer-stdin` or `--bearer-file` is given and the server is a URL on the command line. `probe` also reads `--bearer-stdin` once for its three connections, where it read stdin again for each and failed.
 - **The client refuses a server that negotiates a stateful revision it doesn't speak** (`turbomcp-client`). A server answering `initialize` with `2025-03-26` or `2024-11-05` was accepted, and the client went on speaking a revision the server hadn't agreed to. It is now `ClientError::Protocol`, naming the revision. The probe that picks a handshake likewise counts only the stateful revisions this client supports.
+- **A `GET` that races a `DELETE` no longer leaves its stream open** (`turbomcp-transport-http`). A `GET` whose session check passed just before a `DELETE` ended the session registered its stream after the `DELETE` had closed the session's streams, so the stream stayed open, keep-alives and all, until the client hung up. The `GET` now checks the session again once its stream is registered, and answers `404` when it is gone.
 
 ## [4.0.0-beta.3] - 2026-11-30
 

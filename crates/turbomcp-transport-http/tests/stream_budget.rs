@@ -377,3 +377,73 @@ async fn one_caller_holds_only_its_share_of_detached_streams() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "another caller has its own");
 }
+
+/// The dispatcher's terminator, with the next ownership check held until
+/// released, so a test can land a `DELETE` between a `GET`'s check and its
+/// stream's registration.
+struct Gated {
+    inner: Arc<dyn turbomcp_service::SessionTerminator>,
+    armed: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl turbomcp_service::SessionTerminator for Gated {
+    fn terminate<'a>(
+        &'a self,
+        session_id: &'a turbomcp_core::SessionId,
+        owner: Option<&'a str>,
+    ) -> turbomcp_service::TerminateFuture<'a> {
+        self.inner.terminate(session_id, owner)
+    }
+
+    fn owns<'a>(
+        &'a self,
+        session_id: &'a turbomcp_core::SessionId,
+        owner: Option<&'a str>,
+    ) -> turbomcp_service::TerminateFuture<'a> {
+        Box::pin(async move {
+            let owned = self.inner.owns(session_id, owner).await;
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            owned
+        })
+    }
+}
+
+/// A `GET` whose ownership check passed just before a `DELETE` ended the
+/// session registered its stream after the `DELETE` had closed the session's
+/// streams, so nothing ever closed it: it stayed open, keep-alives and all,
+/// for as long as the client held it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_racing_a_delete_is_not_left_open() {
+    for config in [HttpConfig::new(), HttpConfig::new().without_event_store()] {
+        let dispatcher = dispatcher();
+        let gated = Arc::new(Gated {
+            inner: Arc::new(dispatcher.session_terminator()),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let app = service(dispatcher, config.with_session_terminator(gated.clone()));
+        let sid = initialize(&app).await;
+
+        gated.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let racing = tokio::spawn(app.clone().oneshot(get(&sid)));
+        gated.reached.notified().await;
+        let delete = Request::builder()
+            .method("DELETE")
+            .uri("/mcp")
+            .header("mcp-session-id", &sid)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(delete).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        gated.release.notify_one();
+
+        let resp = racing.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "the session is gone");
+    }
+}
