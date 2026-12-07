@@ -15,6 +15,9 @@ pub(super) struct ToolCatalog {
     /// The generation a listing this client ran on its own failed at: not
     /// tried again on its own until the server says its tools changed.
     pub(super) failed: Option<u64>,
+    /// Bumped each time a listing changes `facts`, so a caller can tell
+    /// whether the catalog was learned again since it last looked.
+    pub(super) epoch: u64,
 }
 
 impl Client {
@@ -27,6 +30,16 @@ impl Client {
         (catalog.generation == self.conn.tools_generation())
             .then(|| catalog.facts.get(name).cloned())
             .flatten()
+    }
+
+    /// [`tool_facts`](Self::tool_facts), with the catalog's epoch when read.
+    #[cfg(feature = "schema-validation")]
+    pub(super) fn tool_facts_at(&self, name: &str) -> Option<(ToolFacts, u64)> {
+        let catalog = self.tools.lock();
+        (catalog.generation == self.conn.tools_generation())
+            .then(|| catalog.facts.get(name).cloned())
+            .flatten()
+            .map(|facts| (facts, catalog.epoch))
     }
 
     /// Whether a complete listing finished since the server last said its
@@ -90,6 +103,10 @@ pub(super) struct ToolFacts {
     /// The schema `output` was compiled from.
     #[cfg(feature = "schema-validation")]
     pub(super) output_schema: Option<Value>,
+    /// A result broke `output`, and listing again found the same schema:
+    /// another violation is the server's, with no listing to try first.
+    #[cfg(feature = "schema-validation")]
+    pub(super) rechecked: bool,
 }
 
 impl ToolFacts {
@@ -104,9 +121,12 @@ impl ToolFacts {
         #[cfg(not(feature = "schema-validation"))]
         let _ = previous;
         #[cfg(feature = "schema-validation")]
-        let unchanged = previous
-            .filter(|p| p.output_schema.is_some() && p.output_schema == tool.output_schema)
-            .and_then(|p| p.output.clone());
+        let unchanged =
+            previous.filter(|p| p.output_schema.is_some() && p.output_schema == tool.output_schema);
+        #[cfg(feature = "schema-validation")]
+        let rechecked = unchanged.is_some_and(|p| p.rechecked);
+        #[cfg(feature = "schema-validation")]
+        let unchanged = unchanged.and_then(|p| p.output.clone());
         // A schema that doesn't compile, or is over the budget every compile
         // site shares, can't be checked. That's the server's bug, and dropping
         // the tool over it would punish the caller for it, so the tool stays
@@ -141,6 +161,8 @@ impl ToolFacts {
             output_schema: output.as_ref().and(tool.output_schema.clone()),
             #[cfg(feature = "schema-validation")]
             output,
+            #[cfg(feature = "schema-validation")]
+            rechecked,
         }
     }
 }

@@ -525,6 +525,7 @@ impl Client {
             catalog.previous = std::mem::take(&mut catalog.facts);
         }
         catalog.generation = generation;
+        catalog.epoch += 1;
         // A first page with no next one is the whole catalog; a first page
         // with more after it leaves the facts partial until the caller (who
         // is paging by hand) says otherwise.
@@ -634,6 +635,7 @@ impl Client {
         catalog.previous = std::mem::replace(&mut catalog.facts, staged);
         catalog.generation = generation;
         catalog.listed = Some(generation);
+        catalog.epoch += 1;
         Ok(tools)
     }
 
@@ -914,7 +916,7 @@ impl Client {
         }
         let result: neutral::CallToolResult =
             self.decode::<v0728::CallToolResult, legacy::CallToolResult, _>(v)?;
-        self.check_output(name, &result)?;
+        self.check_output(name, &result).await?;
         Ok(result)
     }
 
@@ -938,7 +940,7 @@ impl Client {
         let result: neutral::CallToolResult =
             self.decode::<v0728::CallToolResult, legacy::CallToolResult, _>(v)?;
         if let Some(tool) = tool {
-            self.check_output(tool, &result)?;
+            self.check_output(tool, &result).await?;
         }
         Ok(result)
     }
@@ -951,7 +953,15 @@ impl Client {
     /// trusts the schema downstream, which is usually a model. A tool-level
     /// error (`isError`) carries no structured result and is left alone, as
     /// is a tool this client hasn't listed.
-    fn check_output(&self, name: &str, result: &neutral::CallToolResult) -> ClientResult<()> {
+    ///
+    /// The schema may be stale: a server redeployed with a new one need not
+    /// say so (a `2026-07-28` client hears of changes only by asking, and a
+    /// stateful server may not declare `listChanged`). So a violation lists
+    /// the tools again, once for everyone, and the result is held to what
+    /// the server lists now. The tool is not called again: the result is in
+    /// hand. A schema that listing again doesn't change is the server's to
+    /// fix, and its next violations are refused without a listing.
+    async fn check_output(&self, name: &str, result: &neutral::CallToolResult) -> ClientResult<()> {
         #[cfg(not(feature = "schema-validation"))]
         {
             let _ = (name, result);
@@ -962,21 +972,35 @@ impl Client {
             if result.is_error {
                 return Ok(());
             }
-            let Some(validator) = self.tool_facts(name).and_then(|facts| facts.output) else {
+            let Some((facts, epoch)) = self.tool_facts_at(name) else {
                 return Ok(());
             };
-            let violation = |reason: String| ClientError::OutputSchema {
-                tool: name.to_owned(),
-                reason,
+            let Some(validator) = facts.output else {
+                return Ok(());
             };
-            let structured = result.structured_content.as_ref().ok_or_else(|| {
-                violation(
-                    "the tool declares an outputSchema but returned no structuredContent".into(),
-                )
-            })?;
-            validator
-                .validate(structured)
-                .map_err(|e| violation(e.to_string()))
+            let Err(violation) = conforms(name, &validator, result) else {
+                return Ok(());
+            };
+            if facts.rechecked {
+                return Err(violation);
+            }
+            self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
+            let Some(fresh) = self.tool_facts(name).and_then(|facts| facts.output) else {
+                // No longer listed, or no longer declaring a schema.
+                return Ok(());
+            };
+            if !Arc::ptr_eq(&fresh, &validator) {
+                return conforms(name, &fresh, result);
+            }
+            if let Some(facts) = self.tools.lock().facts.get_mut(name)
+                && facts
+                    .output
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &validator))
+            {
+                facts.rechecked = true;
+            }
+            Err(violation)
         }
     }
 
@@ -1402,4 +1426,24 @@ impl Client {
             .await?;
         self.decode::<v0728::CompleteResult, legacy::CompleteResult, _>(v)
     }
+}
+
+/// Whether `result`'s structured content conforms to `validator`, the
+/// compiled `outputSchema` of tool `name`.
+#[cfg(feature = "schema-validation")]
+fn conforms(
+    name: &str,
+    validator: &jsonschema::Validator,
+    result: &neutral::CallToolResult,
+) -> ClientResult<()> {
+    let violation = |reason: String| ClientError::OutputSchema {
+        tool: name.to_owned(),
+        reason,
+    };
+    let structured = result.structured_content.as_ref().ok_or_else(|| {
+        violation("the tool declares an outputSchema but returned no structuredContent".into())
+    })?;
+    validator
+        .validate(structured)
+        .map_err(|e| violation(e.to_string()))
 }
