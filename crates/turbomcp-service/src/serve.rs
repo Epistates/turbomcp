@@ -13,7 +13,10 @@
 //! - **Reader / dispatch:** the reader calls a *cloned* service for each
 //!   inbound frame, in arrival order, and spawns the returned future, so N
 //!   requests are in flight concurrently while the service still sees them in
-//!   the order they came.
+//!   the order they came. A service that is not ready (a saturated
+//!   concurrency limit, a rate limit) holds the reader: the frame waits on
+//!   the reader, nothing more is read until the service is ready, and
+//!   outbound frames keep flowing meanwhile.
 //! - **Writer actor:** every task funnels its response through a single
 //!   `mpsc` channel, and one arm of the [`tokio::select!`] loop is the sole
 //!   writer to the transport — frames are serialized, never interleaved. Each
@@ -41,16 +44,19 @@
 //! assert them.
 
 use std::future::poll_fn;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use turbomcp_core::CancellationToken;
-use turbomcp_core::{ConnectionId, Identity, JsonRpcMessage, McpRequest};
+use turbomcp_core::{ConnectionId, Identity, JsonRpcMessage, McpRequest, RequestId};
 
 use crate::panic::catch_handler_panic;
 use crate::{McpService, Peer, ProtocolError, Transport};
@@ -306,11 +312,13 @@ where
         max_control_in_flight.clamp(1, Semaphore::MAX_PERMITS),
     ));
     let mut handlers: JoinSet<()> = JoinSet::new();
-    // Each inbound frame clones `svc` and polls it to readiness (synchronously
-    // on the reader loop when immediately ready, or inside the spawned handler
-    // task when backpressured), preserving arrival order without head-of-line
-    // blocking the transport loop.
+    // Each inbound frame clones `svc`, polls it to readiness and calls it on
+    // the reader, so the service sees frames in arrival order. A clone that
+    // is not ready yet is parked below, and the reader stops reading until it
+    // is: later frames can't overtake it.
     let svc = service;
+    // The frame waiting for its service to be ready: see `Parked`.
+    let mut parked: Option<Parked<S>> = None;
 
     // Invalid frames this peer has sent, for the log (see below).
     let mut invalid_frames = 0u64;
@@ -326,68 +334,16 @@ where
     // deadlock when handlers hold control permits across `out_tx.send`).
     let mut pending_control: Option<JsonRpcMessage> = None;
 
-    macro_rules! dispatch_frame {
-        ($msg:expr, $permit:expr) => {{
-            let msg: JsonRpcMessage = $msg;
-            // The request carries its place under the in-flight limit: a
-            // handler that runs on past its request (cooperatively
-            // cancelled, or answered by the server's call timeout) takes it
-            // and holds it until it ends.
-            let admission = crate::admission::Admission::new($permit);
-            let mut ready = svc.clone();
+    // Spawn the handler for a call already made on the reader.
+    macro_rules! spawn_call {
+        ($call:expr, $frame:expr) => {{
+            let call: BoxFuture<'static, Result<Option<JsonRpcMessage>, ProtocolError>> = $call;
+            let Frame {
+                reply_id,
+                admission,
+                queued,
+            } = $frame;
             let out_tx = tx.clone();
-            // Kept for the error and panic paths: a request whose handler fails
-            // or unwinds is still owed a response.
-            let reply_id = match &msg {
-                JsonRpcMessage::Request(r) => Some(r.id.clone()),
-                _ => None,
-            };
-            // `call` runs here, on the reader, whenever the service is ready
-            // without waiting (the dispatcher always is): that keeps the
-            // service seeing frames in arrival order, so a cancellation can't
-            // overtake the request it cancels. Synchronous panics in
-            // `poll_ready` or `call` are caught here so they never tear down
-            // the connection.
-            let queued = ReplyQueued::default();
-            let mut request = McpRequest::new(msg)
-                .with(queued.clone())
-                .with(admission.clone())
-                .with(connection_id.clone())
-                .with(peer.clone())
-                .with(turbomcp_core::ConnectionClosed(closed.clone()));
-            if let Some(identity) = &identity {
-                request.extensions.insert(identity.clone());
-            }
-            if let Some(token) = &subject_token {
-                request.extensions.insert(token.clone());
-            }
-            if let Some(rules) = &scope_rules {
-                request.extensions.insert(rules.clone());
-            }
-            if let Some(network) = &network {
-                request.extensions.insert(network.clone());
-            }
-            let sync_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                match poll_fn(|cx| ready.poll_ready(cx)).now_or_never() {
-                    Some(Ok(())) => {
-                        let fut = ready.call(request);
-                        Box::pin(fut) as futures::future::BoxFuture<'static, _>
-                    }
-                    Some(Err(e)) => Box::pin(async move { Err(e) }),
-                    None => Box::pin(async move {
-                        poll_fn(|cx| ready.poll_ready(cx)).await?;
-                        ready.call(request).await
-                    }),
-                }
-            }));
-            let call: futures::future::BoxFuture<'static, _> = match sync_outcome {
-                Ok(fut) => fut,
-                Err(payload) => {
-                    let detail = crate::panic::unwind_detail(&*payload).to_owned();
-                    let reply = crate::panic::panic_reply(reply_id.clone(), &detail);
-                    Box::pin(async move { Ok(reply) })
-                }
-            };
             handlers.spawn(async move {
                 // Given back when this ends, unless the handler took it.
                 let _slot = admission.release_on_drop();
@@ -409,6 +365,65 @@ where
                     }
                 }
             });
+        }};
+    }
+
+    macro_rules! dispatch_frame {
+        ($msg:expr, $permit:expr) => {{
+            let msg: JsonRpcMessage = $msg;
+            // The request carries its place under the in-flight limit: a
+            // handler that runs on past its request (cooperatively
+            // cancelled, or answered by the server's call timeout) takes it
+            // and holds it until it ends.
+            let admission = crate::admission::Admission::new($permit);
+            // Kept for the error and panic paths: a request whose handler fails
+            // or unwinds is still owed a response.
+            let reply_id = match &msg {
+                JsonRpcMessage::Request(r) => Some(r.id.clone()),
+                _ => None,
+            };
+            let queued = ReplyQueued::default();
+            let mut request = McpRequest::new(msg)
+                .with(queued.clone())
+                .with(admission.clone())
+                .with(connection_id.clone())
+                .with(peer.clone())
+                .with(turbomcp_core::ConnectionClosed(closed.clone()));
+            if let Some(identity) = &identity {
+                request.extensions.insert(identity.clone());
+            }
+            if let Some(token) = &subject_token {
+                request.extensions.insert(token.clone());
+            }
+            if let Some(rules) = &scope_rules {
+                request.extensions.insert(rules.clone());
+            }
+            if let Some(network) = &network {
+                request.extensions.insert(network.clone());
+            }
+            let frame = Frame {
+                reply_id,
+                admission,
+                queued,
+            };
+            // `call` runs here, on the reader, so the service sees frames in
+            // arrival order and a cancellation can't overtake the request it
+            // cancels. A service that isn't ready parks the frame instead.
+            let mut ready = svc.clone();
+            let mut readiness = poll_fn(|cx| poll_ready_caught(&mut ready, cx));
+            match (&mut readiness).now_or_never() {
+                Some(readiness) => {
+                    let call = call_caught(&mut ready, request, readiness, frame.reply_id.clone());
+                    spawn_call!(call, frame);
+                }
+                None => {
+                    parked = Some(Parked {
+                        service: ready,
+                        request,
+                        frame,
+                    });
+                }
+            }
         }};
     }
 
@@ -468,8 +483,18 @@ where
             }
             // Reap finished handlers so the JoinSet can't grow unbounded.
             Some(_joined) = handlers.join_next(), if !handlers.is_empty() => {}
+            // Call the parked frame once its service is ready, then read on.
+            readiness = poll_fn(|cx| match parked.as_mut() {
+                Some(held) => poll_ready_caught(&mut held.service, cx),
+                None => Poll::Pending,
+            }), if parked.is_some() => {
+                if let Some(Parked { mut service, request, frame }) = parked.take() {
+                    let call = call_caught(&mut service, request, readiness, frame.reply_id.clone());
+                    spawn_call!(call, frame);
+                }
+            }
             // Dispatch a parked control frame as soon as a control permit frees.
-            permit = Arc::clone(&controls).acquire_owned(), if pending_control.is_some() => {
+            permit = Arc::clone(&controls).acquire_owned(), if pending_control.is_some() && parked.is_none() => {
                 let permit = permit.expect("the control budget is never closed");
                 if let Some(msg) = pending_control.take() {
                     dispatch_frame!(msg, permit);
@@ -477,9 +502,10 @@ where
             }
             // Begin graceful shutdown.
             () = shutdown.cancelled() => break Ok(()),
-            // Read the next inbound frame (paused while a control frame waits
-            // for a permit or reader-synthesized error replies reach cap).
-            frame = transport.recv(), if pending_control.is_none() && pending_replies.len() < MAX_PENDING_REPLIES => {
+            // Read the next inbound frame (paused while a frame waits for its
+            // service to be ready, a control frame waits for a permit, or
+            // reader-synthesized error replies reach cap).
+            frame = transport.recv(), if parked.is_none() && pending_control.is_none() && pending_replies.len() < MAX_PENDING_REPLIES => {
                 match frame {
                     // One bad frame is the peer's bug, not a dead stream:
                     // answer it (unless it was a response) and read on.
@@ -545,6 +571,21 @@ where
             }
         }
     };
+    // A frame still waiting for readiness when reading stopped was read, so
+    // it is owed an answer: it waits among the handlers the drain gives time
+    // to, and nothing is read after it now to overtake it.
+    if let Some(Parked {
+        mut service,
+        request,
+        frame,
+    }) = parked.take()
+    {
+        let call = Box::pin(async move {
+            poll_fn(|cx| service.poll_ready(cx)).await?;
+            service.call(request).await
+        });
+        spawn_call!(call, frame);
+    }
 
     // One way out, so `await_handlers` holds on every path.
     let ended = 'drained: {
@@ -659,6 +700,67 @@ where
         let _all = limiter.acquire_many(capacity as u32).await;
     }
     ended
+}
+
+/// What a frame's handler task needs beside the call itself.
+struct Frame {
+    reply_id: Option<RequestId>,
+    admission: crate::admission::Admission,
+    queued: ReplyQueued,
+}
+
+/// A frame read while its service was not ready. It waits on the reader,
+/// which reads nothing more until the service is ready and the frame has been
+/// called: frames reach the service in the order they arrived, and a peer
+/// that outruns a limit is simply not read (backpressure) instead of piling
+/// up waiting tasks.
+struct Parked<S> {
+    service: S,
+    request: McpRequest,
+    frame: Frame,
+}
+
+/// What polling a service for readiness came to: its own outcome, or the
+/// payload of a panic inside `poll_ready`.
+type Readiness = std::thread::Result<Result<(), ProtocolError>>;
+
+/// Poll `service` for readiness, catching a panic so it never tears down the
+/// connection.
+fn poll_ready_caught<S: McpService>(service: &mut S, cx: &mut Context<'_>) -> Poll<Readiness> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| service.poll_ready(cx))) {
+        Ok(Poll::Pending) => Poll::Pending,
+        Ok(Poll::Ready(ready)) => Poll::Ready(Ok(ready)),
+        Err(payload) => Poll::Ready(Err(payload)),
+    }
+}
+
+/// Call `service` once it is ready, on the caller's thread, and return the
+/// call's future. A readiness error becomes the call's error; a panic in
+/// `poll_ready` or `call` becomes the request's `-32603` answer.
+fn call_caught<S>(
+    service: &mut S,
+    request: McpRequest,
+    readiness: Readiness,
+    reply_id: Option<RequestId>,
+) -> BoxFuture<'static, Result<Option<JsonRpcMessage>, ProtocolError>>
+where
+    S: McpService,
+    S::Future: Send + 'static,
+{
+    let call = readiness.and_then(|ready| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| match ready {
+            Ok(()) => Box::pin(service.call(request)) as BoxFuture<'static, _>,
+            Err(e) => Box::pin(async move { Err(e) }),
+        }))
+    });
+    match call {
+        Ok(call) => call,
+        Err(payload) => {
+            let detail = crate::panic::unwind_detail(&*payload).to_owned();
+            let reply = crate::panic::panic_reply(reply_id, &detail);
+            Box::pin(async move { Ok(reply) })
+        }
+    }
 }
 
 /// Marks its [`ReplyQueued`] when dropped: after the reply is sent, or when
