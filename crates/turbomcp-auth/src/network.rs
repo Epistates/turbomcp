@@ -342,16 +342,49 @@ impl NetworkPolicy {
         feature = "oauth-client",
         feature = "introspection"
     ))]
-    pub(crate) async fn body(&self, mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    pub(crate) async fn body(&self, response: reqwest::Response) -> Result<Vec<u8>, String> {
+        let mut bytes = self.secret_body(response).await?;
+        Ok(std::mem::take(&mut *bytes))
+    }
+
+    /// [`body`](Self::body) for an answer that carries secrets (a token
+    /// response, a registered client's secret): every buffer this fills is
+    /// wiped when dropped, the ones outgrown on the way included. What the
+    /// HTTP stack buffered below this is out of its reach.
+    #[cfg(any(
+        feature = "http-jwks",
+        feature = "oauth-client",
+        feature = "introspection"
+    ))]
+    pub(crate) async fn secret_body(
+        &self,
+        mut response: reqwest::Response,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        use zeroize::Zeroizing;
+        let limit = self.max_response_bytes;
+        let declared = response
+            .content_length()
+            .and_then(|length| usize::try_from(length).ok())
+            .unwrap_or(0);
         tokio::time::timeout(self.timeout, async {
-            let mut bytes = Vec::new();
+            let mut bytes = Zeroizing::new(Vec::with_capacity(declared.min(limit)));
             while let Some(chunk) = response
                 .chunk()
                 .await
                 .map_err(|e| e.without_url().to_string())?
             {
-                if chunk.len() > self.max_response_bytes.saturating_sub(bytes.len()) {
+                if chunk.len() > limit.saturating_sub(bytes.len()) {
                     return Err("authorization response exceeds byte limit".into());
+                }
+                let needed = bytes.len() + chunk.len();
+                if needed > bytes.capacity() {
+                    // Grow by hand: `Vec` would move the bytes to a new
+                    // buffer and free the old one without wiping it.
+                    let mut grown = Zeroizing::new(Vec::with_capacity(
+                        needed.max(bytes.capacity().saturating_mul(2)).min(limit),
+                    ));
+                    grown.extend_from_slice(&bytes);
+                    bytes = grown;
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -513,6 +546,52 @@ mod tests {
         let policy =
             NetworkPolicy::public_only().with_allowed_ranges(["10.42.0.0/16".parse().unwrap()]);
         assert!(policy.validate_url("https://[64:ff9b::a2a:5]/").is_ok());
+    }
+
+    /// A secret body that arrives in many chunks, with no length declared,
+    /// grows through several buffers and comes out whole; one past the
+    /// limit is still refused.
+    #[cfg(any(
+        feature = "http-jwks",
+        feature = "oauth-client",
+        feature = "introspection"
+    ))]
+    #[tokio::test]
+    async fn a_secret_body_is_read_whole_across_chunks() {
+        use axum::{Router, body::Body, routing::get};
+        let chunks: Vec<Vec<u8>> = (0u8..64).map(|i| vec![i; 1000]).collect();
+        let expected: Vec<u8> = chunks.concat();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let chunks = chunks.clone();
+                async move {
+                    Body::from_stream(futures::stream::iter(
+                        chunks.into_iter().map(Ok::<_, std::io::Error>),
+                    ))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let policy = NetworkPolicy::default();
+        let http = policy.http_client().unwrap();
+        let response = policy.send(&http, http.get(&url)).await.unwrap();
+        assert_eq!(response.content_length(), None, "streamed, no length");
+        assert_eq!(*policy.secret_body(response).await.unwrap(), expected);
+
+        let small = NetworkPolicy::default().with_max_response_bytes(10_000);
+        let response = small.send(&http, http.get(&url)).await.unwrap();
+        assert!(
+            small
+                .secret_body(response)
+                .await
+                .unwrap_err()
+                .contains("byte limit")
+        );
+        task.abort();
     }
 
     /// The escape hatch from public-only egress is a named range, not the whole

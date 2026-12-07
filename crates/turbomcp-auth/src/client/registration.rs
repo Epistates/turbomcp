@@ -415,9 +415,10 @@ async fn obtain_one(
                     "dynamic registration rejected (HTTP {status}): {body}"
                 )));
             }
+            // The client secret is in here: wiped once parsed.
             let registered: RegistrationResponse = serde_json::from_slice(
                 &policy
-                    .body(resp)
+                    .secret_body(resp)
                     .await
                     .map_err(OAuthClientError::Registration)?,
             )

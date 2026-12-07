@@ -250,8 +250,9 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
         .await
         .map_err(OAuthClientError::TokenExchange)?;
     let status = response.status();
+    // The access and refresh tokens are in here: wiped once parsed.
     let body = network
-        .body(response)
+        .secret_body(response)
         .await
         .map_err(OAuthClientError::TokenExchange)?;
     if !status.is_success() {
