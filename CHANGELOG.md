@@ -86,6 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose connection went away; one that a transport error ended is now
   `Failed`. Treat both as the end of the connection if you matched
   `Closed` alone.
+- **Baggage is no longer sent by default.** `ClientTelemetry` and
+  `inject_context` inject only the trace context. To keep sending baggage
+  to a server you trust, set `SpanPolicy::with_baggage_injection(true)` on
+  `ClientTelemetry::with_policy`, or call `inject_context_with_baggage`.
 
 ### Breaking Changes & Security Hardening
 
@@ -124,6 +128,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`client.address` holds only an address** (`turbomcp-telemetry`). With the client address redacted (the default), server spans put the keyed hash of the IP in `client.address`, a field backends parse as an address for geo-IP lookups and service maps. The hash now goes in `turbomcp.client.address_hash`, and `client.address` is left unset.
 - **`turbomcp.server.active_operations` has a unit** (`turbomcp-telemetry`). The in-flight counter was exported with no unit; it is now `{operation}`, so backends that group or convert by unit read it as a count of operations.
 - **Telemetry follows the current OpenTelemetry MCP conventions** (`turbomcp-telemetry`). The conventions changed after beta.1: the JSON-RPC error code attribute was renamed to `rpc.status_code`, a `CallToolResult` with `isError` became `error.type = _OTHER`, and the duration histograms' bucket boundaries changed. Spans and metrics still used the old names, value and boundaries, so dashboards built on the conventions showed no status codes, tool-error rates keyed on `_OTHER` read zero, and percentiles merged with other MCP instrumentations came out skewed. They now match the conventions, and `mcp.client.session.duration` carries only the attributes the conventions list for a session (the protocol's name, not the transport or its version). The conventions are pinned to a commit, and a test checks every span and metric this crate emits against that commit's models: each attribute is one the conventions list for that span or metric or is under `turbomcp.`, and each `mcp.*` metric has the conventions' unit and buckets.
+- **Requests no longer carry baggage unless asked to** (`turbomcp-telemetry`). `ClientTelemetry` and `inject_context` put the current W3C `baggage` into every request's `_meta` beside the trace context, so entries set upstream (a tenant, a user id) went to every server a client called, third-party ones included, though the server side already ignored a caller's baggage by default. They now send the trace context alone. Opt in toward servers you trust with `SpanPolicy::with_baggage_injection(true)` on `ClientTelemetry::with_policy`, or call the new `inject_context_with_baggage`. The baggage is left out under any configured propagator, not only W3C's.
 
 ### Fixed
 

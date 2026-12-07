@@ -234,8 +234,10 @@ async fn spans_continue_the_callers_trace() {
     );
 }
 
-/// `tracestate` survives `extract_context` → `inject_context`, while untrusted
-/// `baggage` is stripped unless opted into via `extract_context_with_baggage`.
+/// `tracestate` survives `extract_context` → `inject_context`, while
+/// `baggage` crosses only when both ends opt in:
+/// `extract_context_with_baggage` reads it, `inject_context_with_baggage`
+/// sends it.
 #[test]
 fn tracestate_and_baggage_survive_the_roundtrip() {
     let mut meta = Map::new();
@@ -260,6 +262,8 @@ fn tracestate_and_baggage_survive_the_roundtrip() {
     let cx_trusted = turbomcp_telemetry::extract_context_with_baggage(&meta);
     let mut out_trusted = Map::new();
     turbomcp_telemetry::inject_context(&cx_trusted, &mut out_trusted);
+    assert_eq!(out_trusted.get("baggage"), None);
+    turbomcp_telemetry::inject_context_with_baggage(&cx_trusted, &mut out_trusted);
     assert_eq!(
         out_trusted.get("baggage").and_then(Value::as_str),
         Some("tenant=t-42")

@@ -84,7 +84,7 @@ pub use layer::{TraceContextLayer, TraceContextService};
 pub use metrics::{Metrics, MetricsLayer};
 pub use propagation::{
     extract as extract_context, extract_with_baggage as extract_context_with_baggage,
-    inject as inject_context, w3c_propagator,
+    inject as inject_context, inject_with_baggage as inject_context_with_baggage, w3c_propagator,
 };
 pub use semconv::RedactionKey;
 
@@ -137,7 +137,8 @@ pub enum ResourceUriPolicy {
 /// on a span.
 ///
 /// The default is PII-safe: keyed-hash subject/address/session, claim keys
-/// only, sanitized resource URIs, and untrusted baggage ignored.
+/// only, sanitized resource URIs, and baggage neither read from callers nor
+/// sent to servers.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SpanPolicy {
@@ -159,6 +160,11 @@ pub struct SpanPolicy {
     /// `false`, preventing untrusted peers from injecting arbitrary baggage
     /// entries into downstream spans/requests).
     pub extract_baggage: bool,
+    /// Whether `ClientTelemetry` (feature `client`) sends the current
+    /// baggage in each request's `_meta` beside the trace context (default
+    /// `false`: entries set upstream, a tenant or a user id, are not for
+    /// every server a client talks to).
+    pub inject_baggage: bool,
     /// Whether to record `otel.status_description` from JSON-RPC error messages
     /// on spans (default `false` to avoid leaking sensitive payloads or
     /// internal error strings to trace backends).
@@ -179,6 +185,7 @@ impl Default for SpanPolicy {
             redact_client_address: true,
             resource_uri: ResourceUriPolicy::Sanitized,
             extract_baggage: false,
+            inject_baggage: false,
             record_error_descriptions: false,
             parent_policy: ParentPolicy::Trust,
             key: RedactionKey::per_process(),
@@ -222,6 +229,15 @@ impl SpanPolicy {
         self
     }
 
+    /// Enable or disable sending the current baggage in outgoing requests'
+    /// `_meta` (client side). Turn it on only toward servers you trust with
+    /// what upstream services put there.
+    #[must_use]
+    pub fn with_baggage_injection(mut self, allow: bool) -> Self {
+        self.inject_baggage = allow;
+        self
+    }
+
     /// Enable or disable recording error messages in `otel.status_description`.
     #[must_use]
     pub fn with_error_descriptions(mut self, record: bool) -> Self {
@@ -257,6 +273,7 @@ pub mod fuzzing {
         let cx_without_baggage = propagation::extract_with_options(meta, false);
         let mut out = Map::new();
         propagation::inject(&cx_with_baggage, &mut out);
+        propagation::inject_with_baggage(&cx_with_baggage, &mut out);
         propagation::inject(&cx_without_baggage, &mut out);
 
         let sanitized = semconv::sanitize_uri(uri);

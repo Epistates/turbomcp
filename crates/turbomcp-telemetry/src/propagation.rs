@@ -11,11 +11,14 @@
 //! (`opentelemetry::global::set_text_map_propagator`): a deployment on B3,
 //! Jaeger or X-Ray propagation gets it here too. With none configured (the
 //! global default propagates nothing), they fall back to the W3C pair, trace
-//! context and baggage.
+//! context and baggage. Baggage crosses only when asked for, in either
+//! direction: [`extract_with_baggage`] reads a caller's, and
+//! [`inject_with_baggage`] sends ours.
 
 use std::sync::OnceLock;
 
 use opentelemetry::Context;
+use opentelemetry::baggage::BaggageExt as _;
 use opentelemetry::global;
 use opentelemetry::propagation::{
     Extractor, Injector, TextMapCompositePropagator, TextMapPropagator,
@@ -141,9 +144,19 @@ pub(crate) fn extract_with_options(meta: &Map<String, Value>, allow_baggage: boo
     with_propagator(|p| p.extract(&extractor))
 }
 
-/// Inject the trace context and baggage from `cx` into an MCP `_meta` object,
-/// so the request it goes out on continues the trace.
+/// Inject the trace context from `cx` into an MCP `_meta` object, so the
+/// request it goes out on continues the trace. Baggage stays behind, under
+/// every propagator: entries set upstream (a tenant, a user id) are not for
+/// every server a client talks to. Use [`inject_with_baggage`] toward
+/// servers you trust with them.
 pub fn inject(cx: &Context, meta: &mut Map<String, Value>) {
+    inject_with_baggage(&cx.with_cleared_baggage(), meta);
+}
+
+/// Inject the trace context and the baggage from `cx` into an MCP `_meta`
+/// object. Baggage set upstream (a tenant or user id) then reaches the
+/// server, so use it only toward servers you trust with it.
+pub fn inject_with_baggage(cx: &Context, meta: &mut Map<String, Value>) {
     let mut injector = MetaInjector(meta);
     with_propagator(|p| p.inject_context(cx, &mut injector));
 }
@@ -191,6 +204,30 @@ mod tests {
         // W3C's list syntax allows a space or a tab around each comma.
         assert_eq!(with("a=1,\tb=2").as_deref(), Some("2"));
         assert_eq!(with("a=1,\r\nb=2"), None);
+    }
+
+    /// Baggage set upstream (a tenant, a user id) goes to every server a
+    /// client calls only when asked for: by default a request carries the
+    /// trace context alone.
+    #[test]
+    fn baggage_is_injected_only_on_request() {
+        use opentelemetry::KeyValue;
+        let mut meta = Map::new();
+        meta.insert(
+            "traceparent".into(),
+            json!("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+        );
+        let cx = extract(&meta).with_baggage([KeyValue::new("tenant", "acme")]);
+
+        let mut plain = Map::new();
+        inject(&cx, &mut plain);
+        assert!(plain.contains_key("traceparent"));
+        assert!(!plain.contains_key("baggage"), "{plain:?}");
+
+        let mut with = Map::new();
+        inject_with_baggage(&cx, &mut with);
+        assert!(with.contains_key("traceparent"));
+        assert_eq!(with["baggage"], "tenant=acme");
     }
 
     #[test]

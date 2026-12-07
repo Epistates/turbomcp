@@ -102,7 +102,8 @@ impl ClientTelemetry {
     }
 
     /// Configure the [`SpanPolicy`](crate::SpanPolicy) governing resource URI
-    /// redaction and error description recording on client spans.
+    /// redaction, error description recording on client spans, and whether
+    /// requests carry the current baggage (they don't by default).
     #[must_use]
     pub fn with_policy(mut self, policy: crate::SpanPolicy) -> Self {
         self.policy = policy;
@@ -199,7 +200,11 @@ impl RequestObserver for ClientTelemetry {
         // the MCP request `params._meta`": this span's, so the server's span
         // is its child.
         let mut meta = Map::new();
-        propagation::inject(&span.context(), &mut meta);
+        if self.policy.inject_baggage {
+            propagation::inject_with_baggage(&span.context(), &mut meta);
+        } else {
+            propagation::inject(&span.context(), &mut meta);
+        }
         Box::new(ClientScope {
             span,
             meta,
