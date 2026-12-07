@@ -459,6 +459,7 @@ impl RemoteServerBuilder {
         let (changes, _) = broadcast::channel(CHANGE_BUFFER);
         let (updates_tx, updates) = tokio::sync::mpsc::channel(crate::link::UPDATES_BUFFER);
         let watched = crate::link::Watched::default();
+        let resync = Arc::new(std::sync::OnceLock::new());
         let key = self.key.unwrap_or(if for_callers {
             UpstreamKey::Principal
         } else {
@@ -471,7 +472,7 @@ impl RemoteServerBuilder {
             self.client
         };
         let linker = Linker {
-            watched: Arc::clone(&watched),
+            resync: Arc::clone(&resync),
             profile: Arc::default(),
             siblings: Arc::default(),
             updates: updates_tx,
@@ -548,6 +549,15 @@ impl RemoteServerBuilder {
         let remote = RemoteServer {
             inner: Arc::new(shared),
         };
+        let weak = Arc::downgrade(&remote.inner);
+        let _ = resync.set(Arc::new(move |link: Arc<Link>, opening: bool| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(inner) = weak.upgrade() {
+                    RemoteServer { inner }.resync(&link, opening).await;
+                }
+            }) as futures::future::BoxFuture<'static, ()>
+        }) as crate::link::Resync);
         remote.relay_owned_updates(updates);
         Ok(remote)
     }
@@ -877,10 +887,7 @@ impl RemoteServer {
                 let owned = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return,
-                    res = async {
-                        matches!(remote.find_resource(&link, &uri).await, Ok(Some(_)))
-                            || matches!(remote.find_template(&link, &uri).await, Ok(Some(_)))
-                    } => res,
+                    res = remote.serves(&link, &uri) => res,
                 };
                 if owned {
                     let _ = remote.inner.changes.send(Change::resource_updated(uri));
@@ -1148,14 +1155,36 @@ impl RemoteServer {
     /// Bring every open connection's upstream subscriptions in line with
     /// what downstream clients watch now.
     async fn sync_watches(&self) {
-        let target = self.inner.watched.lock().clone();
         let links = self.inner.pool.live_links();
-        futures::future::join_all(
-            links
-                .iter()
-                .map(|link| link.sync_watches(target.clone(), false)),
-        )
-        .await;
+        futures::future::join_all(links.iter().map(|link| self.resync(link, false))).await;
+    }
+
+    /// Subscribe `link` upstream to the watched URIs its upstream serves,
+    /// and to no others.
+    ///
+    /// URIs aren't prefixed in a composite, which asks every mount to watch
+    /// every URI a client subscribes to. Passed on as is, a URI one client
+    /// watches on one upstream (`file:///Users/alice/…`, a document id)
+    /// would go to every other upstream too, third parties included. The
+    /// check is the one inbound updates get ([`relay_owned_updates`]), on
+    /// this connection's own view of its upstream.
+    ///
+    /// [`relay_owned_updates`]: Self::relay_owned_updates
+    async fn resync(&self, link: &Link, opening: bool) {
+        let watched = self.inner.watched.lock().clone();
+        let mut owned = std::collections::BTreeSet::new();
+        for uri in watched {
+            if self.serves(link, &uri).await {
+                owned.insert(uri);
+            }
+        }
+        link.sync_watches(owned, opening).await;
+    }
+
+    /// Whether `link`'s upstream lists `uri`, or has a template matching it.
+    async fn serves(&self, link: &Link, uri: &str) -> bool {
+        matches!(self.find_resource(link, uri).await, Ok(Some(_)))
+            || matches!(self.find_template(link, uri).await, Ok(Some(_)))
     }
 }
 

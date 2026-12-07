@@ -1130,8 +1130,14 @@ impl CompositeServer {
     }
 
     /// Start or stop watching `uri` on every mount that serves resources.
-    /// URIs aren't prefixed, so which mount has it isn't known here; one
-    /// that doesn't simply has nothing to report.
+    ///
+    /// URIs aren't prefixed, so which mount has it isn't known here, and
+    /// it can't be looked up: a watch has no caller, and under a visibility
+    /// policy which mount serves a URI depends on who asks. So each mount
+    /// decides for itself. A local one that doesn't serve `uri` has nothing
+    /// to report; a mount that passes watches on elsewhere must check it
+    /// serves the URI first, as `turbomcp-proxy`'s `RemoteServer` does, so
+    /// a URI one upstream serves never reaches another.
     async fn watch_everywhere(&self, uri: String, start: bool) {
         let hooks = self
             .inner

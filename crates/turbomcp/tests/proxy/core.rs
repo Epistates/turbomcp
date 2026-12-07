@@ -1072,3 +1072,67 @@ async fn trace_context_crosses_the_hop_and_baggage_only_when_asked() {
         }
     }
 }
+
+/// A resource subscription goes upstream only to an upstream that serves
+/// the URI. URIs aren't prefixed in a composite, so every mount is asked to
+/// watch every URI a client subscribes to; passed on as is, a URI one
+/// upstream serves (a user's file, a document id) would reach every other
+/// upstream, third parties included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_reaches_only_an_upstream_that_serves_it() {
+    for mode in [ConnectMode::Stateful, ConnectMode::Stateless] {
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&asked);
+        let upstream = Upstairs
+            .into_server()
+            .layer(tower::util::MapRequestLayer::new(
+                move |req: turbomcp::McpRequest| {
+                    if let turbomcp::JsonRpcMessage::Request(r) = &req.message
+                        && matches!(
+                            r.method.as_str(),
+                            "resources/subscribe" | "subscriptions/listen"
+                        )
+                    {
+                        record
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::to_string(&r.params).unwrap());
+                    }
+                    req
+                },
+            ));
+        let remote = remote(upstream, mode).await;
+        let client = turbomcp::testing::connect(
+            remote.clone().into_server(),
+            ClientBuilder::new("a", "1").with_connect_mode(ConnectMode::Stateful),
+        )
+        .await
+        .unwrap();
+        client
+            .subscribe_resource("elsewhere://theirs")
+            .await
+            .unwrap();
+        client.subscribe_resource("config://app").await.unwrap();
+
+        // Watches are synced in the order they came: once the upstream's own
+        // URI reached it, the foreign one was judged.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("config://app"))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{mode:?} upstream: its own URI was never subscribed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let asked = asked.lock().unwrap();
+        assert!(
+            !asked.iter().any(|p| p.contains("elsewhere://theirs")),
+            "{mode:?} upstream was asked to watch a URI it doesn't serve: {asked:?}"
+        );
+    }
+}

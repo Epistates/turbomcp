@@ -54,9 +54,6 @@ pub(crate) struct Linker {
     pub(crate) serialize: bool,
     /// Where every link's change notifications go.
     pub(crate) changes: broadcast::Sender<Change>,
-    /// The resource URIs downstream clients watch, which every link
-    /// subscribes to upstream (see [`Link::sync_watches`]).
-    pub(crate) watched: Watched,
     /// What the upstream said about itself at the first handshake.
     pub(crate) profile: Arc<Mutex<Option<Profile>>>,
     /// Every connection opened, for a change one reports to reach the
@@ -65,7 +62,16 @@ pub(crate) struct Linker {
     /// Where a connection's `resources/updated` goes to be checked against
     /// what that upstream serves before anyone hears it.
     pub(crate) updates: Updates,
+    /// Brings a connection's upstream subscriptions in line with what
+    /// downstream clients watch and its upstream serves; set once the
+    /// remote exists (the startup connection, made first, watches nothing).
+    pub(crate) resync: Arc<std::sync::OnceLock<Resync>>,
 }
+
+/// Subscribe a connection upstream to the watched URIs its own upstream
+/// serves (`true`: a connection just opened).
+pub(crate) type Resync =
+    Arc<dyn Fn(Arc<Link>, bool) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// A `resources/updated` an upstream connection reported, to be checked.
 pub(crate) type Updates = tokio::sync::mpsc::Sender<(std::sync::Weak<Link>, String)>;
@@ -239,11 +245,15 @@ impl Linker {
             self.changes.clone(),
             Arc::clone(&self.siblings),
             self.updates.clone(),
+            Arc::clone(&self.resync),
         );
         self.compare(&link.client);
-        // What downstream clients already watch, this link watches too.
-        let watched = self.watched.lock().clone();
-        link.sync_watches(watched, true).await;
+        // What downstream clients already watch, and this upstream serves,
+        // this link watches too.
+        match self.resync.get() {
+            Some(resync) => resync(Arc::clone(&link), true).await,
+            None => link.sync_watches(Default::default(), true).await,
+        }
         Ok(link)
     }
 }
@@ -379,7 +389,8 @@ impl Link {
     }
 
     /// Subscribe upstream to exactly `target` (the URIs downstream clients
-    /// watch), changing only what differs; `opening` for a new connection.
+    /// watch that this upstream serves), changing only what differs;
+    /// `opening` for a new connection.
     ///
     /// On the stateful revisions that is `resources/subscribe` and
     /// `resources/unsubscribe`. On `2026-07-28` change notifications come
@@ -478,12 +489,16 @@ impl Link {
     /// update goes to `updates` instead, to be relayed only for a resource
     /// this upstream serves: URIs aren't prefixed in a composite, and one
     /// upstream must not announce changes to another's resources.
+    ///
+    /// A changed resource list can change which watched URIs this upstream
+    /// serves, so the link's subscriptions are brought in line again.
     fn relay_changes(
         self: &Arc<Self>,
         mut rx: broadcast::Receiver<Change>,
         out: broadcast::Sender<Change>,
         siblings: Siblings,
         updates: Updates,
+        resync: Arc<std::sync::OnceLock<Resync>>,
     ) {
         let weak = Arc::downgrade(self);
         let task = tokio::spawn(async move {
@@ -497,6 +512,13 @@ impl Link {
                     return;
                 }
                 invalidate(&siblings, change.as_ref());
+                if matches!(change, None | Some(Change::ResourcesListChanged))
+                    && let (Some(resync), Some(link)) = (resync.get(), weak.upgrade())
+                {
+                    // Off this task: resyncing lists the upstream's
+                    // resources, whose answer this task may be what relays.
+                    tokio::spawn(resync(link, false));
+                }
                 match change {
                     Some(Change::ResourceUpdated { uri, .. }) => {
                         if updates.try_send((weak.clone(), uri)).is_err() {
