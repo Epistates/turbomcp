@@ -96,7 +96,7 @@ fn dispatcher_with(tasks: TasksExtension) -> VersionDispatcher<Tools> {
         Tools,
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new().with_extension(Arc::new(
-            tasks.task_tools(["echo", "slow", "boom", "held", "lengthy"]),
+            tasks.with_task_tools(["echo", "slow", "boom", "held", "lengthy"]),
         )),
     )
 }
@@ -333,7 +333,7 @@ async fn untasked_tool_runs_synchronously() {
         Tools,
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new()
-            .with_extension(Arc::new(TasksExtension::new().task_tools(["slow"]))),
+            .with_extension(Arc::new(TasksExtension::new().with_task_tools(["slow"]))),
     );
     let out = call_tool(&mut svc, 1, "echo").await;
     // A normal synchronous CallToolResult — not a task handle.
@@ -373,7 +373,7 @@ async fn at_capacity_the_augmented_call_runs_synchronously() {
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new().with_extension(Arc::new(
             TasksExtension::new()
-                .task_tools(["echo", "slow"])
+                .with_task_tools(["echo", "slow"])
                 .with_capacity(1)
                 .with_poll_interval_ms(Some(10)),
         )),
@@ -470,7 +470,7 @@ async fn a_supplied_backend_holds_the_tasks() {
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new().with_extension(Arc::new(
             TasksExtension::new()
-                .task_tools(["echo"])
+                .with_task_tools(["echo"])
                 .with_backend(Arc::clone(&store) as Arc<dyn TaskBackend>),
         )),
     );
@@ -498,7 +498,7 @@ async fn a_tool_error_stored_by_2025_11_25_reads_as_completed_with_its_result() 
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new().with_extension(Arc::new(
             TasksExtension::new()
-                .task_tools(["echo"])
+                .with_task_tools(["echo"])
                 .with_backend(Arc::clone(&store) as Arc<dyn TaskBackend>),
         )),
     );

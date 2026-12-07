@@ -17,11 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool with no `#[tool(task)]` is `forbidden` as a task. Mark the tools that
   may run detached, or restore the beta.3 default with
   `.with_undeclared_task_support(TaskSupport::Optional)`.
-- **Features moved behind defaults.** The facade's default is `["server"]`.
-  With `default-features = false`, add back what you use: `turbomcp-client`'s
-  `stdio`, `schema-validation` and `cache`, `turbomcp-server`'s
-  `schema-validation` and `uri-templates`, and `turbomcp-service`'s `stdio`.
-  The telemetry feature `otlp` is now `otlp-grpc` or `otlp-http`.
+- **Features moved behind defaults.** The facade's default is
+  `["server", "schema-validation"]`. With `default-features = false`, add
+  `schema-validation` to keep checking tool arguments (server) and
+  structured results (client) against their schemas; `client` still brings
+  `connect_child` and response caching. Depending on the crates directly,
+  add back what you use: `turbomcp-client`'s `stdio`, `schema-validation`
+  and `cache`, `turbomcp-server`'s `schema-validation` and `uri-templates`,
+  and `turbomcp-service`'s `stdio`. For one OTLP exporter, enable
+  `otlp-grpc` or `otlp-http` instead of `otlp`, which is both.
 - **Moved names.** `Http` and `HttpConfig` come from `turbomcp::http`, no
   longer the prelude. `connect_http` is `turbomcp::client::connect_http`.
   `CompositeServer::into_server` is gone: use `McpServerCore::register`.
@@ -60,7 +64,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`connect_child` failures have their own errors.** A command that can't
   be started is `ClientError::Spawn` (it was `ClientError::Protocol`), and a
   server that exits during the handshake is `ClientError::ServerExited`
-  (it was `ClientError::Closed`).
+  (it was `ClientError::Closed`). Because `Spawn` carries the
+  `std::io::Error`, `ClientError` is no longer `UnwindSafe` or
+  `RefUnwindSafe`.
+- **`McpServerCore::register` takes `&self`.** A hand-written server that
+  overrides it writes `fn register(&self, router: MethodRouter<Self>)`, and
+  code that called `MyServer::register(router)` calls it on a value.
+- **`with_http_client` is gone from `HttpJwks`, `IntrospectionValidator` and
+  `OAuthClient`.** A client handed in whole skipped the network policy (no
+  redirects, the address checks). Customize the one they build with
+  `with_customized_http_client(|builder| builder…)`, or set the policy with
+  `with_network_policy`.
+- **`ProtocolVersion::STATEFUL` is `ProtocolVersion::SUPPORTED_STATEFUL`.**
+  `STATELESS` and `is_recognized()` are gone: use `is_stateless()`, and
+  `!matches!(version, ProtocolVersion::Unknown(_))`.
+- **`JsonRpcMessage::from_value` and `InvalidFrame::invalid` are gone.**
+  Decode a frame from its bytes with `turbomcp_core::codec::decode_message`,
+  or with `serde_json::from_slice::<JsonRpcMessage>` when you don't need the
+  error response a bad frame is owed.
+- **`call_tool`'s arguments are generic.** They were a
+  `serde_json::Map`; they are now any `Serialize` value. A call that relied
+  on the parameter's type to infer its argument (`Default::default()`,
+  `iter.collect()`) names the type now.
+- **`turbomcp-core` has no `test-util` feature.** `RequestContext::test_default()`
+  is always available now, so remove `test-util` from the crate's `features`
+  in your `Cargo.toml`; Cargo refuses a feature that doesn't exist.
+- **Builder methods renamed to `with_*`.** `Visibility::hiding_tagged` is
+  `with_hidden_tags`, `TasksExtension::task_tools` and `task_policy` are
+  `with_task_tools` and `with_task_policy`, `Composite::separator` is
+  `with_separator`, and `RemoteServerBuilder::client` is `with_client`.
 - **A `2025-*` HTTP upstream gets a connection per caller by default**
   (`turbomcp-proxy`, `turbomcp-cli`). A gateway that relied on one shared
   connection to such an upstream (for state the upstream keeps per session)
@@ -95,7 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `turbomcp-client` gates subprocess stdio (`stdio`), schema validation (`schema-validation`), and SEP-2549 caching (`cache`) behind default features.
   - `turbomcp-auth` dropped `oauth2 5` (eliminating `RUSTSEC-2026-0543` and 7 duplicate transitive crates from `deny.toml`), implementing RFC 7636 PKCE (`S256`), authorization URLs, and token exchanges directly over `token_endpoint::post_form`; added `resource-server` default feature; removed raw `with_http_client` SSRF bypasses; added RFC 8252 `client::LoopbackListener`, whose `wait_for_callback(&pending, timeout)` serves the callback path with hyper, concurrently, until the redirect carrying that authorization's `state` arrives (anything else is answered `400`, `404` or `405` and waited out).
   - `turbomcp-telemetry` split `otlp` into `otlp-grpc` and `otlp-http`, added unified `TelemetryLayer`, defaulted `SpanPolicy::record_error_descriptions` and `ClientTelemetry::include_server_address_metrics` to `false`, defaulted `extract_context` baggage extraction to off (opt in via `extract_context_with_baggage`), and added `ParentPolicy`.
-  - `turbomcp` facade added `default = ["server"]`, `auth-jwks`, `auth-introspection`, and dropped `Http` and `HttpConfig` from the `prelude` (import them from `turbomcp::http`).
+  - `turbomcp` facade added `default = ["server", "schema-validation"]`, `schema-validation` (jsonschema, for whichever of `server`, `client` and `proxy` is on), `auth-jwks`, `auth-introspection`, `otlp-grpc` and `otlp-http` (`otlp` is both), and dropped `Http` and `HttpConfig` from the `prelude` (import them from `turbomcp::http`). Internal crates now depend on each other with `default-features = false`, so a facade build links only what its features name: a `default-features = false, features = ["client"]` build no longer compiles jsonschema.
 - **Explicit per-tool task support**: `#[server]` removed the implicit `opt_in` side-channel for task support and added `#[tool(task = "forbidden")]`. With `with_tasks()` on, a tool that declares no task support is now `forbidden` (the spec's default) on every server, where beta.3 made it `optional` unless another tool in the same `#[server]` said `#[tool(task)]`. A tool runs as a task only when it opts in with `#[tool(task)]`; `ServerBuilder::with_undeclared_task_support(TaskSupport::Optional)` restores the old default for servers that opted in no tool; `#[resource]` and `#[prompt]` now support `scopes(...)`; `#[on_initialize]`, `#[on_cancelled]`, and `#[completion]` propagate `#[cfg(...)]` attributes.
 - **HTTP, WebSocket, Proxy & CLI hardening**:
   - Loopback `Http` listeners default to a loopback `Host` allowlist against DNS rebinding (`HttpConfig::with_any_host_allowed()` opts out), and `Host` checks apply to `.well-known/oauth-protected-resource` and Server Card routes.
@@ -109,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`From<McpError> for ProtocolError`** (`turbomcp-service`). A `main` that mounts or preflights (which return `McpResult`) and then serves (which returns `ProtocolError`) can use `?` on both. A transport error stays `ProtocolError::Transport`; anything else becomes `ProtocolError::Internal` with the error's text.
+- **Tool arguments from anything serializable, and typed tool results** (`turbomcp-client`). `Client::call_tool`, `call_tool_with`, `call_tool_task` and `call_tool_detached` take any `Serialize` value that becomes a JSON object: `json!({ "a": 2 })`, a struct of your own, or the `Map` they took before; `()` calls a tool with no arguments. Anything else is `ClientError::InvalidArguments`, before a request is sent. `Client::call_tool_as::<T>(name, arguments)` returns a tool's `structuredContent` as `T`, a tool's own failure (`isError`) as `ClientError::ToolError` carrying the result, and a result with no structured content as `ClientError::Decode`.
+- **`turbomcp_protocol::neutral::WireType`** (`turbomcp-protocol`). Renders a neutral tool, resource, prompt, content block or list and call result to its JSON for one supported revision with `into_wire_value(version)`, and reads one back with `from_wire_value(version, value)`, without naming the generated per-revision modules. A version outside `ProtocolVersion::SUPPORTED` is refused with `McpError::UnsupportedProtocolVersion`.
+- **Seven more examples** (`turbomcp`). `http_client` (a client over HTTP reading a typed result), `http_auth` (an OAuth-protected HTTP server with a scoped tool), `testing` (a server tested in memory with `turbomcp::testing::connect`), `axum_embed` (the endpoint inside an axum app), `telemetry` (OTLP traces and metrics), `sampling_progress` (sampling, progress and completions) and `runtime_tools` (tools registered at runtime, with list-changed notifications). The `client` example now exits with an error when the `hello_world` server it runs hasn't been built.
 - **At-most-once MRTR `requestState`, opt-in** (`turbomcp-server`). `ServerBuilder::with_request_state_redeemer` (and `ServerConfig::with_request_state_redeemer`) takes a `RequestStateRedeemer`, whose one method, `redeem(id, expires)`, records a state's id and says whether it is the first time. A state that comes back a second time is then refused with `-32602`, as an invalid one is. `LocalRedeemer` keeps the record in this process only; replicas need one they share (Redis `SET NX`, say). Without one, a state is accepted as often as it comes back until it expires, as in beta.3, so a client can retry with the same state after a lost answer or a failed call. Sealed states now carry a random id for this.
 - **`HttpService::shutdown`** (`turbomcp-transport-http`). An endpoint mounted with `turbomcp::http::service` can now be shut down as `Http` shuts down its own: `shutdown()` answers every `subscriptions/listen` with its closing result, fires the configured shutdown token, and waits for calls that outlived their responses and for WebSocket connections, all within the drain timeout. Before, the calls had no public handle to wait on, so an app's deploy cut them off. The `HttpService` docs also stop recommending `Router::nest_service`: nested under a prefix, the RFC 9728 metadata moved under it too, where no client looks. Give the endpoint its full path with `with_path("/api/mcp")` and mount it at the root with `Router::fallback_service`.
 
@@ -118,6 +154,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A request on a legacy session reads the session store twice, not four times** (`turbomcp-transport-http`, `turbomcp-server`, `turbomcp-service`). The endpoint checked the session's owner (two reads), looked up its negotiated version (a third), and the dispatcher read the session again for the request. The endpoint now asks once, with `SessionTerminator::admit`, and the request carries the session the dispatcher read for it. With a session store across the network, each read is a round trip.
 - **Each caller gets its share of the HTTP request pool** (`turbomcp-transport-http`, `turbomcp-service`). `with_max_in_flight` was one pool for every caller, and a call on a session keeps its place after its client hangs up, so one client could start slow calls, disconnect, and leave everyone else refused with `503` until they finished. A caller (its authenticated subject, else its IP, an IPv6 one by its `/64`) now holds at most `with_max_in_flight_per_client` of it (default 256, a quarter of the default pool), and gets `429` past that. The share travels with the request's admission slot, so a handler that runs on after its request was abandoned keeps it: `turbomcp_service::spi::Admission::charge` attaches it, and `Admission::take` now returns an `AdmissionSlot` that holds both.
 - **A server started by `connect_child` gets a safe environment** (`turbomcp-client`). It inherited every variable of the host, cloud credentials and API keys included, though a stdio server is often a third-party package fetched at launch. It now gets only the variables the official MCP SDKs pass on (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`, and a Windows set), never one holding an exported shell function, plus whatever the `Command` sets or removes itself, as the gateway's stdio upstreams already did.
+- **Every builder method is a `with_*`** (`turbomcp-server`, `turbomcp-ext-tasks`, `turbomcp-proxy`). Five setters had other names beside `with_*` ones on the same types: `Visibility::with_hidden_tags`, `TasksExtension::with_task_tools` and `with_task_policy`, `Composite::with_separator` and `RemoteServerBuilder::with_client` replace `hiding_tagged`, `task_tools`, `task_policy`, `separator` and `client`.
+
+### Removed
+
+- **Contradictory `ProtocolVersion` constants** (`turbomcp-core`). `STATEFUL` listed the two stateful revisions this build supports, while `is_stateful()` is also true of `2024-11-05` and `2025-03-26`, so the two answered "is this version stateful?" differently. The constant is now `SUPPORTED_STATEFUL`, which says what it lists. `STATELESS` (always `[V2026_07_28]`, the same as `is_stateless()`) and `is_recognized()` (nothing read it) are removed.
+- **The `test-util` feature** (`turbomcp-core`). It only made `RequestContext::test_default()` available, which it now always is.
+- **`JsonRpcMessage::from_value` and `InvalidFrame::invalid`** (`turbomcp-core`). They decoded a frame that was already a `serde_json::Value`, where a key given twice has already collapsed into one, so they accepted frames that `decode_message` and every transport refuse. Decode from bytes with `codec::decode_message`, which says which error a bad frame is owed.
 
 ### Fixed
 

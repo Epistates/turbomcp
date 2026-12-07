@@ -15,7 +15,7 @@ categories = ["network-programming", "asynchronous", "api-bindings"]
 [features]
 default = ["stdio", "schema-validation", "cache"]
 # Subprocess stdio transport (`ServerProcess`, `connect_child`).
-stdio = ["tokio/process", "tokio/io-util", "dep:rustix"]
+stdio = ["turbomcp-service/stdio", "tokio/process", "tokio/io-util", "dep:rustix"]
 # Validate tool `structuredContent` and elicitation form answers against JSON Schemas.
 schema-validation = ["dep:jsonschema"]
 # SEP-2549 response cache (`moka`).

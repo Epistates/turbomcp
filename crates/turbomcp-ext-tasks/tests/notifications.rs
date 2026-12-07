@@ -56,7 +56,7 @@ fn dispatcher() -> VersionDispatcher<Slow> {
         Slow,
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new()
-            .with_extension(Arc::new(TasksExtension::new().task_tools(["slow"]))),
+            .with_extension(Arc::new(TasksExtension::new().with_task_tools(["slow"]))),
     )
 }
 
@@ -408,7 +408,7 @@ async fn one_listen_looks_up_a_bounded_number_of_task_ids() {
         MethodRouter::new().with_tools(),
         turbomcp_server::ServerConfig::new().with_extension(Arc::new(
             TasksExtension::new()
-                .task_tools(["slow"])
+                .with_task_tools(["slow"])
                 .with_capacity(100_000)
                 .with_owner_limit(100_000),
         )),

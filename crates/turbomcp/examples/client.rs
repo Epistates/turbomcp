@@ -78,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              (expected it at {})",
             server.display()
         );
-        return Ok(());
+        std::process::exit(1);
     }
 
     // Spawn the server and run the handshake. `connect_child` hands back the
@@ -92,7 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    // What the handshake settled on. The client speaks both protocol
+    // What the handshake settled on. The client speaks all three protocol
     // revisions; the server picked this one.
     println!("connected to {:?}", client.server_info());
     println!("protocol:    {}", client.protocol_version().as_str());
@@ -112,9 +112,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Call one. A *tool-level* failure is not an `Err` here — it comes back as
     // `is_error: true` with the reason in `content`, which is exactly what a
     // model needs in order to correct itself.
-    let mut args = Map::new();
-    args.insert("name".into(), json!("world"));
-    let result = client.call_tool("hello", args).await?;
+    // Arguments are anything that serializes to a JSON object: `json!`, a
+    // `Map`, or a `#[derive(Serialize)]` struct of your own.
+    let result = client
+        .call_tool("hello", json!({ "name": "world" }))
+        .await?;
     println!("\ncall_tool(hello) -> is_error={:?}", result.is_error);
     for block in &result.content {
         match block {

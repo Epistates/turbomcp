@@ -58,6 +58,15 @@ dispatcher and its response produced (`crates/turbomcp/benches/dispatch.rs`).
 | encode one response | 164 ns (164-165) |
 | decode one request | 1.16 µs (1.16-1.17) |
 
+The same five cases are also counted in instructions, under Valgrind
+(`crates/turbomcp/benches/dispatch_instructions.rs`, run with
+`just bench-instructions`, Linux only). Each dispatch case is a run of 16
+identical calls, which averages out the run-to-run variation that randomly
+seeded hash maps cause (under 2% between runs). Instruction counts don't move
+with the machine's load, so CI uses them as the regression gate: it measures
+each change's base revision first, and fails the change when any case costs
+more than 5% more instructions.
+
 ## One tool call, round trip
 
 One caller, one call at a time, after the handshake: the client sends

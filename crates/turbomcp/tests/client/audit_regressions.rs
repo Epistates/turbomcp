@@ -166,7 +166,7 @@ mod catalog_tests {
     async fn hidden_page_two_tool_cannot_be_called() {
         let dispatcher = ServerBuilder::new(Paged)
             .with_tools()
-            .with_visibility(Arc::new(Visibility::new().hiding_tagged(["internal"])))
+            .with_visibility(Arc::new(Visibility::new().with_hidden_tags(["internal"])))
             .build();
         let listed = dispatcher
             .clone()

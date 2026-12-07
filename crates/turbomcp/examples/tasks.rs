@@ -44,7 +44,7 @@ async fn main() -> Result<(), ProtocolError> {
     Reports
         .into_server()
         .with_extension(Arc::new(
-            TasksExtension::new().task_tools(["generate_report"]),
+            TasksExtension::new().with_task_tools(["generate_report"]),
         ))
         .serve(stdio())
         .await

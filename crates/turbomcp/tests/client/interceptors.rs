@@ -208,7 +208,7 @@ async fn a_task_result_is_intercepted_too() {
             .into_server()
             .with_extension(Arc::new(
                 TasksExtension::new()
-                    .task_tools(["reveal"])
+                    .with_task_tools(["reveal"])
                     .with_poll_interval_ms(Some(5)),
             ))
             .with_interceptor(redactor()),
