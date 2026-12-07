@@ -16,9 +16,11 @@
 //!   `error.type` and an `ERROR` status as the conventions classify the
 //!   outcome (`-32601`, `-32602` and friends are the caller's mistakes, not
 //!   failures; an `isError` tool result is `tool_error`);
-//! - records the caller's subject and the session id only as keyed hashes
-//!   (see [`RedactionKey`](crate::RedactionKey)), and claim *keys*, never
-//!   their values.
+//! - records the caller's subject (`turbomcp.identity.sub`) and the session
+//!   id only as keyed hashes (see [`RedactionKey`](crate::RedactionKey)),
+//!   and claim *keys* (`turbomcp.identity.claims`), never their values.
+//!   Attributes the conventions don't define are named under `turbomcp.`:
+//!   `mcp.` is the conventions' own namespace.
 //!
 //! With a `tracing` subscriber carrying the `tracing-opentelemetry` layer (see
 //! the `otlp` module), these spans export as OTLP.
@@ -220,8 +222,8 @@ impl<S> TraceContextService<S> {
             "network.protocol.version" = Empty,
             "client.address" = Empty,
             "client.port" = Empty,
-            mcp.identity.sub = Empty,
-            mcp.identity.claims = Empty,
+            turbomcp.identity.sub = Empty,
+            turbomcp.identity.claims = Empty,
         );
 
         if let JsonRpcMessage::Request(r) = msg {
@@ -321,9 +323,12 @@ impl<S> TraceContextService<S> {
         {
             if let Some(sub) = identity.subject() {
                 if self.policy.redact_subject {
-                    span.record("mcp.identity.sub", self.policy.key.redact("sub", sub));
+                    span.record(
+                        semconv::TURBOMCP_IDENTITY_SUB,
+                        self.policy.key.redact("sub", sub),
+                    );
                 } else {
-                    span.record("mcp.identity.sub", sub);
+                    span.record(semconv::TURBOMCP_IDENTITY_SUB, sub);
                 }
             }
             if self.policy.record_claim_keys {
@@ -338,7 +343,7 @@ impl<S> TraceContextService<S> {
                     keys.push_str(k);
                 }
                 if !keys.is_empty() {
-                    span.record("mcp.identity.claims", keys.as_str());
+                    span.record(semconv::TURBOMCP_IDENTITY_CLAIMS, keys.as_str());
                 }
             }
         }

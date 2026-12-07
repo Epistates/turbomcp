@@ -100,6 +100,13 @@ pub(crate) const NETWORK_PROTOCOL_NAME: &str = "network.protocol.name";
 pub(crate) const NETWORK_PROTOCOL_VERSION: &str = "network.protocol.version";
 pub(crate) const CLIENT_ADDRESS: &str = "client.address";
 pub(crate) const CLIENT_PORT: &str = "client.port";
+/// The caller's subject (`sub`), as a keyed hash unless the policy says
+/// otherwise. Not an MCP convention attribute, so in this crate's own
+/// namespace: `mcp.*` is the conventions', and an attribute they add later
+/// under the same name could mean something else.
+pub(crate) const TURBOMCP_IDENTITY_SUB: &str = "turbomcp.identity.sub";
+/// The caller's claim keys, comma-separated (never their values).
+pub(crate) const TURBOMCP_IDENTITY_CLAIMS: &str = "turbomcp.identity.claims";
 #[cfg(feature = "client")]
 pub(crate) const SERVER_ADDRESS: &str = "server.address";
 #[cfg(feature = "client")]

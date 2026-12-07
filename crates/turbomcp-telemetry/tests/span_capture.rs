@@ -110,9 +110,11 @@ async fn drive(policy: SpanPolicy, req: impl Into<McpRequest>) -> HashMap<String
 async fn identity_fields_are_redacted_by_default() {
     let fields = drive(SpanPolicy::default(), identity_request()).await;
 
-    let sub = fields.get("mcp.identity.sub").expect("subject recorded");
+    let sub = fields
+        .get("turbomcp.identity.sub")
+        .expect("subject recorded");
     assert!(sub.starts_with("sub:"), "hashed form, got {sub}");
-    let claims = fields.get("mcp.identity.claims").expect("claim keys");
+    let claims = fields.get("turbomcp.identity.claims").expect("claim keys");
     assert!(
         claims.contains("email") && claims.contains("scope"),
         "{claims}"
@@ -136,7 +138,7 @@ async fn unredacted_policy_records_the_raw_subject_but_never_claim_values() {
     let fields = drive(SpanPolicy::unredacted(), identity_request()).await;
 
     assert_eq!(
-        fields.get("mcp.identity.sub").map(String::as_str),
+        fields.get("turbomcp.identity.sub").map(String::as_str),
         Some("alice")
     );
     for (name, value) in &fields {
@@ -180,8 +182,8 @@ async fn unredacted_policy_records_the_client_address_and_port() {
 async fn anonymous_requests_record_no_identity_fields() {
     let req: JsonRpcMessage = JsonRpcRequest::new(1, "ping", None).into();
     let fields = drive(SpanPolicy::default(), req).await;
-    assert!(!fields.contains_key("mcp.identity.sub"));
-    assert!(!fields.contains_key("mcp.identity.claims"));
+    assert!(!fields.contains_key("turbomcp.identity.sub"));
+    assert!(!fields.contains_key("turbomcp.identity.claims"));
 }
 
 /// The exported span continues the caller's distributed trace: same trace id,
