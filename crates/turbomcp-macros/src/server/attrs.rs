@@ -404,12 +404,12 @@ impl MarkerKind {
                  (`read_only`, `destructive`, `idempotent`, `open_world`)"
             }
             Self::Prompt => {
-                "`description = \"…\"`, `name = \"…\"`, `title = \"…\"`, `tags(\"…\", …)`, \
-                 `icon(…)`, or `meta(\"key\" = …)`"
+                "`description = \"…\"`, `name = \"…\"`, `title = \"…\"`, \
+                 `scopes(\"…\", …)`, `tags(\"…\", …)`, `icon(…)`, or `meta(\"key\" = …)`"
             }
             Self::Resource => {
                 "`description = \"…\"`, `name = \"…\"`, `title = \"…\"`, `mime_type = \"…\"`, \
-                 `tags(\"…\", …)`, `icon(…)`, `meta(\"key\" = …)`, `size = N`, \
+                 `scopes(\"…\", …)`, `tags(\"…\", …)`, `icon(…)`, `meta(\"key\" = …)`, `size = N`, \
                  `audience(\"user\", …)`, or `priority = 0.0..=1.0`"
             }
         }

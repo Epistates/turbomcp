@@ -48,6 +48,36 @@ pub(crate) fn scope_refusal(
     neutral::CallToolResult::error(McpError::InsufficientScope(scopes).to_string())
 }
 
+/// Where this request's step-up challenge goes, when its transport takes one.
+fn scope_challenge(
+    ctx: &turbomcp_core::RequestContext,
+) -> Option<turbomcp_service::ScopeChallenge> {
+    ctx.extensions
+        .get::<turbomcp_service::ScopeChallenge>()
+        .cloned()
+}
+
+/// `op`, filling `challenge` with the scopes an
+/// [`InsufficientScope`](McpError::InsufficientScope) it fails with names,
+/// so the HTTP transport answers with the step-up challenge.
+fn challenging<R: Send + 'static>(
+    challenge: Option<turbomcp_service::ScopeChallenge>,
+    op: BoxFuture<'static, McpResult<R>>,
+) -> BoxFuture<'static, McpResult<R>> {
+    let Some(challenge) = challenge else {
+        return op;
+    };
+    Box::pin(async move {
+        let out = op.await;
+        if let Err(e) = &out
+            && let McpError::InsufficientScope(scopes) = e.without_data()
+        {
+            challenge.demand(scopes);
+        }
+        out
+    })
+}
+
 /// A type-erased `Fn(S, Ctx, Params) -> BoxFuture<Result>` handler.
 type Slot<S, C, P, R> = Arc<dyn Fn(S, C, P) -> BoxFuture<'static, McpResult<R>> + Send + Sync>;
 
@@ -553,14 +583,25 @@ impl<S: McpServerCore> MethodRouter<S> {
         neutral::ListParams,
         neutral::ListResourcesResult
     );
-    intercepted_fn!(
-        dispatch_read_resource,
-        read_resource,
-        read_resource,
-        ReadResourceContext,
-        neutral::ReadResourceParams,
-        neutral::ReadResourceResult
-    );
+    /// Run a `resources/read` through the interceptors to the handler.
+    /// Missing scopes stay a protocol error, and also fill the step-up
+    /// challenge, as a tool's do.
+    pub(crate) fn dispatch_read_resource(
+        &self,
+        server: S,
+        ctx: ReadResourceContext,
+        params: neutral::ReadResourceParams,
+    ) -> Option<BoxFuture<'static, McpResult<neutral::ReadResourceResult>>> {
+        let challenge = scope_challenge(&ctx.base);
+        let read = self.intercept(
+            &self.read_resource,
+            hooks::read_resource,
+            server,
+            ctx,
+            params,
+        )?;
+        Some(challenging(challenge, read))
+    }
     intercepted_fn!(
         dispatch_list_resource_templates,
         list_resource_templates,
@@ -577,14 +618,18 @@ impl<S: McpServerCore> MethodRouter<S> {
         neutral::ListParams,
         neutral::ListPromptsResult
     );
-    intercepted_fn!(
-        dispatch_get_prompt,
-        get_prompt,
-        get_prompt,
-        GetPromptContext,
-        neutral::GetPromptParams,
-        neutral::GetPromptResult
-    );
+    /// Run a `prompts/get` through the interceptors to the handler, filling
+    /// the step-up challenge as [`dispatch_read_resource`](Self::dispatch_read_resource) does.
+    pub(crate) fn dispatch_get_prompt(
+        &self,
+        server: S,
+        ctx: GetPromptContext,
+        params: neutral::GetPromptParams,
+    ) -> Option<BoxFuture<'static, McpResult<neutral::GetPromptResult>>> {
+        let challenge = scope_challenge(&ctx.base);
+        let get = self.intercept(&self.get_prompt, hooks::get_prompt, server, ctx, params)?;
+        Some(challenging(challenge, get))
+    }
     intercepted_fn!(
         dispatch_complete,
         complete,

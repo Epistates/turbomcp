@@ -205,3 +205,89 @@ async fn a_scoped_task_call_on_2026_07_28_is_refused_before_it_becomes_a_task() 
     };
     assert_refused(&r, &challenge);
 }
+
+#[derive(Clone)]
+struct Vault;
+
+#[server(name = "vault", version = "1.0.0")]
+impl Vault {
+    /// Requires `admin`.
+    #[resource("vault://key", scopes("admin"))]
+    async fn key(&self) -> McpResult<String> {
+        Ok("the key".into())
+    }
+
+    /// Requires `admin`.
+    #[resource("vault://{name}", scopes("admin"))]
+    async fn named(&self, name: String) -> McpResult<String> {
+        Ok(name)
+    }
+
+    /// Requires `admin`.
+    #[prompt(scopes("admin"))]
+    async fn audit(&self) -> String {
+        "audit everything".into()
+    }
+}
+
+/// Send `method` with `params` as a `2026-07-28` request by `identity`,
+/// carrying `challenge`.
+async fn vault_request(
+    method: &str,
+    mut params: Value,
+    identity: Identity,
+    challenge: &ScopeChallenge,
+) -> turbomcp::JsonRpcResponse {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let mut svc = Vault.into_server().build();
+    let request = McpRequest::new(JsonRpcRequest::new(1, method, Some(params)))
+        .with(identity)
+        .with(challenge.clone());
+    let Some(JsonRpcMessage::Response(r)) = svc.ready().await.unwrap().call(request).await.unwrap()
+    else {
+        panic!("expected a response");
+    };
+    r
+}
+
+fn admin() -> Identity {
+    Identity::bearer(
+        "u",
+        json!({ "scope": "admin" }).as_object().unwrap().clone(),
+    )
+}
+
+/// A scoped resource or prompt refuses a caller without the scope with a
+/// protocol error, and fills the step-up challenge, as a scoped tool does.
+#[tokio::test]
+async fn a_scoped_resource_or_prompt_sends_the_step_up_challenge() {
+    for (method, params) in [
+        ("resources/read", json!({ "uri": "vault://key" })),
+        ("resources/read", json!({ "uri": "vault://door" })),
+        ("prompts/get", json!({ "name": "audit" })),
+    ] {
+        let challenge = ScopeChallenge::default();
+        let r = vault_request(method, params.clone(), reader(), &challenge).await;
+        let error = r
+            .error
+            .unwrap_or_else(|| panic!("{method} {params}: refused"));
+        assert!(error.message.contains("admin"), "{method}: {error:?}");
+        assert_eq!(
+            challenge.demanded(),
+            Some(&["admin".to_owned()][..]),
+            "{method} {params}: the challenge names the scope"
+        );
+
+        let challenge = ScopeChallenge::default();
+        let r = vault_request(method, params.clone(), admin(), &challenge).await;
+        assert!(r.error.is_none(), "{method} {params}: allowed: {r:?}");
+        assert_eq!(
+            challenge.demanded(),
+            None,
+            "{method}: nothing to step up to"
+        );
+    }
+}

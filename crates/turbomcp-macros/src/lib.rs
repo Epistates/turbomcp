@@ -175,8 +175,9 @@ pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// (`"config://app"`) or an RFC 6570 template (`"file://{+path}"`), in which
 /// case every handler argument must name a template variable. It may be
 /// followed by `description = …`, `name = "…"`, `title = …`,
-/// `mime_type = …`, `tags("…", …)`, `icon(…)`, `meta("key" = …)`,
-/// `audience(…)`, `priority = …`, and (on a fixed URI) `size = N`:
+/// `mime_type = …`, `scopes("…", …)`, `tags("…", …)`, `icon(…)`,
+/// `meta("key" = …)`, `audience(…)`, `priority = …`, and (on a fixed URI)
+/// `size = N`:
 ///
 /// ```ignore
 /// #[resource(
@@ -192,6 +193,11 @@ pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// for display when there is no `title`); it defaults to the Rust method name.
 /// Resources are addressed by URI, so it is the URI — not the name — that must
 /// be unique within the server.
+///
+/// `scopes("…", …)` refuses a read unless the caller holds every scope, as on
+/// `#[tool]`: the client gets `McpError::InsufficientScope` as a protocol
+/// error, and over HTTP with an authenticator, the `403` step-up challenge
+/// naming them.
 #[proc_macro_attribute]
 pub fn resource(_attr: TokenStream, item: TokenStream) -> TokenStream {
     unconsumed("resource", item)
@@ -200,10 +206,11 @@ pub fn resource(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Marker: declares a method as an MCP prompt. Consumed by [`macro@server`].
 ///
 /// Accepts `#[prompt]`, `#[prompt("description")]`, or a list of
-/// `description = …`, `name = "…"`, `title = …`, `tags("…", …)`, `icon(…)`
-/// and `meta("key" = …)`. As
+/// `description = …`, `name = "…"`, `title = …`, `scopes("…", …)`,
+/// `tags("…", …)`, `icon(…)` and `meta("key" = …)`. As
 /// with `#[tool]`, `name` decouples the wire name from the Rust method name and
-/// must be unique within the server.
+/// must be unique within the server, and `scopes` refuses a caller who lacks
+/// any of them (see [`macro@resource`]).
 ///
 /// # Tags
 ///
@@ -215,7 +222,7 @@ pub fn resource(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// back with `turbomcp::tags`.
 ///
 /// They are **descriptive, not enforcing**: a tag hides nothing and permits
-/// nothing by itself. `#[tool(scopes(…))]` is the authorization mechanism.
+/// nothing by itself. `scopes(…)` is the authorization mechanism.
 #[proc_macro_attribute]
 pub fn prompt(_attr: TokenStream, item: TokenStream) -> TokenStream {
     unconsumed("prompt", item)
