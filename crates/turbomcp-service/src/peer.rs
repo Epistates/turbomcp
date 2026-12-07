@@ -28,8 +28,14 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use serde_json::Value;
 use tokio::sync::mpsc;
-use turbomcp_core::{CancellationToken, ConnectionId, JsonRpcMessage};
+use turbomcp_core::{
+    CancellationToken, ConnectionId, JsonRpcMessage, McpError, ProtocolVersion, RequestId,
+};
+
+use crate::NetworkFacts;
+use crate::observe::{PeerObserver, PeerScope, Watch};
 
 /// A handle to one connection's (or one response stream's) ordered outbound
 /// queue. Cheap to clone; never keeps the connection open.
@@ -37,6 +43,8 @@ use turbomcp_core::{CancellationToken, ConnectionId, JsonRpcMessage};
 pub struct Peer {
     id: ConnectionId,
     tx: mpsc::WeakSender<JsonRpcMessage>,
+    /// Who watches what goes out through this handle.
+    watch: Option<Arc<Watch>>,
 }
 
 impl core::fmt::Debug for Peer {
@@ -74,7 +82,42 @@ impl Peer {
         Self {
             id: id.into(),
             tx: tx.downgrade(),
+            watch: None,
         }
+    }
+
+    /// This handle, reporting what goes out through it to `observer` as
+    /// well as to any observer already attached: telemetry's view of what a
+    /// server sends its client. `network` and `version` describe the
+    /// connection to the observers (the first observer's stay).
+    #[must_use]
+    pub fn observed_by(
+        mut self,
+        observer: Arc<dyn PeerObserver>,
+        network: Option<NetworkFacts>,
+        version: Option<ProtocolVersion>,
+    ) -> Self {
+        self.watch = Some(Watch::adding(
+            self.watch.as_ref(),
+            observer,
+            network,
+            version,
+        ));
+        self
+    }
+
+    /// Start the observers on a request (with its `id`) or notification for
+    /// `method` about to go out through this handle, merging their `_meta`
+    /// entries into `params`. `None` when nothing watches. A notification
+    /// sent through the handle is watched without this; a request, which
+    /// ends when its answer arrives, is watched by whoever awaits it.
+    pub fn observe(
+        &self,
+        id: Option<&RequestId>,
+        method: &str,
+        params: &mut Option<Value>,
+    ) -> Option<Box<dyn PeerScope>> {
+        Some(self.watch.as_ref()?.start(id, method, params))
     }
 
     /// The connection this handle writes to.
@@ -95,9 +138,21 @@ impl Peer {
     ///
     /// # Errors
     /// [`PeerClosed`] when the connection has gone.
-    pub async fn send(&self, msg: JsonRpcMessage) -> Result<(), PeerClosed> {
-        let tx = self.tx.upgrade().ok_or(PeerClosed)?;
-        tx.send(msg).await.map_err(|_| PeerClosed)
+    pub async fn send(&self, mut msg: JsonRpcMessage) -> Result<(), PeerClosed> {
+        let scope = watch_notification(self.watch.as_ref(), &mut msg);
+        let sent = match self.tx.upgrade() {
+            Some(tx) => tx.send(msg).await.map_err(|_| PeerClosed),
+            None => Err(PeerClosed),
+        };
+        ended(
+            scope,
+            if sent.is_ok() {
+                Delivery::Queued
+            } else {
+                Delivery::Closed
+            },
+        );
+        sent
     }
 
     /// Reserve room for one message, waiting for it as [`send`](Self::send)
@@ -110,7 +165,10 @@ impl Peer {
         let tx = self.tx.upgrade().ok_or(PeerClosed)?;
         tx.reserve_owned()
             .await
-            .map(Reserved)
+            .map(|permit| Reserved {
+                permit,
+                watch: self.watch.clone(),
+            })
             .map_err(|_| PeerClosed)
     }
 
@@ -136,33 +194,74 @@ impl Peer {
     /// # Errors
     /// Returns the unsent message boxed when the connection's outbound queue
     /// is at capacity.
-    pub fn offer_or_return(&self, msg: JsonRpcMessage) -> Result<Delivery, Box<JsonRpcMessage>> {
+    pub fn offer_or_return(
+        &self,
+        mut msg: JsonRpcMessage,
+    ) -> Result<Delivery, Box<JsonRpcMessage>> {
+        let scope = watch_notification(self.watch.as_ref(), &mut msg);
         let Some(tx) = self.tx.upgrade() else {
+            ended(scope, Delivery::Closed);
             return Ok(Delivery::Closed);
         };
         match tx.try_send(msg) {
-            Ok(()) => Ok(Delivery::Queued),
+            Ok(()) => {
+                ended(scope, Delivery::Queued);
+                Ok(Delivery::Queued)
+            }
             Err(mpsc::error::TrySendError::Full(unsent)) => {
                 tracing::warn!(
                     connection = %self.id,
                     "connection is not reading its stream; dropped a broadcast notification for it"
                 );
+                ended(scope, Delivery::Dropped);
                 Err(Box::new(unsent))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Ok(Delivery::Closed),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                ended(scope, Delivery::Closed);
+                Ok(Delivery::Closed)
+            }
         }
+    }
+}
+
+/// The observers' scope for `msg` if it is a notification and someone
+/// watches (their `_meta` entries merged in).
+fn watch_notification(
+    watch: Option<&Arc<Watch>>,
+    msg: &mut JsonRpcMessage,
+) -> Option<Box<dyn PeerScope>> {
+    let (Some(watch), JsonRpcMessage::Notification(note)) = (watch, msg) else {
+        return None;
+    };
+    Some(watch.start(None, &note.method, &mut note.params))
+}
+
+/// End a watched notification by how handing it over went.
+fn ended(scope: Option<Box<dyn PeerScope>>, delivery: Delivery) {
+    let Some(scope) = scope else { return };
+    match delivery {
+        Delivery::Queued => scope.finish(Ok(&Value::Null)),
+        Delivery::Dropped => scope.finish(Err(&McpError::transport(
+            "the connection is not reading its stream; dropped",
+        ))),
+        Delivery::Closed => scope.finish(Err(&McpError::transport("the connection is closed"))),
     }
 }
 
 /// Room for one message on a [`Peer`]'s queue, from [`Peer::reserve`].
 /// Holding it keeps the connection's queue open, so use it promptly.
 #[derive(Debug)]
-pub struct Reserved(mpsc::OwnedPermit<JsonRpcMessage>);
+pub struct Reserved {
+    permit: mpsc::OwnedPermit<JsonRpcMessage>,
+    watch: Option<Arc<Watch>>,
+}
 
 impl Reserved {
     /// Queue `msg` in the reserved slot. Never waits.
-    pub fn send(self, msg: JsonRpcMessage) {
-        self.0.send(msg);
+    pub fn send(self, mut msg: JsonRpcMessage) {
+        let scope = watch_notification(self.watch.as_ref(), &mut msg);
+        self.permit.send(msg);
+        ended(scope, Delivery::Queued);
     }
 }
 
@@ -175,6 +274,8 @@ impl Reserved {
 #[derive(Clone, Default)]
 pub struct SessionStreams {
     streams: Arc<Mutex<HashMap<String, Registered>>>,
+    /// Who watches what goes out through the streams this handle hands out.
+    watch: Option<Arc<Watch>>,
 }
 
 struct Registered {
@@ -231,11 +332,35 @@ impl SessionStreams {
     /// The session's current stream, if one is open.
     #[must_use]
     pub fn get(&self, session: &str) -> Option<Peer> {
-        self.lock()
+        let mut peer = self
+            .lock()
             .get(session)
             .map(|r| &r.peer)
             .filter(|p| p.is_open())
-            .cloned()
+            .cloned()?;
+        if self.watch.is_some() {
+            peer.watch.clone_from(&self.watch);
+        }
+        Some(peer)
+    }
+
+    /// This registry, handing out streams that report what goes out
+    /// through them to `observer` (see [`Peer::observed_by`]). Clones still
+    /// share the registry.
+    #[must_use]
+    pub fn observed_by(
+        mut self,
+        observer: Arc<dyn PeerObserver>,
+        network: Option<NetworkFacts>,
+        version: Option<ProtocolVersion>,
+    ) -> Self {
+        self.watch = Some(Watch::adding(
+            self.watch.as_ref(),
+            observer,
+            network,
+            version,
+        ));
+        self
     }
 
     /// End `session`'s stream, if it has one: the session is over (the client
@@ -356,5 +481,117 @@ mod tests {
         assert!(close.is_cancelled());
         assert!(streams.get("s-3").is_none());
         streams.close("s-3");
+    }
+
+    /// Records each message an observed peer sends and how it ended, and
+    /// stamps `_meta` with its name.
+    struct Recorder(Arc<Mutex<Vec<String>>>, &'static str);
+
+    struct Recorded(Arc<Mutex<Vec<String>>>, String);
+
+    impl PeerObserver for Recorder {
+        fn start(&self, request: &crate::OutboundRequest<'_>) -> Box<dyn PeerScope> {
+            let what = format!(
+                "{} {} {}",
+                self.1,
+                request.method,
+                request.network.map_or("-", |n| n.transport)
+            );
+            self.0.lock().push(format!("start {what}"));
+            Box::new(Recorded(self.0.clone(), what))
+        }
+    }
+
+    impl PeerScope for Recorded {
+        fn meta(&self) -> serde_json::Map<String, Value> {
+            let mut meta = serde_json::Map::new();
+            meta.insert("by".into(), Value::String(self.1.clone()));
+            meta
+        }
+
+        fn finish(self: Box<Self>, outcome: Result<&Value, &McpError>) {
+            let how = if outcome.is_ok() { "ok" } else { "failed" };
+            self.0.lock().push(format!("end {} {how}", self.1));
+        }
+    }
+
+    /// Every way a notification leaves an observed peer reaches every
+    /// observer, its `_meta` carries what the first one added, and a
+    /// request is the caller's to watch.
+    #[tokio::test]
+    async fn an_observed_peer_reports_what_it_sends() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, mut rx) = mpsc::channel(1);
+        let peer = Peer::new("conn", &tx)
+            .observed_by(
+                Arc::new(Recorder(seen.clone(), "a")),
+                Some(NetworkFacts::pipe()),
+                None,
+            )
+            .observed_by(Arc::new(Recorder(seen.clone(), "b")), None, None);
+
+        peer.send(note()).await.expect("open");
+        let JsonRpcMessage::Notification(sent) = rx.recv().await.unwrap() else {
+            panic!("a notification")
+        };
+        assert_eq!(sent.params.unwrap()["_meta"]["by"], "a ping pipe");
+        peer.reserve().await.unwrap().send(note());
+        rx.recv().await.unwrap();
+        assert_eq!(peer.offer(note()), Delivery::Queued);
+        assert_eq!(peer.offer(note()), Delivery::Dropped);
+        rx.recv().await.unwrap();
+        // A response isn't watched; a request is watched by its sender.
+        peer.send(turbomcp_core::JsonRpcResponse::success(1, Value::Null).into())
+            .await
+            .unwrap();
+        let mut params = None;
+        let scope = peer
+            .observe(Some(&RequestId::from(7)), "roots/list", &mut params)
+            .expect("watched");
+        assert_eq!(params.unwrap()["_meta"]["by"], "a roots/list pipe");
+        scope.finish(Ok(&Value::Null));
+        drop(tx);
+        assert_eq!(peer.send(note()).await, Err(PeerClosed));
+
+        let pairs = |end: &str| {
+            [
+                format!("end a ping pipe {end}"),
+                format!("end b ping pipe {end}"),
+            ]
+        };
+        let seen = seen.lock().clone();
+        let count = |event: &String| seen.iter().filter(|s| *s == event).count();
+        // Sent, reserved, offered: three ended well; dropped and closed, two not.
+        for event in pairs("ok") {
+            assert_eq!(count(&event), 3, "{seen:#?}");
+        }
+        for event in pairs("failed") {
+            assert_eq!(count(&event), 2, "{seen:#?}");
+        }
+        assert_eq!(
+            count(&"end a roots/list pipe ok".to_owned()),
+            1,
+            "{seen:#?}"
+        );
+        assert!(!seen.iter().any(|s| s.contains("(response)")), "{seen:#?}");
+        assert_eq!(seen.len(), 2 * 2 * 6, "{seen:#?}");
+    }
+
+    /// A stream handed out by an observed registry is observed.
+    #[tokio::test]
+    async fn an_observed_registry_hands_out_observed_streams() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let streams = SessionStreams::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let _guard = streams.register("s", Peer::new("get", &tx), CancellationToken::new());
+        let observed =
+            streams
+                .clone()
+                .observed_by(Arc::new(Recorder(seen.clone(), "a")), None, None);
+        observed.get("s").unwrap().send(note()).await.unwrap();
+        rx.recv().await.unwrap();
+        streams.get("s").unwrap().send(note()).await.unwrap();
+        rx.recv().await.unwrap();
+        assert_eq!(*seen.lock(), ["start a ping -", "end a ping - ok"]);
     }
 }

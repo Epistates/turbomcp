@@ -3,8 +3,10 @@
 //! `turbomcp_client::RequestObserver`; a server's is [`PeerObserver`], which
 //! watches what goes to the client through a [`Peer`](crate::Peer).
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
-use turbomcp_core::{ProtocolVersion, RequestId};
+use turbomcp_core::{McpError, ProtocolVersion, RequestId};
 
 use crate::NetworkFacts;
 
@@ -55,6 +57,108 @@ impl<'a> OutboundRequest<'a> {
     pub fn with_network(mut self, network: Option<&'a NetworkFacts>) -> Self {
         self.network = network;
         self
+    }
+}
+
+/// Watches the requests and notifications a server sends its client
+/// through a [`Peer`](crate::Peer): sampling, elicitation and roots requests,
+/// log messages, progress, list changes. The server's counterpart of the
+/// client's `RequestObserver`; a peer reports to it once
+/// [`Peer::observed_by`](crate::Peer::observed_by) attaches it.
+pub trait PeerObserver: Send + Sync {
+    /// `request` is about to go out. The scope returned sees how it ends: a
+    /// request when the client's answer arrives, a notification once it is
+    /// queued on the connection.
+    fn start(&self, request: &OutboundRequest<'_>) -> Box<dyn PeerScope>;
+}
+
+/// One observed request or notification a server sends, from
+/// [`PeerObserver::start`]. Dropped without [`finish`](Self::finish), it was
+/// abandoned (the handler waiting on it was cancelled).
+pub trait PeerScope: Send {
+    /// Entries to add to the message's `params._meta`: trace context, say.
+    /// An entry the message already has is left as the server set it.
+    fn meta(&self) -> Map<String, Value> {
+        Map::new()
+    }
+
+    /// It ended with `outcome`: the client's result, or why there is none
+    /// (the client's own error is an [`McpError::Rpc`] with its code). A
+    /// notification ends with `Ok(&Value::Null)` once it is queued.
+    fn finish(self: Box<Self>, outcome: Result<&Value, &McpError>);
+}
+
+/// The observers a [`Peer`](crate::Peer) reports to, and what they are told
+/// about the connection.
+#[derive(Clone)]
+pub(crate) struct Watch {
+    observers: Vec<Arc<dyn PeerObserver>>,
+    network: Option<NetworkFacts>,
+    version: Option<ProtocolVersion>,
+}
+
+impl core::fmt::Debug for Watch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Watch")
+            .field("observers", &self.observers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Watch {
+    /// `watch` with `observer` added; the first observer's facts stay.
+    pub(crate) fn adding(
+        watch: Option<&Arc<Self>>,
+        observer: Arc<dyn PeerObserver>,
+        network: Option<NetworkFacts>,
+        version: Option<ProtocolVersion>,
+    ) -> Arc<Self> {
+        let mut watch = watch.map_or_else(
+            || Self {
+                observers: Vec::new(),
+                network,
+                version,
+            },
+            |w| Self::clone(w),
+        );
+        watch.observers.push(observer);
+        Arc::new(watch)
+    }
+
+    /// Start every observer on a request (with its `id`) or notification for
+    /// `method`, merging their `_meta` entries into `params`.
+    pub(crate) fn start(
+        &self,
+        id: Option<&RequestId>,
+        method: &str,
+        params: &mut Option<Value>,
+    ) -> Box<dyn PeerScope> {
+        let scopes: Vec<Box<dyn PeerScope>> = self
+            .observers
+            .iter()
+            .map(|observer| {
+                observer.start(
+                    &OutboundRequest::new(id, method, params.as_ref().and_then(Value::as_object))
+                        .with_protocol_version(self.version.as_ref())
+                        .with_network(self.network.as_ref()),
+                )
+            })
+            .collect();
+        for scope in &scopes {
+            merge_meta(params, scope.meta());
+        }
+        Box::new(Scopes(scopes))
+    }
+}
+
+/// Every observer's scope for one message.
+struct Scopes(Vec<Box<dyn PeerScope>>);
+
+impl PeerScope for Scopes {
+    fn finish(self: Box<Self>, outcome: Result<&Value, &McpError>) {
+        for scope in self.0 {
+            scope.finish(outcome);
+        }
     }
 }
 

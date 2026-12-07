@@ -56,7 +56,7 @@ pub use middleware::{
     BoxError, MapBoxError, MapBoxErrorLayer, Timeout, TimeoutLayer, Tracing, TracingLayer,
 };
 pub use network::NetworkFacts;
-pub use observe::OutboundRequest;
+pub use observe::{OutboundRequest, PeerObserver, PeerScope};
 pub use peer::{Delivery, Peer, PeerClosed, Reserved};
 #[cfg(feature = "governor")]
 #[cfg_attr(docsrs, doc(cfg(feature = "governor")))]
