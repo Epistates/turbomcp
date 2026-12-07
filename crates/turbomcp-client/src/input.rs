@@ -12,10 +12,11 @@
 //! - On Streamable HTTP, a request arrives on its originating call's POST
 //!   stream, which the transport reports ([`RelatedRequest`]).
 //! - Where nothing says (stdio, WebSocket), a request is the only in-flight
-//!   call's if there is exactly one. With several in flight and per-call
-//!   handlers among them, the request is answered by the client's own
-//!   handler if it has one, and refused otherwise: guessing would show one
-//!   caller's question to another.
+//!   call's if there is exactly one and it is the call with its own
+//!   handlers. Otherwise, the request is answered by the client's own
+//!   handler if it has one, and refused if not: guessing would show one
+//!   caller's question to another. A call that became a `2025-11-25` task
+//!   gets its task's requests only through their `related-task` metadata.
 //!
 //! [`RelatedRequest`]: turbomcp_service::RelatedRequest
 
@@ -127,23 +128,28 @@ impl InputRoutes {
     }
 
     /// Who answers a request that arrived `related` to one of ours or to
-    /// one of our tasks (when the transport or its metadata could tell), with
-    /// `in_flight` requests of ours pending.
+    /// one of our tasks (when the transport or its metadata could tell).
+    /// `only_pending` is our one request in flight, if exactly one is.
+    ///
+    /// With nothing to go on, the request is the only call's when that call
+    /// is in flight and holds the only route. A task's route never qualifies:
+    /// between polls its call has nothing in flight, so the one request
+    /// pending is someone else's.
     pub(crate) fn answerer(
         &self,
         related: &[RouteKey],
         global: &ClientHandlers,
-        in_flight: usize,
+        only_pending: Option<&RequestId>,
     ) -> Answerer {
         let routes = self.routes();
         if routes.is_empty() {
             return Answerer::Handlers(global.clone());
         }
         let call = if related.is_empty() {
-            if routes.len() == 1 && in_flight == 1 {
-                routes.values().next()
-            } else {
-                return Answerer::Ambiguous;
+            let only = only_pending.map(|id| RouteKey::Request(id.clone()));
+            match only.as_ref().and_then(|key| routes.get(key)) {
+                Some(call) if routes.len() == 1 => Some(call),
+                _ => return Answerer::Ambiguous,
             }
         } else {
             related.iter().find_map(|key| routes.get(key))

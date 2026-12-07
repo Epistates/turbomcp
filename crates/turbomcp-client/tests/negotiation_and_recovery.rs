@@ -238,6 +238,47 @@ async fn header_mismatch_retry_case(mismatch_code: i64) {
     assert_eq!(lists.load(SeqCst), 1, "exactly one schema refresh");
 }
 
+/// Calls that hit a HeaderMismatch together share one `tools/list` before
+/// each retries. Each used to run its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_header_mismatches_share_one_refresh() {
+    let lists = Arc::new(AtomicUsize::new(0));
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    {
+        let lists = Arc::clone(&lists);
+        spawn_scripted(server_io, move |method, _| match method {
+            "server/discover" => Some(discover_ok()),
+            "tools/list" => {
+                lists.fetch_add(1, SeqCst);
+                Some(json!({ "result": {
+                    "tools": [], "resultType": "complete",
+                    "cacheScope": "private", "ttlMs": 0
+                }}))
+            }
+            // Stale headers until the client has listed the tools again.
+            "tools/call" if lists.load(SeqCst) == 0 => {
+                Some(json!({ "error": { "code": -32020, "message": "header mismatch" } }))
+            }
+            "tools/call" => Some(json!({ "result": {
+                "content": [{ "type": "text", "text": "ok" }],
+                "resultType": "complete"
+            }})),
+            other => panic!("unexpected method from client: {other}"),
+        });
+    }
+
+    let client = ClientBuilder::new("hm", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateless)
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    let calls = (0..10).map(|_| client.call_tool("echo", Map::new()));
+    for outcome in futures::future::join_all(calls).await {
+        assert!(!outcome.expect("each retry succeeds").is_error);
+    }
+    assert_eq!(lists.load(SeqCst), 1, "one refresh for every mismatch");
+}
+
 // ---- MRTR edges -----------------------------------------------------------------
 
 fn input_required_body(requests: Value) -> Value {
@@ -1266,4 +1307,246 @@ async fn a_panicking_notification_handler_keeps_getting_notifications() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(*spy.seen.lock().unwrap(), vec!["after".to_owned()]);
+}
+
+/// A call made with its own handlers that became a `2025-11-25` task holds
+/// a route for the task while it polls. A server request nothing attributes
+/// (stdio, no `related-task`) that arrives while another caller's plain call
+/// is the only one in flight is not the task's: it goes to the client's own
+/// handler. It used to go to the task's handler, which showed one caller's
+/// question to another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_route_does_not_answer_another_callers_question() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let task_started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&task_started);
+    tokio::spawn(async move {
+        let (rd, mut wr) = split(server_io);
+        let mut lines = BufReader::new(rd).lines();
+        let mut other_call: Option<Value> = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).expect("valid json");
+            let reply =
+                |result: Value| json!({ "jsonrpc": "2.0", "id": frame["id"], "result": result });
+            let working = json!({
+                "taskId": "t-1", "status": "working",
+                "createdAt": "2026-10-16T00:00:00Z",
+                "lastUpdatedAt": "2026-10-16T00:00:00Z",
+                "ttl": 600_000, "pollInterval": 60_000,
+            });
+            let out = match frame.get("method").and_then(Value::as_str) {
+                Some("initialize") => vec![reply(json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {
+                        "tools": {},
+                        "tasks": { "requests": { "tools": { "call": {} } } },
+                    },
+                    "serverInfo": { "name": "two-callers", "version": "1.0" }
+                }))],
+                Some("tools/list") => vec![reply(json!({ "tools": [
+                    {
+                        "name": "long",
+                        "inputSchema": { "type": "object" },
+                        "execution": { "taskSupport": "optional" },
+                    },
+                    { "name": "other", "inputSchema": { "type": "object" } },
+                ]}))],
+                Some("tools/call") if frame["params"]["name"] == "long" => {
+                    vec![reply(json!({ "task": working }))]
+                }
+                Some("tools/call") => {
+                    // The other caller's call asks a question nothing ties
+                    // to it, and answers once the question is answered.
+                    other_call = Some(frame["id"].clone());
+                    vec![json!({
+                        "jsonrpc": "2.0", "id": "e-2", "method": "elicitation/create",
+                        "params": {
+                            "message": "Who?",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": { "who": { "type": "string" } },
+                            },
+                        },
+                    })]
+                }
+                Some("tasks/get") => vec![reply(working)],
+                Some(_) => vec![reply(json!({}))],
+                // The client's answer to `e-2`.
+                None => match other_call.take() {
+                    Some(id) => vec![json!({ "jsonrpc": "2.0", "id": id, "result": {
+                        "content": [{ "type": "text", "text": frame["result"]["content"]["who"] }],
+                    }})],
+                    None => continue,
+                },
+            };
+            for frame in out {
+                wr.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            }
+            if frame["params"]["name"] == "long" {
+                started.notify_one();
+            }
+        }
+    });
+
+    let client = ClientBuilder::new("two-callers", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_elicitation(Answerer("global"))
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    // Caller X: a task with its own elicitation handler, polling slowly.
+    let task = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .call_tool_with(
+                    "long",
+                    Map::new(),
+                    &turbomcp_client::CallOptions::new()
+                        .with_elicitation(Answerer("call"))
+                        .with_task(Some(600_000)),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), task_started.notified())
+        .await
+        .expect("the task starts");
+    // Let the task's driver register its route and settle into polling.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Caller Y: a plain call, the only request in flight.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool("other", Map::new()),
+    )
+    .await
+    .expect("the other call finishes")
+    .expect("a result");
+    task.abort();
+    assert_eq!(result.text_content().as_deref(), Some("global"));
+}
+
+/// A handler that never answers holds one of the client's few slots for
+/// server requests. Past the input timeout the server gets `-32603` and the
+/// handler is stopped, rather than the slot staying taken until the server
+/// thinks to cancel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_request_unanswered_past_the_input_timeout_is_refused() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let answered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    {
+        let answered = Arc::clone(&answered);
+        tokio::spawn(async move {
+            let (rd, mut wr) = split(server_io);
+            let mut lines = BufReader::new(rd).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                match frame.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": frame["id"], "result": {
+                            "protocolVersion": "2025-11-25", "capabilities": {},
+                            "serverInfo": { "name": "s", "version": "1" }
+                        }});
+                        wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                    Some("notifications/initialized") => {
+                        let ask = json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "elicitation/create",
+                            "params": { "mode": "form", "message": "?",
+                                "requestedSchema": { "type": "object", "properties": {} } } });
+                        wr.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+                    }
+                    None if frame.get("id").is_some() => answered.lock().unwrap().push(frame),
+                    _ => {}
+                }
+            }
+        });
+    }
+    let hangs = Hangs::default();
+    let _client = ClientBuilder::new("impatient", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_input_timeout(Duration::from_millis(200))
+        .with_elicitation(hangs.clone())
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while answered.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let answered = answered.lock().unwrap().clone();
+    assert_eq!(answered.len(), 1, "the server gets an answer");
+    assert_eq!(answered[0]["id"], "srv-1");
+    assert_eq!(answered[0]["error"]["code"], -32603);
+    assert_eq!(hangs.started.load(SeqCst), 1, "the handler ran");
+    assert_eq!(hangs.finished.load(SeqCst), 0, "and was stopped");
+}
+
+/// No roots, answered at once.
+struct NoRoots;
+
+#[async_trait]
+impl RootsHandler for NoRoots {
+    async fn list_roots(
+        &self,
+        _ctx: &turbomcp_client::HandlerContext,
+    ) -> Result<neutral::ListRootsResult, ClientError> {
+        Ok(neutral::ListRootsResult::default())
+    }
+}
+
+/// An error with no id answers a frame the server couldn't read. When the
+/// last frame the client wrote was its reply to a server request, the error
+/// is about that reply, not about the one call in flight: the call waits for
+/// its own answer. It used to fail with the reply's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_less_error_after_a_reply_does_not_fail_the_call_in_flight() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (rd, mut wr) = split(server_io);
+        let mut lines = BufReader::new(rd).lines();
+        let mut call: Option<Value> = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).expect("valid json");
+            let out = match frame.get("method").and_then(Value::as_str) {
+                Some("initialize") => {
+                    vec![json!({ "jsonrpc": "2.0", "id": frame["id"], "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "picky", "version": "1.0" }
+                    }})]
+                }
+                Some("tools/call") => {
+                    call = Some(frame["id"].clone());
+                    vec![json!({ "jsonrpc": "2.0", "id": "r-1", "method": "roots/list" })]
+                }
+                Some(_) => continue,
+                // The client's reply to `r-1`, which this server "can't read".
+                None => {
+                    let Some(id) = call.take() else { continue };
+                    vec![
+                        json!({ "jsonrpc": "2.0", "id": null,
+                            "error": { "code": -32700, "message": "Parse error" } }),
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {
+                            "content": [{ "type": "text", "text": "done" }],
+                        }}),
+                    ]
+                }
+            };
+            for frame in out {
+                wr.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let client = ClientBuilder::new("picky", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_roots(NoRoots)
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), client.call_tool("slow", Map::new()))
+        .await
+        .expect("the call is answered")
+        .expect("by its own answer");
+    assert_eq!(result.text_content().as_deref(), Some("done"));
 }

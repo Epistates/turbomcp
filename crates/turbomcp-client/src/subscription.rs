@@ -172,6 +172,11 @@ impl SubscriptionRoutes {
         )
     }
 
+    /// Whether `id` is a listen request of ours that is still open.
+    pub(crate) fn contains(&self, id: &RequestId) -> bool {
+        self.routes.lock().contains_key(id)
+    }
+
     /// Deliver a notification that names a live subscription to its handle.
     /// The acknowledgement itself is not an event: it completes the listen
     /// request.

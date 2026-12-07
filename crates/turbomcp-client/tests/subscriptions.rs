@@ -599,3 +599,103 @@ async fn a_server_teardown_ends_the_subscription() {
         Some(turbomcp_client::SubscriptionEnd::Closed)
     );
 }
+
+/// An acknowledgement that names a request which isn't a
+/// `subscriptions/listen` completes nothing: that request still gets its own
+/// answer. It used to be resolved with the acknowledgement as its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_acknowledgement_naming_another_request_completes_nothing() {
+    let client = connect(None, |method, frame| match method {
+        "tools/list" => vec![
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": { "io.modelcontextprotocol/subscriptionId": frame["id"] },
+                    "notifications": {}
+                }
+            }),
+            result_for(
+                frame,
+                json!({
+                    "tools": [{ "name": "a", "inputSchema": { "type": "object" } }],
+                    "resultType": "complete", "cacheScope": "private", "ttlMs": 0
+                }),
+            ),
+        ],
+        other => panic!("unexpected method {other}"),
+    })
+    .await;
+
+    let tools = client
+        .list_tools(None)
+        .await
+        .expect("the request's own answer");
+    assert_eq!(tools.tools.len(), 1);
+}
+
+/// An acknowledgement whose `notifications` doesn't decode fails `listen`,
+/// and the client still cancels the subscription the acknowledgement opened.
+/// It used to return the error and leave the server holding the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listen_whose_acknowledgement_does_not_decode_is_cancelled() {
+    let listen_id = Arc::new(Mutex::new(Value::Null));
+    let cancelled = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (id_slot, seen) = (Arc::clone(&listen_id), Arc::clone(&cancelled));
+    let client = connect(None, move |method, frame| match method {
+        "subscriptions/listen" => {
+            *id_slot.lock().unwrap() = frame["id"].clone();
+            vec![json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": { "io.modelcontextprotocol/subscriptionId": frame["id"] },
+                    "notifications": "everything"
+                }
+            })]
+        }
+        "notifications/cancelled" => {
+            seen.lock()
+                .unwrap()
+                .push(frame["params"]["requestId"].clone());
+            vec![]
+        }
+        other => panic!("unexpected method {other}"),
+    })
+    .await;
+
+    let err = client
+        .listen(neutral::SubscriptionFilter::all_list_changed())
+        .await
+        .expect_err("an acknowledgement that doesn't decode fails the listen");
+    assert!(matches!(err, ClientError::Decode(_)), "{err:?}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cancelled.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *cancelled.lock().unwrap(),
+        vec![listen_id.lock().unwrap().clone()],
+        "the subscription is cancelled"
+    );
+}
+
+/// `with_log_level` asks for log messages; a server that refuses
+/// `logging/setLevel` still gets connected to, without them. The refusal
+/// used to fail the whole `connect`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_log_level_does_not_fail_the_connection() {
+    let client = connect_legacy(
+        ClientBuilder::new("logger", "1.0.0").with_log_level(LogLevel::Info),
+        |method, frame| match method {
+            "logging/setLevel" => vec![json!({
+                "jsonrpc": "2.0", "id": frame["id"],
+                "error": { "code": -32603, "message": "logging is broken" }
+            })],
+            "tools/list" => vec![result_for(frame, json!({ "tools": [] }))],
+            other => panic!("unexpected method {other}"),
+        },
+    )
+    .await;
+    assert!(client.list_tools(None).await.unwrap().tools.is_empty());
+}

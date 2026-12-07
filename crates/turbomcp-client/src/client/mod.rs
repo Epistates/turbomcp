@@ -155,6 +155,9 @@ pub struct Client {
     /// mirrors, its `taskSupport`, and its compiled `outputSchema`. Consulted
     /// on every `call_tool`.
     tools: Arc<Mutex<ToolCatalog>>,
+    /// Held while the client lists tools on its own, so callers that need
+    /// the catalog at once share one listing.
+    relisting: Arc<tokio::sync::Mutex<()>>,
     /// Bounds the `tasks/cancel` requests sent for abandoned tasks, which go
     /// out on tasks of their own (see `CancelTaskOnDrop`).
     abandoned: Arc<tokio::sync::Semaphore>,
@@ -522,6 +525,13 @@ impl Client {
             catalog.previous = std::mem::take(&mut catalog.facts);
         }
         catalog.generation = generation;
+        catalog.epoch += 1;
+        // A first page with no next one is the whole catalog; a first page
+        // with more after it leaves the facts partial until the caller (who
+        // is paging by hand) says otherwise.
+        if reset {
+            catalog.listed = result.next_cursor.is_none().then_some(generation);
+        }
         for name in rejected {
             catalog.facts.remove(&name);
         }
@@ -625,6 +635,7 @@ impl Client {
         catalog.previous = std::mem::replace(&mut catalog.facts, staged);
         catalog.generation = generation;
         catalog.listed = Some(generation);
+        catalog.epoch += 1;
         Ok(tools)
     }
 
@@ -657,7 +668,7 @@ impl Client {
         options: &CallOptions,
     ) -> ClientResult<neutral::CallToolResult> {
         let name = name.into();
-        self.run(options, self.call_tool_inner(&name, &arguments, options))
+        self.run(options, self.call_tool_inner(&name, arguments, options))
             .await
     }
 
@@ -729,7 +740,7 @@ impl Client {
         self.run(options, async {
             let task = Some(options.task.flatten());
             let v = self
-                .call_tool_answer(&name, &arguments, options, task)
+                .call_tool_answer(&name, arguments, options, task)
                 .await?;
             match created_task(&v) {
                 Some(task_id) => Ok(Detached::Task(Box::new(ToolTask::new(
@@ -758,7 +769,7 @@ impl Client {
     async fn call_tool_inner(
         &self,
         name: &str,
-        arguments: &Map<String, Value>,
+        arguments: Map<String, Value>,
         options: &CallOptions,
     ) -> ClientResult<neutral::CallToolResult> {
         let v = self
@@ -773,7 +784,7 @@ impl Client {
     async fn call_tool_answer(
         &self,
         name: &str,
-        arguments: &Map<String, Value>,
+        arguments: Map<String, Value>,
         options: &CallOptions,
         task: Option<Option<i64>>,
     ) -> ClientResult<Value> {
@@ -785,21 +796,35 @@ impl Client {
             None => json!({}),
         });
         let task = self.task_augmentation(name, task.as_ref()).await?;
-        let build = |client: &Self| {
+        let build = |client: &Self, arguments: Map<String, Value>| {
             let (mut params, facts) = client.tool_call_params(name, arguments);
             if let Some(task) = &task {
                 params.insert("task".into(), task.clone());
             }
             (params, facts)
         };
-        let (params, facts) = build(self);
+        // Arguments can be large. Only `2026-07-28` may answer a mismatch
+        // that calls for sending them again (below), so only there is a copy
+        // kept.
+        let (first, retry) = if self.version == ProtocolVersion::V2026_07_28 {
+            (arguments.clone(), Some(arguments))
+        } else {
+            (arguments, None)
+        };
+        // What the catalog looked like when this call's mirrors were built.
+        let epoch = self.tools.lock().epoch;
+        let (params, facts) = build(self, first);
         let v = match self
             .mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
             .await
         {
             // HeaderMismatch: our mirror headers may be built from a stale
             // schema. Per the transports spec, refresh `tools/list` (which
-            // rebuilds the header cache) and retry once. Re-issuing is safe
+            // rebuilds the header cache) and retry once. Calls that hit it
+            // together share the refresh, and one that finds the catalog
+            // already learned again since it was sent just retries. A failed
+            // refresh is logged, and the retry's own answer is what the
+            // caller sees. Re-issuing is safe
             // only because a mismatch is refused before the tool runs — which
             // is why this is keyed to the one spec-allocated code, on the one
             // revision that has mirror headers. `-32001` (the RC's number) is
@@ -807,7 +832,8 @@ impl Client {
             // treating that as a header problem ran the tool a second time.
             Err(e)
                 if self.version == ProtocolVersion::V2026_07_28
-                    && e.rpc_code() == Some(codes::HEADER_MISMATCH) =>
+                    && e.rpc_code() == Some(codes::HEADER_MISMATCH)
+                    && let Some(arguments) = retry =>
             {
                 let code = e.rpc_code().unwrap_or_default();
                 tracing::warn!(
@@ -815,9 +841,8 @@ impl Client {
                     code,
                     "HeaderMismatch; refreshing tools/list and retrying once"
                 );
-                self.clear_response_cache();
-                self.list_all_tools().await?;
-                let (params, facts) = build(self);
+                self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
+                let (params, facts) = build(self, arguments);
                 self.mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
                     .await?
             }
@@ -853,11 +878,16 @@ impl Client {
         // way is a `-32601` for a tool the server lists.
         // A tool missing from a complete listing that's still current isn't
         // learned by listing again: that cost a full listing on every call.
+        // A listing that fails leaves the support unknown, and the call goes
+        // out plain rather than failing over a catalog it didn't ask for.
         let support = match known(self) {
             Some(support) => support,
             None if self.listed_completely() => None,
             None => {
-                self.list_all_tools().await?;
+                self.relist_tools(|catalog, generation| {
+                    catalog.listed != Some(generation) && catalog.failed != Some(generation)
+                })
+                .await;
                 known(self).flatten()
             }
         };
@@ -900,7 +930,7 @@ impl Client {
         }
         let result: neutral::CallToolResult =
             self.decode::<v0728::CallToolResult, legacy::CallToolResult, _>(v)?;
-        self.check_output(name, &result)?;
+        self.check_output(name, &result).await?;
         Ok(result)
     }
 
@@ -911,7 +941,11 @@ impl Client {
         task_id: &str,
         tool: Option<&str>,
     ) -> ClientResult<neutral::CallToolResult> {
-        let current = self.task_get_raw(task_id).await?;
+        let current = self
+            .retrying(None, std::time::Instant::now(), || {
+                self.task_get_raw(task_id)
+            })
+            .await?;
         let v = if self.version == ProtocolVersion::V2026_07_28 {
             self.drive_task(current, false, None).await?
         } else {
@@ -920,7 +954,7 @@ impl Client {
         let result: neutral::CallToolResult =
             self.decode::<v0728::CallToolResult, legacy::CallToolResult, _>(v)?;
         if let Some(tool) = tool {
-            self.check_output(tool, &result)?;
+            self.check_output(tool, &result).await?;
         }
         Ok(result)
     }
@@ -933,7 +967,15 @@ impl Client {
     /// trusts the schema downstream, which is usually a model. A tool-level
     /// error (`isError`) carries no structured result and is left alone, as
     /// is a tool this client hasn't listed.
-    fn check_output(&self, name: &str, result: &neutral::CallToolResult) -> ClientResult<()> {
+    ///
+    /// The schema may be stale: a server redeployed with a new one need not
+    /// say so (a `2026-07-28` client hears of changes only by asking, and a
+    /// stateful server may not declare `listChanged`). So a violation lists
+    /// the tools again, once for everyone, and the result is held to what
+    /// the server lists now. The tool is not called again: the result is in
+    /// hand. A schema that listing again doesn't change is the server's to
+    /// fix, and its next violations are refused without a listing.
+    async fn check_output(&self, name: &str, result: &neutral::CallToolResult) -> ClientResult<()> {
         #[cfg(not(feature = "schema-validation"))]
         {
             let _ = (name, result);
@@ -944,21 +986,35 @@ impl Client {
             if result.is_error {
                 return Ok(());
             }
-            let Some(validator) = self.tool_facts(name).and_then(|facts| facts.output) else {
+            let Some((facts, epoch)) = self.tool_facts_at(name) else {
                 return Ok(());
             };
-            let violation = |reason: String| ClientError::OutputSchema {
-                tool: name.to_owned(),
-                reason,
+            let Some(validator) = facts.output else {
+                return Ok(());
             };
-            let structured = result.structured_content.as_ref().ok_or_else(|| {
-                violation(
-                    "the tool declares an outputSchema but returned no structuredContent".into(),
-                )
-            })?;
-            validator
-                .validate(structured)
-                .map_err(|e| violation(e.to_string()))
+            let Err(violation) = conforms(name, &validator, result) else {
+                return Ok(());
+            };
+            if facts.rechecked {
+                return Err(violation);
+            }
+            self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
+            let Some(fresh) = self.tool_facts(name).and_then(|facts| facts.output) else {
+                // No longer listed, or no longer declaring a schema.
+                return Ok(());
+            };
+            if !Arc::ptr_eq(&fresh, &validator) {
+                return conforms(name, &fresh, result);
+            }
+            if let Some(facts) = self.tools.lock().facts.get_mut(name)
+                && facts
+                    .output
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &validator))
+            {
+                facts.rechecked = true;
+            }
+            Err(violation)
         }
     }
 
@@ -971,7 +1027,7 @@ impl Client {
     fn tool_call_params(
         &self,
         name: &str,
-        arguments: &Map<String, Value>,
+        arguments: Map<String, Value>,
     ) -> (Map<String, Value>, Extensions) {
         let mut mirrors = std::collections::BTreeMap::new();
         if let Some(facts) = self.tool_facts(name) {
@@ -992,7 +1048,7 @@ impl Client {
 
         let mut params = Map::new();
         params.insert("name".into(), json!(name));
-        params.insert("arguments".into(), Value::Object(arguments.clone()));
+        params.insert("arguments".into(), Value::Object(arguments));
         let mut facts = Extensions::new();
         if !mirrors.is_empty() {
             facts.insert(ParamHeaders(mirrors));
@@ -1384,4 +1440,24 @@ impl Client {
             .await?;
         self.decode::<v0728::CompleteResult, legacy::CompleteResult, _>(v)
     }
+}
+
+/// Whether `result`'s structured content conforms to `validator`, the
+/// compiled `outputSchema` of tool `name`.
+#[cfg(feature = "schema-validation")]
+fn conforms(
+    name: &str,
+    validator: &jsonschema::Validator,
+    result: &neutral::CallToolResult,
+) -> ClientResult<()> {
+    let violation = |reason: String| ClientError::OutputSchema {
+        tool: name.to_owned(),
+        reason,
+    };
+    let structured = result.structured_content.as_ref().ok_or_else(|| {
+        violation("the tool declares an outputSchema but returned no structuredContent".into())
+    })?;
+    validator
+        .validate(structured)
+        .map_err(|e| violation(e.to_string()))
 }
