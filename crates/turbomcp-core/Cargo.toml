@@ -26,7 +26,9 @@ tokio-util = { workspace = true, optional = true }
 sonic-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = { version = "1.0.157", features = ["std"] }
+# `raw_value` is off in TurboMCP but on in many applications; the codec
+# tests run with it so the RUSTSEC-2026-0650 regression test is live.
+serde_json = { version = "1.0.157", features = ["std", "raw_value"] }
 
 [features]
 default = ["std"]
