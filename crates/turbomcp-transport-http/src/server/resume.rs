@@ -119,15 +119,18 @@ struct StreamLog {
     finished: Option<(Instant, u64)>,
     /// The serialized size of `events`.
     bytes: usize,
+    /// Its place in [`Logs::created`].
+    created: u64,
 }
 
 impl StreamLog {
-    fn new() -> Self {
+    fn new(created: u64) -> Self {
         Self {
             events: VecDeque::new(),
             dropped_through: 0,
             finished: None,
             bytes: 0,
+            created,
         }
     }
 
@@ -145,20 +148,23 @@ impl StreamLog {
     }
 }
 
-/// Every stream, by session, with the finished ones in the order they
-/// finished.
+/// Every stream, by session, in the order they were created, with the
+/// finished ones also in the order they finished.
 ///
-/// That order is what the bounds evict by, oldest first, and what retention
-/// expires. Keeping it is what makes making room a lookup at the front
-/// rather than a scan of every stream under the lock: a full store (10,000
-/// streams by default, which a busy session fills in about a second) paid
-/// that scan on every new stream.
+/// Those orders are what the bounds evict by, oldest first, and what
+/// retention expires. Keeping them is what makes making room a lookup at the
+/// front rather than a scan of every stream under the lock: a full store
+/// (10,000 streams by default, which a busy session fills in about a second)
+/// paid that scan on every new stream. Each is keyed by a sequence number the
+/// stream keeps, so whichever way a stream leaves, [`Logs::remove`] takes it
+/// out of both, and neither holds more than the streams the store does.
 #[derive(Default)]
 struct Logs {
     sessions: HashMap<String, HashMap<String, StreamLog>>,
-    /// Order in which streams were created, for O(1) FIFO eviction when all
-    /// streams are still live.
-    order: VecDeque<(String, String)>,
+    /// Every stream by the order it was created, for evicting the oldest
+    /// when none has finished.
+    created: BTreeMap<u64, (String, String)>,
+    next_created: u64,
     /// The number of streams across every session.
     streams: usize,
     /// Finished streams by the order they finished. Completion times are
@@ -189,8 +195,14 @@ impl Logs {
         if streams.is_empty() {
             self.sessions.remove(session);
         }
+        self.forget(&log);
+    }
+
+    /// Take a stream that has left `sessions` out of the counts and orders.
+    fn forget(&mut self, log: &StreamLog) {
         self.streams -= 1;
         self.bytes -= log.bytes;
+        self.created.remove(&log.created);
         if let Some((_, order)) = log.finished {
             self.finished.remove(&order);
         }
@@ -202,6 +214,15 @@ impl Logs {
             return false;
         };
         // Popped from the order already; `remove` finds nothing left there.
+        self.remove(&session, &stream);
+        true
+    }
+
+    /// Remove the stream created first, if there is one.
+    fn remove_oldest(&mut self) -> bool {
+        let Some((_, (session, stream))) = self.created.pop_first() else {
+            return false;
+        };
         self.remove(&session, &stream);
         true
     }
@@ -313,19 +334,8 @@ impl InMemoryEventStore {
             logs.remove_oldest_finished();
         }
         while logs.streams >= self.max_streams {
-            if logs.remove_oldest_finished() {
-                continue;
-            }
-            // Every stream is still running: evict the oldest in O(1) amortized.
-            let mut evicted = false;
-            while let Some((session, stream)) = logs.order.pop_front() {
-                if logs.get(&session, &stream).is_some() {
-                    logs.remove(&session, &stream);
-                    evicted = true;
-                    break;
-                }
-            }
-            if !evicted {
+            // Every stream is still running: the oldest gives way.
+            if !logs.remove_oldest_finished() && !logs.remove_oldest() {
                 break;
             }
         }
@@ -405,18 +415,21 @@ impl EventStore for InMemoryEventStore {
                     }
                 }
                 self.make_room_for_a_stream(logs);
+                let created = logs.next_created;
+                logs.next_created += 1;
+                let log = StreamLog::new(created);
                 // The session's key is allocated once, not with every stream.
                 match logs.sessions.get_mut(session) {
                     Some(streams) => {
-                        streams.insert(stream.to_owned(), StreamLog::new());
+                        streams.insert(stream.to_owned(), log);
                     }
                     None => {
-                        let streams = HashMap::from([(stream.to_owned(), StreamLog::new())]);
+                        let streams = HashMap::from([(stream.to_owned(), log)]);
                         logs.sessions.insert(session.to_owned(), streams);
                     }
                 }
-                logs.order
-                    .push_back((session.to_owned(), stream.to_owned()));
+                logs.created
+                    .insert(created, (session.to_owned(), stream.to_owned()));
                 logs.streams += 1;
             }
             let Some(log) = logs.get_mut(session, stream) else {
@@ -519,12 +532,8 @@ impl EventStore for InMemoryEventStore {
             let Some(streams) = logs.sessions.remove(session) else {
                 return Ok(());
             };
-            logs.streams -= streams.len();
             for log in streams.into_values() {
-                logs.bytes -= log.bytes;
-                if let Some((_, order)) = log.finished {
-                    logs.finished.remove(&order);
-                }
+                logs.forget(&log);
             }
             Ok(())
         })
@@ -1162,10 +1171,44 @@ mod tests {
         let logs = store.lock();
         assert_eq!((logs.streams, logs.bytes), (0, 0));
         assert!(
-            logs.finished.is_empty(),
-            "a forgotten stream leaves the order too"
+            logs.finished.is_empty() && logs.created.is_empty(),
+            "a forgotten stream leaves the orders too"
         );
         assert!(logs.sessions.is_empty());
+    }
+
+    /// The creation order holds exactly the streams the store holds, however
+    /// each one left: a retention expiry, an eviction to make room, the
+    /// per-session cap, or its session being forgotten.
+    #[tokio::test]
+    async fn the_creation_order_holds_only_live_streams() {
+        let store = InMemoryEventStore::new()
+            .with_max_streams(4)
+            .with_max_streams_per_session(2)
+            .with_retention(Duration::ZERO);
+        let in_step = |store: &InMemoryEventStore| {
+            let logs = store.lock();
+            assert_eq!(logs.created.len(), logs.streams, "order and streams agree");
+        };
+        for round in 0..100 {
+            let session = format!("s{round}");
+            // Two streams, then a third past the per-session cap.
+            for stream in ["a", "b", "c"] {
+                store.append(&session, stream, 1, &note(1)).await.unwrap();
+                in_step(&store);
+            }
+            // One finishes and expires at once; the next new stream sweeps it.
+            store.complete(&session, "c").await.unwrap();
+            store.append(&session, "d", 1, &note(1)).await.unwrap();
+            in_step(&store);
+            if round % 2 == 0 {
+                store.forget_session(&session).await.unwrap();
+                in_step(&store);
+            }
+        }
+        let logs = store.lock();
+        assert!(logs.streams <= 4);
+        assert!(logs.created.len() <= 4, "{} entries", logs.created.len());
     }
 
     /// A held stream reaches the store only once published, whether that
