@@ -736,6 +736,142 @@ async fn a_subscription_through_the_gateway_reaches_the_upstream() {
     }
 }
 
+/// Ends the first `subscriptions/listen` stream that watches `config://app`
+/// gracefully, shortly after it opens, as a load balancer closing an idle
+/// response or a server shedding its streams would. Counts the streams
+/// that watch it.
+#[derive(Clone)]
+struct EndFirstWatch<S> {
+    inner: S,
+    watches: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<S> tower::Layer<S> for EndFirstWatch<()> {
+    type Service = EndFirstWatch<S>;
+
+    fn layer(&self, inner: S) -> EndFirstWatch<S> {
+        EndFirstWatch {
+            inner,
+            watches: Arc::clone(&self.watches),
+        }
+    }
+}
+
+impl<S> tower::Service<turbomcp::McpRequest> for EndFirstWatch<S>
+where
+    S: tower::Service<
+            turbomcp::McpRequest,
+            Response = Option<turbomcp::JsonRpcMessage>,
+            Error = turbomcp::ProtocolError,
+        >,
+    S::Future: Send + 'static,
+{
+    type Response = Option<turbomcp::JsonRpcMessage>;
+    type Error = turbomcp::ProtocolError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: turbomcp::McpRequest) -> Self::Future {
+        let end = match &req.message {
+            turbomcp::JsonRpcMessage::Request(r)
+                if r.method == "subscriptions/listen"
+                    && r.params
+                        .as_ref()
+                        .is_some_and(|p| p.to_string().contains("config://app"))
+                    && self.watches.fetch_add(1, Ordering::SeqCst) == 0 =>
+            {
+                Some(r.id.clone())
+            }
+            _ => None,
+        };
+        let call = self.inner.call(req);
+        Box::pin(async move {
+            match end {
+                // The server answers a listen request only to end its
+                // stream: acknowledged, it says nothing more.
+                Some(id) => {
+                    let answered = call.await?;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Ok(answered
+                        .or_else(|| Some(turbomcp::JsonRpcResponse::success(id, json!({})).into())))
+                }
+                None => call.await,
+            }
+        })
+    }
+}
+
+/// A `2026-07-28` upstream's `subscriptions/listen` stream that ends while
+/// the connection lives is opened again, so the upstream's updates keep
+/// coming down. The gateway used to open it only when the watched set
+/// changed, so after the first stream ended it relayed nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_upstream_listen_stream_is_reopened() {
+    let watches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = Upstairs.into_server().layer(EndFirstWatch {
+        inner: (),
+        watches: Arc::clone(&watches),
+    });
+    let upstream_notifier = upstream.notifier();
+    let remote = remote(upstream, ConnectMode::Stateless).await;
+    let downstream = remote
+        .clone()
+        .into_server()
+        .layer(tower::layer::util::Identity::new());
+    remote.forward_changes_to(downstream.notifier());
+    let heard = Heard::default();
+    let client = turbomcp::testing::connect(
+        downstream,
+        ClientBuilder::new("a", "1")
+            .with_connect_mode(ConnectMode::Stateful)
+            .with_notifications(heard.clone()),
+    )
+    .await
+    .unwrap();
+    client.subscribe_resource("config://app").await.unwrap();
+
+    // The first stream watched the URI, then ended; a second one opens.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while watches.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stream was never reopened"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // What the gateway announces on reopening (it can't know what it
+    // missed) is not what this test is after: the upstream's own update is.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    heard.0.lock().unwrap().clear();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        upstream_notifier.resource_updated("config://app").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if heard
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "notifications/resources/updated")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no update came down once the first stream ended"
+        );
+    }
+}
+
 /// `ToolsOnly`, redeployed.
 #[derive(Clone)]
 struct ToolsOnlyV2;

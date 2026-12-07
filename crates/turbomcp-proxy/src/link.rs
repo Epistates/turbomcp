@@ -448,23 +448,14 @@ impl Link {
             || filter.resources_list_changed
             || !filter.resource_subscriptions.is_empty()
         {
-            match self.client.listen(filter).await {
-                Ok(mut subscription) => {
-                    let tap = self.tap.clone();
-                    Some(tokio::spawn(async move {
-                        use turbomcp_client::SubscriptionEvent as Event;
-                        while let Some(event) = subscription.next().await {
-                            let change = match event {
-                                Event::ToolsListChanged => Change::ToolsListChanged,
-                                Event::PromptsListChanged => Change::PromptsListChanged,
-                                Event::ResourcesListChanged => Change::ResourcesListChanged,
-                                Event::ResourceUpdated { uri, .. } => Change::resource_updated(uri),
-                                _ => continue,
-                            };
-                            let _ = tap.send(change);
-                        }
-                    }))
-                }
+            match self.client.listen(filter.clone()).await {
+                Ok(subscription) => Some(tokio::spawn(relay_listen(
+                    self.client.clone(),
+                    filter,
+                    subscription,
+                    self.tap.clone(),
+                    self.label.clone(),
+                ))),
                 Err(e) => {
                     tracing::warn!(
                         upstream = %self.label,
@@ -539,6 +530,82 @@ impl Link {
             }
         });
         self.tasks.lock().push(task);
+    }
+}
+
+/// Pass a `subscriptions/listen` stream's notifications to `tap`, and open
+/// the stream again whenever it ends, until the connection closes or the
+/// stream is replaced (which aborts this task).
+///
+/// A stream ends under a live connection more often than it sounds: a load
+/// balancer or proxy closes an HTTP response it thinks idle, and a server
+/// may close it gracefully. Without a new one, nothing the upstream
+/// announces would reach the gateway's clients again. Whatever the
+/// upstream announced while no stream was open, or that fell out of a full
+/// queue, is unknown, so both count as everything having changed.
+async fn relay_listen(
+    client: Client,
+    filter: neutral::SubscriptionFilter,
+    mut subscription: turbomcp_client::Subscription,
+    tap: broadcast::Sender<Change>,
+    label: String,
+) {
+    use turbomcp_client::{SubscriptionEnd, SubscriptionEvent as Event};
+    let missed = |tap: &broadcast::Sender<Change>| {
+        let _ = tap.send(Change::ToolsListChanged);
+        let _ = tap.send(Change::PromptsListChanged);
+        let _ = tap.send(Change::ResourcesListChanged);
+        for uri in &filter.resource_subscriptions {
+            let _ = tap.send(Change::resource_updated(uri.clone()));
+        }
+    };
+    let mut failures = 0;
+    loop {
+        let opened = Instant::now();
+        while let Some(event) = subscription.next().await {
+            let change = match event {
+                Event::ToolsListChanged => Change::ToolsListChanged,
+                Event::PromptsListChanged => Change::PromptsListChanged,
+                Event::ResourcesListChanged => Change::ResourcesListChanged,
+                Event::ResourceUpdated { uri, .. } => Change::resource_updated(uri),
+                Event::Lagged { .. } => {
+                    missed(&tap);
+                    continue;
+                }
+                _ => continue,
+            };
+            let _ = tap.send(change);
+        }
+        if subscription.end() == Some(SubscriptionEnd::Cancelled) {
+            return;
+        }
+        // A stream that stayed open a while ended for its own reasons; one
+        // that ends as soon as it opens backs off further each time.
+        if opened.elapsed() > crate::pool::BACKOFF_MAX {
+            failures = 0;
+        }
+        loop {
+            failures += 1;
+            tokio::time::sleep(crate::pool::backoff(failures)).await;
+            if client.is_closed() {
+                return;
+            }
+            match client.listen(filter.clone()).await {
+                Ok(again) => {
+                    subscription = again;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        upstream = %label,
+                        error = %e,
+                        "could not reopen the upstream's change notifications"
+                    );
+                }
+            }
+        }
+        tracing::debug!(upstream = %label, "reopened the upstream's change notifications");
+        missed(&tap);
     }
 }
 

@@ -96,7 +96,19 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 
 /// The longest a key waits between dials of an upstream that keeps failing.
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// How long to wait before trying again after `failures` failures in a row:
+/// [`BACKOFF_MIN`] doubling to [`BACKOFF_MAX`], jittered (between half and
+/// all of it), so what failed together doesn't all try again at the same
+/// moment.
+pub(crate) fn backoff(failures: u32) -> Duration {
+    let full = BACKOFF_MIN
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(BACKOFF_MAX);
+    let jitter = f64::from(getrandom::u32().unwrap_or(u32::MAX)) / f64::from(u32::MAX);
+    full.mul_f64(0.5 + jitter / 2.0)
+}
 
 /// A key whose dials keep failing: calls are refused at once until `retry`,
 /// when the next call dials again.
@@ -107,19 +119,12 @@ struct Backoff {
 }
 
 impl Backoff {
-    /// The backoff after one more failure than `previous`. The wait is
-    /// jittered (between half and all of it), so keys that failed together
-    /// don't all dial again at the same moment.
+    /// The backoff after one more failure than `previous`.
     fn after(previous: Option<Self>) -> Self {
         let failures = previous.map_or(1, |b| b.failures.saturating_add(1));
-        let full = BACKOFF_MIN
-            .saturating_mul(1 << failures.saturating_sub(1).min(16))
-            .min(BACKOFF_MAX);
-        let jitter = f64::from(getrandom::u32().unwrap_or(u32::MAX)) / f64::from(u32::MAX);
-        let wait = full.mul_f64(0.5 + jitter / 2.0);
         Self {
             failures,
-            retry: std::time::Instant::now() + wait,
+            retry: std::time::Instant::now() + backoff(failures),
         }
     }
 }
