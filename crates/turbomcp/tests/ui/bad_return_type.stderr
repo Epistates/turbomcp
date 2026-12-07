@@ -18,13 +18,13 @@ error[E0277]: a `#[tool]` can't return `Vec<std::string::String>`
              f64
            and $N others
 
-error[E0277]: a `#[resource]` can't return `Value`
+error[E0277]: a `#[resource]` can't return `serde_json::Value`
   --> tests/ui/bad_return_type.rs:17:31
    |
 17 |     async fn config(&self) -> serde_json::Value {
    |                               ^^^^^^^^^^ not a resource result
    |
-   = help: the trait `IntoReadResourceResult` is not implemented for `Value`
+   = help: the trait `IntoReadResourceResult` is not implemented for `serde_json::Value`
    = note: a resource returns `String` or `&str` (its text), or a `ReadResourceResult` for other contents, each optionally in `McpResult<_>`
 help: the following other types implement trait `IntoReadResourceResult`
   --> $WORKSPACE/crates/turbomcp-server/src/response.rs
