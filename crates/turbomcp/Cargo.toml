@@ -13,12 +13,21 @@ keywords = ["mcp", "model-context", "llm", "ai", "sdk"]
 categories = ["network-programming", "asynchronous", "api-bindings"]
 
 [features]
-# Server framework + stdio transport are enabled by default; disable default
-# features (`default-features = false, features = ["client"]`) for a pure
-# client build without `turbomcp-server` or `turbomcp-macros`.
-default = ["server"]
-# MCP server framework (`ServerBuilder`, `McpServerCore`, `#[server]` macros).
-server = ["dep:turbomcp-server", "dep:turbomcp-macros"]
+# The server framework (with stdio) and schema validation are on by default;
+# disable default features (`default-features = false, features = ["client"]`)
+# for a pure client build without `turbomcp-server` or `turbomcp-macros`.
+default = ["server", "schema-validation"]
+# MCP server framework (`ServerBuilder`, `McpServerCore`, `#[server]` macros),
+# with stdio and RFC 6570 resource templates.
+server = ["dep:turbomcp-server", "dep:turbomcp-macros", "turbomcp-server/uri-templates"]
+# Validate against JSON Schema (jsonschema): a server checks a call's
+# arguments against the tool's `inputSchema`, a client checks a result's
+# `structuredContent` against its `outputSchema`. Applies to whichever of
+# `server`, `client` and `proxy` is on.
+schema-validation = [
+  "turbomcp-server?/schema-validation", "turbomcp-client?/schema-validation",
+  "turbomcp-proxy?/schema-validation",
+]
 # Streamable HTTP server endpoint (axum 0.8). Never pulls in `reqwest`.
 http-server = ["server", "dep:turbomcp-transport-http", "turbomcp-transport-http/server"]
 # Streamable HTTP client transport (reqwest) without pulling in axum. Implies `client`.
@@ -45,8 +54,12 @@ client-oauth = [
 # OpenTelemetry observability: the TraceContextLayer + W3C propagation +
 # redaction. Add `otlp` for the OTLP export pipeline.
 telemetry = ["dep:turbomcp-telemetry"]
-# OpenTelemetry OTLP export pipeline (traces + metrics over gRPC/HTTP).
-otlp = ["telemetry", "turbomcp-telemetry/otlp"]
+# OpenTelemetry OTLP export (traces + metrics) over gRPC (tonic).
+otlp-grpc = ["telemetry", "turbomcp-telemetry/otlp-grpc"]
+# OpenTelemetry OTLP export (traces + metrics) over HTTP/protobuf (reqwest).
+otlp-http = ["telemetry", "turbomcp-telemetry/otlp-http"]
+# Both OTLP exporters.
+otlp = ["otlp-grpc", "otlp-http"]
 # WebSocket server endpoint (`HttpConfig::with_websocket`) alone: no
 # WebSocket client, even with `client`.
 websocket-server = ["http-server", "turbomcp-transport-http/websocket-server"]
@@ -66,7 +79,12 @@ websocket = [
 # `default-features = false, features = ["client"]`. With `http` or
 # `websocket` also on, it compiles their client halves too
 # (`client::connect_http`, `client::connect_websocket`).
-client = ["dep:turbomcp-client", "turbomcp-telemetry?/client", "turbomcp-transport-http?/client"]
+# Spawning a server over stdio (`client::connect_child`) and SEP-2549 response
+# caching come with it.
+client = [
+  "dep:turbomcp-client", "turbomcp-client/stdio", "turbomcp-client/cache",
+  "turbomcp-telemetry?/client", "turbomcp-transport-http?/client",
+]
 # The draft Tasks extension (io.modelcontextprotocol/tasks, SEP-2663):
 # resultType:"task" augmentation, tasks/get|update|cancel, notifications/tasks.
 ext-tasks = ["server", "dep:turbomcp-ext-tasks"]
@@ -81,7 +99,8 @@ simd = ["turbomcp-core/simd"]
 [dependencies]
 turbomcp-core = { workspace = true }
 turbomcp-protocol = { workspace = true }
-turbomcp-service = { workspace = true }
+# stdio is always linked: `turbomcp::stdio` and `run_stdio` are the default transport.
+turbomcp-service = { workspace = true, features = ["stdio"] }
 turbomcp-server = { workspace = true, optional = true }
 turbomcp-transport-http = { workspace = true, optional = true }
 turbomcp-auth = { workspace = true, optional = true }
@@ -117,6 +136,7 @@ tokio = { workspace = true, features = [
 insta = { workspace = true }
 trybuild = { workspace = true }
 tracing-subscriber = { workspace = true }
+tracing = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 axum = { workspace = true }
 http-body-util = "0.1"
@@ -128,55 +148,106 @@ futures = { workspace = true }
 # Raw WebSocket peers: handshake refusals, subprotocols, close codes.
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 
+# Instruction counts under Valgrind (`benches/dispatch_instructions.rs`),
+# which only runs on Linux.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gungraun = { workspace = true }
+bytes = { workspace = true }
+
 [[example]]
 name = "hello_world"
+required-features = ["server"]
 
 [[example]]
 name = "graceful_shutdown"
+required-features = ["server"]
 
 [[example]]
 name = "calculator"
+required-features = ["server"]
 
 [[example]]
 name = "stateful"
+required-features = ["server"]
 
 [[example]]
 name = "validation"
+required-features = ["server"]
 
 [[example]]
 name = "resources_prompts"
+required-features = ["server"]
 
 [[example]]
 name = "structured_output"
+required-features = ["server"]
 
 [[example]]
 name = "dual_transport"
-required-features = ["http"]
+required-features = ["server", "http"]
 
 [[example]]
 name = "elicitation"
+required-features = ["server"]
 
 [[example]]
 name = "middleware"
+required-features = ["server"]
 
 [[example]]
 name = "composition"
+required-features = ["server"]
 
 [[example]]
 name = "gateway"
-required-features = ["proxy", "http"]
+required-features = ["server", "proxy", "http"]
 
 [[example]]
 name = "tasks"
-required-features = ["ext-tasks"]
+required-features = ["server", "ext-tasks"]
 
 [[example]]
 name = "client"
-required-features = ["client"]
+required-features = ["server", "client"]
+
+[[example]]
+name = "http_client"
+required-features = ["server", "client", "http"]
+
+[[example]]
+name = "http_auth"
+required-features = ["server", "http", "auth-jwks"]
+
+[[example]]
+name = "testing"
+required-features = ["server", "client"]
+test = true
+
+[[example]]
+name = "axum_embed"
+required-features = ["server", "http"]
+
+[[example]]
+name = "telemetry"
+required-features = ["server", "otlp"]
+
+[[example]]
+name = "sampling_progress"
+required-features = ["server", "client"]
+
+[[example]]
+name = "runtime_tools"
+required-features = ["server", "client"]
 
 [[bench]]
 name = "dispatch"
 harness = false
+required-features = ["server"]
+
+[[bench]]
+name = "dispatch_instructions"
+harness = false
+required-features = ["server"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -403,9 +403,11 @@ test:
   cargo test --workspace --all-features
   echo "Step 2/9: Running clippy on all crates, targets, and examples..."
   cargo clippy {{workspace_flags}} --all-targets --all-features -- -D warnings
-  echo "Step 3/9: Verifying the default-features facade lints and its doc examples compile..."
+  echo "Step 3/9: Verifying the default-features facade lints, its doc examples compile, it builds without the server, and its features link what they promise..."
   cargo clippy -p turbomcp -- -D warnings
   cargo test -p turbomcp --doc
+  cargo test -p turbomcp --no-default-features --features client
+  just feature-contract
   echo "Step 4/9: Testing non-default foundation configs (no_std core/protocol, serde_json codec)..."
   cargo test -p turbomcp-core -p turbomcp-protocol --no-default-features
   echo "Step 5/9: Checking formatting on all code (workspace + excluded crates)..."
@@ -431,6 +433,30 @@ test:
   echo "Step 9/9: Building the excluded crates against this tree..."
   just excluded-check
   echo "All tests, linting, and formatting checks passed!"
+
+# Check that the facade's features link what they promise and nothing heavier:
+# each knob that exists to leave a dependency out does leave it out. `cargo
+# hack` proves the combinations compile; this proves they mean something.
+[group: 'test']
+feature-contract:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  linked() { cargo tree -q -p turbomcp -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
+  has() { linked "$@" || { echo "error: turbomcp ${*:2} should link $1" >&2; exit 1; }; }
+  lacks() { ! linked "$@" || { echo "error: turbomcp ${*:2} links $1" >&2; exit 1; }; }
+  lacks jsonschema --no-default-features --features client
+  has jsonschema --no-default-features --features client,schema-validation
+  has jsonschema --no-default-features --features server,schema-validation
+  lacks jsonschema --no-default-features --features server
+  lacks tonic --features otlp-http
+  lacks reqwest --features otlp-grpc
+  has tonic --features otlp
+  lacks reqwest --features http-server
+  lacks reqwest --features websocket-server
+  lacks axum --no-default-features --features http-client
+  lacks axum --no-default-features --features websocket-client
+  lacks turbomcp-server --no-default-features --features client
+  echo "Feature contract holds."
 
 # Run tests only (no linting/formatting)
 [group: 'test']
@@ -464,6 +490,7 @@ test-docs:
   @echo "Testing documentation examples..."
   cargo test {{workspace_flags}} --all-features --doc
   cargo test -p turbomcp --doc
+  cargo test -p turbomcp --doc --no-default-features --features client
 
 # Build and test all examples
 [group: 'test']
@@ -577,26 +604,77 @@ check-deps:
 # Security & Audit
 # =============================================================================
 
-# Check the public API against the last published 4.x for SemVer breakage.
-# No-op until a 4.x is on crates.io (there is nothing to compare against yet).
+# Check each published crate's public API against its last published 4.x.
+# With no arguments, every published library crate; name crates to check
+# only those. CI's `semver` job runs this recipe.
+#
+# From 4.0.0 on this is a gate: the version bump decides what may change.
+# While the version is a pre-release, cargo-semver-checks would treat any bump
+# as major and pass, so each crate is checked as a minor release instead and
+# the breaks it finds are reported. Breaks are allowed in a pre-release, but
+# only announced: the run fails when there are breaks and CHANGELOG.md's
+# `[Unreleased]` section has no `### Upgrading from` section.
 [group: 'quality']
-semver-check:
+semver-check *crates:
   #!/usr/bin/env bash
   set -euo pipefail
-  if ! command -v cargo-semver-checks >/dev/null 2>&1; then
-    echo "cargo-semver-checks not installed. Install with: cargo install cargo-semver-checks"
-    exit 0
+  command -v cargo-semver-checks >/dev/null 2>&1 || {
+    echo "cargo-semver-checks is not installed: cargo install cargo-semver-checks" >&2
+    exit 1
+  }
+  crates="{{crates}}"
+  if [ -z "$crates" ]; then
+    # turbomcp-macros is left out: semver-checks reads rustdoc JSON, which a
+    # proc-macro crate doesn't produce (the facade's API covers it).
+    crates=$(cargo metadata --no-deps --format-version 1 \
+      | jq -r '.packages[] | select(.publish != [])
+               | select(any(.targets[]; .kind | index("lib"))) | .name')
   fi
-  baseline=$(curl -sSf -H 'User-Agent: turbomcp (nick@epistates.com)' \
-    https://crates.io/api/v1/crates/turbomcp \
-    | jq -r '[.versions[] | select(.yanked == false) | .num
-             | select(startswith("4."))] | first // empty')
-  if [ -z "$baseline" ]; then
-    echo "No published 4.x baseline yet — nothing to compare against."
-    exit 0
+  case "{{version}}" in
+    *-*) prerelease=1; release_type=(--release-type minor) ;;
+    *) prerelease=0; release_type=() ;;
+  esac
+  summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+  log=$(mktemp)
+  trap 'rm -f "$log"' EXIT
+  breaking=() failed=()
+  for crate in $crates; do
+    baseline=$(curl -sSf -H 'User-Agent: turbomcp-semver-check (+https://github.com/Epistates/turbomcp)' \
+      "https://crates.io/api/v1/crates/$crate" 2>/dev/null \
+      | jq -r '[.versions[] | select(.yanked == false) | .num
+               | select(startswith("4."))] | first // empty') || baseline=
+    if [ -z "$baseline" ]; then
+      echo "$crate: no published 4.x to compare against; skipped"
+      continue
+    fi
+    echo "::group::$crate against $baseline"
+    status=0
+    cargo semver-checks check-release --package "$crate" \
+      --baseline-version "$baseline" "${release_type[@]}" 2>&1 | tee "$log" || status=$?
+    echo "::endgroup::"
+    if grep -q 'semver requires new major version' "$log"; then
+      breaking+=("$crate")
+      [ "$prerelease" = 1 ] || failed+=("$crate")
+    elif [ "$status" != 0 ]; then
+      failed+=("$crate")
+    fi
+  done
+  if [ "${#breaking[@]}" != 0 ]; then
+    echo "Breaking changes since the last published 4.x: ${breaking[*]}" | tee -a "$summary"
+    if [ "$prerelease" = 1 ]; then
+      unreleased=$(awk '/^## \[Unreleased\]/ { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md)
+      if grep -q '^### Upgrading from ' <<<"$unreleased"; then
+        echo "CHANGELOG.md [Unreleased] has an Upgrading section; check it names each break above." | tee -a "$summary"
+      else
+        echo "::error::breaking changes, but CHANGELOG.md [Unreleased] has no '### Upgrading from' section" | tee -a "$summary"
+        exit 1
+      fi
+    fi
   fi
-  echo "Comparing the public API against turbomcp $baseline"
-  cargo semver-checks check-release --package turbomcp --baseline-version "$baseline"
+  if [ "${#failed[@]}" != 0 ]; then
+    echo "::error::semver check failed for: ${failed[*]}" | tee -a "$summary"
+    exit 1
+  fi
 
 # Security audit of dependencies
 [group: 'security']
@@ -763,12 +841,31 @@ coverage-tarpaulin:
 # Benchmarking
 # =============================================================================
 
-# Run performance benchmarks
+# Run the wall-clock benchmarks (instruction counts are `bench-instructions`)
 [group: 'bench']
 benchmarks:
   @echo "Running benchmarks..."
-  cargo bench --workspace
+  cargo bench -p turbomcp --bench dispatch
   @echo "Benchmarks completed"
+
+# Instruction counts for the dispatch hot path, under Valgrind (Linux only),
+# with a 5% budget over the baseline compared with. Needs valgrind and
+# gungraun-runner at the version the workspace pins. Options go to gungraun:
+# `just bench-instructions --save-baseline=main` on main, then
+# `just bench-instructions --baseline=main` on a change. CI does the same with
+# the change's base revision.
+[group: 'bench']
+bench-instructions *args:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  want=$(sed -n 's/^gungraun = "=\(.*\)"$/\1/p' Cargo.toml)
+  have=$(gungraun-runner --version 2>/dev/null | awk '{print $2}' || true)
+  if [ "$have" != "$want" ]; then
+    echo "error: needs gungraun-runner $want (found: ${have:-none})." >&2
+    echo "       cargo install gungraun-runner --version $want --locked" >&2
+    exit 1
+  fi
+  cargo bench -p turbomcp --bench dispatch_instructions --locked -- {{args}}
 
 # The performance sweep: the dispatch benchmark,
 # the turbomcp/rmcp comparison (pipe and HTTP), and the load test, with the

@@ -1,4 +1,5 @@
 //! Consolidated `server` integration test suite.
+#![cfg(feature = "server")]
 
 mod support;
 

@@ -25,7 +25,7 @@ jsonschema = { workspace = true, optional = true }
 moka = { workspace = true, features = ["sync"] }
 turbomcp-core = { workspace = true, features = ["std"] }
 turbomcp-protocol = { workspace = true }
-turbomcp-service = { workspace = true }
+turbomcp-service = { workspace = true, features = ["stdio"] }
 tower = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }

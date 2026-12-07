@@ -8,10 +8,11 @@ zero-boilerplate surface and strict spec compliance as a feature.
 > ground-up rewrite of `turbomcp` for the v4 major version; the stable line is
 > `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP conformance
 > suite with zero failures, skips, or warnings using pinned client fixture
-> corrections, and interoperate
-> with the official Rust SDK (rmcp 3.x) in-process and with the official
-> TypeScript, Python and Go SDKs over Streamable HTTP, in both directions on
-> both revisions, verified in-repo. All three
+> corrections. They interoperate in both directions, on `2025-11-25` and
+> `2026-07-28`, with the official SDKs: tool calls with the Rust (rmcp 3.x,
+> in-process), TypeScript, Python and Go SDKs (over Streamable HTTP),
+> resources and prompts with the Rust SDK, and elicitation, progress and
+> cancellation with the TypeScript SDK, verified in-repo. All three
 > advertised revisions (`2025-06-18`, `2025-11-25`, `2026-07-28`) are dated and
 > frozen; `2026-07-28` is generated from the released `schema/2026-07-28/`,
 > not the RC.
@@ -35,8 +36,8 @@ zero-boilerplate surface and strict spec compliance as a feature.
   middleware. WebSocket is a route on the HTTP endpoint, behind its guards:
   `HttpConfig::new().with_websocket(WebSocketConfig::new("/ws"))`.
 - **The client too.** A typed `Client` runs the handshake, negotiates the
-  version, and speaks the same neutral API — interoperating with the official
-  Rust SDK (rmcp) both directions. `call_tool` transparently drives task-shaped
+  version, and speaks the same neutral API, tested against the official SDKs'
+  servers. `call_tool` transparently drives task-shaped
   results (including mid-task `input_required`) to completion. Giving up on a
   call — `with_timeout(…)` elapsing, or your own `select!` dropping the future —
   cancels it on the server rather than only locally, in whichever way the
@@ -239,18 +240,24 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 
 | Feature | Enables |
 |---|---|
-| *(default)* | stdio transport (always linked) |
+| *(default)* | `server` and `schema-validation` |
+| `server` | the server framework: `ServerBuilder`, the `#[server]` macros, stdio, RFC 6570 resource templates |
+| `schema-validation` | JSON Schema checks (jsonschema): a server checks tool arguments against `inputSchema`, a client checks `structuredContent` against `outputSchema` |
 | `http-server` | Streamable HTTP server endpoint (axum); no HTTP client unless `client` is on |
 | `http-client` | Streamable HTTP client transport (reqwest), without pulling in axum (implies `client`) |
 | `http` | Streamable HTTP: enables `http-server`, plus the client's HTTP transport when `client` is on |
 | `websocket-server` | WebSocket (bidirectional, non-spec) as a route on the HTTP endpoint (`http::WebSocketConfig`; implies `http-server`), without the client transport |
 | `websocket-client` | the WebSocket client transport (`client::connect_websocket`), without axum (implies `client`) |
 | `websocket` | both halves: `websocket-server`, plus the client transport when `client` is on (implies `http`) |
-| `client` | the typed `Client` + `ConnectMode` negotiation |
+| `client` | the typed `Client` + `ConnectMode` negotiation, `client::connect_child` (stdio), SEP-2549 response caching |
 | `auth` | OAuth 2.1 resource-server auth (bearer validation, RFC 9728 metadata) |
+| `auth-jwks` | JWT validation against keys fetched from a JWKS URL (`auth::HttpJwks`; implies `auth`) |
+| `auth-introspection` | opaque access tokens checked by RFC 7662 introspection (`auth::IntrospectionValidator`; implies `auth`) |
 | `client-oauth` | the OAuth 2.1 *client* flow (auth-code + PKCE, discovery, registration, refresh) → `turbomcp::client::oauth::OAuthSession` |
 | `telemetry` | OpenTelemetry tracing + metrics (`TraceContextLayer`, `MetricsLayer`, W3C `_meta` propagation, PII-safe spans) |
-| `otlp` | OpenTelemetry OTLP export pipeline (traces + metrics; implies `telemetry`) |
+| `otlp-grpc` | OpenTelemetry OTLP export (traces + metrics) over gRPC (implies `telemetry`) |
+| `otlp-http` | OpenTelemetry OTLP export (traces + metrics) over HTTP (implies `telemetry`) |
+| `otlp` | both OTLP exporters |
 | `ext-tasks` | the draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) |
 | `proxy` | the gateway: `proxy::RemoteServer` serves an upstream server as a local, mountable one (HTTP and WebSocket upstreams with `http` / `websocket` or `websocket-client`) |
 | `simd` | SIMD JSON (sonic-rs) as the default codec on native x86_64/aarch64; byte-compatible with the serde_json baseline |
@@ -275,6 +282,13 @@ In [`examples/`](examples/) — run with `cargo run -p turbomcp --example <name>
 | `dual_transport` | one server over stdio **and** HTTP (`--features http`) |
 | `tasks` | the draft Tasks extension (`--features ext-tasks`) |
 | `client` | the other half: a client that spawns `hello_world` and drives it (`--features client`) |
+| `http_client` | a client over Streamable HTTP, reading a typed result with `call_tool_as` (`--features "client http"`) |
+| `http_auth` | an HTTP server that requires OAuth bearer tokens (JWKS-verified JWTs) and a scope on one tool (`--features "http auth-jwks"`) |
+| `testing` | testing a server in memory with the real client, on every revision (`cargo test --example testing --features client`) |
+| `axum_embed` | the MCP endpoint mounted beside your own routes in an axum app (`--features http`) |
+| `telemetry` | OpenTelemetry spans and metrics for every request, exported over OTLP (`--features otlp`) |
+| `sampling_progress` | a tool that asks the client's model for a completion and reports progress, plus argument completion (`--features client`) |
+| `runtime_tools` | tools registered while the server runs, and the list-changed notification clients get (`--features client`) |
 
 ## Migrating from v3
 

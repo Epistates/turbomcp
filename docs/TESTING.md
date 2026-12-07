@@ -19,7 +19,7 @@ coverage, not an equivalent external conformance score.
 | Stateful and stateless task ownership/cancellation | server `legacy_tasks`, ext-tasks `augmentation`, facade `ext_tasks` |
 | MRTR argument/principal binding, elicitation and subscriptions | server `mrtr`, facade `client_elicitation*`, `client_subscriptions` |
 | Renamed macro dependencies and metadata isolation | `renamed_dependency` fixture, facade `macro_server` |
-| Independent peers | strict conformance inventories, excluded rmcp interop suite |
+| Independent peers | strict conformance inventories; excluded interop suite: rmcp (tools, resources, prompts), TypeScript/Python/Go (tools), TypeScript (elicitation, progress, cancellation) |
 
 Run `just test` for the local aggregate gate, then excluded conformance and
 interop suites. CI has additional MSRV/platform/feature checks. `just docs-links`

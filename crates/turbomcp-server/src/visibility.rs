@@ -17,7 +17,7 @@
 //!     .into_server()
 //!     .with_visibility(Arc::new(
 //!         Visibility::new()
-//!             .hiding_tagged(["internal", "experimental"])
+//!             .with_hidden_tags(["internal", "experimental"])
 //!             .with_declared_scopes_required(),
 //!     ))
 //!     .build();
@@ -178,7 +178,7 @@ impl Visibility {
     /// Hide any component carrying one of `tags` — what the markers'
     /// `tags("a", "b")` argument wrote into the component's `_meta`.
     #[must_use]
-    pub fn hiding_tagged<I, T>(mut self, tags: I) -> Self
+    pub fn with_hidden_tags<I, T>(mut self, tags: I) -> Self
     where
         I: IntoIterator<Item = T>,
         T: Into<String>,
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn tagged_components_are_hidden() {
-        let policy = Visibility::new().hiding_tagged(["internal"]);
+        let policy = Visibility::new().with_hidden_tags(["internal"]);
         let ctx = caller("read");
         assert!(!visible(
             &policy,
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn every_enabled_check_must_pass() {
         let policy = Visibility::new()
-            .hiding_tagged(["internal"])
+            .with_hidden_tags(["internal"])
             .with_declared_scopes_required();
         let ctx = caller("admin");
         // Holds the scope, but the tag still hides it.
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn filtering_a_list_leaves_only_what_is_visible() {
-        let policy: Policy = Some(Arc::new(Visibility::new().hiding_tagged(["internal"])));
+        let policy: Policy = Some(Arc::new(Visibility::new().with_hidden_tags(["internal"])));
         let ctx = caller("read");
         let mut result = neutral::ListToolsResult::new(vec![
             tool(json!({ "io.turbomcp/tags": ["internal"] })),

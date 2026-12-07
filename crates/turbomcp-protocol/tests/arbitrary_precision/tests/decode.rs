@@ -6,7 +6,8 @@
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use turbomcp_protocol::{
-    v2025_06_18::types as v0618, v2025_11_25::types as v1125, v2026_07_28::types as v0728,
+    ext_tasks, v2025_06_18::types as v0618, v2025_11_25::types as v1125,
+    v2026_07_28::types as v0728,
 };
 
 /// Untagged, so serde buffers the input before `T` reads it.
@@ -114,4 +115,15 @@ fn integer_request_ids_progress_tokens_and_large_elicit_ints_decode() {
         serde_json::to_string(&elicit.content).unwrap(),
         r#"{"big":9007199254740993}"#
     );
+}
+
+#[test]
+fn tasks_extension_results() {
+    let fields = r#""taskId":"t","status":"working","createdAt":"c","lastUpdatedAt":"c","ttlMs":60000.0,"pollIntervalMs":500.0"#;
+    let created =
+        decode::<ext_tasks::CreateTaskResult>(&format!(r#"{{"resultType":"task",{fields}}}"#));
+    assert_eq!(created.task.ttl_ms, Some(60_000));
+    let detailed =
+        decode::<ext_tasks::DetailedTask>(&format!(r#"{{"resultType":"complete",{fields}}}"#));
+    assert_eq!(detailed.task.poll_interval_ms, Some(500));
 }

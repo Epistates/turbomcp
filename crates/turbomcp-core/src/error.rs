@@ -90,9 +90,11 @@ pub type McpResult<T> = Result<T, McpError>;
 
 /// The unified error type for TurboMCP v4.
 ///
-/// Variants map to JSON-RPC error codes and HTTP statuses via
-/// [`McpError::jsonrpc_code`] and [`McpError::http_status`]. The mapping is the
-/// single source of truth referenced by the dispatcher and HTTP transport.
+/// Variants map to JSON-RPC error codes per revision via
+/// [`McpError::jsonrpc_code`], which every error the SDK sends goes through.
+/// [`McpError::http_status`] is a separate suggestion for an HTTP layer of
+/// your own; the Streamable HTTP transport answers errors in a JSON-RPC body
+/// and sets its few non-`200` statuses from the spec's rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum McpError {
@@ -532,6 +534,12 @@ impl McpError {
     /// errors are never leaked unintentionally. Use
     /// [`to_jsonrpc_error_verbose`](Self::to_jsonrpc_error_verbose) for local
     /// development diagnostics.
+    ///
+    /// This is the redaction for code that renders an error itself, such as
+    /// a layer outside the server. A server's own dispatcher renders verbose
+    /// and then masks with its own text, `internal error (ref: <id>; details
+    /// in the server log)`, logging the detail under that reference, unless
+    /// it is built with `with_verbose_internal_errors()`.
     #[must_use]
     pub fn to_jsonrpc_error(&self, version: &crate::ProtocolVersion) -> crate::JsonRpcError {
         let message = match self.without_data() {
@@ -738,9 +746,11 @@ impl From<serde_json::Error> for McpError {
 impl McpError {
     /// An [`McpError::Internal`] carrying `error` and every cause behind it
     /// (`outer: cause: root`), so `?` on a library error keeps the chain the
-    /// operator needs. A server masks internal errors by default, so the text
-    /// goes to its log, not the client
-    /// (`ServerBuilder::with_verbose_internal_errors` sends it).
+    /// operator needs. The client doesn't see the text by default: a server
+    /// masks it with a reference and logs it
+    /// (`ServerBuilder::with_verbose_internal_errors` sends it instead), and
+    /// [`to_jsonrpc_error`](Self::to_jsonrpc_error) outside a server redacts
+    /// it to `"Internal error"`.
     #[must_use]
     pub fn from_error(error: &(dyn core::error::Error + 'static)) -> Self {
         use core::fmt::Write as _;

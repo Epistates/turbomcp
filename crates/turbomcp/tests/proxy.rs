@@ -1,5 +1,5 @@
 //! Consolidated `proxy` integration test suite.
-#![cfg(all(feature = "client", feature = "proxy"))]
+#![cfg(all(feature = "server", feature = "client", feature = "proxy"))]
 
 mod support;
 
