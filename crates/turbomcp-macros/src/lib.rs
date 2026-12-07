@@ -272,20 +272,41 @@ fn unconsumed(name: &str, item: TokenStream) -> TokenStream {
     quote::quote!(::core::compile_error!(#message); #item).into()
 }
 
-/// Resolve the path to the `turbomcp` facade crate (honoring Cargo package
-/// renames like `sdk = { package = "turbomcp", ... }`), falling back to
-/// `turbomcp-server` for standalone server users who don't depend on the
-/// umbrella facade.
-pub(crate) fn default_facade() -> (proc_macro2::TokenStream, String) {
+/// Resolve the path to the `turbomcp` facade crate, which the generated code
+/// is written against, honoring a Cargo package rename such as
+/// `sdk = { package = "turbomcp", ... }`.
+///
+/// A manifest that lists no `turbomcp` is refused with what to do, because
+/// the generated code would otherwise fail on its first path. A build that
+/// isn't driven by Cargo (no manifest to read) gets `::turbomcp`, which the
+/// build system is then expected to provide.
+pub(crate) fn default_facade() -> Result<(proc_macro2::TokenStream, String), String> {
     let name = match proc_macro_crate::crate_name("turbomcp") {
         Ok(proc_macro_crate::FoundCrate::Name(name)) => name,
         Ok(proc_macro_crate::FoundCrate::Itself) => "turbomcp".to_owned(),
-        Err(_) => match proc_macro_crate::crate_name("turbomcp-server") {
-            Ok(proc_macro_crate::FoundCrate::Name(name)) => name,
-            Ok(proc_macro_crate::FoundCrate::Itself) => "turbomcp_server".to_owned(),
-            Err(_) => "turbomcp".to_owned(),
-        },
+        Err(proc_macro_crate::Error::CrateNotFound { path, .. }) => {
+            return Err(format!(
+                "#[server] generates code against the `turbomcp` crate, which `{}` doesn't \
+                 depend on: add `turbomcp` to its [dependencies], or name a crate that \
+                 re-exports it with `#[server(crate = path::to::turbomcp)]`",
+                path.display()
+            ));
+        }
+        Err(_) => "turbomcp".to_owned(),
     };
     let ident = proc_macro2::Ident::new(&name, proc_macro2::Span::mixed_site());
-    (quote::quote!(::#ident), format!("::{name}"))
+    Ok((quote::quote!(::#ident), format!("::{name}")))
+}
+
+#[cfg(test)]
+mod tests {
+    /// This crate's own manifest lists no `turbomcp`, as a crate that uses
+    /// the macros without the facade wouldn't: it is refused with what to
+    /// do, not resolved to a crate the generated code can't compile against.
+    #[test]
+    fn a_crate_without_the_facade_is_told_to_add_it() {
+        let err = super::default_facade().expect_err("turbomcp-macros has no turbomcp dependency");
+        assert!(err.contains("add `turbomcp`"), "{err}");
+        assert!(err.contains("#[server(crate = "), "{err}");
+    }
 }

@@ -106,13 +106,8 @@ pub use visibility::{ComponentKind, Visibility, VisibilityPolicy, VisibleCompone
 #[path = "macro_support.rs"]
 pub mod __macro_support;
 
-/// Alias for `#[server]` macro expansion when targeting `turbomcp-server`
-/// directly without the `turbomcp` umbrella facade.
-#[doc(hidden)]
-pub use __macro_support as __macros;
-
-/// Core re-exports needed by `#[server]`-generated code when targeting
-/// `turbomcp-server` directly.
+/// The core types a server's handlers and callers name, so that a crate
+/// using `turbomcp-server` alone needn't depend on the crates beneath it.
 pub use turbomcp_core::{Implementation, McpError, McpResult, ProtocolVersion};
 pub use turbomcp_protocol::neutral;
 pub use turbomcp_service::ProtocolError;

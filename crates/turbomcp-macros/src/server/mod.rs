@@ -34,16 +34,17 @@ struct Facade {
 }
 
 impl Facade {
-    fn from_args(crate_path: Option<&syn::Path>) -> Self {
+    fn from_args(crate_path: Option<&syn::Path>) -> syn::Result<Self> {
         if let Some(p) = crate_path {
             let path_str = p.to_token_stream().to_string().replace(' ', "");
-            Self {
+            Ok(Self {
                 path: p.to_token_stream(),
                 path_str,
-            }
+            })
         } else {
-            let (path, path_str) = crate::default_facade();
-            Self { path, path_str }
+            let (path, path_str) = crate::default_facade()
+                .map_err(|message| syn::Error::new(Span::call_site(), message))?;
+            Ok(Self { path, path_str })
         }
     }
 }
@@ -58,7 +59,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             "#[server] applies to an inherent `impl` block, not a trait impl",
         ));
     }
-    let facade = Facade::from_args(args.crate_path.as_ref());
+    let facade = Facade::from_args(args.crate_path.as_ref())?;
     let self_ty = (*block.self_ty).clone();
     let generics = block.generics.clone();
     let target = Target {

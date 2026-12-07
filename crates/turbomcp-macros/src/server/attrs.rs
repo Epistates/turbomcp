@@ -1103,9 +1103,7 @@ pub(super) fn attr_named(attr: &Attribute, name: &str) -> bool {
         }
         3 => {
             let first = &segs[0].ident;
-            (first == "turbomcp" || first == "turbomcp_server")
-                && segs[1].ident == "prelude"
-                && segs[2].ident == name
+            first == "turbomcp" && segs[1].ident == "prelude" && segs[2].ident == name
         }
         _ => false,
     }
