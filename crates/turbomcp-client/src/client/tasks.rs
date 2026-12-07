@@ -597,6 +597,14 @@ impl Client {
         per: &Prepared,
     ) -> ClientResult<(Value, bool)> {
         per.stamp(&mut original);
+        // Only `2026-07-28` asks for input by answering `input_required`,
+        // so only there can a round need the original again.
+        if self.version.is_stateful() {
+            let result = self
+                .versioned_request_waiting(method, original, facts, per.wait())
+                .await?;
+            return Ok((self.settle_claimed(method, result).await?, false));
+        }
         let mut params = original.clone();
         let mut state_only_rounds = 0u32;
         for round in 0..MAX_MRTR_ROUNDS {
@@ -785,16 +793,21 @@ impl Client {
     ) -> ClientResult<Value> {
         self.stamp_version(&mut params, &mut facts);
         let params = Value::Object(params);
+        // A copy for the re-issue, kept only for the methods that get one:
+        // a `tools/call`'s arguments can be megabytes.
+        let again = REISSUABLE
+            .contains(&method)
+            .then(|| (params.clone(), facts.clone(), wait.clone()));
         let result = match self
             .conn
-            .request_waiting(method, Some(params.clone()), facts.clone(), wait.clone())
+            .request_waiting(method, Some(params), facts, wait)
             .await
         {
             // The stream carrying the response broke first. `Connection` mints
             // a fresh id per request, which is what "re-issue it as a new
             // request with a new request ID" asks for; once is enough to ride
             // out a proxy or load balancer dropping one stream.
-            Err(ClientError::StreamLost) if REISSUABLE.contains(&method) => {
+            Err(ClientError::StreamLost) if let Some((params, facts, wait)) = again => {
                 tracing::debug!(method, "response stream lost; re-issuing once");
                 self.conn
                     .request_waiting(method, Some(params), facts, wait)

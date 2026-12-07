@@ -668,7 +668,7 @@ impl Client {
         options: &CallOptions,
     ) -> ClientResult<neutral::CallToolResult> {
         let name = name.into();
-        self.run(options, self.call_tool_inner(&name, &arguments, options))
+        self.run(options, self.call_tool_inner(&name, arguments, options))
             .await
     }
 
@@ -740,7 +740,7 @@ impl Client {
         self.run(options, async {
             let task = Some(options.task.flatten());
             let v = self
-                .call_tool_answer(&name, &arguments, options, task)
+                .call_tool_answer(&name, arguments, options, task)
                 .await?;
             match created_task(&v) {
                 Some(task_id) => Ok(Detached::Task(Box::new(ToolTask::new(
@@ -769,7 +769,7 @@ impl Client {
     async fn call_tool_inner(
         &self,
         name: &str,
-        arguments: &Map<String, Value>,
+        arguments: Map<String, Value>,
         options: &CallOptions,
     ) -> ClientResult<neutral::CallToolResult> {
         let v = self
@@ -784,7 +784,7 @@ impl Client {
     async fn call_tool_answer(
         &self,
         name: &str,
-        arguments: &Map<String, Value>,
+        arguments: Map<String, Value>,
         options: &CallOptions,
         task: Option<Option<i64>>,
     ) -> ClientResult<Value> {
@@ -796,14 +796,22 @@ impl Client {
             None => json!({}),
         });
         let task = self.task_augmentation(name, task.as_ref()).await?;
-        let build = |client: &Self| {
+        let build = |client: &Self, arguments: Map<String, Value>| {
             let (mut params, facts) = client.tool_call_params(name, arguments);
             if let Some(task) = &task {
                 params.insert("task".into(), task.clone());
             }
             (params, facts)
         };
-        let (params, facts) = build(self);
+        // Arguments can be large. Only `2026-07-28` may answer a mismatch
+        // that calls for sending them again (below), so only there is a copy
+        // kept.
+        let (first, retry) = if self.version == ProtocolVersion::V2026_07_28 {
+            (arguments.clone(), Some(arguments))
+        } else {
+            (arguments, None)
+        };
+        let (params, facts) = build(self, first);
         let v = match self
             .mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
             .await
@@ -818,7 +826,8 @@ impl Client {
             // treating that as a header problem ran the tool a second time.
             Err(e)
                 if self.version == ProtocolVersion::V2026_07_28
-                    && e.rpc_code() == Some(codes::HEADER_MISMATCH) =>
+                    && e.rpc_code() == Some(codes::HEADER_MISMATCH)
+                    && let Some(arguments) = retry =>
             {
                 let code = e.rpc_code().unwrap_or_default();
                 tracing::warn!(
@@ -828,7 +837,7 @@ impl Client {
                 );
                 self.clear_response_cache();
                 self.list_all_tools().await?;
-                let (params, facts) = build(self);
+                let (params, facts) = build(self, arguments);
                 self.mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
                     .await?
             }
@@ -1013,7 +1022,7 @@ impl Client {
     fn tool_call_params(
         &self,
         name: &str,
-        arguments: &Map<String, Value>,
+        arguments: Map<String, Value>,
     ) -> (Map<String, Value>, Extensions) {
         let mut mirrors = std::collections::BTreeMap::new();
         if let Some(facts) = self.tool_facts(name) {
@@ -1034,7 +1043,7 @@ impl Client {
 
         let mut params = Map::new();
         params.insert("name".into(), json!(name));
-        params.insert("arguments".into(), Value::Object(arguments.clone()));
+        params.insert("arguments".into(), Value::Object(arguments));
         let mut facts = Extensions::new();
         if !mirrors.is_empty() {
             facts.insert(ParamHeaders(mirrors));
