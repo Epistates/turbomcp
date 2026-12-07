@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .mount("everything", remote.clone().into_server())?
         .into_server()
         .with_visibility(Arc::new(Visibility::new().with_hidden_tags(["internal"])));
-    let server = turbomcp::Server::new(gateway.build());
+    let server = gateway.into_runtime();
     remote.forward_changes_to(server.notifier());
 
     let shutdown = CancellationToken::new();

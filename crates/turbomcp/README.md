@@ -281,6 +281,13 @@ In [`examples/`](examples/) — run with `cargo run -p turbomcp --example <name>
 | `dual_transport` | one server over stdio **and** HTTP (`--features http`) |
 | `tasks` | the draft Tasks extension (`--features ext-tasks`) |
 | `client` | the other half: a client that spawns `hello_world` and drives it (`--features client`) |
+| `http_client` | a client over Streamable HTTP, reading a typed result with `call_tool_as` (`--features "client http"`) |
+| `http_auth` | an HTTP server that requires OAuth bearer tokens (JWKS-verified JWTs) and a scope on one tool (`--features "http auth-jwks"`) |
+| `testing` | testing a server in memory with the real client, on every revision (`cargo test --example testing --features client`) |
+| `axum_embed` | the MCP endpoint mounted beside your own routes in an axum app (`--features http`) |
+| `telemetry` | OpenTelemetry spans and metrics for every request, exported over OTLP (`--features otlp`) |
+| `sampling_progress` | a tool that asks the client's model for a completion and reports progress, plus argument completion (`--features client`) |
+| `runtime_tools` | tools registered while the server runs, and the list-changed notification clients get (`--features client`) |
 
 ## Migrating from v3
 
