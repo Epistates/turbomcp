@@ -1267,3 +1267,121 @@ async fn a_panicking_notification_handler_keeps_getting_notifications() {
     }
     assert_eq!(*spy.seen.lock().unwrap(), vec!["after".to_owned()]);
 }
+
+/// A call made with its own handlers that became a `2025-11-25` task holds
+/// a route for the task while it polls. A server request nothing attributes
+/// (stdio, no `related-task`) that arrives while another caller's plain call
+/// is the only one in flight is not the task's: it goes to the client's own
+/// handler. It used to go to the task's handler, which showed one caller's
+/// question to another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_route_does_not_answer_another_callers_question() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let task_started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&task_started);
+    tokio::spawn(async move {
+        let (rd, mut wr) = split(server_io);
+        let mut lines = BufReader::new(rd).lines();
+        let mut other_call: Option<Value> = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).expect("valid json");
+            let reply =
+                |result: Value| json!({ "jsonrpc": "2.0", "id": frame["id"], "result": result });
+            let working = json!({
+                "taskId": "t-1", "status": "working",
+                "createdAt": "2026-10-16T00:00:00Z",
+                "lastUpdatedAt": "2026-10-16T00:00:00Z",
+                "ttl": 600_000, "pollInterval": 60_000,
+            });
+            let out = match frame.get("method").and_then(Value::as_str) {
+                Some("initialize") => vec![reply(json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {
+                        "tools": {},
+                        "tasks": { "requests": { "tools": { "call": {} } } },
+                    },
+                    "serverInfo": { "name": "two-callers", "version": "1.0" }
+                }))],
+                Some("tools/list") => vec![reply(json!({ "tools": [
+                    {
+                        "name": "long",
+                        "inputSchema": { "type": "object" },
+                        "execution": { "taskSupport": "optional" },
+                    },
+                    { "name": "other", "inputSchema": { "type": "object" } },
+                ]}))],
+                Some("tools/call") if frame["params"]["name"] == "long" => {
+                    vec![reply(json!({ "task": working }))]
+                }
+                Some("tools/call") => {
+                    // The other caller's call asks a question nothing ties
+                    // to it, and answers once the question is answered.
+                    other_call = Some(frame["id"].clone());
+                    vec![json!({
+                        "jsonrpc": "2.0", "id": "e-2", "method": "elicitation/create",
+                        "params": {
+                            "message": "Who?",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": { "who": { "type": "string" } },
+                            },
+                        },
+                    })]
+                }
+                Some("tasks/get") => vec![reply(working)],
+                Some(_) => vec![reply(json!({}))],
+                // The client's answer to `e-2`.
+                None => match other_call.take() {
+                    Some(id) => vec![json!({ "jsonrpc": "2.0", "id": id, "result": {
+                        "content": [{ "type": "text", "text": frame["result"]["content"]["who"] }],
+                    }})],
+                    None => continue,
+                },
+            };
+            for frame in out {
+                wr.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            }
+            if frame["params"]["name"] == "long" {
+                started.notify_one();
+            }
+        }
+    });
+
+    let client = ClientBuilder::new("two-callers", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_elicitation(Answerer("global"))
+        .connect(transport_for(client_io))
+        .await
+        .unwrap();
+    // Caller X: a task with its own elicitation handler, polling slowly.
+    let task = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .call_tool_with(
+                    "long",
+                    Map::new(),
+                    &turbomcp_client::CallOptions::new()
+                        .with_elicitation(Answerer("call"))
+                        .with_task(Some(600_000)),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), task_started.notified())
+        .await
+        .expect("the task starts");
+    // Let the task's driver register its route and settle into polling.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Caller Y: a plain call, the only request in flight.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool("other", Map::new()),
+    )
+    .await
+    .expect("the other call finishes")
+    .expect("a result");
+    task.abort();
+    assert_eq!(result.text_content().as_deref(), Some("global"));
+}

@@ -1297,7 +1297,12 @@ fn route_inbound(
         JsonRpcMessage::Request(req) => {
             // SEP-2260: a request that belongs to a call made with its own
             // handlers goes to them (see `crate::input`).
-            let in_flight = pending.lock().len();
+            let only_pending = {
+                let pending = pending.lock();
+                (pending.len() == 1)
+                    .then(|| pending.keys().next().cloned())
+                    .flatten()
+            };
             // The task a `2025-11-25` task's request names says whose it is
             // where no stream does (stdio, WebSocket).
             let task = req
@@ -1314,7 +1319,7 @@ fn route_inbound(
                 .into_iter()
                 .chain(task)
                 .collect();
-            let handler = match input.answerer(&keys, handler, in_flight) {
+            let handler = match input.answerer(&keys, handler, only_pending.as_ref()) {
                 Answerer::Handlers(handlers) => handlers,
                 Answerer::Ambiguous if handler.answers(&req.method) => handler.clone(),
                 Answerer::Ambiguous => {
