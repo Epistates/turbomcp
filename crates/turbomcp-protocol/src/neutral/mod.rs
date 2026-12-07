@@ -28,19 +28,36 @@ use crate::v2026_07_28::types as v0728;
 ///
 /// Standalone consumers of `turbomcp-protocol` convert any neutral type to or
 /// from its JSON wire representation for a chosen [`ProtocolVersion`] without
-/// importing the internal per-revision wire modules.
+/// importing the internal per-revision wire modules. Only the revisions in
+/// [`ProtocolVersion::SUPPORTED`] have a wire form here; any other version is
+/// an error, never a payload shaped for a revision the peer didn't agree to.
 pub trait WireType: Sized {
     /// Render this neutral value to its JSON wire form for `version`.
     ///
     /// # Errors
-    /// Returns [`McpError::Internal`] if serialization fails.
+    /// [`McpError::UnsupportedProtocolVersion`] for a version outside
+    /// [`ProtocolVersion::SUPPORTED`], or [`McpError::Internal`] if
+    /// serialization fails.
     fn to_wire_value(&self, version: &ProtocolVersion) -> Result<Value, McpError>;
 
     /// Parse a neutral value from its JSON wire form for `version`.
     ///
     /// # Errors
-    /// Returns [`McpError::InvalidParams`] if `value` does not match `version`'s schema.
+    /// [`McpError::UnsupportedProtocolVersion`] for a version outside
+    /// [`ProtocolVersion::SUPPORTED`], or [`McpError::InvalidParams`] if
+    /// `value` does not match `version`'s schema.
     fn from_wire_value(version: &ProtocolVersion, value: Value) -> Result<Self, McpError>;
+}
+
+/// The error for a version [`WireType`] has no wire form for.
+fn no_wire_form(version: &ProtocolVersion) -> McpError {
+    McpError::unsupported_protocol_version(
+        Some(version.as_str()),
+        ProtocolVersion::SUPPORTED
+            .iter()
+            .map(|v| v.as_str().to_string())
+            .collect(),
+    )
 }
 
 macro_rules! impl_wire_type {
@@ -54,27 +71,26 @@ macro_rules! impl_wire_type {
                     ProtocolVersion::V2025_11_25 => {
                         serde_json::to_value(legacy::$wire::from(self.clone())).map_err(Into::into)
                     }
-                    _ => serde_json::to_value(v0728::$wire::from(self.clone())).map_err(Into::into),
+                    ProtocolVersion::V2026_07_28 => {
+                        serde_json::to_value(v0728::$wire::from(self.clone())).map_err(Into::into)
+                    }
+                    other => Err(no_wire_form(other)),
                 }
             }
 
             fn from_wire_value(version: &ProtocolVersion, value: Value) -> Result<Self, McpError> {
+                let invalid = |e: serde_json::Error| McpError::invalid_params(e.to_string());
                 match version {
-                    ProtocolVersion::V2025_06_18 => {
-                        let wire: v06::$wire = serde_json::from_value(value)
-                            .map_err(|e| McpError::invalid_params(e.to_string()))?;
-                        Ok(Self::from(wire))
-                    }
-                    ProtocolVersion::V2025_11_25 => {
-                        let wire: legacy::$wire = serde_json::from_value(value)
-                            .map_err(|e| McpError::invalid_params(e.to_string()))?;
-                        Ok(Self::from(wire))
-                    }
-                    _ => {
-                        let wire: v0728::$wire = serde_json::from_value(value)
-                            .map_err(|e| McpError::invalid_params(e.to_string()))?;
-                        Ok(Self::from(wire))
-                    }
+                    ProtocolVersion::V2025_06_18 => serde_json::from_value::<v06::$wire>(value)
+                        .map(Self::from)
+                        .map_err(invalid),
+                    ProtocolVersion::V2025_11_25 => serde_json::from_value::<legacy::$wire>(value)
+                        .map(Self::from)
+                        .map_err(invalid),
+                    ProtocolVersion::V2026_07_28 => serde_json::from_value::<v0728::$wire>(value)
+                        .map(Self::from)
+                        .map_err(invalid),
+                    other => Err(no_wire_form(other)),
                 }
             }
         }
@@ -108,16 +124,19 @@ impl From<v06::ContentBlock> for Content {
 impl_wire_type!(Content, ContentBlock);
 
 /// The keys each revision declares for the generated type `$ty`: one
-/// revision's list (`declared!(Root, version)`) or all three
-/// (`declared!(Root)`, for reading a value whose revision isn't known).
+/// revision's list (`declared!(Root, version)`), or all three for a value
+/// whose revision isn't known (`declared!(Root)`) or isn't one this build
+/// speaks, where an extra is written only if no revision declares its key.
 macro_rules! declared {
-    ($ty:ident, $version:expr) => {
-        match $version {
-            ProtocolVersion::V2026_07_28 => v0728::$ty::DECLARED,
-            ProtocolVersion::V2025_06_18 => v06::$ty::DECLARED,
-            _ => legacy::$ty::DECLARED,
-        }
-    };
+    ($ty:ident, $version:expr) => {{
+        let declared: &[&[&str]] = match $version {
+            ProtocolVersion::V2026_07_28 => &[v0728::$ty::DECLARED],
+            ProtocolVersion::V2025_11_25 => &[legacy::$ty::DECLARED],
+            ProtocolVersion::V2025_06_18 => &[v06::$ty::DECLARED],
+            _ => declared!($ty),
+        };
+        declared
+    }};
     ($ty:ident) => {
         &[
             v0728::$ty::DECLARED,
@@ -127,12 +146,15 @@ macro_rules! declared {
     };
 }
 
-/// Write `extra` into a hand-built wire object: only the keys `declared`
-/// doesn't name and `out` doesn't already hold, so an extra can't shadow a
-/// field.
-fn write_extra(out: &mut Map<String, Value>, extra: &Map<String, Value>, declared: &[&str]) {
+/// Write `extra` into a hand-built wire object: only the keys no list in
+/// `declared` names and `out` doesn't already hold, so an extra can't shadow
+/// a field.
+fn write_extra(out: &mut Map<String, Value>, extra: &Map<String, Value>, declared: &[&[&str]]) {
     for (key, value) in extra {
-        if key != "_meta" && !declared.contains(&key.as_str()) && !out.contains_key(key) {
+        if key != "_meta"
+            && !declared.iter().any(|d| d.contains(&key.as_str()))
+            && !out.contains_key(key)
+        {
             out.insert(key.clone(), value.clone());
         }
     }
