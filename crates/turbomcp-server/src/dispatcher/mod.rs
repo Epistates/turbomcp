@@ -1082,6 +1082,11 @@ async fn handle_notification<S: McpServerCore>(
                     .sessions
                     .update(sid, &|state| state.initialized = true)
                     .await;
+                // Refresh the delivery route `initialize` recorded: its
+                // handles came before the version was settled, so what the
+                // server sends through them couldn't say which revision it
+                // is. This notification's handles can.
+                subs.legacy_touch(sid.as_str(), ext);
             }
             tracing::debug!("received notifications/initialized");
         }

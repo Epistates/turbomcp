@@ -1020,4 +1020,200 @@ async fn a_server_traces_what_it_sends_its_client() {
             .any(|kv| kv.key.as_str().starts_with("server.")),
         "the client is no server: {sampling:#?}"
     );
+    // Each names the revision the session negotiated.
+    for span in spans
+        .iter()
+        .filter(|span| span.span_kind == SpanKind::Client)
+    {
+        assert_eq!(
+            attribute(span, "mcp.protocol.version").as_deref(),
+            Some("2025-11-25"),
+            "{span:#?}"
+        );
+    }
+}
+
+/// `key`'s value on `span`, as a string.
+fn attribute(span: &SpanData, key: &str) -> Option<String> {
+    span.attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == key)
+        .map(|kv| kv.value.as_str().into_owned())
+}
+
+/// Waits until a finished span of `kind` is named `name`.
+async fn finished(capture: &Capture, kind: SpanKind, name: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !capture
+        .spans
+        .get_finished_spans()
+        .unwrap()
+        .iter()
+        .any(|span| span.span_kind == kind && span.name == name)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no {kind:?} span `{name}`"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A server with a tool that may run as a task and a resource clients may
+/// subscribe to.
+#[derive(Clone)]
+struct Broadcaster;
+
+const NOTES: &str = "file:///notes.txt";
+
+impl McpServerCore for Broadcaster {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("broadcaster", "1.0.0")
+    }
+
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
+        router.with_tools().with_resources()
+    }
+}
+
+impl WithTools for Broadcaster {
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![
+            neutral::Tool::new("work", json!({ "type": "object" }))
+                .with_task_support(neutral::TaskSupport::Optional),
+        ]))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        Ok(neutral::CallToolResult::text("done"))
+    }
+}
+
+impl WithResources for Broadcaster {
+    async fn list_resources(
+        &self,
+        _ctx: &ListResourcesContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListResourcesResult> {
+        Ok(neutral::ListResourcesResult::new(vec![
+            neutral::Resource::new(NOTES, "notes"),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        _ctx: &ReadResourceContext,
+        params: neutral::ReadResourceParams,
+    ) -> McpResult<neutral::ReadResourceResult> {
+        Ok(neutral::ReadResourceResult::new(vec![
+            neutral::ResourceContents::text(params.uri, "remember"),
+        ]))
+    }
+}
+
+/// What a server broadcasts to a `2025-11-25` session (a list change, a
+/// resource update, a task's status) is traced and measured as the
+/// `mcp.client` span and `mcp.client.operation.duration`, and names the
+/// revision the session negotiated. A list change sent before the client's
+/// next request goes out on the route `initialize` set up, which is
+/// refreshed once the client says it is initialized.
+#[tokio::test]
+async fn a_server_traces_its_broadcasts_under_the_negotiated_revision() {
+    let conventions = Conventions::load();
+    let capture = Capture::start();
+    let meter = capture.meter();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (s_rd, s_wr) = split(server_io);
+    let telemetry = TelemetryLayer::with_policy(SpanPolicy::unredacted()).with_meter(&meter);
+    let server = Broadcaster
+        .into_server()
+        .with_tasks()
+        .with_session_observer(Arc::new(telemetry.clone()))
+        .layer(telemetry);
+    let notifier = server.notifier();
+    let serving =
+        tokio::spawn(server.serve(LineTransport::new(BufReader::new(s_rd), s_wr, DefaultCodec)));
+    let (c_rd, c_wr) = split(client_io);
+    let client = ClientBuilder::new("agent", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .with_notifications(Answers)
+        .connect(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec))
+        .await
+        .expect("connect");
+
+    // Nothing but the handshake has reached the server yet.
+    finished(&capture, SpanKind::Server, "notifications/initialized").await;
+    notifier.tools_list_changed();
+    finished(
+        &capture,
+        SpanKind::Client,
+        "notifications/tools/list_changed",
+    )
+    .await;
+    client.subscribe_resource(NOTES).await.expect("subscribed");
+    notifier.resource_updated(NOTES).await;
+    finished(
+        &capture,
+        SpanKind::Client,
+        "notifications/resources/updated",
+    )
+    .await;
+    let done = client
+        .call_tool_with(
+            "work",
+            Map::new(),
+            &turbomcp_client::CallOptions::new().with_task(Some(60_000)),
+        )
+        .await
+        .expect("worked");
+    assert_eq!(done.text_content().as_deref(), Some("done"));
+    finished(&capture, SpanKind::Client, "notifications/tasks/status").await;
+    client.close().await;
+    drop(client);
+    serving.await.unwrap().unwrap();
+    let (spans, snapshot) = capture.finish();
+
+    // The task's work runs in the server's own `tracing` span, which a
+    // subscriber exports as it would any other; it isn't this crate's.
+    let spans: Vec<SpanData> = spans
+        .into_iter()
+        .filter(|span| span.name != "mcp.task")
+        .collect();
+    let (_, _, problems) = check(&conventions, &spans, &snapshot);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let broadcasts = [
+        "notifications/tools/list_changed",
+        "notifications/resources/updated",
+        "notifications/tasks/status",
+    ];
+    let (_, measured) = named(
+        &spans,
+        &SpanKind::Client,
+        &snapshot,
+        "mcp.client.operation.duration",
+    );
+    for method in broadcasts {
+        assert!(
+            measured.contains(method),
+            "no server measurement for {method}: {measured:?}"
+        );
+        for span in spans
+            .iter()
+            .filter(|span| span.span_kind == SpanKind::Client && span.name == method)
+        {
+            assert_eq!(
+                attribute(span, "mcp.protocol.version").as_deref(),
+                Some("2025-11-25"),
+                "{span:#?}"
+            );
+        }
+    }
 }
