@@ -120,7 +120,14 @@ async fn both_ends_measure_a_session() {
                 has(&client[0], "mcp.protocol.version", "2025-11-25"),
                 "{client:?}"
             );
-            assert!(has(&client[0], "network.transport", "pipe"), "{client:?}");
+            // The convention's session attributes name the protocol, not
+            // the transport (and a pipe has no protocol).
+            assert!(
+                !client[0]
+                    .iter()
+                    .any(|kv| kv.key.as_str().starts_with("network.")),
+                "{client:?}"
+            );
             break;
         }
         assert!(

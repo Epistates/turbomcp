@@ -14,7 +14,7 @@
 //! Each measurement carries `mcp.method.name`, `mcp.protocol.version`,
 //! `gen_ai.operation.name = execute_tool` on tool calls, the call's
 //! `gen_ai.tool.name` / `gen_ai.prompt.name`, and, when they apply,
-//! `error.type` and `rpc.response.status_code`. The method comes off the wire,
+//! `error.type` and `rpc.status_code`. The method comes off the wire,
 //! so it is one of the spec's names (or one registered with
 //! [`MetricsLayer::with_methods`]) or `_OTHER`; the version is a supported
 //! revision or `other`. A tool or prompt name is recorded only when the server
@@ -306,7 +306,7 @@ fn record(instruments: &Instruments, pending: Pending, outcome: &Outcome, start:
     }
     if let Some(code) = outcome.status_code {
         labels.push(KeyValue::new(
-            semconv::RPC_RESPONSE_STATUS_CODE,
+            semconv::RPC_STATUS_CODE,
             semconv::status_code_label(code).into_owned(),
         ));
     }

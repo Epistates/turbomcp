@@ -39,6 +39,13 @@ mcp_schema_root := env_var_or_default("MCP_SCHEMA_ROOT", "../reference/modelcont
 # adopting a new revision, after checking the code against what changed.
 mcp_schema_ref := "024d5255eb4466ba4fab21e044b5ba84d6a79327"
 
+# The OpenTelemetry MCP semantic conventions that turbomcp-telemetry follows,
+# pinned like the schema: they are in Development status and change often.
+# `just semconv-sync` vendors this commit's models into the conformance test's
+# fixtures. Bump it deliberately, after checking the telemetry against what
+# changed.
+semconv_ref := "f6929856c11c99f2c39fd66456cecc3251ac5f44"
+
 # Set shell for both unix and Windows environments
 set shell := ["sh", "-euc"]
 set windows-shell := ["sh", "-euc", "--"] # Requires Git to be installed with `sh` in PATH if on Windows
@@ -98,6 +105,28 @@ codegen:
   # CI's fresh clone never does, so vendoring it would fail the drift check.
   find "${fixtures}" -mindepth 1 -name '.*' -prune -exec rm -rf {} +
   echo "Done. Review the diff before committing."
+
+# Vendor the pinned OpenTelemetry MCP convention models for the telemetry
+# conformance test (crates/turbomcp-telemetry/tests/semconv_conformance.rs).
+[group: 'v4']
+semconv-sync:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  repo=open-telemetry/semantic-conventions-genai
+  dir=crates/turbomcp-telemetry/tests/fixtures/semconv/mcp
+  mkdir -p "${dir}"
+  for f in common metrics registry spans; do
+    {
+      echo "# model/mcp/${f}.yaml from https://github.com/${repo}"
+      echo "# at commit {{semconv_ref}}, unmodified below this header."
+      echo "# Copyright The OpenTelemetry Authors. Licensed under the Apache License,"
+      echo "# Version 2.0: https://www.apache.org/licenses/LICENSE-2.0"
+      echo "# Refresh with \`just semconv-sync\` after bumping \`semconv_ref\` in the justfile."
+      curl -fsSL "https://raw.githubusercontent.com/${repo}/{{semconv_ref}}/model/mcp/${f}.yaml"
+    } > "${dir}/${f}.yaml.tmp"
+    mv "${dir}/${f}.yaml.tmp" "${dir}/${f}.yaml"
+  done
+  echo "Done. Review the diff, then run: cargo test -p turbomcp-telemetry --all-features --test semconv_conformance"
 
 # `types.rs` is `@generated` and CLAUDE.md says never to hand-edit it, but until
 # this recipe existed that was a convention with nothing behind it: an edit to a

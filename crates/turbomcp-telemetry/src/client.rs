@@ -18,7 +18,7 @@
 //! Spans and measurements follow the same MCP semantic conventions as the
 //! server half: `{mcp.method.name} {target}` span names, `mcp.method.name`,
 //! `mcp.protocol.version`, `jsonrpc.request.id`, the call's tool/prompt/URI,
-//! and `error.type` / `rpc.response.status_code` on failures. A request the
+//! and `error.type` / `rpc.status_code` on failures. A request the
 //! caller abandons (dropped, cancelled) records `error.type = cancelled`.
 
 use std::sync::Arc;
@@ -145,7 +145,7 @@ impl RequestObserver for ClientTelemetry {
             "gen_ai.prompt.name" = Empty,
             "gen_ai.operation.name" = Empty,
             "error.type" = Empty,
-            "rpc.response.status_code" = Empty,
+            "rpc.status_code" = Empty,
             "network.transport" = Empty,
             "network.protocol.name" = Empty,
             "network.protocol.version" = Empty,
@@ -213,10 +213,15 @@ impl RequestObserver for ClientTelemetry {
     }
 
     fn closed(&self, session: &turbomcp_client::ClosedSession<'_>) {
-        let mut labels = session
-            .network
-            .map(|n| peer_labels(n, self.include_server_address_metrics))
-            .unwrap_or_default();
+        // A session's attributes are fewer than an operation's: the
+        // protocol's name, but not the transport or the protocol's version.
+        let mut labels = Vec::new();
+        if let Some(network) = session.network {
+            if let Some(name) = network.protocol_name {
+                labels.push(KeyValue::new(semconv::NETWORK_PROTOCOL_NAME, name));
+            }
+            labels.extend(server_labels(network, self.include_server_address_metrics));
+        }
         if let Some(version) = session.protocol_version {
             labels.push(KeyValue::new(
                 semconv::MCP_PROTOCOL_VERSION,
@@ -231,7 +236,15 @@ impl RequestObserver for ClientTelemetry {
 /// The network labels and optionally the server's address.
 fn peer_labels(network: &turbomcp_service::NetworkFacts, include_peer: bool) -> Vec<KeyValue> {
     let mut labels = semconv::network_labels(network);
-    if include_peer && let Some(address) = &network.peer_address {
+    labels.extend(server_labels(network, include_peer));
+    labels
+}
+
+/// The server's address and port, when `include` and the transport knows
+/// them.
+fn server_labels(network: &turbomcp_service::NetworkFacts, include: bool) -> Vec<KeyValue> {
+    let mut labels = Vec::new();
+    if include && let Some(address) = &network.peer_address {
         labels.push(KeyValue::new(semconv::SERVER_ADDRESS, address.clone()));
         if let Some(port) = network.peer_port {
             labels.push(KeyValue::new(semconv::SERVER_PORT, i64::from(port)));
@@ -255,8 +268,7 @@ impl ClientScope {
     fn record(&mut self, outcome: &Outcome) {
         self.finished = true;
         if let Some(code) = outcome.status_code {
-            self.span
-                .record(semconv::RPC_RESPONSE_STATUS_CODE, code.to_string());
+            self.span.record(semconv::RPC_STATUS_CODE, code.to_string());
         }
         if let Some(error_type) = &outcome.error_type {
             self.span.record(semconv::ERROR_TYPE, error_type.as_ref());
@@ -289,7 +301,7 @@ impl ClientScope {
         }
         if let Some(code) = outcome.status_code {
             labels.push(KeyValue::new(
-                semconv::RPC_RESPONSE_STATUS_CODE,
+                semconv::RPC_STATUS_CODE,
                 semconv::status_code_label(code).into_owned(),
             ));
         }
@@ -308,7 +320,7 @@ fn client_outcome(error: &ClientError) -> Outcome {
         ClientError::Timeout => "timeout",
         ClientError::Cancelled => "cancelled",
         ClientError::Closed | ClientError::StreamLost => "connection_lost",
-        _ => "_OTHER",
+        _ => semconv::OTHER,
     };
     let mut outcome = Outcome::unanswered(error_type);
     // Cut as the server's are: a client error can carry an authorization
@@ -379,7 +391,7 @@ mod tests {
         let tool = Target::Tool("t".into());
         assert_eq!(
             outcome_of(Some(&tool), Ok(&result)).error_type.as_deref(),
-            Some("tool_error")
+            Some("_OTHER")
         );
     }
 }

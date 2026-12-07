@@ -128,7 +128,7 @@ async fn a_server_error_is_an_error_with_its_message() {
     let span = export(Answer::Fail(codes::INTERNAL_ERROR), call("add")).await;
     assert_eq!(attr_str(&span, "error.type").as_deref(), Some("-32603"));
     assert_eq!(
-        attr_str(&span, "rpc.response.status_code").as_deref(),
+        attr_str(&span, "rpc.status_code").as_deref(),
         Some("-32603")
     );
     assert_eq!(span.status, Status::error(""));
@@ -151,22 +151,22 @@ async fn invalid_params_is_not_an_error() {
     let span = export(Answer::Fail(codes::INVALID_PARAMS), call("nope")).await;
     assert!(attr(&span, "error.type").is_none());
     assert_eq!(
-        attr_str(&span, "rpc.response.status_code").as_deref(),
+        attr_str(&span, "rpc.status_code").as_deref(),
         Some("-32602")
     );
     assert_eq!(span.status, Status::Unset);
 }
 
-/// "When `CallToolResult` returns `isError: true`, set `error.type` to
-/// `tool_error`."
+/// "When `CallToolResult` is returned with `isError` set to `true`, this
+/// attribute SHOULD be set to `_OTHER`."
 #[tokio::test]
-async fn a_tool_error_result_is_a_tool_error() {
+async fn a_tool_error_result_is_other() {
     let span = export(
         Answer::Result(json!({ "content": [], "isError": true })),
         call("add"),
     )
     .await;
-    assert_eq!(attr_str(&span, "error.type").as_deref(), Some("tool_error"));
+    assert_eq!(attr_str(&span, "error.type").as_deref(), Some("_OTHER"));
     assert!(matches!(span.status, Status::Error { .. }));
 }
 

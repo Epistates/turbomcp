@@ -68,6 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keyed hash that was there is in `turbomcp.client.address_hash`. With
   `SpanPolicy::unredacted()`, `client.address` and `client.port` are as
   before.
+- **Telemetry follows the current MCP conventions.** The JSON-RPC error code
+  is `rpc.status_code` (it was `rpc.response.status_code`), a tool result
+  with `isError` is `error.type = _OTHER` (it was `tool_error`), the duration
+  histograms bucket at `0.025`, `0.25` and `2.5` seconds where they bucketed
+  at `0.02`, `0.2` and `2`, and `mcp.client.session.duration` no longer
+  carries `network.transport` or `network.protocol.version`. Update
+  dashboards, alerts and queries that read the old names or values.
 
 ### Breaking Changes & Security Hardening
 
@@ -103,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Identity attributes are named in TurboMCP's namespace** (`turbomcp-telemetry`). Server spans recorded the caller's subject and claim keys as `mcp.identity.sub` and `mcp.identity.claims`, inside the namespace the OpenTelemetry MCP conventions own, where an attribute they define later could mean something else. They are now `turbomcp.identity.sub` and `turbomcp.identity.claims`.
 - **`client.address` holds only an address** (`turbomcp-telemetry`). With the client address redacted (the default), server spans put the keyed hash of the IP in `client.address`, a field backends parse as an address for geo-IP lookups and service maps. The hash now goes in `turbomcp.client.address_hash`, and `client.address` is left unset.
 - **`turbomcp.server.active_operations` has a unit** (`turbomcp-telemetry`). The in-flight counter was exported with no unit; it is now `{operation}`, so backends that group or convert by unit read it as a count of operations.
+- **Telemetry follows the current OpenTelemetry MCP conventions** (`turbomcp-telemetry`). The conventions changed after beta.1: the JSON-RPC error code attribute was renamed to `rpc.status_code`, a `CallToolResult` with `isError` became `error.type = _OTHER`, and the duration histograms' bucket boundaries changed. Spans and metrics still used the old names, value and boundaries, so dashboards built on the conventions showed no status codes, tool-error rates keyed on `_OTHER` read zero, and percentiles merged with other MCP instrumentations came out skewed. They now match the conventions, and `mcp.client.session.duration` carries only the attributes the conventions list for a session (the protocol's name, not the transport or its version). The conventions are pinned to a commit, and a test checks every span and metric this crate emits against that commit's models: each attribute is one the conventions list for that span or metric or is under `turbomcp.`, and each `mcp.*` metric has the conventions' unit and buckets.
 
 ### Fixed
 

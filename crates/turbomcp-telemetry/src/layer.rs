@@ -12,10 +12,10 @@
 //! - parents it to the context the caller propagated in `_meta`
 //!   (`traceparent`, `tracestate`, `baggage`), linking whatever span was
 //!   current when the request arrived;
-//! - when the request finishes, records `rpc.response.status_code`,
+//! - when the request finishes, records `rpc.status_code`,
 //!   `error.type` and an `ERROR` status as the conventions classify the
 //!   outcome (`-32601`, `-32602` and friends are the caller's mistakes, not
-//!   failures; an `isError` tool result is `tool_error`);
+//!   failures; an `isError` tool result is `_OTHER`);
 //! - records the caller's subject (`turbomcp.identity.sub`) and the session
 //!   id only as keyed hashes (see [`RedactionKey`](crate::RedactionKey)),
 //!   and claim *keys* (`turbomcp.identity.claims`), never their values.
@@ -170,8 +170,7 @@ where
         *this.finished = true;
         let outcome = Outcome::of_for(&result, *this.is_tool, *this.expects_response);
         if let Some(code) = outcome.status_code {
-            this.span
-                .record(semconv::RPC_RESPONSE_STATUS_CODE, code.to_string());
+            this.span.record(semconv::RPC_STATUS_CODE, code.to_string());
         }
         if let Some(error_type) = &outcome.error_type {
             this.span.record(semconv::ERROR_TYPE, error_type.as_ref());
@@ -216,7 +215,7 @@ impl<S> TraceContextService<S> {
             "gen_ai.prompt.name" = Empty,
             "gen_ai.operation.name" = Empty,
             "error.type" = Empty,
-            "rpc.response.status_code" = Empty,
+            "rpc.status_code" = Empty,
             "network.transport" = Empty,
             "network.protocol.name" = Empty,
             "network.protocol.version" = Empty,

@@ -18,16 +18,17 @@ pub(crate) const MCP_SESSION_ID: &str = "mcp.session.id";
 pub(crate) const MCP_RESOURCE_URI: &str = "mcp.resource.uri";
 pub(crate) const JSONRPC_REQUEST_ID: &str = "jsonrpc.request.id";
 
-/// Bucket boundaries for MCP duration histograms, in seconds: the ones the
-/// MCP semantic conventions specify. The SDK's defaults are millisecond-scale.
+/// Bucket boundaries for MCP duration histograms, in seconds: the
+/// conventions' `explicit_bucket_boundaries`, the same for all four. The
+/// SDK's defaults are millisecond-scale.
 pub(crate) const DURATION_BOUNDARIES: [f64; 14] = [
-    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
 /// Maximum length of `otel.status_description` recorded on a span.
 pub(crate) const MAX_STATUS_DESCRIPTION: usize = 512;
 
-/// Metric-safe label for `rpc.response.status_code`: standard JSON-RPC and
+/// Metric-safe label for `rpc.status_code`: standard JSON-RPC and
 /// reserved server-error codes (`-32700`, `-32600..=-32603`, `-32099..=-32000`)
 /// keep their numeric code; arbitrary remote application codes are bucketed to
 /// `_OTHER` so a buggy or hostile peer cannot explode metric cardinality.
@@ -39,7 +40,7 @@ pub(crate) fn status_code_label(code: i32) -> Cow<'static, str> {
         | codes::INVALID_PARAMS
         | codes::INTERNAL_ERROR
         | -32099..=-32000 => Cow::Owned(code.to_string()),
-        _ => Cow::Borrowed(OTHER_METHOD),
+        _ => Cow::Borrowed(OTHER),
     }
 }
 
@@ -94,7 +95,7 @@ pub(crate) const GEN_AI_TOOL_NAME: &str = "gen_ai.tool.name";
 pub(crate) const GEN_AI_PROMPT_NAME: &str = "gen_ai.prompt.name";
 pub(crate) const GEN_AI_OPERATION_NAME: &str = "gen_ai.operation.name";
 pub(crate) const ERROR_TYPE: &str = "error.type";
-pub(crate) const RPC_RESPONSE_STATUS_CODE: &str = "rpc.response.status_code";
+pub(crate) const RPC_STATUS_CODE: &str = "rpc.status_code";
 pub(crate) const NETWORK_TRANSPORT: &str = "network.transport";
 pub(crate) const NETWORK_PROTOCOL_NAME: &str = "network.protocol.name";
 pub(crate) const NETWORK_PROTOCOL_VERSION: &str = "network.protocol.version";
@@ -131,10 +132,11 @@ pub(crate) fn network_labels(
     labels
 }
 
-/// The label for a method outside the known set, as the HTTP conventions
-/// bucket unknown methods: one series per made-up name would let any caller
-/// blow up a backend's cardinality with cheap `-32601`s.
-const OTHER_METHOD: &str = "_OTHER";
+/// The OpenTelemetry catch-all value: for a method outside the known set (as
+/// the HTTP conventions bucket unknown methods, since one series per made-up
+/// name would let any caller blow up a backend's cardinality with cheap
+/// `-32601`s), a status code outside the reserved ranges, and a tool error.
+pub(crate) const OTHER: &str = "_OTHER";
 
 /// `mcp.method.name` for `method`: its own name when it is a spec method or
 /// one in `extra`, `_OTHER` otherwise.
@@ -145,7 +147,7 @@ pub(crate) fn method_label(method: &str, extra: &[String]) -> Cow<'static, str> 
     if let Some(known) = extra.iter().find(|m| *m == method) {
         return Cow::Owned(known.clone());
     }
-    Cow::Borrowed(OTHER_METHOD)
+    Cow::Borrowed(OTHER)
 }
 
 /// `mcp.protocol.version`: a supported revision by name, `other` for any
@@ -231,7 +233,7 @@ impl Target {
 pub(crate) struct Outcome {
     /// `error.type`, when the operation failed.
     pub error_type: Option<Cow<'static, str>>,
-    /// `rpc.response.status_code`, when the response carried an error code
+    /// `rpc.status_code`, when the response carried an error code
     /// (whether or not it counts as a failure).
     pub status_code: Option<i32>,
     /// The span status description for a failure.
@@ -274,7 +276,7 @@ impl Outcome {
         expects_response: bool,
     ) -> Self {
         match result {
-            Err(_) => Self::unanswered("_OTHER"),
+            Err(_) => Self::unanswered(OTHER),
             Ok(Some(JsonRpcMessage::Response(r))) => match &r.error {
                 Some(error) => Self::rpc_error(error.code, &error.message),
                 None if is_tool => r.result.as_ref().map(Self::result).unwrap_or_default(),
@@ -308,19 +310,17 @@ impl Outcome {
         }
     }
 
-    /// A successful result: "When `CallToolResult` returns `isError: true`,
-    /// set `error.type` to `tool_error`."
+    /// A successful result: "When `CallToolResult` is returned with
+    /// `isError` set to `true`, this attribute SHOULD be set to `_OTHER`."
+    /// There is no JSON-RPC message to describe it, and the result's text is
+    /// the tool's output, so the status carries no description.
     pub(crate) fn result(value: &Value) -> Self {
         let tool_error = value
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if tool_error {
-            Self {
-                error_type: Some(Cow::Borrowed("tool_error")),
-                message: Some("tool_error".to_owned()),
-                ..Self::default()
-            }
+            Self::other(OTHER)
         } else {
             Self::default()
         }
@@ -470,11 +470,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_error_result_is_a_tool_error() {
+    fn a_tool_error_result_is_other() {
         let r: Result<_, ()> = Ok(Some(
             JsonRpcResponse::success(1, json!({ "content": [], "isError": true })).into(),
         ));
-        assert_eq!(Outcome::of(&r).error_type.as_deref(), Some("tool_error"));
+        assert_eq!(Outcome::of(&r).error_type.as_deref(), Some("_OTHER"));
         let ok: Result<_, ()> = Ok(Some(
             JsonRpcResponse::success(1, json!({ "content": [] })).into(),
         ));
