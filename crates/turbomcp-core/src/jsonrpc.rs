@@ -423,7 +423,9 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
 /// Zero-allocation validating visitor for unknown JSON values: forces the
 /// deserializer to validate every string (catching lone surrogates and invalid
 /// UTF-8), number, and nested container depth without building a `Value` DOM.
-struct ValidatedIgnored;
+/// The envelope decoder skips unknown keys with it, and the codec's
+/// classifier skips everything but `id` with it.
+pub(crate) struct ValidatedIgnored;
 
 impl<'de> serde::Deserialize<'de> for ValidatedIgnored {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
