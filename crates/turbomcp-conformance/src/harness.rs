@@ -28,14 +28,14 @@ pub const CONFORMANCE_PKG: &str = "@modelcontextprotocol/conformance@0.2.0-alpha
 /// The package pin is exact, but its dependency tree resolves fresh from the
 /// registry on a cold cache, with no lockfile. So:
 ///
-/// - `--minimum-release-age 604800` skips any version younger than 7 days, so a
+/// - `--minimum-release-age 259200` skips any version younger than 3 days, so a
 ///   worm-published release in that tree is not run on its first days. A
-///   developer machine already gets 7 days from a user-wide `~/.bunfig.toml`;
+///   developer machine already gets 3 days from a user-wide `~/.bunfig.toml`;
 ///   a CI runner has none, so it is passed here and both run under one rule.
 ///   (pnpm, which this replaced, held releases back one day by default.)
 /// - `--ignore-scripts` runs no install script from that tree. The harness
 ///   needs none, and pnpm ran none by default either.
-pub const BUNX_FLAGS: [&str; 3] = ["--minimum-release-age", "604800", "--ignore-scripts"];
+pub const BUNX_FLAGS: [&str; 3] = ["--minimum-release-age", "259200", "--ignore-scripts"];
 
 /// Run the unmodified upstream client fixtures for comparison.
 #[must_use]
