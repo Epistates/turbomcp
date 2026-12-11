@@ -311,7 +311,7 @@ async fn exercise_prompts_and_resources(client: &Client) {
                     .iter()
                     .map(|a| (a.name.clone(), "conformance".to_owned()))
                     .collect();
-                match client.get_prompt(&prompt.name, arguments).await {
+                match client.get_prompt(&prompt.name).arguments(arguments).await {
                     Ok(_) => eprintln!("got prompt {}", prompt.name),
                     Err(err) => eprintln!("get_prompt {} failed: {err}", prompt.name),
                 }
@@ -464,7 +464,7 @@ async fn run_auth(url: &str, context: &ScenarioContext) -> Result<(), String> {
     for tool in tools {
         let arguments =
             synthesize_arguments(&tool.input_schema, populates_optional_headers(&tool.name));
-        if let Err(err) = client.call_tool(&tool.name, arguments).await {
+        if let Err(err) = client.call_tool(&tool.name).arguments(arguments).await {
             if matches!(&err, turbomcp::client::ClientError::Http(failure) if matches!(failure.status, 401 | 403))
             {
                 refusal = Some(err.to_string());
@@ -549,7 +549,7 @@ async fn report_tools(client: &Client) -> Vec<String> {
 /// tool-level error deliberately, and the referee scores what appeared on the
 /// wire rather than what we did with the answer.
 async fn call(client: &Client, name: &str, arguments: Map<String, Value>) {
-    match client.call_tool(name, arguments).await {
+    match client.call_tool(name).arguments(arguments).await {
         Ok(_) => eprintln!("called {name}"),
         Err(err) => eprintln!("call {name} failed: {err}"),
     }

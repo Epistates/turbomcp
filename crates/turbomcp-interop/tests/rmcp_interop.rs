@@ -171,17 +171,16 @@ async fn turbomcp_client_drives_rmcp_server() {
         "rmcp advertised server info"
     );
 
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     assert!(tools.tools.iter().any(|t| t.name == "add"));
 
     let mut args = serde_json::Map::new();
     args.insert("a".into(), serde_json::json!(2));
     args.insert("b".into(), serde_json::json!(3));
-    let result = client.call_tool("add", args).await.expect("call_tool");
+    let result = client.call_tool("add").arguments(args).await.expect("call_tool");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "5"));
 
-    let err_result = client
-        .call_tool("fail", serde_json::Map::new())
+    let err_result = client.call_tool("fail").arguments(serde_json::Map::new())
         .await
         .expect("tool error decodes as isError CallToolResult");
     assert!(err_result.is_error, "rmcp tool error sets isError");
@@ -306,13 +305,13 @@ async fn turbomcp_client_drives_rmcp_server_on_2026_07_28() {
         "the stateless path was actually negotiated, not a legacy fallback"
     );
 
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     assert!(tools.tools.iter().any(|t| t.name == "add"));
 
     let mut args = serde_json::Map::new();
     args.insert("a".into(), serde_json::json!(2));
     args.insert("b".into(), serde_json::json!(3));
-    let result = client.call_tool("add", args).await.expect("call_tool");
+    let result = client.call_tool("add").arguments(args).await.expect("call_tool");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "5"));
 
     drop(client);
@@ -428,7 +427,7 @@ async fn turbomcp_http_client_drives_rmcp_http_server() {
         let mut args = serde_json::Map::new();
         args.insert("a".into(), serde_json::json!(7));
         args.insert("b".into(), serde_json::json!(8));
-        let result = client.call_tool("add", args).await.expect("HTTP call_tool");
+        let result = client.call_tool("add").arguments(args).await.expect("HTTP call_tool");
         assert_eq!(result.text_content().as_deref(), Some("15"));
 
         client.close().await;

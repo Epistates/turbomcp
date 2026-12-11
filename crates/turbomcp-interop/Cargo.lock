@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "async-trait",
  "schemars",
@@ -3102,6 +3102,7 @@ dependencies = [
  "tower",
  "turbomcp-client",
  "turbomcp-core",
+ "turbomcp-ext-events",
  "turbomcp-macros",
  "turbomcp-protocol",
  "turbomcp-proxy",
@@ -3113,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-auth"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "futures",
  "ipnet",
@@ -3128,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-client"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -3151,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-core"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "bytes",
  "serde",
@@ -3160,8 +3161,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "turbomcp-ext-events"
+version = "4.0.0-beta.4"
+dependencies = [
+ "async-trait",
+ "base64",
+ "futures",
+ "getrandom 0.4.3",
+ "hmac",
+ "http",
+ "jsonschema",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "time",
+ "tracing",
+ "turbomcp-core",
+ "turbomcp-protocol",
+ "turbomcp-service",
+ "url",
+]
+
+[[package]]
 name = "turbomcp-interop"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3178,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-macros"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3189,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3198,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-proxy"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -3226,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-server"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "async-trait",
  "base64",
@@ -3260,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-service"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "base64",
  "futures",
@@ -3278,7 +3305,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-telemetry"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "getrandom 0.4.3",
  "hmac",
@@ -3300,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-transport-http"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "async-trait",
  "axum",

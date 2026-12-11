@@ -146,7 +146,7 @@ pub async fn turbomcp_call(client: &Client) {
     let mut args = serde_json::Map::new();
     args.insert("a".into(), serde_json::json!(2));
     args.insert("b".into(), serde_json::json!(3));
-    let result = client.call_tool("add", args).await.expect("call_tool");
+    let result = client.call_tool("add").arguments(args).await.expect("call_tool");
     assert_eq!(result.text_content().as_deref(), Some("5"));
     black_box(result);
 }

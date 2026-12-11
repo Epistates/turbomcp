@@ -450,6 +450,13 @@ feature-contract:
   linked() { cargo tree -q -p turbomcp -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
   has() { linked "$@" || { echo "error: turbomcp ${*:2} should link $1" >&2; exit 1; }; }
   lacks() { ! linked "$@" || { echo "error: turbomcp ${*:2} links $1" >&2; exit 1; }; }
+  transport_linked() { cargo tree -q -p turbomcp-transport-http -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
+  transport_has() { transport_linked "$@" || { echo "error: turbomcp-transport-http ${*:2} should link $1" >&2; exit 1; }; }
+  transport_lacks() { ! transport_linked "$@" || { echo "error: turbomcp-transport-http ${*:2} links $1" >&2; exit 1; }; }
+  proxy_linked() { cargo tree -q -p turbomcp-proxy -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
+  proxy_has() { proxy_linked "$@" || { echo "error: turbomcp-proxy ${*:2} should link $1" >&2; exit 1; }; }
+  proxy_lacks() { ! proxy_linked "$@" || { echo "error: turbomcp-proxy ${*:2} links $1" >&2; exit 1; }; }
+
   lacks jsonschema --no-default-features --features client
   has jsonschema --no-default-features --features client,schema-validation
   has jsonschema --no-default-features --features server,schema-validation
@@ -461,7 +468,49 @@ feature-contract:
   lacks reqwest --features websocket-server
   lacks axum --no-default-features --features http-client
   lacks axum --no-default-features --features websocket-client
+  lacks reqwest --no-default-features --features websocket-client
   lacks turbomcp-server --no-default-features --features client
+  lacks turbomcp-transport-http --no-default-features --features client
+  lacks turbomcp-transport-http --no-default-features --features proxy
+  lacks reqwest --no-default-features --features proxy
+  has reqwest --no-default-features --features proxy,http-client
+  lacks axum --no-default-features --features ext-skills-client
+  lacks turbomcp-server --no-default-features --features ext-apps-client
+  lacks reqwest --no-default-features --features ext-skills
+  lacks axum --no-default-features --features ext-events-client
+  lacks turbomcp-server --no-default-features --features ext-events-client
+  lacks reqwest --no-default-features --features ext-events-client
+  lacks axum --no-default-features --features ext-events
+  lacks turbomcp-client --no-default-features --features ext-events
+  has reqwest --no-default-features --features ext-events
+
+  transport_lacks reqwest --no-default-features --features http-server
+  transport_lacks axum --no-default-features --features http-client
+  transport_has reqwest --no-default-features --features http-client
+  transport_lacks reqwest --no-default-features --features websocket-client
+  transport_lacks axum --no-default-features --features websocket-client
+
+  proxy_lacks reqwest --no-default-features
+  proxy_has reqwest --no-default-features --features http-client
+  proxy_lacks axum --no-default-features --features http-client
+
+  for features in \
+    http-client websocket-client http-server websocket-server \
+    http websocket client,http client,websocket \
+    ext-skills ext-skills-client ext-apps ext-apps-client \
+    ext-events ext-events-client proxy; do
+    cargo test -q -p turbomcp --no-default-features --features "$features" --test features
+  done
+  for features in http-server http-client websocket-server websocket-client; do
+    cargo check -q -p turbomcp-transport-http --no-default-features --features "$features"
+  done
+  for features in "" http-client websocket-client; do
+    if [ -n "$features" ]; then
+      cargo check -q -p turbomcp-proxy --no-default-features --features "$features"
+    else
+      cargo check -q -p turbomcp-proxy --no-default-features
+    fi
+  done
   echo "Feature contract holds."
 
 # Run tests only (no linting/formatting)
