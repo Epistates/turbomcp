@@ -215,12 +215,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Awaitable client request builders** (`turbomcp-client`). `list_tools()`,
+  `call_tool(name)`, `call_tool_as::<T>(name)`, `list_resources()`,
+  `read_resource(uri)`, `list_prompts()`, `get_prompt(name)`, and `complete()`
+  now return builders carrying both method arguments and one `CallOptions`
+  model. Awaiting runs the call; argument/option errors are reported there.
+  Builders support cursors, replacement arguments, timeouts, progress, log
+  level, cancellation, task retention, and per-call `_meta`.
+- **MCP Apps and Agent Skills extension crates** (`turbomcp-ext-apps`,
+  `turbomcp-ext-skills`). Apps adds capability-gated `_meta.ui`, typed client
+  readers, `#[tool(ui = "ui://…", visibility(…))]` macro sugar, CSP and
+  permission metadata, and validated text/blob `ui://` HTML resources. Skills
+  adds bounded directory/in-code catalogs, `skills/list`, `skills/get`,
+  optional directory reads, dynamic manifests, and digest/frontmatter
+  verification. Facade features are `ext-apps`, `ext-apps-client`,
+  `ext-skills`, and `ext-skills-client`; examples ship for all three server
+  shapes. Both remain outside the `4.0` GA promise until their release gates
+  are complete.
+- **Events extension and extension subscription filters**
+  (`turbomcp-ext-events`, `turbomcp-protocol`, `turbomcp-client`). Events
+  implements `io.modelcontextprotocol/events` on `2026-07-28+`: `events/list`,
+  polling, push, and webhook delivery, bounded replay with per-subscription
+  `matches`/`transform` hooks, dynamic catalog updates, and webhook
+  SSRF/signature/TTL controls. `SubscriptionFilter::with_extension_notification`
+  carries extension-owned filters such as `eventsListChanged` through the
+  listen request and preserves them in the acknowledged filter. Facade
+  features are `ext-events` and `ext-events-client`. Events remains outside the
+  `4.0` GA promise until its release gates are complete.
 - **`turbomcp_client::inherit_safe_environment`** (`turbomcp-client`, feature `stdio`). Restricts a `tokio::process::Command` to the environment the official MCP SDKs pass to a server they start, for a server process you spawn yourself. `connect_child` and the proxy's `Inherit::Safe` both use it, so the list lives in one place.
 - **`with_server_info_meta(false)` keeps a server's name and version off its results** (`turbomcp-server`). On `2026-07-28` every result names the server in `_meta` (`io.modelcontextprotocol/serverInfo`), which the spec asks of a server "unless specifically configured not to". This is that configuration, on `ServerBuilder` and `ServerConfig`; `server/discover` still names the server.
 - **`From<McpError> for ProtocolError`** (`turbomcp-service`). A `main` that mounts or preflights (which return `McpResult`) and then serves (which returns `ProtocolError`) can use `?` on both. A transport error stays `ProtocolError::Transport`; anything else becomes `ProtocolError::Internal` with the error's text.
 - **Tool arguments from anything serializable, and typed tool results** (`turbomcp-client`). `Client::call_tool`, `call_tool_with`, `call_tool_task` and `call_tool_detached` take any `Serialize` value that becomes a JSON object: `json!({ "a": 2 })`, a struct of your own, or the `Map` they took before; `()` calls a tool with no arguments. Anything else is `ClientError::InvalidArguments`, before a request is sent. `Client::call_tool_as::<T>(name, arguments)` returns a tool's `structuredContent` as `T`, a tool's own failure (`isError`) as `ClientError::ToolError` carrying the result, and a result with no structured content as `ClientError::Decode`.
 - **`turbomcp_protocol::neutral::WireType`** (`turbomcp-protocol`). Renders a neutral tool, resource, prompt, content block or list and call result to its JSON for one supported revision with `into_wire_value(version)`, and reads one back with `from_wire_value(version, value)`, without naming the generated per-revision modules. A version outside `ProtocolVersion::SUPPORTED` is refused with `McpError::UnsupportedProtocolVersion`.
-- **Seven more examples** (`turbomcp`). `http_client` (a client over HTTP reading a typed result), `http_auth` (an OAuth-protected HTTP server with a scoped tool), `testing` (a server tested in memory with `turbomcp::testing::connect`), `axum_embed` (the endpoint inside an axum app), `telemetry` (OTLP traces and metrics), `sampling_progress` (sampling, progress and completions) and `runtime_tools` (tools registered at runtime, with list-changed notifications). The `client` example now exits with an error when the `hello_world` server it runs hasn't been built.
+- **Ten more examples** (`turbomcp`). `http_client` (a client over HTTP reading a typed result), `http_auth` (an OAuth-protected HTTP server with a scoped tool), `testing` (a server tested in memory with `turbomcp::testing::connect`), `axum_embed` (the endpoint inside an axum app), `telemetry` (OTLP traces and metrics), `sampling_progress` (sampling, progress and completions), `runtime_tools` (tools registered at runtime, with list-changed notifications), `skills_directory`, `skills_dynamic`, and `apps_server`. The `client` example now exits with an error when the `hello_world` server it runs hasn't been built.
 - **At-most-once MRTR `requestState`, opt-in** (`turbomcp-server`). `ServerBuilder::with_request_state_redeemer` (and `ServerConfig::with_request_state_redeemer`) takes a `RequestStateRedeemer`, whose one method, `redeem(id, expires)`, records a state's id and says whether it is the first time. A state that comes back a second time is then refused with `-32602`, as an invalid one is. `LocalRedeemer` keeps the record in this process only; replicas need one they share (Redis `SET NX`, say). Without one, a state is accepted as often as it comes back until it expires, as in beta.3, so a client can retry with the same state after a lost answer or a failed call. Sealed states now carry a random id for this.
 - **`methods::notification::ALL`** (`turbomcp-protocol`). Every notification method, in both directions, as `methods::request::ALL` lists the requests.
 - **`SessionEndReason::Failed`** (`turbomcp-service`). A session tied to a connection (stdio, WebSocket) whose connection failed, rather than closed, now ends with this reason. The serve driver says so through the new `spi::ConnectionFailed`, which it attaches to each request. `EndedSession::network_protocol_name` (set with `with_network_protocol_name`) carries the protocol of the connection that opened the session, which `SessionState::network_protocol` (`turbomcp-server`) records at `initialize`.
@@ -231,6 +258,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Facade transport features each name one role** (`turbomcp`). `http` is
+  `http-server` alone and `websocket` is `websocket-server` alone; the client
+  transports are the explicit `http-client` and `websocket-client` features.
+  Enabling `client` does not silently add a network transport, and neither
+  server alias pulls in reqwest.
+- **Client failures are branchable by cause** (`turbomcp-client`). Version
+  negotiation failures now use `ClientError::VersionNegotiation`, cancelled
+  task polling uses `TaskCancelled`, per-call log-level revision failures use
+  `Unsupported`, reserved `_meta` misuse and unsettled extension results use
+  `Config`, rather than flattening those cases into `Protocol(String)`.
+- **One token-endpoint client-auth decision** (`turbomcp-auth`). Dynamic
+  registration's selected `token_endpoint_auth_method` is retained in
+  `ClientCredentials` and used by every grant (authorization code, refresh,
+  machine, enterprise). Pre-registered clients set it with
+  `with_token_endpoint_auth_method`; `ClientAuthMethod` is the shared typed
+  surface.
 - **`GovernorRateLimiter` makes room for new callers in a full table** (`turbomcp-service`). In beta.3, once the table held `with_max_keys` callers, every new caller shared one overflow bucket until the periodic reclaim freed a place. The table is now split into 16 shards: a new caller in a full shard takes the place of a caller whose bucket has refilled completely, and only when none has does it share that shard's overflow bucket. A caller whose bucket hasn't refilled keeps it, however many new callers arrive. Shards are picked with a hash seeded per limiter, so which callers share a shard can't be predicted from outside.
 - **A request on a legacy session reads the session store twice, not four times** (`turbomcp-transport-http`, `turbomcp-server`, `turbomcp-service`). The endpoint checked the session's owner (two reads), looked up its negotiated version (a third), and the dispatcher read the session again for the request. The endpoint now asks once, with `SessionTerminator::admit`, and the request carries the session the dispatcher read for it. With a session store across the network, each read is a round trip.
 - **Each caller gets its share of the HTTP request pool** (`turbomcp-transport-http`, `turbomcp-service`). `with_max_in_flight` was one pool for every caller, and a call on a session keeps its place after its client hangs up, so one client could start slow calls, disconnect, and leave everyone else refused with `503` until they finished. A caller (its authenticated subject, else its IP, an IPv6 one by its `/64`) now holds at most `with_max_in_flight_per_client` of it (default 256, a quarter of the default pool), and gets `429` past that. The share travels with the request's admission slot, so a handler that runs on after its request was abandoned keeps it: `turbomcp_service::spi::Admission::charge` attaches it, and `Admission::take` now returns an `AdmissionSlot` that holds both.
@@ -260,6 +303,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A deleted session's event-store writes are gone before `DELETE` returns** (`turbomcp-transport-http`). The session was tombstoned and forgotten, but an event append or completion that had already passed the tombstone check could finish afterwards and recreate the deleted session's streams in the store. Deletion now drains each session's in-flight writes through a sharded gate, removes any stream they publish while draining, and only then forgets the session. Writes for other sessions sharing a gate shard no longer wait on the store's `forget_session` call itself.
+- **Task lifecycle and list operations no longer scan the whole registry** (`turbomcp-server`). Expiry, owner retention, running and byte quotas, and `tasks/list` pagination now use deadline, expiration, per-account, and per-owner indexes. The indexes are updated with each task transition, keeping the quota and retention semantics while avoiding the full-map scans that made a large task registry expensive to read and maintain.
 - **One owner's task results no longer push out another's** (`turbomcp-server`, `turbomcp-ext-tasks`). A full `TaskStore` (by task count or by `with_max_total_bytes`) dropped the oldest finished task of any owner, so one caller that ran many tasks and never fetched their results could delete everyone else's before their TTL lapsed. Each owner (or, for anonymous callers, each client address) now keeps a share: `with_owner_retention` finished tasks (default an eighth of the capacity) and `with_owner_max_bytes` of results (default an eighth of the total), and past either its own oldest finished task makes room. A full store makes room only from the caller's own finished tasks; with none, it refuses the new task (`-32603` on `2025-11-25`; the call runs without a task on `2026-07-28`), and a result there is no room for fails its task with an error saying so. `TasksExtension` has the same two settings.
 - **A cancelled task's handler gets the server's cancellation grace** (`turbomcp-server`, `turbomcp-ext-tasks`). On both Tasks wires, a handler whose task was cancelled had 250 ms to stop before it was dropped, while the same handler called without a task had `with_cancellation_grace` (30 s by default), so a task's cleanup was cut short. A task's handler now has the configured grace too, and none under `Cancellation::Abort`. An extension that runs calls as tasks reads it from `CallRunner::cancellation_grace` and passes it to `TaskWork::with_cancellation_grace`.
 - **A cancelled task keeps its running slot until its handler stops** (`turbomcp-server`). A task's handler gets a grace to unwind after `tasks/cancel` or its session ending, but the task stopped counting against its owner's running limit the moment it was cancelled, so a client could cancel tasks and start new ones to run more handlers at once than `TaskStore::with_owner_limit` allows. A task now counts until its handler stops. `TaskWork` tells the store when a task's work starts and ends through two new `TaskBackend` methods, `work_started` and `work_ended`, which do nothing by default; a custom backend that limits running tasks implements them.

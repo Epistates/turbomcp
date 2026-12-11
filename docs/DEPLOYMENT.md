@@ -5,7 +5,8 @@ v4 remains a prerelease. The supported core revisions are `2025-06-18`,
 transports; WebSocket is a convenience transport, served as a route on the
 HTTP endpoint (`HttpConfig::with_websocket`) so its authentication, Origin and
 Host policy, and rate limits apply before the upgrade. Tasks is implemented;
-Apps currently reserves an identifier and is not a supported implementation.
+Apps, Skills, and Events are implemented as optional extensions, but are not
+supported GA implementations in this release.
 
 ## Server contracts
 

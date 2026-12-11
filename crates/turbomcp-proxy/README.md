@@ -93,4 +93,4 @@ let remote = RemoteServer::builder(Upstream::stdio("my-server", ["--stdio"]))
 let server = remote.clone().into_server().with_session_observer(Arc::new(remote));
 ```
 
-Use it through the facade: `turbomcp = { version = "4.0.0-beta.3", features = ["proxy", "http"] }`.
+Use it through the facade: `turbomcp = { version = "4.0.0-beta.4", features = ["proxy", "http"] }`.

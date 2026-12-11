@@ -8,7 +8,7 @@ A ground-up Rust SDK for the [Model Context Protocol](https://modelcontextprotoc
 both halves of the protocol, server **and** client — with a macro-driven,
 zero-boilerplate surface and strict spec compliance as a feature.
 
-> **Status: `4.0.0-beta.3` — the API we intend to ship as `4.0.0`.** v4 is a
+> **Status: `4.0.0-beta.4` — the API we intend to ship as `4.0.0`.** v4 is a
 > from-scratch rewrite of TurboMCP; the stable line is `3.x`. Edition 2024,
 > MSRV 1.95. It interoperates in both directions, on `2025-11-25` and
 > `2026-07-28`, with the official SDKs: tool calls with the Rust, TypeScript,
@@ -45,6 +45,12 @@ zero-boilerplate surface and strict spec compliance as a feature.
   limiting, OpenTelemetry tracing + metrics, progress/logging, subscriptions,
   response caching (SEP-2549), and bidirectional elicitation — each opt-in
   behind a feature flag.
+- **Optional extensions.** Tasks ships in the `4.0` scope. MCP Apps and Agent
+  Skills are implemented behind `ext-apps` / `ext-skills` (plus their `-client`
+  halves) with macro and typed-client support. The Events extension is
+  implemented behind `ext-events` / `ext-events-client` with polling, push, and
+  webhook delivery. All three stay outside the GA promise until their
+  interoperability and security release gates are complete.
 
 ## How this relates to `rmcp`, the official Rust SDK
 
@@ -75,7 +81,7 @@ latest stable 3.x.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.0-beta.3"
+turbomcp = "4.0.0-beta.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -130,6 +136,9 @@ users need, so a typical dependency is just `turbomcp`.
 | `turbomcp-auth` | OAuth 2.1 resource-server auth (bearer validation, RFC 9728) |
 | `turbomcp-telemetry` | OpenTelemetry tracing (W3C `_meta` propagation, PII-safe spans) |
 | `turbomcp-ext-tasks` | Draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) |
+| `turbomcp-ext-apps` | MCP Apps (`io.modelcontextprotocol/ui`): capability-gated `_meta.ui` and validated `ui://` resources |
+| `turbomcp-ext-skills` | Agent Skills (`io.modelcontextprotocol/skills`): bounded catalogs, discovery, and digest verification |
+| `turbomcp-ext-events` | Events (`io.modelcontextprotocol/events`): discovery, polling, push, and webhook delivery |
 | `turbomcp-proxy` | The embeddable gateway: remote MCP servers as mountable, version-translating servers |
 | `turbomcp-cli` | The `turbomcp` command: the gateway over an `mcpServers` config, and protocol operations (`tools`, `call`, `probe`, …) against any server |
 

@@ -1,10 +1,11 @@
 # Performance
 
-These are measurements of TurboMCP 4.0.0-beta.1 on one machine, with the
+These are measurements of TurboMCP 4.0.0-beta.4 on one machine, with the
 commands that produced them, so anyone can rerun them. They cover a single
 dispatch, a tool call's round trip, throughput and tail latency under
-concurrency, and a four-hour soak. Where the official Rust SDK (`rmcp`) was
-measured too, both numbers are here, including the cases where rmcp is faster.
+concurrency, and a four-hour soak run on beta.1. Where the official Rust SDK
+(`rmcp`) was measured too, both numbers are here, including the cases where
+rmcp is faster.
 
 Nothing here is a general claim. The numbers hold for this machine, this
 toolchain, a one-tool server and small messages. Compare results only within one
@@ -14,19 +15,23 @@ run on one machine.
 
 | | |
 |---|---|
-| Revision | `57b6b8f1` (4.0.0-beta.1 plus the harnesses) |
-| Date | 2026-11-20 |
+| Revision | `cbef50b3` plus the audit fixes in this change set (4.0.0-beta.4) |
+| Date | 2026-12-10 |
 | CPU | Apple M4 Max, 16 cores |
 | Memory | 128 GB |
 | OS | macOS (Darwin 27.2.0, arm64) |
-| Toolchain | rustc 1.100.0, release profile |
+| Toolchain | rustc 1.100.1, release profile |
 | rmcp | 3.11.0, pinned in `crates/turbomcp-interop/Cargo.lock` |
 | tokio | 1.54.1 |
 
-The sweep ran alone in the machine's build queue. Each SDK drives both ends of
-the connection, its own client against its own server, with the same one-tool
+The sweep shared the machine with other work. Each SDK drives both ends of the
+connection, its own client against its own server, with the same one-tool
 server: `add(a, b)` on two integers, returning text. The codec is `serde_json`
-(the `simd` feature is off).
+(the `simd` feature is off). The load test ran twice; the tables below are the
+second, less contended run: the first is in `target/perf/20261210-221041/`
+and the second in `target/perf/20261210-221041-run2/`. Later sections record
+the fixes made during beta development; their before/after tables stay at the
+revisions that measured them.
 
 ## How to reproduce
 
@@ -52,13 +57,18 @@ dispatcher and its response produced (`crates/turbomcp/benches/dispatch.rs`).
 
 | Benchmark | Time |
 |---|---|
-| `tools/call` | 3.39 µs (3.38-3.40) |
-| `tools/call`, authenticated caller | 3.42 µs (3.40-3.44) |
-| `tools/call`, wide input schema | 3.89 µs (3.88-3.89) |
-| encode one response | 164 ns (164-165) |
-| decode one request | 1.16 µs (1.16-1.17) |
+| `tools/call` | 3.76 µs (3.74-3.79) |
+| `tools/call`, authenticated caller | 3.65 µs (3.64-3.67) |
+| `tools/call`, wide input schema | 4.12 µs (4.10-4.13) |
+| wide call, `Composite` mount | 4.61 µs (4.60-4.62) |
+| wide call, generic server | 4.12 µs (4.10-4.14) |
+| wide call, HTTP headers observed | 4.59 µs (4.58-4.61) |
+| `tools/call`, `2025-11-25` session | 2.97 µs (2.96-2.98) |
+| encode one response | 191 ns (190-193) |
+| decode one request | 629 ns (628-630) |
 
-The same five cases are also counted in instructions, under Valgrind
+The three `tools/call` cases above and the two codec cases are also counted
+in instructions, under Valgrind
 (`crates/turbomcp/benches/dispatch_instructions.rs`, run with
 `just bench-instructions`, Linux only). Each dispatch case is a run of 16
 identical calls, which averages out the run-to-run variation that randomly
@@ -77,16 +87,17 @@ HTTP is Streamable HTTP over loopback.
 
 | Transport | Revision | TurboMCP | rmcp |
 |---|---|---|---|
-| pipe | `2025-11-25` | 19.17 µs (19.13-19.21) | 24.14 µs (24.08-24.20) |
-| pipe | `2026-07-28` | 25.41 µs (25.34-25.48) | 25.86 µs (25.83-25.90) |
-| HTTP | `2025-11-25` | 147.67 µs (147.22-148.16) | not measured |
-| HTTP | `2026-07-28` | 68.52 µs (68.42-68.61) | not measured |
+| pipe | `2025-11-25` | 20.64 µs (20.50-20.80) | 25.36 µs (25.25-25.49) |
+| pipe | `2026-07-28` | 24.28 µs (24.05-24.54) | 27.65 µs (27.36-27.99) |
+| HTTP | `2025-11-25` | 69.45 µs (68.90-70.17) | not measured |
+| HTTP | `2026-07-28` | 71.69 µs (71.12-72.37) | not measured |
 
-On the pipe, a TurboMCP call takes about 21% less time than an rmcp call on
-`2025-11-25`. On `2026-07-28` the two are within 2% of each other.
+On the pipe, a TurboMCP call takes about 19% less time than an rmcp call on
+`2025-11-25` and 12% less on `2026-07-28`.
 
 Over HTTP, a `2025-11-25` call is stateful (it carries a session) and cost about
-twice a stateless `2026-07-28` call in beta.1. That's fixed since; see
+twice a stateless `2026-07-28` call in beta.1. That's fixed since: the two are
+now within 4% of each other. See
 [stateful HTTP after the fix](#stateful-http-after-the-fix).
 
 ## Throughput under concurrency
@@ -100,40 +111,40 @@ one process, one cell at a time.
 
 | Revision | C | TurboMCP calls/s | p50 / p99 | rmcp calls/s | p50 / p99 |
 |---|---|---|---|---|---|
-| `2025-11-25` | 1 | 77,687 | 12 / 17 µs | 59,754 | 16 / 20 µs |
-| `2025-11-25` | 16 | 177,315 | 89 / 168 µs | 171,028 | 92 / 139 µs |
-| `2025-11-25` | 64 | 183,957 | 346 / 548 µs | 168,601 | 377 / 468 µs |
-| `2026-07-28` | 1 | 52,822 | 18 / 20 µs | 53,764 | 18 / 21 µs |
-| `2026-07-28` | 16 | 135,574 | 115 / 207 µs | 147,030 | 107 / 161 µs |
-| `2026-07-28` | 64 | 125,148 | 505 / 753 µs | 145,737 | 438 / 516 µs |
+| `2025-11-25` | 1 | 86,813 | 11 / 17 µs | 56,587 | 17 / 28 µs |
+| `2025-11-25` | 16 | 157,078 | 99 / 194 µs | 164,852 | 95 / 150 µs |
+| `2025-11-25` | 64 | 172,729 | 375 / 627 µs | 168,078 | 375 / 505 µs |
+| `2026-07-28` | 1 | 62,020 | 16 / 20 µs | 51,903 | 18 / 28 µs |
+| `2026-07-28` | 16 | 136,467 | 115 / 208 µs | 142,146 | 111 / 166 µs |
+| `2026-07-28` | 64 | 151,410 | 423 / 626 µs | 144,162 | 440 / 565 µs |
 
 Where each SDK leads:
 
-- On `2025-11-25`, TurboMCP has the higher throughput at every level: 30% more
-  calls per second with one caller, 4% more at 16 and 9% more at 64. rmcp has
-  the lower p99 at 16 and 64 callers.
-- On `2026-07-28`, rmcp leads under concurrency: 8% more calls per second at 16
-  callers and 16% more at 64, with a lower p99 at both. With one caller the two
-  are within 2%. TurboMCP's throughput also drops between 16 and 64 callers,
-  where rmcp's holds.
+- On `2025-11-25`, TurboMCP has 53% more calls per second with one caller, 5%
+  fewer at 16 and 3% more at 64. rmcp has the lower p99 at 16 and 64 callers.
+- On `2026-07-28`, TurboMCP has 19% more calls per second with one caller, 4%
+  fewer at 16 and 5% more at 64, with the lower p50 at 64. rmcp keeps the lower
+  p99 at 16 and 64. TurboMCP's throughput now rises 11% between 16 and 64
+  callers; in beta.1 it fell 8%.
 
 ### Streamable HTTP, TurboMCP only
 
 | Revision | C | Calls/s | p50 / p99 |
 |---|---|---|---|
-| `2025-11-25` | 1 | 7,173 | 138 / 160 µs |
-| `2025-11-25` | 16 | 10,467 | 1,353 / 4,807 µs |
-| `2025-11-25` | 64 | 10,839 | 5,673 / 10,607 µs |
-| `2026-07-28` | 1 | 15,648 | 63 / 78 µs |
-| `2026-07-28` | 16 | 71,511 | 213 / 400 µs |
-| `2026-07-28` | 64 | 61,197 | 1,041 / 1,662 µs |
+| `2025-11-25` | 1 | 16,826 | 58 / 91 µs |
+| `2025-11-25` | 16 | 102,114 | 152 / 249 µs |
+| `2025-11-25` | 64 | 119,841 | 526 / 853 µs |
+| `2026-07-28` | 1 | 15,918 | 61 / 93 µs |
+| `2026-07-28` | 16 | 98,888 | 157 / 256 µs |
+| `2026-07-28` | 64 | 116,713 | 540 / 872 µs |
 
-In beta.1, stateful `2025-11-25` throughput stops near 10,800 calls a second
-however many callers there are, and its latency grows with the queue (fixed
+In beta.1, stateful `2025-11-25` throughput stopped near 10,800 calls a second
+however many callers there were, and its latency grew with the queue (fixed
 since; see [stateful HTTP after the fix](#stateful-http-after-the-fix)).
-Stateless `2026-07-28` scales to about 71,500 calls a second at 16 callers, then
-drops at 64 (also fixed since; see
-[HTTP under concurrency](#http-under-concurrency)).
+Stateless `2026-07-28` scaled to about 71,500 calls a second at 16 callers, then
+dropped at 64 (also fixed since; see
+[HTTP under concurrency](#http-under-concurrency)). Both revisions now keep
+scaling to 64 callers, at about 117-120k calls a second.
 
 ### Why rmcp has no HTTP numbers
 
@@ -148,11 +159,12 @@ port range, so the table leaves rmcp out.
 To include it anyway, set `TURBOMCP_LOAD_RMCP_HTTP=1`. The rmcp server setup is
 `rmcp_http` in `crates/turbomcp-interop/fixtures/adders.rs`.
 
-## Soak
+## Soak (historical, 2026-11-20)
 
 One Streamable HTTP server under mixed traffic for four hours
-(`crates/turbomcp/tests/soak.rs`), on the same machine and revision, from 00:05
-to 04:05 ET on 2026-11-20. All of this ran at once, for the whole run:
+(`crates/turbomcp/tests/soak.rs`), on beta.1 (`57b6b8f1`), from 00:05 to 04:05
+ET on 2026-11-20. It has not been rerun for 4.0.0-beta.4. All of this ran at
+once, for the whole run:
 
 - 16 tasks making stateless `2026-07-28` tool calls as fast as they could;
 - 2 tasks churning stateful sessions, 10 a second each: connect, call once,
@@ -261,8 +273,11 @@ requests contended for it.
 This is the measured gap we're working on before 4.0.0. This page will carry
 before and after numbers from the same sweep on the same machine.
 
-- **`2026-07-28` on the pipe under concurrency**, where rmcp is 7-16% faster and
-  TurboMCP's throughput falls from 16 callers to 64. A profile shows a
-  `2026-07-28` call costing about 60% more CPU than a `2025-11-25` call, spread
-  over the larger messages each request and response carries on that revision
-  and the per-request handling of them. A larger pipe buffer didn't change it.
+- **The pipe at 16 callers**, where rmcp is 4-5% ahead on both revisions, and
+  **tail latency at 16 and 64 callers**, where rmcp's p99 is 10-23% lower. The
+  old `2026-07-28` gap is otherwise closed: TurboMCP now leads by 5% at 64
+  callers and its throughput no longer falls between 16 and 64. A profile of the
+  old gap showed a `2026-07-28` call costing about 60% more CPU than a
+  `2025-11-25` call, spread over the larger messages each request and response
+  carries on that revision and the per-request handling of them. A larger pipe
+  buffer didn't change it.

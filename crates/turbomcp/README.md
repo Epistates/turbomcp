@@ -4,7 +4,7 @@ A ground-up Rust SDK for the [Model Context Protocol](https://modelcontextprotoc
 both halves of the protocol — server **and** client — with a macro-driven,
 zero-boilerplate surface and strict spec compliance as a feature.
 
-> **Status: `4.0.0-beta.3` — the API we intend to ship as `4.0.0`.** A
+> **Status: `4.0.0-beta.4` — the API we intend to ship as `4.0.0`.** A
 > ground-up rewrite of `turbomcp` for the v4 major version; the stable line is
 > `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP conformance
 > suite with zero failures, skips, or warnings using pinned client fixture
@@ -70,6 +70,11 @@ zero-boilerplate surface and strict spec compliance as a feature.
   limiting, OpenTelemetry tracing + metrics, progress/logging, subscriptions,
   response caching (SEP-2549), and bidirectional elicitation (MRTR) — each
   opt-in behind a feature flag.
+- **Optional extensions.** Tasks is in the `4.0` scope. Apps and Skills have
+  implemented server/client surfaces behind `ext-apps` and `ext-skills`; they
+  remain outside the GA promise until their release gates are complete. Events
+  is implemented behind `ext-events` / `ext-events-client` with all three
+  delivery modes and the same release-gate boundary.
 
 ## How this relates to `rmcp`, the official Rust SDK
 
@@ -100,7 +105,7 @@ latest stable 3.x.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.0-beta.3"
+turbomcp = "4.0.0-beta.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -243,13 +248,13 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | *(default)* | `server` and `schema-validation` |
 | `server` | the server framework: `ServerBuilder`, the `#[server]` macros, stdio, RFC 6570 resource templates |
 | `schema-validation` | JSON Schema checks (jsonschema): a server checks tool arguments against `inputSchema`, a client checks `structuredContent` against `outputSchema` |
-| `http-server` | Streamable HTTP server endpoint (axum); no HTTP client unless `client` is on |
+| `http-server` | Streamable HTTP server endpoint (axum), without the HTTP client transport (use `http-client`) |
 | `http-client` | Streamable HTTP client transport (reqwest), without pulling in axum (implies `client`) |
-| `http` | Streamable HTTP: enables `http-server`, plus the client's HTTP transport when `client` is on |
+| `http` | server-only convenience alias for `http-server`; never enables `http-client` |
 | `websocket-server` | WebSocket (bidirectional, non-spec) as a route on the HTTP endpoint (`http::WebSocketConfig`; implies `http-server`), without the client transport |
 | `websocket-client` | the WebSocket client transport (`client::connect_websocket`), without axum (implies `client`) |
-| `websocket` | both halves: `websocket-server`, plus the client transport when `client` is on (implies `http`) |
-| `client` | the typed `Client` + `ConnectMode` negotiation, `client::connect_child` (stdio), SEP-2549 response caching |
+| `websocket` | server-only convenience alias for `websocket-server`; never enables `websocket-client` |
+| `client` | the typed `Client` + `ConnectMode` negotiation, `client::connect_child` (stdio), SEP-2549 response caching; no HTTP/WebSocket transport unless its `*-client` feature is on |
 | `auth` | OAuth 2.1 resource-server auth (bearer validation, RFC 9728 metadata) |
 | `auth-jwks` | JWT validation against keys fetched from a JWKS URL (`auth::HttpJwks`; implies `auth`) |
 | `auth-introspection` | opaque access tokens checked by RFC 7662 introspection (`auth::IntrospectionValidator`; implies `auth`) |
@@ -259,6 +264,12 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | `otlp-http` | OpenTelemetry OTLP export (traces + metrics) over HTTP (implies `telemetry`) |
 | `otlp` | both OTLP exporters |
 | `ext-tasks` | the draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) |
+| `ext-skills` | the Skills extension server (`skills/list`, `skills/get`, optional directory reads) |
+| `ext-skills-client` | typed Skills discovery and digest/frontmatter verification on `client` |
+| `ext-apps` | the MCP Apps server: capability-gated `_meta.ui`, validated `ui://` resources |
+| `ext-apps-client` | Apps capability declaration and typed tool/resource `_meta.ui` readers on `client` |
+| `ext-events` | the Events extension server: discovery, polling, push, and webhook delivery |
+| `ext-events-client` | typed Events discovery, polling, and push subscriptions on `client` |
 | `proxy` | the gateway: `proxy::RemoteServer` serves an upstream server as a local, mountable one (HTTP and WebSocket upstreams with `http` / `websocket` or `websocket-client`) |
 | `simd` | SIMD JSON (sonic-rs) as the default codec on native x86_64/aarch64; byte-compatible with the serde_json baseline |
 
@@ -281,8 +292,11 @@ In [`examples/`](examples/) — run with `cargo run -p turbomcp --example <name>
 | `gateway` | a remote MCP server (any command) beside local tools, under one visibility policy, over HTTP (`--features "proxy http"`) |
 | `dual_transport` | one server over stdio **and** HTTP (`--features http`) |
 | `tasks` | the draft Tasks extension (`--features ext-tasks`) |
+| `skills_directory` | a directory-backed Agent Skills server with discovery and directory reads (`--features ext-skills`) |
+| `skills_dynamic` | an in-code Skills catalog with a dynamic manifest (`--features ext-skills`) |
+| `apps_server` | MCP Apps metadata from `#[tool(ui = …, visibility(…))]` and a CSP/permission-bearing `ui://` resource (`--features ext-apps`) |
 | `client` | the other half: a client that spawns `hello_world` and drives it (`--features client`) |
-| `http_client` | a client over Streamable HTTP, reading a typed result with `call_tool_as` (`--features "client http"`) |
+| `http_client` | a client over Streamable HTTP, reading a typed result with `call_tool_as` (`--features http-client`) |
 | `http_auth` | an HTTP server that requires OAuth bearer tokens (JWKS-verified JWTs) and a scope on one tool (`--features "http auth-jwks"`) |
 | `testing` | testing a server in memory with the real client, on every revision (`cargo test --example testing --features client`) |
 | `axum_embed` | the MCP endpoint mounted beside your own routes in an axum app (`--features http`) |

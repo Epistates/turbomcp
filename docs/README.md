@@ -1,11 +1,14 @@
 # v4 documentation
 
-The current release is 4.0.0-beta.3, the API we intend to ship as 4.0.0. It
+The current release is 4.0.0-beta.4, the API we intend to ship as 4.0.0. It
 provides the server and typed client, three protocol revisions, stdio and
 Streamable HTTP (with WebSocket as a route on the same endpoint), OAuth on both
 sides, telemetry, Tasks, Server Cards, and the gateway (`turbomcp-proxy`, and
 the `turbomcp` command) that serves remote MCP servers beside local tools.
-There is no OpenAPI adapter, and the Apps extension is not implemented.
+There is no OpenAPI adapter. Tasks is the extension in the `4.0` GA scope.
+Apps, Skills, and Events are implemented behind `ext-apps`, `ext-skills`, and
+`ext-events` (plus their `-client` halves), but remain outside the GA promise
+until their release gates pass. See the [roadmap](../ROADMAP.md).
 
 - [Quickstart and package map](../README.md)
 - [Deployment, limits, auth, and prerelease migration](DEPLOYMENT.md)

@@ -4,7 +4,7 @@ Where TurboMCP is going, and what it is deliberately not doing. No dates —
 this is maintained around a day job, and a date I can't keep is worse than none.
 Order within a section is roughly the order things will be picked up.
 
-Current release: **`4.0.0-beta.3`**, the API we intend to ship as `4.0.0`
+Current release: **`4.0.0-beta.4`**, the API we intend to ship as `4.0.0`
 (see [VERSIONING.md](VERSIONING.md)). The stable line is `3.x`.
 
 ## Shipped
@@ -18,7 +18,9 @@ The v4 beta provides:
 - **Both halves.** A macro-driven server and a typed client, verified against
   the official Rust, TypeScript, Python and Go SDKs.
 - **Transports:** stdio, Streamable HTTP, and WebSocket as a route on the HTTP
-  endpoint. The HTTP endpoint is a `tower` service that mounts in any axum app.
+  endpoint, with resumable SSE on stateful revisions (including legacy
+  `Last-Event-ID` replay). The HTTP endpoint is a `tower` service that mounts
+  in any axum app.
 - **Composition and visibility.** `Composite` mounts servers under a prefix or
   flat; `with_visibility` decides per caller which components exist at all.
 - **A gateway.** `turbomcp-proxy` serves remote MCP servers (stdio, HTTP,
@@ -34,11 +36,17 @@ The v4 beta provides:
 
 ## Next
 
-**`4.0.0` stable.** The API is frozen as of beta.1. What remains is evidence:
-reproducible HTTP and stdio performance numbers, soak and cancellation-storm
-runs, longer fuzz campaigns, and real deployments. The first performance
-sweep and soak are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md). Breaking
-changes from here are for defects only, and the CHANGELOG calls each one out.
+**`4.0.0` stable.** The API-consolidation pass has landed: facade transport
+features name exactly one role, client calls have awaitable request builders,
+fallible configuration and credential stores return `Result`, and client-auth
+and server-entry-point types share one public path. What remains is review,
+migration documentation, and evidence rather than another broad redesign.
+After the freeze, later breaking changes are for defects only.
+
+The rest of the GA work is evidence: reproducible HTTP and stdio performance
+numbers, soak and cancellation-storm runs, longer fuzz campaigns, and real
+deployments. The first performance sweep and soak are in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 **The next MCP revision.** The specification moves to a release every six
 months, and the next one is due in late March 2027. Support for it lands as a
@@ -48,8 +56,34 @@ months, and the next one is due in late March 2027. Support for it lands as a
 
 ## Planned
 
-**The Apps extension** (SEP-1865), now Stable upstream. It isn't implemented
-yet and will land in a `4.x` minor.
+**The Apps extension** (SEP-1865), now Stable upstream, is implemented behind
+`ext-apps` / `ext-apps-client`: typed `_meta.ui`, capability-gated app-only
+tools, macro sugar, validated `ui://` HTML resources, and CSP/permissions
+metadata. It remains outside the `4.0` GA promise until its conformance,
+interoperability, and security release gates are complete. The host/iframe
+`ui/*` protocol remains host-owned.
+
+**The Skills extension** (SEP-2640), now Final upstream, is implemented behind
+`ext-skills` / `ext-skills-client`: bounded directory and in-code catalogs,
+`skills/list`, `skills/get`, optional directory reads, dynamic manifests, and
+digest/frontmatter verification. It remains outside the `4.0` GA promise until
+its conformance, interoperability, and security release gates are complete.
+Activation and model-context insertion remain host security decisions.
+
+**The Events extension** (SEP-3415), now Final upstream, is implemented behind
+`ext-events` / `ext-events-client` on `2026-07-28+`: event discovery, polling,
+push, and webhook delivery, with replay shaping, subscription filters, dynamic
+catalog updates, and webhook SSRF/signature/TTL controls. It remains outside
+the `4.0` GA promise until each delivered mode has conformance,
+interoperability, and security coverage; `4.0` will not claim a subset under
+the extension's name.
+
+The extension in the `4.0` GA scope is **Tasks**
+(`io.modelcontextprotocol/tasks` on `2026-07-28`, and core Tasks on
+`2025-11-25`). Apps and Skills are implemented optional surfaces, not GA
+commitments; Events is also implemented but not yet GA. Their release-gate
+status is a scope boundary, not a license to advertise an optional
+implementation as stable.
 
 ## Not planned
 
@@ -61,9 +95,6 @@ Saying no is part of a roadmap.
 - **DPoP (RFC 9449).** Still absent from the MCP specification. Support will
   follow the spec, not lead it; `Identity` is non-exhaustive, so a DPoP
   variant can be added in a minor release.
-- **Legacy SSE resumability (`Last-Event-ID` replay on the server).** A MAY on
-  `2025-11-25` that `2026-07-28` removed entirely. Building it would serve one
-  deprecating revision.
 - **A distributed rate limiter or session store in-tree.** The `RateLimiter` and
   session traits are the seam; a Redis backend belongs in its own crate.
 
