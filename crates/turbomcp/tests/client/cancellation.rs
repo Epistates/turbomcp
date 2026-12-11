@@ -212,7 +212,7 @@ const BOTH: [Cancellation; 2] = [Cancellation::Cooperative, Cancellation::Abort]
 async fn client_timeout_stops_the_server_handler() {
     for cancellation in BOTH {
         let (client, marks) = connect(ConnectMode::Stateless, GIVE_UP_AFTER, cancellation).await;
-        let result = client.call_tool("block", Map::new()).await;
+        let result = client.call_tool("block").arguments(Map::new()).await;
         assert!(
             matches!(result, Err(ClientError::Timeout)),
             "expected Timeout, got {result:?}"
@@ -232,8 +232,11 @@ async fn dropped_call_stops_the_server_handler() {
             cancellation,
         )
         .await;
-        let abandoned =
-            tokio::time::timeout(GIVE_UP_AFTER, client.call_tool("block", Map::new())).await;
+        let abandoned = tokio::time::timeout(
+            GIVE_UP_AFTER,
+            client.call_tool("block").arguments(Map::new()),
+        )
+        .await;
         assert!(
             abandoned.is_err(),
             "the caller's deadline should fire first"
@@ -248,7 +251,7 @@ async fn dropped_call_stops_the_server_handler() {
 async fn cancellation_works_on_the_legacy_path_too() {
     for cancellation in BOTH {
         let (client, marks) = connect(ConnectMode::Stateful, GIVE_UP_AFTER, cancellation).await;
-        let result = client.call_tool("block", Map::new()).await;
+        let result = client.call_tool("block").arguments(Map::new()).await;
         assert!(
             matches!(result, Err(ClientError::Timeout)),
             "expected Timeout, got {result:?}"
@@ -268,15 +271,18 @@ async fn a_cancelled_request_is_never_answered() {
         Cancellation::default(),
     )
     .await;
-    assert!(client.call_tool("block", Map::new()).await.is_err());
+    assert!(
+        client
+            .call_tool("block")
+            .arguments(Map::new())
+            .await
+            .is_err()
+    );
     assert_cancelled_server_side(&marks, Cancellation::default()).await;
 
     // `tools/list` is answered normally, proving the abandoned id left the
     // pending table without stranding the connection.
-    let tools = client
-        .list_tools(None)
-        .await
-        .expect("the client still works");
+    let tools = client.list_tools().await.expect("the client still works");
     assert_eq!(tools.tools.len(), 1);
 }
 
@@ -368,7 +374,7 @@ async fn an_http_disconnect_cancels_the_request() {
 /// of its own, and the server keys in-flight requests by the POST they came in
 /// on, so the notification alone cannot reach the handler. What stops it is the
 /// transport dropping the abandoned request's response body.
-#[cfg(feature = "http")]
+#[cfg(all(feature = "http-server", feature = "http-client"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_typed_http_client_timing_out_stops_the_server_handler() {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -401,7 +407,7 @@ async fn a_typed_http_client_timing_out_stops_the_server_handler() {
     .await
     .expect("connect over http");
 
-    let result = client.call_tool("block", Map::new()).await;
+    let result = client.call_tool("block").arguments(Map::new()).await;
     assert!(
         matches!(result, Err(ClientError::Timeout)),
         "expected Timeout, got {result:?}"
@@ -423,7 +429,7 @@ async fn a_handler_that_ignores_its_token_is_stopped_after_the_grace() {
         if dropped_call {
             let call = tokio::spawn({
                 let client = client.clone();
-                async move { client.call_tool("grind", Map::new()).await }
+                async move { client.call_tool("grind").arguments(Map::new()).await }
             });
             for _ in 0..100 {
                 if marks.entered() {
@@ -433,7 +439,7 @@ async fn a_handler_that_ignores_its_token_is_stopped_after_the_grace() {
             }
             call.abort();
         } else {
-            let timed_out = client.call_tool("grind", Map::new()).await;
+            let timed_out = client.call_tool("grind").arguments(Map::new()).await;
             assert!(timed_out.is_err(), "the client gives up after 300 ms");
         }
         settle(&marks).await;
@@ -450,7 +456,7 @@ async fn a_handler_that_ignores_its_token_is_stopped_after_the_grace() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_no_grace_a_handler_runs_to_completion() {
     let (client, marks) = connect_oblivious(12, None).await;
-    let timed_out = client.call_tool("grind", Map::new()).await;
+    let timed_out = client.call_tool("grind").arguments(Map::new()).await;
     assert!(timed_out.is_err(), "the client gives up after 300 ms");
     for _ in 0..100 {
         if marks.finished() {
@@ -532,7 +538,11 @@ async fn most_at_once(call_timeout: Option<Duration>, give_up: Option<Duration>)
         options = options.with_timeout(after);
     }
     for _ in 0..6 {
-        let _ = client.call_tool_with("grind", Map::new(), &options).await;
+        let _ = client
+            .call_tool("grind")
+            .arguments(Map::new())
+            .options(&options)
+            .await;
     }
     for _ in 0..100 {
         if gauge.running.load(Ordering::SeqCst) == 0 {

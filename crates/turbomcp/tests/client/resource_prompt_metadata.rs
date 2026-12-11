@@ -70,7 +70,7 @@ async fn connect(mode: ConnectMode) -> Client {
 async fn assert_metadata_survives(mode: ConnectMode) {
     let client = connect(mode).await;
 
-    let resources = client.list_resources(None).await.expect("list_resources");
+    let resources = client.list_resources().await.expect("list_resources");
     let config = resources
         .resources
         .iter()
@@ -95,7 +95,7 @@ async fn assert_metadata_survives(mode: ConnectMode) {
 
     // Templates carry the same metadata through a different wire shape.
     let templates = client
-        .list_resource_templates(None)
+        .list_resource_templates()
         .await
         .expect("list_resource_templates");
     let file = templates
@@ -107,7 +107,7 @@ async fn assert_metadata_survives(mode: ConnectMode) {
     assert_eq!(file.title.as_deref(), Some("Project file"));
     assert_eq!(file.mime_type.as_deref(), Some("text/plain"));
 
-    let prompts = client.list_prompts(None).await.expect("list_prompts");
+    let prompts = client.list_prompts().await.expect("list_prompts");
     let summarize = prompts
         .prompts
         .iter()

@@ -21,7 +21,7 @@ async fn a_stdio_upstream_serves_and_shuts_down() {
             .unwrap();
     let mut args = Map::new();
     args.insert("name".into(), json!("Ada"));
-    let result = client.call_tool("hello", args).await.unwrap();
+    let result = client.call_tool("hello").arguments(args).await.unwrap();
     assert!(result.text_content().unwrap().contains("Ada"), "{result:?}");
     tokio::time::timeout(std::time::Duration::from_secs(10), remote.shutdown())
         .await
@@ -75,7 +75,11 @@ async fn a_stdio_upstream_inherits_only_what_a_program_needs() {
 
 /// `hello_world`'s server over HTTP on loopback, with a WebSocket route at
 /// `/ws`; its address.
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 async fn served() -> std::net::SocketAddr {
     use turbomcp::http::{Http, HttpConfig, WebSocketConfig};
     use turbomcp::prelude::*;
@@ -105,7 +109,11 @@ async fn served() -> std::net::SocketAddr {
     addr
 }
 
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 async fn hello_through(remote: RemoteServer) -> String {
     let client = turbomcp::testing::connect(remote.into_server(), ClientBuilder::new("a", "1"))
         .await
@@ -113,14 +121,19 @@ async fn hello_through(remote: RemoteServer) -> String {
     let mut args = Map::new();
     args.insert("name".into(), json!("Ada"));
     client
-        .call_tool("hello", args)
+        .call_tool("hello")
+        .arguments(args)
         .await
         .unwrap()
         .text_content()
         .unwrap()
 }
 
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_and_websocket_upstreams_connect_under_a_policy_that_allows_them() {
     use turbomcp::proxy::NetworkPolicy;
@@ -139,7 +152,11 @@ async fn http_and_websocket_upstreams_connect_under_a_policy_that_allows_them() 
     }
 }
 
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_public_only_policy_refuses_an_internal_upstream() {
     use turbomcp::proxy::{NetworkPolicy, ProxyError};
@@ -170,7 +187,11 @@ async fn a_public_only_policy_refuses_an_internal_upstream() {
 /// where nothing says whose call caused the question, so by default each
 /// caller gets its own connection; a `2026-07-28` one ties every question
 /// to its call, so one connection serves everyone.
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_key_for_an_http_upstream_follows_its_revision() {
     use turbomcp::client::ConnectMode;
@@ -191,10 +212,18 @@ async fn the_default_key_for_an_http_upstream_follows_its_revision() {
 }
 
 /// Lets in only `Authorization: Bearer let-me-in`.
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 struct KeyCheck;
 
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 impl turbomcp::HttpAuthenticator for KeyCheck {
     fn authenticate<'a>(&'a self, authorization: Option<&'a str>) -> turbomcp::AuthFuture<'a> {
         Box::pin(async move {
@@ -211,7 +240,11 @@ impl turbomcp::HttpAuthenticator for KeyCheck {
     }
 }
 
-#[cfg(feature = "websocket")]
+#[cfg(all(
+    feature = "http-client",
+    feature = "websocket-client",
+    feature = "websocket-server"
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_headers_reach_http_and_websocket_upstreams() {
     use turbomcp::http::{Http, HttpConfig, WebSocketConfig};

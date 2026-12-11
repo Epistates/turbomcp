@@ -44,7 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The same checks the tests make, so `cargo run` shows them too.
     let client = connect(ConnectMode::Auto).await;
     let result = client
-        .call_tool("divide", json!({ "a": 1, "b": 4 }))
+        .call_tool("divide")
+        .arguments(json!({ "a": 1, "b": 4 }))
         .await?;
     println!("1 / 4 = {}", result.text_content().unwrap_or_default());
     Ok(())
@@ -59,7 +60,8 @@ mod tests {
         for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
             let client = connect(mode).await;
             let result = client
-                .call_tool("divide", json!({ "a": 9, "b": 3 }))
+                .call_tool("divide")
+                .arguments(json!({ "a": 9, "b": 3 }))
                 .await
                 .unwrap();
             assert!(!result.is_error);
@@ -71,7 +73,8 @@ mod tests {
     async fn a_zero_divisor_is_a_tool_error_the_model_can_read() {
         let client = connect(ConnectMode::Auto).await;
         let result = client
-            .call_tool("divide", json!({ "a": 1, "b": 0 }))
+            .call_tool("divide")
+            .arguments(json!({ "a": 1, "b": 0 }))
             .await
             .unwrap();
         assert!(result.is_error);

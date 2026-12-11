@@ -12,7 +12,7 @@
 //! # async fn f(transport: impl turbomcp_service::Transport) -> turbomcp_client::ClientResult<()> {
 //! use turbomcp_client::ClientBuilder;
 //! let client = ClientBuilder::new("my-client", "1.0.0").connect(transport).await?;
-//! let tools = client.list_tools(None).await?;
+//! let tools = client.list_tools().await?;
 //! # Ok(()) }
 //! ```
 
@@ -31,12 +31,12 @@ use turbomcp_protocol::methods::{notification, request};
 use turbomcp_protocol::neutral;
 use turbomcp_protocol::v2025_11_25::types as legacy;
 use turbomcp_protocol::v2026_07_28::types as v0728;
-use turbomcp_service::spi::mcp_headers;
+use turbomcp_service::spi::mcp_headers::{self, header_params_from_schema};
 use turbomcp_service::{ParamHeaders, Transport, WireVersion};
 
 use crate::cache::ResponseCache;
 use crate::connection::{Connection, Wait};
-use crate::error::{ClientError, ClientResult};
+use crate::error::{ClientError, ClientResult, PaginationFailure};
 use crate::handler::{
     ClientHandlers, ElicitationHandler, HandlerContext, NotificationHandler, RootsHandler,
     SamplingHandler, dispatch_server_request,
@@ -129,10 +129,17 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod builder;
 mod catalog;
+mod raw;
+mod requests;
 mod tasks;
 
 pub use builder::{ClientBuilder, ConnectMode};
-use catalog::{Prepared, ToolCatalog, ToolFacts, header_params_from_schema};
+use catalog::{Prepared, ToolCatalog, ToolFacts};
+pub use raw::RawRequest;
+pub use requests::{
+    CallToolAsRequest, CallToolRequest, CompleteRequest, GetPromptRequest, ListPromptsRequest,
+    ListResourceTemplatesRequest, ListResourcesRequest, ListToolsRequest, ReadResourceRequest,
+};
 use tasks::{created_task, list_params};
 
 /// A connected, version-negotiated MCP client.
@@ -229,6 +236,16 @@ impl Client {
             .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
     }
 
+    /// Whether this connection must mirror `x-mcp-header`-annotated
+    /// arguments into HTTP `Mcp-Param-*` headers.
+    ///
+    /// True only on the stateless revision over Streamable HTTP. Clients on
+    /// other transports may ignore the annotation.
+    #[must_use]
+    pub fn mirrors_param_headers(&self) -> bool {
+        self.version.is_stateless() && self.conn.carries_headers()
+    }
+
     /// Refuse a call the server never advertised, before it goes on the wire.
     ///
     /// "Servers that support tools MUST declare the `tools` capability" — and
@@ -240,16 +257,10 @@ impl Client {
         if self.server_supports(capability) {
             return Ok(());
         }
-        let advertised: Vec<&str> = self
-            .server_capabilities
-            .as_object()
-            .map(|c| c.keys().map(String::as_str).collect())
-            .unwrap_or_default();
-        Err(ClientError::Protocol(format!(
-            "this server did not declare `{capability}`, so `{method}` is not \
-             available on this connection (it advertised {advertised:?}). Send \
-             it anyway with `Client::request` if you know better."
-        )))
+        Err(ClientError::CapabilityMissing {
+            capability: capability.to_owned(),
+            method: method.to_owned(),
+        })
     }
 
     /// Refuse a method the stateless revision removed, naming what replaced it.
@@ -261,10 +272,11 @@ impl Client {
         if !self.version.is_stateless() {
             return Ok(());
         }
-        Err(ClientError::Protocol(format!(
-            "`{method}` was removed in {}; {instead}",
-            self.version
-        )))
+        Err(ClientError::Unsupported {
+            method: method.to_owned(),
+            revision: self.version.clone(),
+            instead: instead.to_owned(),
+        })
     }
 
     /// Refuse a method that only exists from `2026-07-28` on, naming the
@@ -273,10 +285,11 @@ impl Client {
         if self.version.is_stateless() {
             return Ok(());
         }
-        Err(ClientError::Protocol(format!(
-            "`{method}` does not exist in {} (it arrived in 2026-07-28); {instead}",
-            self.version
-        )))
+        Err(ClientError::Unsupported {
+            method: method.to_owned(),
+            revision: self.version.clone(),
+            instead: format!("it arrived in 2026-07-28; {instead}"),
+        })
     }
 
     /// The underlying raw connection, for advanced/escape-hatch use.
@@ -294,8 +307,8 @@ impl Client {
     /// than sending a request the server must answer `404`/`-32601`.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] on the stateless wire; otherwise propagates
-    /// connection failure.
+    /// [`ClientError::Unsupported`] on the stateless wire; otherwise
+    /// propagates connection failure.
     pub async fn ping(&self) -> ClientResult<()> {
         self.require_stateful(
             request::PING,
@@ -319,6 +332,18 @@ impl Client {
     /// Propagates RPC failures (the server's JSON-RPC error).
     pub async fn request(&self, method: &str, params: Map<String, Value>) -> ClientResult<Value> {
         self.versioned_request(method, params).await
+    }
+
+    /// Start a raw request with control over its transport facts and wait
+    /// behavior.
+    ///
+    /// This is the extension escape hatch: the request still receives the
+    /// negotiated version envelope, but the caller can attach facts such as
+    /// `ParamHeaders` and can disable the default request timeout for a
+    /// long-lived request (`events/stream`). The id is minted immediately so
+    /// a caller can route server messages before the request goes out.
+    pub fn raw_request(&self, method: impl Into<String>, params: Map<String, Value>) -> RawRequest {
+        RawRequest::new(self.clone(), method.into(), params)
     }
 
     /// Send a notification of your own (an extension's, say): the
@@ -451,52 +476,38 @@ impl Client {
             let (page, next) = fetch(cursor.clone()).await?;
             items.extend(page);
             if items.len() > MAX_LIST_ITEMS {
-                return Err(ClientError::Protocol(format!(
-                    "{method} listed more than {MAX_LIST_ITEMS} items; \
-                     page through it one call at a time instead"
-                )));
+                return Err(ClientError::Pagination {
+                    method: method.to_owned(),
+                    limit: MAX_LIST_ITEMS,
+                    kind: PaginationFailure::ItemLimitExceeded,
+                });
             }
             match next {
                 None => return Ok(items),
                 Some(next) if !followed.insert(digest(&next)) => {
-                    return Err(ClientError::Protocol(format!(
-                        "{method} returned a nextCursor that does not advance (it \
-                         was already followed); refusing to page forever"
-                    )));
+                    return Err(ClientError::Pagination {
+                        method: method.to_owned(),
+                        limit: MAX_LIST_PAGES,
+                        kind: PaginationFailure::CursorDidNotAdvance,
+                    });
                 }
                 Some(next) => cursor = Some(next),
             }
         }
-        Err(ClientError::Protocol(format!(
-            "{method} exceeded {MAX_LIST_PAGES} pages; refusing to page further"
-        )))
-    }
-
-    /// List the server's tools (one page; pass a `cursor` to continue).
-    ///
-    /// # Errors
-    /// [`ClientError::Protocol`] if the server never declared `tools`;
-    /// otherwise propagates RPC and decode failures.
-    pub async fn list_tools(&self, cursor: Option<&str>) -> ClientResult<neutral::ListToolsResult> {
-        self.list_tools_inner(cursor, None).await
-    }
-
-    /// [`list_tools`](Self::list_tools) under `options`: its timeout, cancellation and
-    /// `_meta` (trace context, say).
-    ///
-    /// # Errors
-    /// As [`list_tools`](Self::list_tools), plus [`ClientError::Timeout`] and
-    /// [`ClientError::Cancelled`] by `options`.
-    pub async fn list_tools_with(
-        &self,
-        cursor: Option<&str>,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::ListToolsResult> {
-        self.run(options, async {
-            let per = self.prepare(options)?;
-            self.list_tools_inner(cursor, Some(&per)).await
+        Err(ClientError::Pagination {
+            method: method.to_owned(),
+            limit: MAX_LIST_PAGES,
+            kind: PaginationFailure::PageLimitExceeded,
         })
-        .await
+    }
+
+    /// List one page of the server's tools.
+    ///
+    /// # Errors
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `tools`; otherwise propagates RPC and decode failures.
+    pub fn list_tools(&self) -> ListToolsRequest<'_> {
+        ListToolsRequest::new(self)
     }
 
     async fn list_tools_inner(
@@ -605,13 +616,13 @@ impl Client {
     /// Every tool the server offers, following pagination to the last page.
     ///
     /// Prefer this to [`list_tools`](Self::list_tools) unless you are driving
-    /// the cursor yourself: a paginating server answers `list_tools(None)`
+    /// the cursor yourself: a paginating server answers `list_tools()`
     /// with only the *first* page, which is easy to mistake for the whole set.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] if the server never declared `tools`, or
-    /// its cursor doesn't advance; otherwise propagates RPC and decode
-    /// failures.
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `tools`, or [`ClientError::Pagination`] if its cursor doesn't advance;
+    /// otherwise propagates RPC and decode failures.
     pub async fn list_all_tools(&self) -> ClientResult<Vec<neutral::Tool>> {
         self.require_server_capability("tools", request::TOOLS_LIST)?;
         let generation = self.conn.tools_generation();
@@ -649,7 +660,10 @@ impl Client {
     ///
     /// ```no_run
     /// # async fn run(client: turbomcp_client::Client) -> turbomcp_client::ClientResult<()> {
-    /// let sum = client.call_tool("add", serde_json::json!({ "a": 2, "b": 3 })).await?;
+    /// let sum = client
+    ///     .call_tool("add")
+    ///     .arguments(serde_json::json!({ "a": 2, "b": 3 }))
+    ///     .await?;
     /// # Ok(()) }
     /// ```
     ///
@@ -659,13 +673,8 @@ impl Client {
     /// failures. A *tool-level* failure is not an error here: it surfaces as
     /// `CallToolResult { is_error: true }` (see
     /// [`call_tool_as`](Self::call_tool_as) for one that is).
-    pub async fn call_tool(
-        &self,
-        name: impl Into<String>,
-        arguments: impl serde::Serialize,
-    ) -> ClientResult<neutral::CallToolResult> {
-        self.call_tool_with(name, arguments, &CallOptions::default())
-            .await
+    pub fn call_tool(&self, name: impl Into<String>) -> CallToolRequest<'_> {
+        CallToolRequest::new(self, name.into())
     }
 
     /// Call a tool and read its structured result as `T`: the typed half of
@@ -676,7 +685,7 @@ impl Client {
     /// #[derive(serde::Deserialize)]
     /// struct Stats { count: u64 }
     ///
-    /// let stats: Stats = client.call_tool_as("stats", ()).await?;
+    /// let stats: Stats = client.call_tool_as("stats").arguments(()).await?;
     /// # Ok(()) }
     /// ```
     ///
@@ -685,53 +694,13 @@ impl Client {
     /// [`ClientError::ToolError`] when the tool reports a failure
     /// (`isError`), carrying the result, and [`ClientError::Decode`] when the
     /// result has no `structuredContent` or it doesn't decode as `T`.
-    pub async fn call_tool_as<T: DeserializeOwned>(
-        &self,
-        name: impl Into<String>,
-        arguments: impl serde::Serialize,
-    ) -> ClientResult<T> {
-        let name = name.into();
-        let result = self.call_tool(name.as_str(), arguments).await?;
-        if result.is_error {
-            return Err(ClientError::ToolError {
-                tool: name,
-                result: Box::new(result),
-            });
-        }
-        match result.structured::<T>() {
-            Ok(Some(value)) => Ok(value),
-            Ok(None) => Err(ClientError::Decode(format!(
-                "tool `{name}` returned no structuredContent"
-            ))),
-            Err(e) => Err(ClientError::Decode(format!(
-                "tool `{name}`'s structuredContent: {e}"
-            ))),
-        }
-    }
-
-    /// [`call_tool`](Self::call_tool) with per-call [`CallOptions`]: a
-    /// timeout, progress routed to a callback, `_meta`, a log level,
-    /// cancellation, task augmentation.
-    ///
-    /// # Errors
-    /// As [`call_tool`](Self::call_tool), plus [`ClientError::Cancelled`] when
-    /// the options' token fires and [`ClientError::Protocol`] for an option
-    /// this session can't express.
-    pub async fn call_tool_with(
-        &self,
-        name: impl Into<String>,
-        arguments: impl serde::Serialize,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::CallToolResult> {
-        let name = name.into();
-        let arguments = tool_arguments(arguments)?;
-        self.run(options, self.call_tool_inner(&name, arguments, options))
-            .await
+    pub fn call_tool_as<T>(&self, name: impl Into<String>) -> CallToolAsRequest<'_, T> {
+        CallToolAsRequest::new(self, name.into())
     }
 
     /// Call a tool requesting task-augmented execution (core Tasks,
     /// `2025-11-25` spec §Creating Tasks). The same as
-    /// [`call_tool_with`](Self::call_tool_with) with
+    /// [`call_tool`](Self::call_tool) with
     /// [`CallOptions::with_task`](CallOptions::with_task).
     ///
     /// On `2025-11-25` the request carries the spec's `task` field when the
@@ -763,16 +732,15 @@ impl Client {
     /// # Errors
     /// Propagates RPC and decode failures. A `failed` task surfaces the
     /// underlying call's JSON-RPC error as [`ClientError::Rpc`]; a `cancelled`
-    /// task is a [`ClientError::Protocol`]; a task still unfinished at its
+    /// task is [`ClientError::TaskCancelled`]; a task still unfinished at its
     /// server-reported TTL is a [`ClientError::Timeout`].
     pub async fn call_tool_task(
         &self,
         name: impl Into<String>,
-        arguments: impl serde::Serialize,
+        arguments: impl serde::Serialize + Send,
         ttl_ms: Option<i64>,
     ) -> ClientResult<neutral::CallToolResult> {
-        self.call_tool_with(name, arguments, &CallOptions::new().with_task(ttl_ms))
-            .await
+        self.call_tool(name).arguments(arguments).task(ttl_ms).await
     }
 
     /// Call a tool and keep the task it becomes instead of waiting on it:
@@ -786,7 +754,7 @@ impl Client {
     /// [`CallOptions::with_task`]); on `2026-07-28` the server decides.
     ///
     /// # Errors
-    /// As [`call_tool_with`](Self::call_tool_with).
+    /// As [`call_tool`](Self::call_tool).
     pub async fn call_tool_detached(
         &self,
         name: impl Into<String>,
@@ -1128,33 +1096,12 @@ impl Client {
         (params, facts)
     }
 
-    /// List the server's resources (one page; pass a `cursor` to continue).
+    /// List one page of the server's resources.
     ///
     /// # Errors
     /// Propagates RPC and decode failures.
-    pub async fn list_resources(
-        &self,
-        cursor: Option<&str>,
-    ) -> ClientResult<neutral::ListResourcesResult> {
-        self.list_resources_inner(cursor, None).await
-    }
-
-    /// [`list_resources`](Self::list_resources) under `options`: its timeout, cancellation and
-    /// `_meta` (trace context, say).
-    ///
-    /// # Errors
-    /// As [`list_resources`](Self::list_resources), plus [`ClientError::Timeout`] and
-    /// [`ClientError::Cancelled`] by `options`.
-    pub async fn list_resources_with(
-        &self,
-        cursor: Option<&str>,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::ListResourcesResult> {
-        self.run(options, async {
-            let per = self.prepare(options)?;
-            self.list_resources_inner(cursor, Some(&per)).await
-        })
-        .await
+    pub fn list_resources(&self) -> ListResourcesRequest<'_> {
+        ListResourcesRequest::new(self)
     }
 
     async fn list_resources_inner(
@@ -1185,7 +1132,10 @@ impl Client {
     /// doesn't advance.
     pub async fn list_all_resources(&self) -> ClientResult<Vec<neutral::Resource>> {
         self.collect_pages(request::RESOURCES_LIST, |cursor| async move {
-            let page = self.list_resources(cursor.as_deref()).await?;
+            let page = match cursor {
+                Some(cursor) => self.list_resources().cursor(cursor).await?,
+                None => self.list_resources().await?,
+            };
             Ok((page.resources, page.next_cursor))
         })
         .await
@@ -1194,28 +1144,10 @@ impl Client {
     /// Read a resource by URI.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] if the server never declared `resources`;
-    /// otherwise propagates RPC and decode failures.
-    pub async fn read_resource(
-        &self,
-        uri: impl Into<String>,
-    ) -> ClientResult<neutral::ReadResourceResult> {
-        self.read_resource_with(uri, &CallOptions::default()).await
-    }
-
-    /// [`read_resource`](Self::read_resource) with per-call [`CallOptions`].
-    ///
-    /// # Errors
-    /// As [`read_resource`](Self::read_resource) and
-    /// [`call_tool_with`](Self::call_tool_with).
-    pub async fn read_resource_with(
-        &self,
-        uri: impl Into<String>,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::ReadResourceResult> {
-        let uri = uri.into();
-        self.run(options, self.read_resource_inner(uri, options))
-            .await
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `resources`; otherwise propagates RPC and decode failures.
+    pub fn read_resource(&self, uri: impl Into<String>) -> ReadResourceRequest<'_> {
+        ReadResourceRequest::new(self, uri.into())
     }
 
     async fn read_resource_inner(
@@ -1255,33 +1187,12 @@ impl Client {
         self.decode::<v0728::ReadResourceResult, legacy::ReadResourceResult, _>(v)
     }
 
-    /// List the server's resource templates (one page; pass a `cursor` to continue).
+    /// List one page of the server's resource templates.
     ///
     /// # Errors
     /// Propagates RPC and decode failures.
-    pub async fn list_resource_templates(
-        &self,
-        cursor: Option<&str>,
-    ) -> ClientResult<neutral::ListResourceTemplatesResult> {
-        self.list_resource_templates_inner(cursor, None).await
-    }
-
-    /// [`list_resource_templates`](Self::list_resource_templates) under `options`: its timeout, cancellation and
-    /// `_meta` (trace context, say).
-    ///
-    /// # Errors
-    /// As [`list_resource_templates`](Self::list_resource_templates), plus [`ClientError::Timeout`] and
-    /// [`ClientError::Cancelled`] by `options`.
-    pub async fn list_resource_templates_with(
-        &self,
-        cursor: Option<&str>,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::ListResourceTemplatesResult> {
-        self.run(options, async {
-            let per = self.prepare(options)?;
-            self.list_resource_templates_inner(cursor, Some(&per)).await
-        })
-        .await
+    pub fn list_resource_templates(&self) -> ListResourceTemplatesRequest<'_> {
+        ListResourceTemplatesRequest::new(self)
     }
 
     async fn list_resource_templates_inner(
@@ -1320,39 +1231,21 @@ impl Client {
         &self,
     ) -> ClientResult<Vec<neutral::ResourceTemplate>> {
         self.collect_pages(request::RESOURCES_TEMPLATES_LIST, |cursor| async move {
-            let page = self.list_resource_templates(cursor.as_deref()).await?;
+            let page = match cursor {
+                Some(cursor) => self.list_resource_templates().cursor(cursor).await?,
+                None => self.list_resource_templates().await?,
+            };
             Ok((page.resource_templates, page.next_cursor))
         })
         .await
     }
 
-    /// List the server's prompts (one page; pass a `cursor` to continue).
+    /// List one page of the server's prompts.
     ///
     /// # Errors
     /// Propagates RPC and decode failures.
-    pub async fn list_prompts(
-        &self,
-        cursor: Option<&str>,
-    ) -> ClientResult<neutral::ListPromptsResult> {
-        self.list_prompts_inner(cursor, None).await
-    }
-
-    /// [`list_prompts`](Self::list_prompts) under `options`: its timeout, cancellation and
-    /// `_meta` (trace context, say).
-    ///
-    /// # Errors
-    /// As [`list_prompts`](Self::list_prompts), plus [`ClientError::Timeout`] and
-    /// [`ClientError::Cancelled`] by `options`.
-    pub async fn list_prompts_with(
-        &self,
-        cursor: Option<&str>,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::ListPromptsResult> {
-        self.run(options, async {
-            let per = self.prepare(options)?;
-            self.list_prompts_inner(cursor, Some(&per)).await
-        })
-        .await
+    pub fn list_prompts(&self) -> ListPromptsRequest<'_> {
+        ListPromptsRequest::new(self)
     }
 
     async fn list_prompts_inner(
@@ -1383,40 +1276,22 @@ impl Client {
     /// doesn't advance.
     pub async fn list_all_prompts(&self) -> ClientResult<Vec<neutral::Prompt>> {
         self.collect_pages(request::PROMPTS_LIST, |cursor| async move {
-            let page = self.list_prompts(cursor.as_deref()).await?;
+            let page = match cursor {
+                Some(cursor) => self.list_prompts().cursor(cursor).await?,
+                None => self.list_prompts().await?,
+            };
             Ok((page.prompts, page.next_cursor))
         })
         .await
     }
 
-    /// Get a prompt by name with string arguments.
+    /// Get a prompt by name with optional string arguments.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] if the server never declared `prompts`;
-    /// otherwise propagates RPC and decode failures.
-    pub async fn get_prompt(
-        &self,
-        name: impl Into<String>,
-        arguments: BTreeMap<String, String>,
-    ) -> ClientResult<neutral::GetPromptResult> {
-        self.get_prompt_with(name, arguments, &CallOptions::default())
-            .await
-    }
-
-    /// [`get_prompt`](Self::get_prompt) with per-call [`CallOptions`].
-    ///
-    /// # Errors
-    /// As [`get_prompt`](Self::get_prompt) and
-    /// [`call_tool_with`](Self::call_tool_with).
-    pub async fn get_prompt_with(
-        &self,
-        name: impl Into<String>,
-        arguments: BTreeMap<String, String>,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::GetPromptResult> {
-        let name = name.into();
-        self.run(options, self.get_prompt_inner(name, arguments, options))
-            .await
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `prompts`; otherwise propagates RPC and decode failures.
+    pub fn get_prompt(&self, name: impl Into<String>) -> GetPromptRequest<'_> {
+        GetPromptRequest::new(self, name.into())
     }
 
     async fn get_prompt_inner(
@@ -1442,31 +1317,10 @@ impl Client {
     /// multi-argument prompt usually depends on the first.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] if the server never declared `completions`;
-    /// otherwise propagates RPC and decode failures.
-    pub async fn complete(
-        &self,
-        params: neutral::CompleteParams,
-    ) -> ClientResult<neutral::CompleteResult> {
-        self.complete_inner(params, None).await
-    }
-
-    /// [`complete`](Self::complete) under `options`: its timeout,
-    /// cancellation and `_meta`.
-    ///
-    /// # Errors
-    /// As [`complete`](Self::complete), plus [`ClientError::Timeout`] and
-    /// [`ClientError::Cancelled`] by `options`.
-    pub async fn complete_with(
-        &self,
-        params: neutral::CompleteParams,
-        options: &CallOptions,
-    ) -> ClientResult<neutral::CompleteResult> {
-        self.run(options, async {
-            let per = self.prepare(options)?;
-            self.complete_inner(params, Some(&per)).await
-        })
-        .await
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `completions`; otherwise propagates RPC and decode failures.
+    pub fn complete(&self, params: neutral::CompleteParams) -> CompleteRequest<'_> {
+        CompleteRequest::new(self, params)
     }
 
     async fn complete_inner(
@@ -1483,9 +1337,11 @@ impl Client {
                 json!({ "type": "ref/resource", "uri": uri })
             }
             other => {
-                return Err(ClientError::Protocol(format!(
-                    "no wire form for completion reference {other:?}"
-                )));
+                return Err(ClientError::Unsupported {
+                    method: request::COMPLETION_COMPLETE.to_owned(),
+                    revision: self.version.clone(),
+                    instead: format!("no wire form for completion reference {other:?}"),
+                });
             }
         };
         let mut wire = Map::new();

@@ -79,7 +79,8 @@ pub use dispatcher::{
     VersionDispatcher,
 };
 pub use extension::{
-    CallAugmentRequest, CallRunner, Extension, ExtensionRequest, SubscribeOutcome,
+    CallAugmentRequest, CallRunner, Extension, ExtensionRequest, ServerConfigError,
+    SubscribeOutcome,
 };
 pub use intercept::Interceptor;
 pub use logging::LogSender;

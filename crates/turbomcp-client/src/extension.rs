@@ -51,7 +51,7 @@ pub trait ClientExtension: Send + Sync + 'static {
     /// Whatever settling fails with; the request fails with it.
     async fn settle(&self, client: &Client, method: &str, result: Value) -> ClientResult<Value> {
         let _ = (client, result);
-        Err(ClientError::Protocol(format!(
+        Err(ClientError::Config(format!(
             "extension `{}` claims a resultType on `{method}` but does not settle it",
             self.id()
         )))

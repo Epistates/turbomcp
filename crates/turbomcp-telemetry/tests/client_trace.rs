@@ -79,7 +79,11 @@ async fn the_servers_span_is_a_child_of_the_clients() {
         .await
         .expect("connect");
 
-    let result = client.call_tool("add", Map::new()).await.expect("call");
+    let result = client
+        .call_tool("add")
+        .arguments(Map::new())
+        .await
+        .expect("call");
     assert_eq!(result.text_content().as_deref(), Some("3"));
     provider.force_flush().unwrap();
 

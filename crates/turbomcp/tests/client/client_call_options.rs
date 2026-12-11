@@ -141,16 +141,14 @@ async fn progress_goes_to_the_call_that_asked_in_order() {
     };
     let (options_a, options_b) = (options(&seen_a), options(&seen_b));
     let (a, b) = tokio::join!(
-        client.call_tool_with(
-            "steps",
-            args(json!({ "steps": 20, "every_ms": 1 })),
-            &options_a
-        ),
-        client.call_tool_with(
-            "steps",
-            args(json!({ "steps": 5, "every_ms": 3 })),
-            &options_b
-        ),
+        client
+            .call_tool("steps")
+            .arguments(args(json!({ "steps": 20, "every_ms": 1 })))
+            .options(&options_a),
+        client
+            .call_tool("steps")
+            .arguments(args(json!({ "steps": 5, "every_ms": 3 })))
+            .options(&options_b),
     );
     assert_eq!(text(&a.unwrap()), "done");
     assert_eq!(text(&b.unwrap()), "done");
@@ -163,11 +161,9 @@ async fn progress_goes_to_the_call_that_asked_in_order() {
 async fn a_per_call_timeout_overrides_the_clients() {
     let client = connect(ConnectMode::Stateless, Duration::from_secs(10)).await;
     let err = client
-        .call_tool_with(
-            "slow",
-            args(json!({ "ms": 2000 })),
-            &CallOptions::new().with_timeout(Duration::from_millis(100)),
-        )
+        .call_tool("slow")
+        .arguments(args(json!({ "ms": 2000 })))
+        .options(&CallOptions::new().with_timeout(Duration::from_millis(100)))
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::Timeout), "{err}");
@@ -182,21 +178,27 @@ async fn progress_restarts_the_timeout_up_to_the_ceiling() {
     let short = CallOptions::new().with_timeout(Duration::from_millis(250));
 
     let err = client
-        .call_tool_with("steps", long(), &short)
+        .call_tool("steps")
+        .arguments(long())
+        .options(&short)
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::Timeout), "without resets: {err}");
 
     let resetting = short.clone().with_reset_timeout_on_progress(true);
     let ok = client
-        .call_tool_with("steps", long(), &resetting)
+        .call_tool("steps")
+        .arguments(long())
+        .options(&resetting)
         .await
         .unwrap();
     assert_eq!(text(&ok), "done");
 
     let capped = resetting.with_max_total_timeout(Duration::from_millis(400));
     let err = client
-        .call_tool_with("steps", long(), &capped)
+        .call_tool("steps")
+        .arguments(long())
+        .options(&capped)
         .await
         .unwrap_err();
     assert!(
@@ -215,11 +217,9 @@ async fn cancellation_ends_the_call_and_tells_the_server() {
         trigger.cancel();
     });
     let err = client
-        .call_tool_with(
-            "slow",
-            args(json!({ "ms": 5000, "tag": "cancelled-by-token" })),
-            &CallOptions::new().with_cancellation(token),
-        )
+        .call_tool("slow")
+        .arguments(args(json!({ "ms": 5000, "tag": "cancelled-by-token" })))
+        .options(&CallOptions::new().with_cancellation(token))
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::Cancelled), "{err}");
@@ -247,7 +247,9 @@ async fn meta_reaches_the_server_and_reserved_keys_are_refused() {
         )
         .with_meta("app/tenant", json!("acme"));
     let result = client
-        .call_tool_with("meta", Map::new(), &options)
+        .call_tool("meta")
+        .arguments(Map::new())
+        .options(&options)
         .await
         .unwrap();
     assert_eq!(text(&result), "trace=true app=\"acme\"");
@@ -255,10 +257,12 @@ async fn meta_reaches_the_server_and_reserved_keys_are_refused() {
     let forged =
         CallOptions::new().with_meta("io.modelcontextprotocol/protocolVersion", json!("x"));
     let err = client
-        .call_tool_with("meta", Map::new(), &forged)
+        .call_tool("meta")
+        .arguments(Map::new())
+        .options(&forged)
         .await
         .unwrap_err();
-    assert!(matches!(err, ClientError::Protocol(_)), "{err}");
+    assert!(matches!(err, ClientError::Config(_)), "{err}");
 }
 
 /// A stateful session sets its log level for the whole session.
@@ -267,10 +271,15 @@ async fn a_per_call_log_level_is_refused_on_a_stateful_session() {
     let client = connect(ConnectMode::Stateful, Duration::from_secs(10)).await;
     let options = CallOptions::new().with_log_level(LogLevel::Debug);
     let err = client
-        .call_tool_with("meta", Map::new(), &options)
+        .call_tool("meta")
+        .arguments(Map::new())
+        .options(&options)
         .await
         .unwrap_err();
-    assert!(matches!(err, ClientError::Protocol(_)), "{err}");
+    assert!(
+        matches!(err, ClientError::Unsupported { ref method, .. } if method == "notifications/message"),
+        "{err}"
+    );
 }
 
 /// On a stateful session the server asks the user in the middle of the call.
@@ -279,6 +288,10 @@ async fn a_per_call_log_level_is_refused_on_a_stateful_session() {
 #[tokio::test]
 async fn the_timeout_waits_while_the_user_answers() {
     let client = connect(ConnectMode::Stateful, Duration::from_millis(200)).await;
-    let result = client.call_tool("confirm", Map::new()).await.unwrap();
+    let result = client
+        .call_tool("confirm")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(text(&result), "Accept");
 }

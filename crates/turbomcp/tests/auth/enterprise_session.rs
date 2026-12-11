@@ -159,7 +159,8 @@ async fn the_idp_authorizes_the_client_without_a_browser() {
     let mut args = Map::new();
     args.insert("query".into(), json!("ID-JAG"));
     let result = client
-        .call_tool("search", args)
+        .call_tool("search")
+        .arguments(args)
         .await
         .expect("authorized call");
     assert_eq!(result.text_content().as_deref(), Some("results for ID-JAG"));

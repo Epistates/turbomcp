@@ -1,0 +1,5 @@
+error: an Apps tool URI must start with `ui://`
+ --> tests/ui/ui_bad_uri.rs:9:17
+  |
+9 |     #[tool(ui = "https://example.com/dashboard")]
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

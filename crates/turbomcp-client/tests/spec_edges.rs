@@ -116,7 +116,7 @@ async fn an_unrecognized_result_type_is_invalid_on_any_result() {
         }
     })
     .await;
-    let err = client.list_tools(None).await.expect_err("invalid result");
+    let err = client.list_tools().await.expect_err("invalid result");
     assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
 }
 
@@ -135,7 +135,7 @@ async fn a_result_type_that_isnt_a_string_is_invalid() {
         },
     )
     .await;
-    let err = client.list_tools(None).await.expect_err("invalid result");
+    let err = client.list_tools().await.expect_err("invalid result");
     assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
 }
 
@@ -153,7 +153,7 @@ async fn input_required_is_invalid_where_no_input_can_be_asked() {
         },
     )
     .await;
-    let err = client.list_tools(None).await.expect_err("invalid result");
+    let err = client.list_tools().await.expect_err("invalid result");
     assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
 }
 
@@ -233,7 +233,7 @@ async fn an_unassociated_server_request_is_refused() {
         },
     )
     .await;
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let answer = loop {
         if let Some(answer) = answers.lock().unwrap().first().cloned() {
@@ -269,7 +269,7 @@ fn one_bad_tool(method: &str, frame: &Value) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_malformed_list_item_fails_the_list_by_default_and_names_it() {
     let (client, _) = connect(ClientBuilder::new("strict", "1"), one_bad_tool).await;
-    let Err(ClientError::Decode(why)) = client.list_tools(None).await else {
+    let Err(ClientError::Decode(why)) = client.list_tools().await else {
         panic!("a malformed tool decoded");
     };
     assert!(why.starts_with("tools[1]"), "{why}");
@@ -279,7 +279,7 @@ async fn one_malformed_list_item_fails_the_list_by_default_and_names_it() {
 async fn lenient_lists_leave_out_only_the_item_that_does_not_decode() {
     let builder = ClientBuilder::new("lenient", "1").with_lenient_lists(true);
     let (client, _) = connect(builder, one_bad_tool).await;
-    let tools = client.list_tools(None).await.expect("the rest of the list");
+    let tools = client.list_tools().await.expect("the rest of the list");
     let names: Vec<&str> = tools.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["good", "fine"]);
 }
@@ -295,7 +295,7 @@ async fn lenient_lists_still_fail_a_result_whose_fault_is_no_items() {
     })
     .await;
     assert!(matches!(
-        client.list_tools(None).await,
+        client.list_tools().await,
         Err(ClientError::Decode(_))
     ));
 }
@@ -465,7 +465,7 @@ fn one_bad_block(method: &str, frame: &Value) -> Vec<Value> {
 async fn one_malformed_content_block_fails_the_call_by_default() {
     let (client, _) = connect(ClientBuilder::new("strict", "1"), one_bad_block).await;
     assert!(matches!(
-        client.call_tool("shot", Map::new()).await,
+        client.call_tool("shot").arguments(Map::new()).await,
         Err(ClientError::Decode(_))
     ));
 }
@@ -478,7 +478,8 @@ async fn lenient_tool_results_leave_out_only_the_block_that_does_not_decode() {
     let builder = ClientBuilder::new("lenient", "1").with_lenient_tool_results(true);
     let (client, _) = connect(builder, one_bad_block).await;
     let result = client
-        .call_tool("shot", Map::new())
+        .call_tool("shot")
+        .arguments(Map::new())
         .await
         .expect("the rest of the result");
     let texts: Vec<String> = result

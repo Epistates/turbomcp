@@ -108,7 +108,7 @@ async fn calls_after_a_change_share_one_listing() {
     client.list_all_tools().await.unwrap();
     settle().await;
 
-    let calls = (0..20).map(|_| client.call_tool("search", Map::new()));
+    let calls = (0..20).map(|_| client.call_tool("search").arguments(Map::new()));
     for outcome in futures::future::join_all(calls).await {
         outcome.expect("each call succeeds");
     }
@@ -136,7 +136,8 @@ async fn a_failed_relisting_is_not_retried_on_every_call() {
 
     for _ in 0..3 {
         client
-            .call_tool("search", Map::new())
+            .call_tool("search")
+            .arguments(Map::new())
             .await
             .expect("the call goes ahead without the catalog");
     }
@@ -165,10 +166,14 @@ async fn a_caller_paging_by_hand_gets_no_hidden_listing() {
         other => panic!("unexpected method {other}"),
     })
     .await;
-    client.list_tools(None).await.unwrap();
+    client.list_tools().await.unwrap();
     settle().await;
 
-    client.call_tool("search", Map::new()).await.unwrap();
+    client
+        .call_tool("search")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(
         lists.load(SeqCst),
         1,
@@ -228,7 +233,8 @@ mod output_schema {
 
         for _ in 0..3 {
             let result = client
-                .call_tool("search", Map::new())
+                .call_tool("search")
+                .arguments(Map::new())
                 .await
                 .expect("the result fits the server's current schema");
             assert_eq!(result.structured_content, Some(json!({ "s": "x" })));
@@ -255,7 +261,8 @@ mod output_schema {
 
         for _ in 0..3 {
             let err = client
-                .call_tool("search", Map::new())
+                .call_tool("search")
+                .arguments(Map::new())
                 .await
                 .expect_err("the result breaks the schema");
             assert!(matches!(err, ClientError::OutputSchema { .. }), "{err:?}");

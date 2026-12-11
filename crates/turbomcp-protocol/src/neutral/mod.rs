@@ -561,6 +561,11 @@ pub struct SubscriptionFilter {
     /// Notify on `notifications/resources/updated` for these URIs — the
     /// replacement for `2025-11-25`'s `resources/subscribe`.
     pub resource_subscriptions: Vec<String>,
+    /// Extension-owned notification filters, merged into the
+    /// `subscriptions/listen` request alongside the core flags (for example
+    /// `{"eventsListChanged": true}`). The server offers the raw object to
+    /// each extension.
+    pub extension_notifications: Map<String, Value>,
 }
 
 impl SubscriptionFilter {
@@ -578,6 +583,7 @@ impl SubscriptionFilter {
             resources_list_changed: true,
             prompts_list_changed: true,
             resource_subscriptions: Vec::new(),
+            extension_notifications: Map::new(),
         }
     }
 
@@ -585,6 +591,13 @@ impl SubscriptionFilter {
     #[must_use]
     pub fn with_resource(mut self, uri: impl Into<String>) -> Self {
         self.resource_subscriptions.push(uri.into());
+        self
+    }
+
+    /// Ask for an extension-owned notification filter.
+    #[must_use]
+    pub fn with_extension_notification(mut self, name: impl Into<String>, value: Value) -> Self {
+        self.extension_notifications.insert(name.into(), value);
         self
     }
 }

@@ -51,16 +51,16 @@ mod remote;
 mod upstream;
 
 pub use connect::connect;
-#[cfg(feature = "http")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+#[cfg(feature = "http-client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
 pub use connect::connect_with_policy;
 pub use error::ProxyError;
 pub use pool::UpstreamKey;
 pub use remote::{RemoteServer, RemoteServerBuilder};
 /// Where an HTTP or WebSocket upstream may be: see
 /// [`RemoteServerBuilder::with_network_policy`].
-#[cfg(feature = "http")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+#[cfg(feature = "http-client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
 pub use turbomcp_auth::NetworkPolicy;
 #[cfg(feature = "oauth")]
 pub use upstream::ServiceAccount;

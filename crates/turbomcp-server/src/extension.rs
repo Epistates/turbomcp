@@ -30,11 +30,13 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use turbomcp_core::{
-    CancellationToken, JsonRpcError, JsonRpcMessage, JsonRpcRequest, RequestContext,
+    CancellationToken, JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
+    RequestContext,
 };
 
 use turbomcp_core::ProtocolVersion;
 use turbomcp_protocol::methods::request;
+use turbomcp_protocol::neutral;
 
 use crate::task_handle::{TaskLink, TaskSlot};
 
@@ -50,6 +52,16 @@ pub struct ExtensionRequest {
     /// Its `extensions` carry the transport's facts, including the
     /// [`Peer`](turbomcp_service::Peer) an extension pushes notifications to.
     pub context: RequestContext,
+}
+
+impl ExtensionRequest {
+    /// Build a request for an extension. The dispatcher constructs these; the
+    /// constructor exists for tests and for callers driving an extension
+    /// directly.
+    #[must_use]
+    pub fn new(request: JsonRpcRequest, context: RequestContext) -> Self {
+        Self { request, context }
+    }
 }
 
 /// The underlying `tools/call`, prepared for an extension to run as a task.
@@ -212,7 +224,25 @@ pub trait Extension: Send + Sync + 'static {
     /// (`-32021`; `-32602` on the stateful revisions) naming it, so it can
     /// declare and retry. None may be a method the core protocol defines on
     /// those revisions, nor one another extension claims there.
-    fn methods(&self) -> &'static [&'static str];
+    fn methods(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether this extension serves `resources/read` results of its own, so
+    /// the server must advertise the core `resources` capability even when no
+    /// annotated resource exists. Apps contributes `ui://` resources and
+    /// Skills contributes `skill://` files. Defaults to `false`.
+    fn contributes_resources(&self) -> bool {
+        false
+    }
+
+    /// Whether this extension's list transforms can vary by caller. When
+    /// `true`, a `public` list cache policy is narrowed to `private`, exactly
+    /// as for a visibility policy: a shared cache must never serve one
+    /// caller's filtered/shaped list to another. Defaults to `false`.
+    fn caller_specific_lists(&self) -> bool {
+        false
+    }
 
     /// The revisions this extension speaks. It is advertised only to a
     /// client on one of them (in `initialize` on the stateful revisions,
@@ -232,7 +262,60 @@ pub trait Extension: Send + Sync + 'static {
     /// the JSON-RPC response. The dispatcher guarantees the request's method is
     /// one this extension declared and that the client declared the extension
     /// capability.
-    async fn dispatch(&self, request: ExtensionRequest) -> JsonRpcMessage;
+    async fn dispatch(&self, request: ExtensionRequest) -> JsonRpcMessage {
+        let error = turbomcp_core::McpError::method_not_found(request.request.method.clone())
+            .to_jsonrpc_error(&request.context.protocol_version);
+        JsonRpcResponse::error(request.request.id.clone(), error).into()
+    }
+
+    /// Shape `tools/list` after core resolution and visibility, before the
+    /// cache policy is finalized. Extensions may filter entries or stamp
+    /// metadata (Apps' `_meta.ui`, for example). The request's cursor is
+    /// supplied for context; an extension must not turn one page into a
+    /// different page size.
+    async fn transform_tools(
+        &self,
+        _tools: &mut Vec<neutral::Tool>,
+        _params: &neutral::ListParams,
+        _context: &RequestContext,
+    ) -> Result<(), turbomcp_core::McpError> {
+        Ok(())
+    }
+
+    /// Shape `resources/list`, under the same ordering and cache rules as
+    /// [`transform_tools`](Extension::transform_tools).
+    async fn transform_resources(
+        &self,
+        _resources: &mut Vec<neutral::Resource>,
+        _params: &neutral::ListParams,
+        _context: &RequestContext,
+    ) -> Result<(), turbomcp_core::McpError> {
+        Ok(())
+    }
+
+    /// Shape `resources/templates/list`, under the same ordering and cache
+    /// rules as [`transform_tools`](Extension::transform_tools).
+    async fn transform_resource_templates(
+        &self,
+        _templates: &mut Vec<neutral::ResourceTemplate>,
+        _params: &neutral::ListParams,
+        _context: &RequestContext,
+    ) -> Result<(), turbomcp_core::McpError> {
+        Ok(())
+    }
+
+    /// Serve a `resources/read` URI owned by this extension, before the core
+    /// router decides the resource does not exist. Returning `Some` claims the
+    /// URI: the core visibility lookup is not consulted, and the extension's
+    /// own catalog policy decides. Only called for revisions the extension
+    /// speaks and for clients that declared it.
+    async fn read_resource(
+        &self,
+        _uri: &str,
+        _context: &RequestContext,
+    ) -> Option<Result<neutral::ReadResourceResult, turbomcp_core::McpError>> {
+        None
+    }
 
     /// Whether this extension may convert a `tools/call` into a task. A cheap
     /// pre-check: the dispatcher only prepares a [`CallRunner`] (and consults
@@ -374,43 +457,261 @@ const CLIENT_METHODS: [&str; 3] = [
     request::ROOTS_LIST,
 ];
 
-/// Refuse to register `new` beside `existing` when they would collide.
-/// "Last-write-wins is how plugins corrupt each other": a silent
-/// first-match-wins let an extension claiming `tools/call` take over every
-/// call.
+/// A server configuration that cannot serve what it declares.
 ///
-/// # Panics
-/// On an id that isn't a prefixed `_meta` key, a second extension with the
-/// same id, a method the core protocol
-/// defines on a revision `new` speaks, or a method another extension
-/// already claims on a revision both speak.
-pub(crate) fn check_registration(existing: &[Arc<dyn Extension>], new: &dyn Extension) {
-    let id = new.id();
-    assert!(
-        turbomcp_core::meta::is_prefixed_key(id),
+/// Registration is configuration, so these are reported by
+/// [`ServerBuilder::try_build`](crate::ServerBuilder::try_build) (and by
+/// [`VersionDispatcher::try_with_config`](crate::VersionDispatcher::try_with_config)
+/// when assembling a dispatcher directly) rather than discovered on a
+/// request. [`ServerBuilder::build`](crate::ServerBuilder::build) remains the
+/// panicking convenience wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ServerConfigError {
+    /// The extension id is not a prefixed `_meta` key.
+    #[error(
         "extension id `{id}` must follow the `_meta` key naming rules with a prefix \
-         (`com.example/name`): extension identifiers MUST, so peers can tell \
-         vendors apart"
-    );
-    assert!(
-        !existing.iter().any(|e| e.id() == id),
-        "extension `{id}` is registered twice"
-    );
-    for version in new.protocol_versions() {
-        for method in new.methods() {
-            assert!(
-                !core_methods(version).contains(method) && !CLIENT_METHODS.contains(method),
-                "extension `{id}` claims `{method}`, which the core protocol defines on {version}"
-            );
-            if let Some(other) = existing
-                .iter()
-                .find(|e| e.protocol_versions().contains(version) && e.methods().contains(method))
-            {
-                panic!(
-                    "extensions `{}` and `{id}` both claim `{method}` on {version}",
-                    other.id()
-                );
+         (`com.example/name`): extension identifiers MUST, so peers can tell vendors apart"
+    )]
+    InvalidExtensionId {
+        /// The invalid extension id.
+        id: String,
+    },
+    /// Two extensions registered the same id.
+    #[error("extension `{id}` is registered twice")]
+    DuplicateExtensionId {
+        /// The id registered more than once.
+        id: String,
+    },
+    /// The extension advertises itself on no protocol revision.
+    #[error("extension `{id}` speaks no protocol revisions")]
+    NoProtocolVersions {
+        /// The extension with no protocol revisions.
+        id: String,
+    },
+    /// The extension names a revision this build does not serve.
+    #[error("extension `{id}` names unsupported protocol revision {version}")]
+    UnsupportedProtocolVersion {
+        /// The extension naming the revision.
+        id: String,
+        /// The revision this build does not serve.
+        version: ProtocolVersion,
+    },
+    /// The extension names revisions, but none this server accepts.
+    #[error(
+        "extension `{id}` shares no protocol revision with the server (server: {server_versions:?})"
+    )]
+    NoSharedProtocolVersion {
+        /// The extension with no revision in common.
+        id: String,
+        /// The revisions this server accepts.
+        server_versions: Vec<ProtocolVersion>,
+    },
+    /// The extension's capability settings are not a JSON object.
+    #[error("extension `{id}` settings must be a JSON object")]
+    InvalidSettings {
+        /// The extension whose settings are not a JSON object.
+        id: String,
+    },
+    /// The extension declares an empty method name.
+    #[error("extension `{id}` declares an empty method name")]
+    EmptyMethod {
+        /// The extension declaring an empty method.
+        id: String,
+    },
+    /// The extension lists the same method twice.
+    #[error("extension `{id}` declares `{method}` more than once")]
+    DuplicateMethod {
+        /// The extension declaring the method twice.
+        id: String,
+        /// The duplicate method.
+        method: String,
+    },
+    /// The extension claims a method owned by the core protocol or by the
+    /// client on a revision it speaks.
+    #[error("extension `{id}` claims `{method}`, which the core protocol defines on {version}")]
+    CoreMethodCollision {
+        /// The extension claiming the method.
+        id: String,
+        /// The core method.
+        method: String,
+        /// The revision on which they collide.
+        version: ProtocolVersion,
+    },
+    /// Two extensions claim the same method on a revision both speak.
+    #[error("extensions `{first}` and `{second}` both claim `{method}` on {version}")]
+    ExtensionMethodCollision {
+        /// The extension registered first.
+        first: String,
+        /// The extension registered second.
+        second: String,
+        /// The method both claim.
+        method: String,
+        /// The revision on which they collide.
+        version: ProtocolVersion,
+    },
+}
+
+/// Validate every extension as one configuration, against each other and the
+/// revisions this server accepts. "Last-write-wins is how plugins corrupt
+/// each other": a silent first-match-wins would let an extension claiming
+/// `tools/call` take over every call.
+pub(crate) fn validate_extensions(
+    extensions: &[Arc<dyn Extension>],
+    server_versions: &[ProtocolVersion],
+) -> Result<(), ServerConfigError> {
+    for (index, extension) in extensions.iter().enumerate() {
+        let id = extension.id();
+        if !turbomcp_core::meta::is_prefixed_key(id) {
+            return Err(ServerConfigError::InvalidExtensionId { id: id.to_owned() });
+        }
+        if extensions[..index].iter().any(|other| other.id() == id) {
+            return Err(ServerConfigError::DuplicateExtensionId { id: id.to_owned() });
+        }
+
+        let versions = extension.protocol_versions();
+        if versions.is_empty() {
+            return Err(ServerConfigError::NoProtocolVersions { id: id.to_owned() });
+        }
+        for version in versions {
+            if !ProtocolVersion::SUPPORTED.contains(version) {
+                return Err(ServerConfigError::UnsupportedProtocolVersion {
+                    id: id.to_owned(),
+                    version: version.clone(),
+                });
+            }
+        }
+        if !versions
+            .iter()
+            .any(|version| server_versions.contains(version))
+        {
+            return Err(ServerConfigError::NoSharedProtocolVersion {
+                id: id.to_owned(),
+                server_versions: server_versions.to_vec(),
+            });
+        }
+        if !extension.settings().is_object() {
+            return Err(ServerConfigError::InvalidSettings { id: id.to_owned() });
+        }
+
+        for (method_index, method) in extension.methods().iter().enumerate() {
+            if method.is_empty() {
+                return Err(ServerConfigError::EmptyMethod { id: id.to_owned() });
+            }
+            if extension.methods()[..method_index].contains(method) {
+                return Err(ServerConfigError::DuplicateMethod {
+                    id: id.to_owned(),
+                    method: (*method).to_owned(),
+                });
+            }
+            for version in versions {
+                if core_methods(version).contains(method) || CLIENT_METHODS.contains(method) {
+                    return Err(ServerConfigError::CoreMethodCollision {
+                        id: id.to_owned(),
+                        method: (*method).to_owned(),
+                        version: version.clone(),
+                    });
+                }
+                if let Some(other) = extensions[..index].iter().find(|other| {
+                    other.protocol_versions().contains(version) && other.methods().contains(method)
+                }) {
+                    return Err(ServerConfigError::ExtensionMethodCollision {
+                        first: other.id().to_owned(),
+                        second: id.to_owned(),
+                        method: (*method).to_owned(),
+                        version: version.clone(),
+                    });
+                }
             }
         }
     }
+    Ok(())
+}
+
+/// Whether any extension speaking `version` supplies resources of its own.
+pub(crate) fn contributes_resources_for(
+    extensions: &[Arc<dyn Extension>],
+    version: &ProtocolVersion,
+) -> bool {
+    extensions
+        .iter()
+        .any(|ext| ext.contributes_resources() && ext.protocol_versions().contains(version))
+}
+
+/// Whether any extension speaking `version` shapes lists per caller.
+pub(crate) fn caller_specific_lists(
+    extensions: &[Arc<dyn Extension>],
+    version: &ProtocolVersion,
+) -> bool {
+    extensions
+        .iter()
+        .any(|ext| ext.caller_specific_lists() && ext.protocol_versions().contains(version))
+}
+
+/// Run every speaking extension's `tools/list` transform in registration order.
+pub(crate) async fn transform_tools(
+    extensions: &[Arc<dyn Extension>],
+    version: &ProtocolVersion,
+    tools: &mut Vec<neutral::Tool>,
+    params: &neutral::ListParams,
+    context: &RequestContext,
+) -> Result<(), turbomcp_core::McpError> {
+    for ext in extensions {
+        if ext.protocol_versions().contains(version) {
+            ext.transform_tools(tools, params, context).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Run every speaking extension's `resources/list` transform.
+pub(crate) async fn transform_resources(
+    extensions: &[Arc<dyn Extension>],
+    version: &ProtocolVersion,
+    resources: &mut Vec<neutral::Resource>,
+    params: &neutral::ListParams,
+    context: &RequestContext,
+) -> Result<(), turbomcp_core::McpError> {
+    for ext in extensions {
+        if ext.protocol_versions().contains(version) {
+            ext.transform_resources(resources, params, context).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Run every speaking extension's `resources/templates/list` transform.
+pub(crate) async fn transform_resource_templates(
+    extensions: &[Arc<dyn Extension>],
+    version: &ProtocolVersion,
+    templates: &mut Vec<neutral::ResourceTemplate>,
+    params: &neutral::ListParams,
+    context: &RequestContext,
+) -> Result<(), turbomcp_core::McpError> {
+    for ext in extensions {
+        if ext.protocol_versions().contains(version) {
+            ext.transform_resource_templates(templates, params, context)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Offer a `resources/read` URI to each extension that speaks `version` and
+/// that this caller declared. The first claim wins.
+pub(crate) async fn read_resource(
+    extensions: &[Arc<dyn Extension>],
+    version: &ProtocolVersion,
+    uri: &str,
+    context: &RequestContext,
+) -> Option<Result<neutral::ReadResourceResult, turbomcp_core::McpError>> {
+    for ext in extensions {
+        if ext.protocol_versions().contains(version)
+            && context.supports_extension(ext.id())
+            && let Some(result) = ext.read_resource(uri, context).await
+        {
+            return Some(result);
+        }
+    }
+    None
 }

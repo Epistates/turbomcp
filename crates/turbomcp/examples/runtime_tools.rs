@@ -119,7 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => return Err(format!("expected a tool list change, got {other:?}").into()),
     }
-    let reply = client.call_tool("time", json!({})).await?;
+    let reply = client.call_tool("time").arguments(json!({})).await?;
     println!("time -> {}", reply.text_content().unwrap_or_default());
 
     changes.cancel();

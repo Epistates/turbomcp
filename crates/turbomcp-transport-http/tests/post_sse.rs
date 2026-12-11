@@ -3,7 +3,7 @@
 //! messages answers a request-scoped `text/event-stream`; and dropping that
 //! stream drops the in-flight call (HTTP's cancellation signal).
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use std::future::Future;
 use std::pin::Pin;

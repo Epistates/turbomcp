@@ -98,7 +98,9 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 
-use turbomcp_core::{Implementation, McpError, McpResult, ProtocolVersion, RequestContext};
+use turbomcp_core::{
+    Implementation, McpError, McpErrorKind, McpResult, ProtocolVersion, RequestContext,
+};
 use turbomcp_protocol::neutral;
 
 use crate::builder::ServerBuilder;
@@ -1624,7 +1626,7 @@ impl WithResources for CompositeServer {
                 continue;
             };
             match fut.await {
-                Err(e) if matches!(e.without_data(), McpError::ResourceNotFound(_)) => continue,
+                Err(e) if matches!(e.kind(), McpErrorKind::ResourceNotFound(_)) => continue,
                 other => return other,
             }
         }

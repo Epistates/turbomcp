@@ -45,6 +45,64 @@ pub enum ClientError {
     #[error("client connection closed")]
     Closed,
 
+    /// A typed method is not available on the negotiated protocol revision.
+    #[error("`{method}` is not available in {revision}; {instead}")]
+    Unsupported {
+        /// The attempted method.
+        method: String,
+        /// The negotiated revision.
+        revision: ProtocolVersion,
+        /// What to use instead.
+        instead: String,
+    },
+
+    /// The server did not advertise a capability a typed method requires.
+    #[error(
+        "this server did not declare `{capability}`, so `{method}` is not available on this connection"
+    )]
+    CapabilityMissing {
+        /// The missing capability path.
+        capability: String,
+        /// The method that requires it.
+        method: String,
+    },
+
+    /// A task finished in the cancelled state.
+    #[error("task `{task_id}` was cancelled")]
+    TaskCancelled {
+        /// The cancelled task.
+        task_id: String,
+    },
+
+    /// A server-to-client input request could not be answered.
+    #[error("input handler for `{key}` ({method}) failed: {source}")]
+    InputHandler {
+        /// The request key (or task id when the whole task needs a handler).
+        key: String,
+        /// The server request method.
+        method: String,
+        /// The handler's JSON-RPC error.
+        source: Box<JsonRpcError>,
+    },
+
+    /// An MRTR input loop exceeded its round budget.
+    #[error("MRTR did not converge after {rounds} rounds")]
+    MrtrExhausted {
+        /// Number of rounds attempted.
+        rounds: usize,
+    },
+
+    /// A `list_all_*` helper refused an unsafe pagination sequence.
+    #[error("{method} pagination failed: {kind} (limit {limit})")]
+    Pagination {
+        /// The list method.
+        method: String,
+        /// The limit that applied.
+        limit: usize,
+        /// Why pagination stopped.
+        kind: PaginationFailure,
+    },
+
     /// No response arrived within the configured request timeout.
     #[error("request timed out")]
     Timeout,
@@ -67,6 +125,19 @@ pub enum ClientError {
     /// version, capability mismatch).
     #[error("protocol error: {0}")]
     Protocol(String),
+
+    /// The handshake could not negotiate a revision both peers speak.
+    #[error(
+        "`{method}` could not negotiate a protocol revision: requested {requested}, server supports {supported:?}"
+    )]
+    VersionNegotiation {
+        /// Handshake method that failed (`server/discover` or `initialize`).
+        method: String,
+        /// Revision this client asked for.
+        requested: ProtocolVersion,
+        /// Revisions the server said it serves, or the revision it selected.
+        supported: Vec<ProtocolVersion>,
+    },
 
     /// A tool's successful result broke its own declared `outputSchema`
     /// (or omitted the `structuredContent` the schema promises).
@@ -165,6 +236,27 @@ impl ClientError {
             Self::Timeout => McpError::timeout(self.to_string()),
             Self::Closed | Self::StreamLost => McpError::transport(self.to_string()),
             Self::InvalidArguments(why) => McpError::invalid_params(why.clone()),
+            Self::Unsupported { method, .. } => McpError::method_not_found(method.clone()),
+            Self::CapabilityMissing { method, .. } => McpError::method_not_found(method.clone()),
+            Self::TaskCancelled { task_id } => McpError::rpc(
+                turbomcp_core::codes::INTERNAL_ERROR,
+                format!("task `{task_id}` was cancelled"),
+            ),
+            Self::InputHandler { source, .. } => McpError::from_jsonrpc(source, version),
+            Self::MrtrExhausted { .. } | Self::Pagination { .. } => {
+                McpError::internal(self.to_string())
+            }
+            Self::VersionNegotiation {
+                requested,
+                supported,
+                ..
+            } => McpError::unsupported_protocol_version(
+                Some(requested.as_str()),
+                supported
+                    .iter()
+                    .map(|version| version.as_str().to_owned())
+                    .collect(),
+            ),
             Self::ToolError { tool, result } => McpError::tool_execution_failed(
                 tool.clone(),
                 result.text_content().unwrap_or_default(),
@@ -174,9 +266,32 @@ impl ClientError {
     }
 }
 
+/// Why a `list_all_*` helper stopped following cursors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PaginationFailure {
+    /// The server repeated a cursor it already returned.
+    CursorDidNotAdvance,
+    /// The helper reached its page cap.
+    PageLimitExceeded,
+    /// The helper reached its item cap.
+    ItemLimitExceeded,
+}
+
+impl core::fmt::Display for PaginationFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::CursorDidNotAdvance => f.write_str("the server repeated a cursor"),
+            Self::PageLimitExceeded => f.write_str("the page limit was exceeded"),
+            Self::ItemLimitExceeded => f.write_str("the item limit was exceeded"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use turbomcp_core::McpErrorKind;
     use turbomcp_core::codes;
     use turbomcp_protocol::v2026_07_28::types as v0728;
 
@@ -216,22 +331,22 @@ mod tests {
         let v = ProtocolVersion::V2026_07_28;
         assert!(matches!(
             ClientError::Timeout.to_mcp_error(&v),
-            McpError::Timeout(_)
+            e if matches!(e.kind(), McpErrorKind::Timeout)
         ));
         assert!(matches!(
             ClientError::Closed.to_mcp_error(&v),
-            McpError::Transport(_)
+            e if matches!(e.kind(), McpErrorKind::Transport)
         ));
         let unauthorized = ClientError::Http(Box::new(
             turbomcp_service::HttpFailure::new(401, "unauthorized").with_www_authenticate("Bearer"),
         ));
         assert!(matches!(
             unauthorized.to_mcp_error(&v),
-            McpError::Authentication(_)
+            e if matches!(e.kind(), McpErrorKind::Authentication)
         ));
         assert!(matches!(
             ClientError::Decode("x".into()).to_mcp_error(&v),
-            McpError::Internal(_)
+            e if matches!(e.kind(), McpErrorKind::Internal)
         ));
     }
 }

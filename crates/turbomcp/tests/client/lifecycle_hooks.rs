@@ -90,7 +90,13 @@ async fn a_server_admits_watches_and_hears_cancellations() {
         "only the admitted client started a session"
     );
 
-    assert!(client.call_tool("wait", Map::new()).await.is_err());
+    assert!(
+        client
+            .call_tool("wait")
+            .arguments(Map::new())
+            .await
+            .is_err()
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while cancelled.lock().unwrap().is_empty() {
         assert!(

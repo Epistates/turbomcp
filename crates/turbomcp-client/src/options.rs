@@ -11,9 +11,10 @@ use crate::error::{ClientError, ClientResult};
 use crate::handler::{ClientHandlers, ElicitationHandler, RootsHandler, SamplingHandler};
 use crate::progress::ProgressCallback;
 
-/// Per-call options for [`Client::call_tool_with`](crate::Client::call_tool_with),
-/// [`read_resource_with`](crate::Client::read_resource_with) and
-/// [`get_prompt_with`](crate::Client::get_prompt_with).
+/// Per-call options for the awaitable request builders:
+/// [`Client::call_tool`](crate::Client::call_tool),
+/// [`Client::read_resource`](crate::Client::read_resource), and
+/// [`Client::get_prompt`](crate::Client::get_prompt).
 ///
 /// ```no_run
 /// # use std::time::Duration;
@@ -25,7 +26,9 @@ use crate::progress::ProgressCallback;
 ///     .with_max_total_timeout(Duration::from_secs(300))
 ///     .on_progress(|p| eprintln!("{:.0}%", p.fraction().unwrap_or(0.0) * 100.0));
 /// let result = client
-///     .call_tool_with("upload", serde_json::Map::new(), &options)
+///     .call_tool("upload")
+///     .arguments(serde_json::Map::new())
+///     .options(&options)
 ///     .await?;
 /// # Ok(()) }
 /// ```
@@ -195,7 +198,7 @@ impl CallOptions {
             .keys()
             .find(|k| RESERVED_META.contains(&k.as_str()))
         {
-            return Err(ClientError::Protocol(format!(
+            return Err(ClientError::Config(format!(
                 "`{key}` in `_meta` is written by the client; use the matching CallOptions setting"
             )));
         }

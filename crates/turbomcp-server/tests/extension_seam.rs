@@ -15,7 +15,7 @@ use turbomcp_core::{
 use turbomcp_protocol::neutral;
 use turbomcp_server::{
     CallToolContext, Extension, ExtensionRequest, LegacySessionAdapter, ListToolsContext,
-    McpServerCore, MethodRouter, VersionDispatcher, WithTools,
+    McpServerCore, MethodRouter, ServerConfigError, VersionDispatcher, WithTools,
 };
 
 const EVERYWHERE: &[ProtocolVersion] = &[
@@ -222,29 +222,57 @@ async fn a_revision_the_extension_does_not_speak_does_not_route_to_it() {
 }
 
 #[test]
-#[should_panic(expected = "registered twice")]
 fn a_second_extension_with_the_same_id_is_refused() {
-    let _ = config().with_extension(echo("com.example/apps", EVERYWHERE));
-}
-
-#[test]
-#[should_panic(expected = "which the core protocol defines")]
-fn an_extension_claiming_a_core_method_is_refused() {
-    let _ = VersionDispatcher::with_config(
-        Probe,
-        MethodRouter::new(),
-        turbomcp_server::ServerConfig::new().with_extension(Arc::new(Echo {
-            id: "com.example/hijack",
-            methods: &["tools/call"],
-            versions: EVERYWHERE,
-        })),
+    let config = config().with_extension(echo("com.example/apps", EVERYWHERE));
+    let error = VersionDispatcher::try_with_config(Probe, MethodRouter::new().with_tools(), config)
+        .unwrap_err();
+    assert!(
+        matches!(error, ServerConfigError::DuplicateExtensionId { ref id } if id == "com.example/apps"),
+        "{error}"
     );
 }
 
 #[test]
-#[should_panic(expected = "both claim `echo/ping`")]
+fn an_extension_claiming_a_core_method_is_refused() {
+    let config = turbomcp_server::ServerConfig::new().with_extension(Arc::new(Echo {
+        id: "com.example/hijack",
+        methods: &["tools/call"],
+        versions: EVERYWHERE,
+    }));
+    let error = VersionDispatcher::try_with_config(Probe, MethodRouter::new().with_tools(), config)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ServerConfigError::CoreMethodCollision { ref method, .. } if method == "tools/call"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
 fn two_extensions_claiming_one_method_on_one_revision_are_refused() {
-    let _ = config().with_extension(echo("com.example/other", &[ProtocolVersion::V2025_11_25]));
+    let config =
+        config().with_extension(echo("com.example/other", &[ProtocolVersion::V2025_11_25]));
+    let error = VersionDispatcher::try_with_config(Probe, MethodRouter::new().with_tools(), config)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ServerConfigError::ExtensionMethodCollision { ref method, .. } if method == "echo/ping"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "registered twice")]
+fn the_panicking_build_wrapper_keeps_reporting_invalid_extensions() {
+    let _ = VersionDispatcher::with_config(
+        Probe,
+        MethodRouter::new(),
+        config().with_extension(echo("com.example/apps", EVERYWHERE)),
+    );
 }
 
 /// The Tasks extension's shape: `tasks/get` is core on `2025-11-25`, so an

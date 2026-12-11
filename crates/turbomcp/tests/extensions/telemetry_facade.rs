@@ -63,7 +63,11 @@ async fn telemetry_layers_compose_on_server_and_client_via_facade() {
 
     let mut args = serde_json::Map::new();
     args.insert("text".into(), serde_json::json!("hello"));
-    let res = client.call_tool("echo", args).await.expect("call_tool");
+    let res = client
+        .call_tool("echo")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     assert_eq!(res.text_content().as_deref(), Some("hello"));
     client.close().await;
 }

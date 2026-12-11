@@ -122,7 +122,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     });
     let result = client
-        .call_tool_with("haiku", json!({ "topic": "ponds" }), &options)
+        .call_tool("haiku")
+        .arguments(json!({ "topic": "ponds" }))
+        .options(&options)
         .await?;
     println!("haiku:\n{}", result.text_content().unwrap_or_default());
 

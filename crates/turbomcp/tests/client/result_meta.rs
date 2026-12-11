@@ -40,7 +40,11 @@ async fn a_result_keeps_its_meta_but_not_the_protocols_keys() {
         )
         .await
         .unwrap();
-        let result = client.call_tool("work", Map::new()).await.unwrap();
+        let result = client
+            .call_tool("work")
+            .arguments(Map::new())
+            .await
+            .unwrap();
         assert_eq!(result.meta["com.example/trace"], "t-1", "{mode:?}");
         match result.meta.get("io.modelcontextprotocol/serverInfo") {
             Some(info) => assert_eq!(info["name"], "traced", "{mode:?}: the framework's"),
@@ -48,7 +52,8 @@ async fn a_result_keeps_its_meta_but_not_the_protocols_keys() {
             None => assert_eq!(mode, ConnectMode::Stateful, "{mode:?}: serverInfo missing"),
         }
         let prompt = client
-            .get_prompt("hello", std::collections::BTreeMap::new())
+            .get_prompt("hello")
+            .arguments(std::collections::BTreeMap::new())
             .await
             .unwrap();
         assert_eq!(prompt.meta["com.example/variant"], "b", "{mode:?}");
@@ -65,7 +70,11 @@ async fn a_server_can_keep_its_identity_off_its_results() {
     )
     .await
     .unwrap();
-    let result = client.call_tool("work", Map::new()).await.unwrap();
+    let result = client
+        .call_tool("work")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(result.meta["com.example/trace"], "t-1");
     assert!(
         !result

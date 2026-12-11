@@ -109,7 +109,11 @@ async fn a_call_its_client_hung_up_on_keeps_its_slot_until_its_work_ends() {
     let (client, gauge, shutdown) = grinder(None).await;
     let give_up = CallOptions::new().with_timeout(Duration::from_millis(100));
     for _ in 0..6 {
-        let _ = client.call_tool_with("grind", Map::new(), &give_up).await;
+        let _ = client
+            .call_tool("grind")
+            .arguments(Map::new())
+            .options(&give_up)
+            .await;
     }
     assert_within_the_limit(&gauge).await;
     shutdown.cancel();
@@ -121,7 +125,7 @@ async fn a_call_its_client_hung_up_on_keeps_its_slot_until_its_work_ends() {
 async fn a_call_answered_by_call_timeout_keeps_its_slot_until_its_work_ends() {
     let (client, gauge, shutdown) = grinder(Some(Duration::from_millis(150))).await;
     for _ in 0..6 {
-        let _ = client.call_tool("grind", Map::new()).await;
+        let _ = client.call_tool("grind").arguments(Map::new()).await;
     }
     assert_within_the_limit(&gauge).await;
     shutdown.cancel();

@@ -32,6 +32,7 @@
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
@@ -205,11 +206,7 @@ impl Connection {
     where
         T: Transport,
     {
-        Self::connect(
-            transport,
-            DEFAULT_REQUEST_TIMEOUT,
-            ClientHandlers::default(),
-        )
+        Self::connect(transport, DEFAULT_REQUEST_TIMEOUT)
     }
 
     /// Spawn the connection actor with an explicit per-request timeout and no
@@ -218,19 +215,20 @@ impl Connection {
     where
         T: Transport,
     {
-        Self::connect(transport, request_timeout, ClientHandlers::default())
+        Self::connect(transport, request_timeout)
     }
 
-    /// Spawn the connection actor with a timeout and an optional
-    /// [`ClientHandlers`] set for server→client requests (elicit/sample/roots).
-    pub fn connect<T>(transport: T, request_timeout: Duration, handler: ClientHandlers) -> Self
+    /// Spawn the connection actor with an explicit per-request timeout and no
+    /// client-serving handler. The typed [`Client`](crate::Client) installs
+    /// handlers through its builder.
+    pub fn connect<T>(transport: T, request_timeout: Duration) -> Self
     where
         T: Transport,
     {
         Self::connect_with_cache(
             transport,
             (request_timeout, DEFAULT_INPUT_TIMEOUT),
-            handler,
+            ClientHandlers::default(),
             None,
             None,
         )
@@ -468,11 +466,15 @@ impl Connection {
         facts: Extensions,
         wait: Wait,
     ) -> ClientResult<Value> {
-        let timeout = wait.timeout.unwrap_or(self.inner.request_timeout);
-        let mut deadline = tokio::time::Instant::now() + timeout;
-        let _admission = tokio::time::timeout_at(deadline, self.inner.admission.acquire())
+        let timeout = if wait.no_timeout {
+            None
+        } else {
+            Some(wait.timeout.unwrap_or(self.inner.request_timeout))
+        };
+        let mut deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+        let _admission = within(deadline, self.inner.admission.acquire())
             .await
-            .map_err(|_| ClientError::Timeout)?
+            .ok_or(ClientError::Timeout)?
             .map_err(|_| ClientError::Closed)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         // Routed before the request goes out: its server requests may arrive
@@ -496,12 +498,12 @@ impl Connection {
         };
         let notify_on_abandon = cancellable(&method, params.as_ref());
         let msg = JsonRpcMessage::Request(JsonRpcRequest::new(id.clone(), method, params));
-        match tokio::time::timeout_at(deadline, self.inner.outbound.send(Frame::new(msg, facts)))
+        let sent = within(deadline, self.inner.outbound.send(Frame::new(msg, facts)))
             .await
-        {
-            Ok(Ok(())) => abandon.notify = notify_on_abandon,
-            Ok(Err(_)) => return Err(ClientError::Closed),
-            Err(_) => return Err(ClientError::Timeout),
+            .ok_or(ClientError::Timeout)?;
+        match sent {
+            Ok(()) => abandon.notify = notify_on_abandon,
+            Err(_) => return Err(ClientError::Closed),
         }
 
         let reply = |r: Result<ClientResult<Value>, oneshot::error::RecvError>| match r {
@@ -515,7 +517,7 @@ impl Connection {
         let outcome = loop {
             tokio::select! {
                 r = &mut *reply_rx => break reply(r),
-                () = tokio::time::sleep_until(deadline) => {
+                () = sleep_until(deadline) => {
                     if inbound.borrow().pauses(&id) {
                         // Paused: wait for the client to finish answering this
                         // request's questions (for so long at most), then give
@@ -526,7 +528,9 @@ impl Connection {
                             answered = tokio::time::timeout(cap, inbound.wait_for(|a| !a.pauses(&id))) => {
                                 match answered {
                                     Ok(Ok(_)) => {
-                                        deadline = tokio::time::Instant::now() + timeout;
+                                        if let Some(timeout) = timeout {
+                                            deadline = Some(tokio::time::Instant::now() + timeout);
+                                        }
                                         continue;
                                     }
                                     Ok(Err(_closed)) => break Err(ClientError::Closed),
@@ -545,7 +549,11 @@ impl Connection {
                     }
                 } => {
                     match res {
-                        Ok(()) => deadline = tokio::time::Instant::now() + timeout,
+                        Ok(()) => {
+                            if let Some(timeout) = timeout {
+                                deadline = Some(tokio::time::Instant::now() + timeout);
+                            }
+                        }
                         Err(_) => ticks = None,
                     }
                 }
@@ -780,10 +788,31 @@ impl Drop for AbandonGuard<'_> {
 pub(crate) struct Wait {
     /// Instead of the connection's request timeout.
     pub(crate) timeout: Option<Duration>,
+    /// Ignore the connection's request timeout entirely (long-lived streams).
+    pub(crate) no_timeout: bool,
     /// Ticks on each progress update; each restarts the timeout.
     pub(crate) progress: Option<watch::Receiver<()>>,
     /// Who answers the server requests that belong to this one.
     pub(crate) input: Option<ClientHandlers>,
+}
+
+/// Await `future` until `deadline`, or forever when there is no deadline.
+async fn within<T>(
+    deadline: Option<tokio::time::Instant>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
+/// Sleep until `deadline`, or forever when there is no deadline.
+async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The connection actor: owns the transport, multiplexes both directions.

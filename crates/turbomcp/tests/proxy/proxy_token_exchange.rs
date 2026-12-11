@@ -211,7 +211,8 @@ async fn each_caller_reaches_the_upstream_as_themselves() {
     let bob = as_caller(&gateway, "bob-token").await;
     let whoami = |client: Client| async move {
         client
-            .call_tool("whoami", Map::new())
+            .call_tool("whoami")
+            .arguments(Map::new())
             .await
             .unwrap()
             .text_content()
@@ -247,7 +248,11 @@ async fn a_rotated_caller_token_is_exchanged_again() {
     let (gateway, _, forms) = gateway(true, &shutdown).await;
     for token in ["alice-token", "alice-token-rotated"] {
         let alice = as_caller(&gateway, token).await;
-        let whoami = alice.call_tool("whoami", Map::new()).await.unwrap();
+        let whoami = alice
+            .call_tool("whoami")
+            .arguments(Map::new())
+            .await
+            .unwrap();
         assert_eq!(whoami.text_content().as_deref(), Some("alice"));
     }
     let subjects: Vec<String> = forms
@@ -268,7 +273,7 @@ async fn without_a_retained_token_the_call_fails_and_says_why() {
     let shutdown = CancellationToken::new();
     let (gateway, upstream_seen, _) = gateway(false, &shutdown).await;
     let alice = as_caller(&gateway, "alice-token").await;
-    let failed = alice.call_tool("whoami", Map::new()).await;
+    let failed = alice.call_tool("whoami").arguments(Map::new()).await;
     let message = match failed {
         Ok(result) => {
             assert!(result.is_error, "{result:?}");
@@ -331,7 +336,7 @@ async fn a_caller_without_a_subject_is_refused() {
     let client = turbomcp::testing::connect(gateway, ClientBuilder::new("agent", "1.0.0"))
         .await
         .unwrap();
-    let failed = client.call_tool("whoami", Map::new()).await;
+    let failed = client.call_tool("whoami").arguments(Map::new()).await;
     let message = match failed {
         Ok(result) => {
             assert!(result.is_error, "{result:?}");

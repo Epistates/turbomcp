@@ -107,12 +107,16 @@ async fn exercise_named(client: &Client, server_name: &str) {
     }
 
     // tools/list + tools/call
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     assert!(tools.tools.iter().any(|t| t.name == "shout"));
 
     let mut args = Map::new();
     args.insert("word".into(), json!("hi"));
-    let result = client.call_tool("shout", args).await.expect("call_tool");
+    let result = client
+        .call_tool("shout")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     assert!(!result.is_error);
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "HI"));
 
@@ -126,12 +130,13 @@ async fn exercise_named(client: &Client, server_name: &str) {
     );
 
     // prompts/list + prompts/get
-    let prompts = client.list_prompts(None).await.expect("list_prompts");
+    let prompts = client.list_prompts().await.expect("list_prompts");
     assert!(prompts.prompts.iter().any(|p| p.name == "welcome"));
 
     let pargs = std::collections::BTreeMap::from([("name".to_owned(), "Ada".to_owned())]);
     let prompt = client
-        .get_prompt("welcome", pargs)
+        .get_prompt("welcome")
+        .arguments(pargs)
         .await
         .expect("get_prompt");
     assert!(

@@ -132,7 +132,7 @@ async fn a_task_elicits_mid_execution_over_stdio() {
     );
 }
 
-#[cfg(feature = "http")]
+#[cfg(all(feature = "http-server", feature = "http-client"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_elicits_mid_execution_over_http() {
     use turbomcp::client::connect_http;

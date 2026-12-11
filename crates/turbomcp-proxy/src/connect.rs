@@ -1,7 +1,7 @@
 //! Opening the connection to an upstream.
 
 use std::process::Stdio;
-#[cfg(feature = "http")]
+#[cfg(feature = "http-client")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,11 +12,11 @@ use turbomcp_service::io::LineTransport;
 
 use crate::{Inherit, OutboundAuth, ProxyError, Upstream};
 
-#[cfg(feature = "http")]
+#[cfg(feature = "http-client")]
 type Bearer = Arc<dyn turbomcp_transport_http::BearerSource>;
 
 /// What an upstream connection presents.
-#[cfg(feature = "http")]
+#[cfg(feature = "http-client")]
 pub(crate) enum Credential {
     None,
     /// One credential for every connection: the proxy's own.
@@ -31,7 +31,7 @@ pub(crate) enum Credential {
     },
 }
 
-#[cfg(feature = "http")]
+#[cfg(feature = "http-client")]
 impl Credential {
     /// What `auth` presents to `upstream`, under `network` for any
     /// authorization server it has to reach.
@@ -105,7 +105,7 @@ impl Credential {
 
 /// `headers` as an HTTP header map, refusing the `Mcp-*` headers the protocol
 /// owns and hop-by-hop / framing headers that must not be forwarded.
-#[cfg(feature = "http")]
+#[cfg(feature = "http-client")]
 fn header_map(
     headers: &std::collections::BTreeMap<String, String>,
 ) -> Result<http::HeaderMap, String> {
@@ -204,7 +204,7 @@ pub(crate) fn check_auth(upstream: &Upstream, auth: &OutboundAuth) -> Result<(),
                 .into(),
         ));
     }
-    #[cfg(all(feature = "websocket", feature = "oauth"))]
+    #[cfg(all(feature = "websocket-client", feature = "oauth"))]
     if matches!(upstream, Upstream::WebSocket { .. })
         && matches!(
             auth,
@@ -242,9 +242,9 @@ pub async fn connect(
     check_auth(upstream, auth)?;
     let options = ConnectOptions {
         grace: Duration::from_secs(2),
-        #[cfg(feature = "http")]
+        #[cfg(feature = "http-client")]
         credential: Credential::of(upstream, auth, None)?,
-        #[cfg(feature = "http")]
+        #[cfg(feature = "http-client")]
         network: None,
     };
     self::upstream(upstream, &options, client, None).await
@@ -255,8 +255,8 @@ pub async fn connect(
 ///
 /// # Errors
 /// As [`connect`], plus network-policy rejections.
-#[cfg(feature = "http")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+#[cfg(feature = "http-client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
 pub async fn connect_with_policy(
     upstream: &Upstream,
     client: ClientBuilder,
@@ -276,10 +276,10 @@ pub async fn connect_with_policy(
 pub(crate) struct ConnectOptions {
     pub(crate) grace: Duration,
     /// The credential presented to an HTTP or WebSocket upstream.
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-client")]
     pub(crate) credential: Credential,
     /// Where an HTTP or WebSocket upstream may be (`None`: anywhere).
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-client")]
     pub(crate) network: Option<turbomcp_auth::NetworkPolicy>,
 }
 
@@ -290,9 +290,9 @@ pub(crate) async fn upstream(
     client: ClientBuilder,
     subject: Option<&crate::link::Subject>,
 ) -> Result<(Client, Option<ServerProcess>), ProxyError> {
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-client")]
     let bearer = options.credential.for_link(subject);
-    #[cfg(not(feature = "http"))]
+    #[cfg(not(feature = "http-client"))]
     let _ = subject;
     let grace = options.grace;
     let label = upstream.label();
@@ -356,7 +356,7 @@ pub(crate) async fn upstream(
             let client = client.connect(transport).await.map_err(connect_error)?;
             Ok((client, Some(process)))
         }
-        #[cfg(feature = "http")]
+        #[cfg(feature = "http-client")]
         Upstream::Http { url, headers } => {
             let config = |e: &dyn std::fmt::Display| ProxyError::Config(format!("{label}: {e}"));
             let mut transport = turbomcp_transport_http::HttpClientTransport::new(url.clone())
@@ -379,7 +379,7 @@ pub(crate) async fn upstream(
             let client = client.connect(transport).await.map_err(connect_error)?;
             Ok((client, None))
         }
-        #[cfg(feature = "websocket")]
+        #[cfg(feature = "websocket-client")]
         Upstream::WebSocket { url, headers } => {
             use turbomcp_transport_http::WebSocketClientTransport;
             let mut request = http::Request::builder().uri(url.as_str());

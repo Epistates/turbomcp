@@ -184,9 +184,9 @@ impl ToolTask {
     ///
     /// # Errors
     /// As [`Client::call_tool`](crate::Client::call_tool): a `failed` task
-    /// surfaces the call's JSON-RPC error, a `cancelled` one is a
-    /// [`ClientError::Protocol`], and one still unfinished at its TTL is a
-    /// [`ClientError::Timeout`].
+    /// surfaces the call's JSON-RPC error, a `cancelled` one is
+    /// [`ClientError::TaskCancelled`], and one still unfinished at its TTL is
+    /// a [`ClientError::Timeout`].
     pub async fn wait(&self) -> ClientResult<neutral::CallToolResult> {
         self.client
             .wait_task(&self.task_id, self.tool.as_deref())

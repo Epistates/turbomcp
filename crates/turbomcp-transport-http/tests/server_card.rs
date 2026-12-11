@@ -1,7 +1,7 @@
 //! SEP-2127: the Server Card at `GET {path}/server-card`, filled from the
 //! running server, open to every origin, cached and revalidated.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -172,7 +172,7 @@ async fn no_card_no_route_and_a_bad_card_is_refused_up_front() {
 
 /// The client half: fetch the card a served endpoint publishes, then
 /// revalidate it with the `ETag` it came with.
-#[cfg(feature = "client")]
+#[cfg(feature = "http-client")]
 #[tokio::test]
 async fn a_client_fetches_and_revalidates_the_card() {
     use turbomcp_transport_http::{FetchedCard, fetch_server_card};
@@ -203,7 +203,7 @@ async fn a_client_fetches_and_revalidates_the_card() {
 /// A card fetch that fails names where it looked by scheme, host and port
 /// only: a credential carried in the URL's user info, path or query never
 /// reaches the error, which callers log.
-#[cfg(feature = "client")]
+#[cfg(feature = "http-client")]
 #[tokio::test]
 async fn a_failed_card_fetch_names_no_credential_from_its_url() {
     use turbomcp_transport_http::fetch_server_card;

@@ -53,11 +53,7 @@ impl BearerSource for std::sync::Mutex<Option<Zeroizing<String>>> {
 
 /// Returns `Some(host)` if `uri` uses a cleartext scheme (`http` or `ws`) to a
 /// host that is NOT loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`).
-#[cfg(any(
-    feature = "websocket-client",
-    all(feature = "client", feature = "websocket"),
-    test
-))]
+#[cfg(any(feature = "websocket-client", test))]
 pub(crate) fn cleartext_remote_uri(uri: &http::Uri) -> Option<String> {
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "ws") {
@@ -73,7 +69,7 @@ pub(crate) fn cleartext_remote_uri(uri: &http::Uri) -> Option<String> {
 
 /// Returns `Some(host)` if `url` uses a cleartext scheme (`http://` or `ws://`)
 /// to a non-loopback host.
-#[cfg(feature = "client")]
+#[cfg(feature = "http-client")]
 pub(crate) fn cleartext_remote(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "ws") {

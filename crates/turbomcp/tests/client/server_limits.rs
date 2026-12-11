@@ -40,12 +40,17 @@ async fn a_call_past_the_limit_is_answered_with_a_timeout() {
 
     let started = std::time::Instant::now();
     let err = client
-        .call_tool("hang", Map::new())
+        .call_tool("hang")
+        .arguments(Map::new())
         .await
         .expect_err("timed out");
     assert!(started.elapsed() < Duration::from_secs(5), "{err}");
     assert!(err.to_string().contains("time limit"), "{err}");
 
-    let quick = client.call_tool("quick", Map::new()).await.expect("quick");
+    let quick = client
+        .call_tool("quick")
+        .arguments(Map::new())
+        .await
+        .expect("quick");
     assert!(!quick.is_error);
 }

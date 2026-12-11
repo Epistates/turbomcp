@@ -85,7 +85,11 @@ async fn connect(mode: ConnectMode, ok: bool) -> Client {
 async fn call_delete(client: &Client) -> String {
     let mut args = Map::new();
     args.insert("path".into(), json!("/tmp/x"));
-    let result = client.call_tool("delete", args).await.expect("call_tool");
+    let result = client
+        .call_tool("delete")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     match &result.content[0] {
         neutral::Content::Text { text, .. } => text.clone(),
         other => panic!("unexpected content {other:?}"),

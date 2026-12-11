@@ -148,7 +148,7 @@ async fn connect(behavior: OnList) -> (Client, Arc<Endpoint>) {
 async fn a_refused_post_fails_the_waiting_caller_promptly() {
     let (client, _ep) = connect(OnList::ServerError).await;
 
-    let result = tokio::time::timeout(Duration::from_secs(2), client.list_tools(None))
+    let result = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
         .await
         .expect("the failure arrives promptly, not after the 30s request timeout");
 
@@ -165,9 +165,9 @@ async fn a_refused_post_fails_the_waiting_caller_promptly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_post_does_not_kill_the_connection() {
     let (client, _ep) = connect(OnList::ServerError).await;
-    assert!(client.list_tools(None).await.is_err());
+    assert!(client.list_tools().await.is_err());
     assert!(
-        client.list_tools(None).await.is_err(),
+        client.list_tools().await.is_err(),
         "a second request must still be routed (and refused), not report a \
          dead connection"
     );
@@ -231,7 +231,7 @@ async fn an_unreachable_endpoint_names_no_credential_in_its_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primer_and_keep_alive_events_do_not_disturb_the_response() {
     let (client, _ep) = connect(OnList::SseWithPrimer).await;
-    let tools = tokio::time::timeout(Duration::from_secs(2), client.list_tools(None))
+    let tools = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
         .await
         .expect("no hang")
         .expect("the frame after the primer is the response");
@@ -244,7 +244,7 @@ async fn primer_and_keep_alive_events_do_not_disturb_the_response() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_client_deletes_its_session() {
     let (client, ep) = connect(OnList::Json).await;
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     drop(client);
 
     // The DELETE is issued by the transport as the connection actor unwinds.

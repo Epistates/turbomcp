@@ -46,12 +46,12 @@ pub mod scopes;
 pub use cancellation::{CancellationToken, DropGuard};
 pub use context::{Extensions, Implementation, LogLevel, RequestContext, TraceContext};
 pub use envelope::{ConnectionClosed, ConnectionId, McpRequest, ObservedHeaders, SessionId};
-pub use error::{McpError, McpErrorWithData, McpResult, codes};
+pub use error::{McpError, McpErrorKind, McpResult, codes};
 pub use icon::{Icon, IconTheme};
 pub use identity::{Claims, Identity, IdentityClaims};
 pub use jsonrpc::{
     InvalidFrame, JsonRpcError, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, RequestId,
+    JsonRpcResponse, JsonRpcVersion, RequestId,
 };
 pub use protocol_version::ProtocolVersion;
 pub use scopes::{ImpliedScopes, PrefixHierarchy, ScopeHierarchy, ScopeRules};

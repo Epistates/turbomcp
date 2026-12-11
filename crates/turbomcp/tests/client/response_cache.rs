@@ -67,8 +67,8 @@ async fn declared_ttl_serves_repeat_lists_from_cache() {
 
     // Two typed calls, one wire round-trip: mutate nothing server-side, but
     // verify the second result is identical and instant (cache hit).
-    let first = client.list_tools(None).await.expect("list 1");
-    let second = client.list_tools(None).await.expect("list 2");
+    let first = client.list_tools().await.expect("list 1");
+    let second = client.list_tools().await.expect("list 2");
     assert_eq!(first.tools.len(), second.tools.len());
     // The decoded neutral result surfaces the server's policy to callers.
     assert_eq!(
@@ -80,7 +80,7 @@ async fn declared_ttl_serves_repeat_lists_from_cache() {
     // Clearing forces the next call back to the wire (observable only as a
     // successful refetch here; the scripted test asserts wire counts).
     client.clear_response_cache();
-    client.list_tools(None).await.expect("list 3");
+    client.list_tools().await.expect("list 3");
 }
 
 #[tokio::test]
@@ -89,7 +89,7 @@ async fn unconfigured_server_and_legacy_path_are_never_cached() {
     let client = connect(None, ConnectMode::Stateless, true).await;
     let raw = client.request("tools/list", Map::new()).await.unwrap();
     assert_eq!(raw.get("ttlMs"), Some(&json!(0)));
-    let first = client.list_tools(None).await.unwrap();
+    let first = client.list_tools().await.unwrap();
     assert_eq!(first.cache.map(|c| c.ttl_ms), Some(0));
 
     // Legacy path: no cache fields at all; the neutral result has no policy.
@@ -101,7 +101,7 @@ async fn unconfigured_server_and_legacy_path_are_never_cached() {
     .await;
     let raw = client.request("tools/list", Map::new()).await.unwrap();
     assert!(raw.get("ttlMs").is_none());
-    let listed = client.list_tools(None).await.unwrap();
+    let listed = client.list_tools().await.unwrap();
     assert!(listed.cache.is_none());
 }
 
@@ -209,17 +209,17 @@ async fn cache_hits_skip_the_wire_and_list_changed_invalidates() {
         .expect("handshake");
 
     // First call hits the wire; the next two are cache hits.
-    client.list_tools(None).await.unwrap();
-    client.list_tools(None).await.unwrap();
-    client.list_tools(None).await.unwrap();
+    client.list_tools().await.unwrap();
+    client.list_tools().await.unwrap();
+    client.list_tools().await.unwrap();
     assert_eq!(list_hits.load(Ordering::SeqCst), 1, "one wire round-trip");
 
     // Arm the notification; ping is the ordered barrier (the notification is
     // written before the ping response on the same pipe).
     notify_on_ping.store(1, Ordering::SeqCst);
-    client.list_prompts(None).await.unwrap();
+    client.list_prompts().await.unwrap();
 
-    client.list_tools(None).await.unwrap();
+    client.list_tools().await.unwrap();
     assert_eq!(
         list_hits.load(Ordering::SeqCst),
         2,
@@ -228,7 +228,7 @@ async fn cache_hits_skip_the_wire_and_list_changed_invalidates() {
 
     // Manual clear also forces the wire.
     client.clear_response_cache();
-    client.list_tools(None).await.unwrap();
+    client.list_tools().await.unwrap();
     assert_eq!(list_hits.load(Ordering::SeqCst), 3);
 }
 
@@ -253,8 +253,8 @@ async fn disabled_cache_always_hits_the_wire() {
         .await
         .expect("handshake");
 
-    client.list_tools(None).await.unwrap();
-    client.list_tools(None).await.unwrap();
+    client.list_tools().await.unwrap();
+    client.list_tools().await.unwrap();
     assert_eq!(list_hits.load(Ordering::SeqCst), 2);
 }
 
@@ -289,7 +289,7 @@ async fn read_cache_is_per_uri_and_resources_updated_invalidates_every_read() {
     // An update for a sub-resource of mem://a. The spec has no rule for which
     // resources contain it, so every cached read is dropped.
     *update_uri.lock().unwrap() = Some("mem://a/part".to_owned());
-    client.list_prompts(None).await.unwrap();
+    client.list_prompts().await.unwrap();
 
     client.read_resource("mem://a").await.unwrap();
     assert_eq!(read_hits.load(Ordering::SeqCst), 3, "mem://a refetched");

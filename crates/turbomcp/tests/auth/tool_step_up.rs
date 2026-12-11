@@ -122,7 +122,8 @@ async fn a_scoped_tool_steps_the_client_up() {
     let mut args = Map::new();
     args.insert("path".into(), json!("/notes.txt"));
     let result = client
-        .call_tool("write_file", args)
+        .call_tool("write_file")
+        .arguments(args)
         .await
         .expect("the retried call goes through");
     assert!(!result.is_error, "{result:?}");
@@ -205,7 +206,8 @@ async fn call_with_the_broad_scope(hierarchy: bool) -> (bool, usize) {
     let mut args = Map::new();
     args.insert("path".into(), json!("/notes.txt"));
     let went_through = client
-        .call_tool("write_file", args)
+        .call_tool("write_file")
+        .arguments(args)
         .await
         .is_ok_and(|result| !result.is_error);
     let challenges = *credentials.0.lock().unwrap();

@@ -31,7 +31,7 @@
 //! warm-up: allocator pools, caches, the session table), the median memory
 //! of the last quarter may exceed the second quarter's by at most 20% or
 //! 32 MiB, whichever is larger, and open descriptors by at most 64.
-#![cfg(all(feature = "server", feature = "client", feature = "http"))]
+#![cfg(all(feature = "server", feature = "client", feature = "http-client"))]
 
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -165,7 +165,7 @@ async fn steady(url: String, deadline: Instant, counters: Arc<Counters>, id: usi
     let word = format!("w{id}");
     while Instant::now() < deadline {
         let start = Instant::now();
-        match client.call_tool("echo", args(&word)).await {
+        match client.call_tool("echo").arguments(args(&word)).await {
             Ok(result) if !result.is_error => {
                 counters.calls.fetch_add(1, Ordering::Relaxed);
                 let micros = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
@@ -195,7 +195,7 @@ async fn churn(url: String, deadline: Instant, counters: Arc<Counters>) {
             tokio::time::sleep(BACKOFF).await;
             continue;
         };
-        match client.call_tool("echo", args("churn")).await {
+        match client.call_tool("echo").arguments(args("churn")).await {
             Ok(_) => {
                 counters.sessions.fetch_add(1, Ordering::Relaxed);
             }
@@ -218,7 +218,10 @@ async fn cancel_storm(url: String, deadline: Instant, counters: Arc<Counters>) {
         tick.tick().await;
         let token = CancellationToken::new();
         let options = CallOptions::new().with_cancellation(token.clone());
-        let call = client.call_tool_with("slow", slow.clone(), &options);
+        let call = client
+            .call_tool("slow")
+            .arguments(slow.clone())
+            .options(&options);
         let cancel = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
             token.cancel();

@@ -1,0 +1,47 @@
+[package]
+name = "turbomcp-ext-skills"
+version = "4.0.0-beta.4"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Nicholas Paterno <nick@epistates.com>"]
+description = "TurboMCP v4 Skills extension (io.modelcontextprotocol/skills)."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/Epistates/turbomcp"
+homepage = "https://turbomcp.org"
+keywords = ["mcp", "skills", "extension", "llm"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["server"]
+# Server half: `SkillsExtension` for `ServerBuilder::with_extension`.
+server = ["dep:turbomcp-server"]
+# Client half: typed discovery and verification helpers.
+client = ["dep:turbomcp-client"]
+
+[dependencies]
+turbomcp-core = { workspace = true, features = ["std"] }
+turbomcp-protocol = { workspace = true }
+turbomcp-server = { workspace = true, optional = true }
+turbomcp-client = { workspace = true, optional = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tower = { workspace = true }
+tempfile = "3"
+
+[package.metadata.docs.rs]
+all-features = true
+# Lights the `doc(cfg)` labels that name the feature behind each gated item.
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

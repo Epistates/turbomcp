@@ -171,6 +171,7 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
             router,
             router.capability_flags(server),
             tasks_enabled,
+            crate::extension::contributes_resources_for(&shared.extensions, &negotiated),
         ),
         instructions: server.instructions(),
         meta: Map::new(),
@@ -233,6 +234,7 @@ fn build_legacy_capabilities<S: McpServerCore>(
     router: &MethodRouter<S>,
     flags: crate::router::CapabilityFlags,
     tasks_enabled: bool,
+    extension_resources: bool,
 ) -> legacy::ServerCapabilities {
     let marker = || legacy::JsonObject(Map::new());
     // `listChanged`/`subscribe` are what the server says of itself
@@ -247,12 +249,12 @@ fn build_legacy_capabilities<S: McpServerCore>(
             .then_some(legacy::ServerCapabilitiesPrompts {
                 list_changed: flags.prompts_list_changed.then_some(true),
             }),
-        resources: router
-            .has_resources()
-            .then_some(legacy::ServerCapabilitiesResources {
+        resources: (router.has_resources() || extension_resources).then_some(
+            legacy::ServerCapabilitiesResources {
                 list_changed: flags.resources_list_changed.then_some(true),
                 subscribe: flags.resources_subscribe.then_some(true),
-            }),
+            },
+        ),
         // `2025-06-18` has no Tasks; its step-down conversion drops this.
         tasks: tasks_enabled.then(|| legacy::ServerCapabilitiesTasks {
             cancel: Some(marker()),
@@ -325,7 +327,14 @@ pub(super) fn discover_response<S: McpServerCore>(
     extensions: &[Arc<dyn Extension>],
     cache: neutral::CachePolicy,
 ) -> JsonRpcMessage {
-    let result = build_discover_result(server, router, supported, cache);
+    let extension_resources = extensions.iter().any(|ext| {
+        ext.contributes_resources()
+            && ext
+                .protocol_versions()
+                .iter()
+                .any(ProtocolVersion::is_stateless)
+    });
+    let result = build_discover_result(server, router, supported, cache, extension_resources);
     let mut value = match serde_json::to_value(&result) {
         Ok(v) => v,
         Err(e) => return error_response(id, &McpError::internal(format!("serialize result: {e}"))),
@@ -367,6 +376,7 @@ fn build_discover_result<S: McpServerCore>(
     router: &MethodRouter<S>,
     supported: &[ProtocolVersion],
     cache: neutral::CachePolicy,
+    extension_resources: bool,
 ) -> v0728::DiscoverResult {
     // `listChanged`/`subscribe` are what the server says of itself, as for
     // `initialize`.
@@ -385,12 +395,12 @@ fn build_discover_result<S: McpServerCore>(
             .then_some(v0728::ServerCapabilitiesPrompts {
                 list_changed: flags.prompts_list_changed.then_some(true),
             }),
-        resources: router
-            .has_resources()
-            .then_some(v0728::ServerCapabilitiesResources {
+        resources: (router.has_resources() || extension_resources).then_some(
+            v0728::ServerCapabilitiesResources {
                 list_changed: flags.resources_list_changed.then_some(true),
                 subscribe: flags.resources_subscribe.then_some(true),
-            }),
+            },
+        ),
         tools: router
             .has_tools()
             .then_some(v0728::ServerCapabilitiesTools {

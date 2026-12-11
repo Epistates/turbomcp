@@ -29,7 +29,7 @@ pub enum Upstream {
         cwd: Option<PathBuf>,
     },
     /// A Streamable HTTP endpoint (feature `http`).
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-client")]
     #[non_exhaustive]
     Http {
         /// The MCP endpoint URL.
@@ -39,7 +39,7 @@ pub enum Upstream {
         headers: BTreeMap<String, String>,
     },
     /// A WebSocket endpoint (feature `websocket`).
-    #[cfg(feature = "websocket")]
+    #[cfg(feature = "websocket-client")]
     #[non_exhaustive]
     WebSocket {
         /// The `ws://` or `wss://` URL.
@@ -67,14 +67,14 @@ impl core::fmt::Debug for Upstream {
                 .field("inherit", inherit)
                 .field("cwd", cwd)
                 .finish(),
-            #[cfg(feature = "http")]
+            #[cfg(feature = "http-client")]
             // Header values are where API keys go: names only.
             Self::Http { url, headers } => f
                 .debug_struct("Http")
                 .field("url", url)
                 .field("headers", &headers.keys().collect::<Vec<_>>())
                 .finish(),
-            #[cfg(feature = "websocket")]
+            #[cfg(feature = "websocket-client")]
             Self::WebSocket { url, headers } => f
                 .debug_struct("WebSocket")
                 .field("url", url)
@@ -101,8 +101,8 @@ impl Upstream {
     }
 
     /// Connect to the Streamable HTTP endpoint at `url`.
-    #[cfg(feature = "http")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
     pub fn http(url: impl Into<String>) -> Self {
         Self::Http {
             url: url.into(),
@@ -111,8 +111,8 @@ impl Upstream {
     }
 
     /// Connect to the WebSocket endpoint at `url`.
-    #[cfg(feature = "websocket")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+    #[cfg(feature = "websocket-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket-client")))]
     pub fn websocket(url: impl Into<String>) -> Self {
         Self::WebSocket {
             url: url.into(),
@@ -140,11 +140,11 @@ impl Upstream {
         let _ = (&name, &value);
         match &mut self {
             Self::Stdio { .. } => {}
-            #[cfg(feature = "http")]
+            #[cfg(feature = "http-client")]
             Self::Http { headers, .. } => {
                 headers.insert(name.into(), value.into());
             }
-            #[cfg(feature = "websocket")]
+            #[cfg(feature = "websocket-client")]
             Self::WebSocket { headers, .. } => {
                 headers.insert(name.into(), value.into());
             }
@@ -191,9 +191,9 @@ impl Upstream {
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Stdio { command, .. } => format!("stdio:{command}"),
-            #[cfg(feature = "http")]
+            #[cfg(feature = "http-client")]
             Self::Http { url, .. } => redacted_url(url),
-            #[cfg(feature = "websocket")]
+            #[cfg(feature = "websocket-client")]
             Self::WebSocket { url, .. } => redacted_url(url),
         }
     }
@@ -202,7 +202,7 @@ impl Upstream {
 /// Convert a `ws://` or `wss://` URL to its `http://` / `https://` equivalent
 /// case-insensitively on the scheme prefix only (never corrupting a hostname or
 /// path that contains `ws`).
-#[cfg(feature = "websocket")]
+#[cfg(feature = "websocket-client")]
 pub(crate) fn ws_to_http_url(url: &str) -> String {
     if let Some(rest) = url.get(6..)
         && url[..6].eq_ignore_ascii_case("wss://")
@@ -220,7 +220,7 @@ pub(crate) fn ws_to_http_url(url: &str) -> String {
 /// `scheme://host[:port]` of `url`, and nothing a secret could hide in: no
 /// user info, path, query or fragment (`https://mcp.vendor.example/s/<key>`
 /// and `…?api_key=…` are both common).
-#[cfg(feature = "http")]
+#[cfg(feature = "http-client")]
 fn redacted_url(url: &str) -> String {
     match url.parse::<http::Uri>() {
         Ok(uri) => {
@@ -385,7 +385,7 @@ impl OutboundAuth {
     }
 }
 
-#[cfg(all(test, feature = "http"))]
+#[cfg(all(test, feature = "http-client"))]
 mod tests {
     use super::*;
 

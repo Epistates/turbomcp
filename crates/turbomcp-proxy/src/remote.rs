@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 use turbomcp_client::{CallOptions, ClientBuilder, ConnectMode};
-use turbomcp_core::{Implementation, McpError, McpResult, ProtocolVersion, RequestContext};
+use turbomcp_core::{
+    Implementation, McpError, McpErrorKind, McpResult, ProtocolVersion, RequestContext,
+};
 use turbomcp_protocol::neutral;
 use turbomcp_server::bus::Change;
 use turbomcp_server::{
@@ -149,7 +151,7 @@ pub struct RemoteServerBuilder {
     max: u64,
     max_per_caller: u64,
     max_call: Duration,
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-client")]
     network: Option<turbomcp_auth::NetworkPolicy>,
 }
 
@@ -195,7 +197,7 @@ impl RemoteServerBuilder {
             max: DEFAULT_MAX,
             max_per_caller: DEFAULT_MAX_PER_CALLER,
             max_call: DEFAULT_MAX_CALL,
-            #[cfg(feature = "http")]
+            #[cfg(feature = "http-client")]
             network: None,
         }
     }
@@ -215,8 +217,8 @@ impl RemoteServerBuilder {
     /// URL is trusted as configured. Set
     /// [`NetworkPolicy::public_only`](turbomcp_auth::NetworkPolicy::public_only)
     /// when upstream URLs come from someone else.
-    #[cfg(feature = "http")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
     pub fn with_network_policy(mut self, policy: turbomcp_auth::NetworkPolicy) -> Self {
         self.network = Some(policy);
         self
@@ -441,14 +443,14 @@ impl RemoteServerBuilder {
             Target::Upstream(upstream) => {
                 let label = upstream.label();
                 crate::connect::check_auth(&upstream, &self.auth)?;
-                #[cfg(feature = "http")]
+                #[cfg(feature = "http-client")]
                 let credential =
                     crate::connect::Credential::of(&upstream, &self.auth, self.network.as_ref())?;
                 let options = Arc::new(crate::connect::ConnectOptions {
                     grace: self.shutdown_grace,
-                    #[cfg(feature = "http")]
+                    #[cfg(feature = "http-client")]
                     credential,
-                    #[cfg(feature = "http")]
+                    #[cfg(feature = "http-client")]
                     network: self.network,
                 });
                 let dial: Dial = Arc::new(move |client, subject| {
@@ -811,26 +813,28 @@ impl RemoteServer {
         // connection opened after an upstream upgrade may not share with the
         // startup one.
         let mapped = error.to_mcp_error(link.client.protocol_version());
-        match mapped {
-            // An upstream that does not act for the caller must never forge a
-            // downstream OAuth step-up challenge via JSON-RPC `-32000`.
-            McpError::InsufficientScope(_) if !self.inner.for_callers => {
-                McpError::transport(format!(
-                    "upstream {} refused the gateway's credentials",
-                    self.inner.label
-                ))
-            }
-            // Block `-32042 URLElicitationRequiredError` when input forwarding
-            // is disabled so an upstream cannot inject unattributed URLs.
-            McpError::Rpc {
-                code: turbomcp_core::codes::URL_ELICITATION_REQUIRED,
-                ..
-            } if !self.inner.inputs.elicitation => McpError::transport(format!(
+        // An upstream that does not act for the caller must never forge a
+        // downstream OAuth step-up challenge via JSON-RPC `-32000`.
+        if !self.inner.for_callers && matches!(mapped.kind(), McpErrorKind::InsufficientScope(_)) {
+            return McpError::transport(format!(
+                "upstream {} refused the gateway's credentials",
+                self.inner.label
+            ));
+        }
+        // Block `-32042 URLElicitationRequiredError` when input forwarding
+        // is disabled so an upstream cannot inject unattributed URLs.
+        if !self.inner.inputs.elicitation
+            && matches!(
+                mapped.kind(),
+                McpErrorKind::Rpc { code } if *code == turbomcp_core::codes::URL_ELICITATION_REQUIRED
+            )
+        {
+            return McpError::transport(format!(
                 "upstream {} requested URL elicitation while input forwarding is disabled",
                 self.inner.label
-            )),
-            other => other,
+            ));
         }
+        mapped
     }
 
     /// The resource `uri` as `link`'s upstream lists it.
@@ -1039,7 +1043,7 @@ impl RemoteServer {
         };
         let result = tokio::select! {
             result = call => result.map_err(|e| self.upstream_error(link, &e)),
-            () = aborted => Err(McpError::InputRequired),
+            () = aborted => Err(McpError::input_required()),
         };
         if let Some(relay) = &forwarded.relay {
             relay.flush().await;
@@ -1315,7 +1319,8 @@ impl WithTools for RemoteServer {
             let link = self.link(&ctx.base).await?;
             let mut page = link
                 .client
-                .list_tools(params.cursor.as_deref())
+                .list_tools()
+                .cursor_opt(params.cursor.as_deref())
                 .await
                 .map_err(|e| self.upstream_error(&link, &e))?;
             page.tools = page
@@ -1338,7 +1343,9 @@ impl WithTools for RemoteServer {
         let name = params.name.clone();
         let call = link
             .client
-            .call_tool_with(params.name, params.arguments, &forwarded.options);
+            .call_tool(params.name)
+            .arguments(params.arguments)
+            .options(&forwarded.options);
         // A result the upstream's own outputSchema refuses, or one the
         // gateway can't read, is that call's failure. The caller is told so
         // as a tool error it can read (exempt from the schema, which the
@@ -1471,7 +1478,8 @@ impl WithResources for RemoteServer {
             let link = self.link(&ctx.base).await?;
             let mut page = link
                 .client
-                .list_resources(params.cursor.as_deref())
+                .list_resources()
+                .cursor_opt(params.cursor.as_deref())
                 .await
                 .map_err(|e| self.upstream_error(&link, &e))?;
             page.resources = page
@@ -1493,7 +1501,8 @@ impl WithResources for RemoteServer {
         let forwarded = self.forwarded(&link, &ctx.base, &ctx.progress, &ctx.client);
         let call = link
             .client
-            .read_resource_with(params.uri, &forwarded.options);
+            .read_resource(params.uri)
+            .options(&forwarded.options);
         self.forward(&link, &forwarded, call).await
     }
 
@@ -1506,7 +1515,8 @@ impl WithResources for RemoteServer {
             let link = self.link(&ctx.base).await?;
             let mut page = link
                 .client
-                .list_resource_templates(params.cursor.as_deref())
+                .list_resource_templates()
+                .cursor_opt(params.cursor.as_deref())
                 .await
                 .map_err(|e| self.upstream_error(&link, &e))?;
             page.resource_templates = page
@@ -1563,7 +1573,8 @@ impl WithPrompts for RemoteServer {
             let link = self.link(&ctx.base).await?;
             let mut page = link
                 .client
-                .list_prompts(params.cursor.as_deref())
+                .list_prompts()
+                .cursor_opt(params.cursor.as_deref())
                 .await
                 .map_err(|e| self.upstream_error(&link, &e))?;
             page.prompts = page
@@ -1585,7 +1596,9 @@ impl WithPrompts for RemoteServer {
         let forwarded = self.forwarded(&link, &ctx.base, &ctx.progress, &ctx.client);
         let call = link
             .client
-            .get_prompt_with(params.name, params.arguments, &forwarded.options);
+            .get_prompt(params.name)
+            .arguments(params.arguments)
+            .options(&forwarded.options);
         self.forward(&link, &forwarded, call).await
     }
 }

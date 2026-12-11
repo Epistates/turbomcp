@@ -6,6 +6,8 @@ use std::sync::Arc;
 #[cfg(feature = "schema-validation")]
 use std::sync::Weak;
 #[cfg(feature = "schema-validation")]
+use turbomcp_core::McpErrorKind;
+#[cfg(feature = "schema-validation")]
 use turbomcp_core::budget::{
     MAX_PATTERN_BACKTRACK, MAX_PATTERN_BYTES, MAX_PATTERN_DFA_BYTES, SchemaBudget,
     schema_within_budget,
@@ -183,11 +185,11 @@ impl Validators {
             let value = result.structured_content.as_ref().ok_or_else(|| {
                 McpError::internal("tool outputSchema requires structuredContent")
             })?;
-            self.validate(schema, value).map_err(|e| match e {
-                McpError::InvalidParams(_) => {
+            self.validate(schema, value).map_err(|e| match e.kind() {
+                McpErrorKind::InvalidParams => {
                     McpError::internal("tool structuredContent violates outputSchema")
                 }
-                other => other,
+                _ => e,
             })?;
         }
         Ok(result)
@@ -267,6 +269,7 @@ fn peer_schema_options() -> jsonschema::ValidationOptions<'static> {
 mod tests {
     use super::*;
     use serde_json::{Map, json};
+    use turbomcp_core::McpErrorKind;
     use turbomcp_core::budget::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES};
 
     /// Validate `arguments` for a tool `name` with `schema`, as a call would.
@@ -292,7 +295,7 @@ mod tests {
         ));
         assert!(matches!(
             v.input_for(&strict, &json!({})),
-            Err(McpError::InvalidParams(_))
+            Err(e) if matches!(e.kind(), McpErrorKind::InvalidParams)
         ));
         drop(loose);
         let again = Arc::new(neutral::Tool::new(
@@ -309,7 +312,7 @@ mod tests {
         input(&v, "search", &schema, &json!({ "q": "x" })).unwrap();
         assert!(matches!(
             input(&v, "search", &schema, &json!({})),
-            Err(McpError::InvalidParams(_))
+            Err(e) if matches!(e.kind(), McpErrorKind::InvalidParams)
         ));
     }
 
@@ -322,7 +325,7 @@ mod tests {
             &json!({}),
         )
         .unwrap_err();
-        assert!(matches!(err, McpError::Internal(_)), "{err:?}");
+        assert!(matches!(err.kind(), McpErrorKind::Internal), "{err:?}");
         assert!(err.to_string().contains("`bad`"), "{err}");
     }
 
@@ -330,7 +333,7 @@ mod tests {
     fn an_unknown_dialect_says_so() {
         let schema = json!({ "$schema": "https://example.com/my-dialect", "type": "object" });
         let err = input(&Validators::default(), "t", &schema, &json!({})).unwrap_err();
-        assert!(matches!(err, McpError::Internal(_)), "{err:?}");
+        assert!(matches!(err.kind(), McpErrorKind::Internal), "{err:?}");
         assert!(
             err.to_string().contains("unsupported JSON Schema dialect"),
             "{err}"

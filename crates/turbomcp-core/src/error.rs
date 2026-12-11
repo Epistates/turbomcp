@@ -8,7 +8,6 @@
 //! `no_std`: errors impl [`core::error::Error`] (stable since Rust 1.81), so no
 //! `thiserror` dependency is needed and the type works on `wasm32`.
 
-use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -50,6 +49,23 @@ pub mod codes {
     /// The requested protocol version is not supported; `data` carries
     /// `{ supported, requested }`. HTTP 400.
     pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+    /// A referenced entity does not exist. General-purpose, allocated by the
+    /// Events extension (SEP-3415) and reusable by any extension; `data.kind`
+    /// disambiguates what was missing.
+    pub const NOT_FOUND: i32 = -32023;
+    /// The authenticated principal is not permitted. General-purpose
+    /// (SEP-3415); HTTP 403.
+    pub const FORBIDDEN: i32 = -32024;
+    /// A server-imposed limit or quota was reached. General-purpose
+    /// (SEP-3415); `data.limit` names it and `data.max` may give its ceiling.
+    pub const RESOURCE_EXHAUSTED: i32 = -32025;
+    /// A well-formed request asked for a capability or option that is not
+    /// supported here. General-purpose (SEP-3415); `data` identifies it.
+    pub const UNSUPPORTED: i32 = -32026;
+    /// A client-supplied callback endpoint failed verification or could not
+    /// be reached. General-purpose (SEP-3415); `data.reason` is a fixed
+    /// delivery-failure category.
+    pub const CALLBACK_ENDPOINT_ERROR: i32 = -32027;
 
     /// Resource not found, as `2025-11-25` and earlier spell it (`data`
     /// carries `{ uri }`). `2026-07-28` answers `-32602` instead and keeps
@@ -88,45 +104,44 @@ pub mod codes {
 /// The result type returned by TurboMCP handlers and most fallible APIs.
 pub type McpResult<T> = Result<T, McpError>;
 
-/// The unified error type for TurboMCP v4.
+/// What an [`McpError`] is, with the identifiers a caller branches on.
 ///
-/// Variants map to JSON-RPC error codes per revision via
-/// [`McpError::jsonrpc_code`], which every error the SDK sends goes through.
-/// [`McpError::http_status`] is a separate suggestion for an HTTP layer of
-/// your own; the Streamable HTTP transport answers errors in a JSON-RPC body
-/// and sets its few non-`200` statuses from the spec's rules.
+/// Simple failures keep their detail in [`McpError::message`]. Structured
+/// failures keep the values that are semantically part of the error — a tool
+/// name, a resource URI, the scopes a step-up needs — so no caller has to
+/// parse a message. [`McpError::jsonrpc_code`] maps a kind to the one code
+/// its revision expects, and [`McpError::data`] derives the wire `data`
+/// member from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum McpError {
+pub enum McpErrorKind {
     /// Unexpected internal failure. JSON-RPC `-32603`, HTTP 500.
-    Internal(String),
+    Internal,
     /// Malformed or invalid request parameters at the protocol level.
     /// JSON-RPC `-32602`, HTTP 400.
-    InvalidParams(String),
+    InvalidParams,
     /// The requested method is not implemented. JSON-RPC `-32601`, HTTP 404.
-    MethodNotFound(String),
+    MethodNotFound,
     /// The named tool does not exist. JSON-RPC `-32602`, HTTP 404: every
     /// revision lists an unknown tool under Invalid Params. (`-32601` would
     /// tell the client the server has no `tools/call` at all.)
     ToolNotFound(String),
     /// A tool ran but failed. **Not a protocol error**: returned from any
     /// `tools/call` handler, `#[tool]` or hand-written, it reaches the client
-    /// as `CallToolResult { isError: true }` with this text, so the model can
-    /// read it and correct course.
+    /// as `CallToolResult { isError: true }` with the message, so the model
+    /// can read it and correct course.
     ToolExecutionFailed {
         /// Tool name.
         tool: String,
-        /// Failure reason (becomes tool error content).
-        reason: String,
     },
     /// The requested resource URI was not found. JSON-RPC `-32602`
     /// (Invalid Params — the 2026-07-28 RC moved it off `-32002`), HTTP 404.
     ResourceNotFound(String),
     /// Authentication failed or is required. JSON-RPC `-32000`, HTTP 401.
-    Authentication(String),
+    Authentication,
     /// The identity is authenticated but not permitted. JSON-RPC `-32000`,
     /// HTTP 403.
-    PermissionDenied(String),
+    PermissionDenied,
     /// The identity lacks scopes the operation needs: every one it needs, not
     /// only the missing ones, so a client can ask for them in one step-up
     /// ("servers SHOULD include all scopes required for the current
@@ -140,10 +155,10 @@ pub enum McpError {
     /// answers by stepping up and retrying. `#[tool(scopes(…))]` raises it.
     InsufficientScope(Vec<String>),
     /// The operation timed out. JSON-RPC `-32000`, HTTP 504. Retryable.
-    Timeout(String),
+    Timeout,
     /// Transport-level failure (connection closed, I/O error). JSON-RPC
     /// `-32000`, HTTP 503. Retryable.
-    Transport(String),
+    Transport,
     /// The requested protocol version is not supported. JSON-RPC `-32022`,
     /// HTTP 400, with the `data` `UnsupportedProtocolVersionError` requires:
     /// what was asked for and what is served.
@@ -155,28 +170,24 @@ pub enum McpError {
     },
     /// Not a valid request object at all (a wrong `jsonrpc` version, or a
     /// request the connection cannot carry). JSON-RPC `-32600`, HTTP 400.
-    InvalidRequest(String),
+    InvalidRequest,
     /// Any other JSON-RPC error, sent as given: a code of your own on the
     /// `-32000..-32019` floor the spec leaves to implementations, an error
-    /// with a `data` payload no variant models, or an error forwarded from
-    /// another server ([`from_jsonrpc`](Self::from_jsonrpc)). HTTP status
-    /// follows the code. The one exception is a code `2026-07-28` forbids,
-    /// which that revision gets as its nearest allowed code (see
-    /// [`jsonrpc_code`](Self::jsonrpc_code)).
+    /// with a `data` payload no kind models, or an error forwarded from
+    /// another server ([`McpError::from_jsonrpc`]). HTTP status follows the
+    /// code. The one exception is a code `2026-07-28` forbids, which that
+    /// revision gets as its nearest allowed code (see
+    /// [`McpError::jsonrpc_code`]).
     ///
     /// Returned from a `#[tool]`, this is a protocol error (a JSON-RPC
     /// error response), not a tool error the model reads: the explicit way to
     /// say the call could not be made, as `-32042` URL elicitation requires.
     ///
-    /// Prefer a named variant where one fits: those render the code each
+    /// Prefer a named kind where one fits: those render the code each
     /// revision expects.
     Rpc {
         /// The JSON-RPC error code.
         code: i32,
-        /// The message, sent verbatim.
-        message: String,
-        /// The `data` member, if any.
-        data: Option<serde_json::Value>,
     },
     /// The request requires a client capability that was not advertised.
     /// JSON-RPC `-32021`, HTTP 400.
@@ -184,7 +195,7 @@ pub enum McpError {
     /// An HTTP header did not match the corresponding request-body value
     /// (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`).
     /// JSON-RPC `-32020`, HTTP 400.
-    HeaderMismatch(String),
+    HeaderMismatch,
     /// MRTR abort sentinel (SEP-2322): a handler asked the client for input
     /// (`ctx.client.elicit(…)`) that the request didn't carry yet. It exists
     /// so the abort can ride `?` through user code; the dispatcher intercepts
@@ -192,177 +203,238 @@ pub enum McpError {
     /// error. The codes below are defensive fallbacks only.
     #[doc(hidden)]
     InputRequired,
-    /// A named error with `data` of your own, from
-    /// [`with_data`](Self::with_data). It answers with the named error's
-    /// code, message and HTTP status on each revision, so attaching data
-    /// changes only the `data` member.
-    WithData(Box<McpErrorWithData>),
 }
 
-/// An [`McpError`] carrying `data` attached by [`McpError::with_data`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpErrorWithData {
-    error: McpError,
-    data: serde_json::Value,
-}
-
-impl McpErrorWithData {
-    /// The error the data is attached to.
-    #[must_use]
-    pub const fn error(&self) -> &McpError {
-        &self.error
-    }
-
-    /// The attached data.
-    #[must_use]
-    pub const fn data(&self) -> &serde_json::Value {
-        &self.data
-    }
+/// The unified error type for TurboMCP v4.
+///
+/// An error is a [`kind`](Self::kind), a human [`message`](Self::message),
+/// optional JSON-RPC [`data`](Self::data), and an optional [`source`] cause.
+/// Every error the SDK sends goes through
+/// [`jsonrpc_code`](Self::jsonrpc_code), which maps the kind to the code its
+/// revision expects. [`http_status`](Self::http_status) is a separate
+/// suggestion for an HTTP layer of your own; the Streamable HTTP transport
+/// answers errors in a JSON-RPC body and sets its few non-`200` statuses from
+/// the spec's rules.
+///
+/// [`source`]: core::error::Error::source
+#[derive(Clone)]
+pub struct McpError {
+    kind: McpErrorKind,
+    message: String,
+    // Boxed to keep `McpError` (and therefore every `Result<_, McpError>`)
+    // small; most errors carry no data at all.
+    data: Option<alloc::boxed::Box<serde_json::Value>>,
+    source: Option<alloc::sync::Arc<dyn core::error::Error + Send + Sync + 'static>>,
 }
 
 impl McpError {
-    /// Construct an [`McpError::Internal`].
-    pub fn internal(msg: impl Into<String>) -> Self {
-        Self::Internal(msg.into())
+    /// What kind of failure this is.
+    #[must_use]
+    pub const fn kind(&self) -> &McpErrorKind {
+        &self.kind
     }
-    /// Construct an [`McpError::InvalidParams`].
-    pub fn invalid_params(msg: impl Into<String>) -> Self {
-        Self::InvalidParams(msg.into())
+
+    /// The human-readable detail. For a structured kind this is the text
+    /// beside the identifier (the tool name, URI or scopes); for
+    /// [`McpErrorKind::Rpc`] it is the message the peer sent.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
     }
-    /// Construct an [`McpError::MethodNotFound`].
-    pub fn method_not_found(msg: impl Into<String>) -> Self {
-        Self::MethodNotFound(msg.into())
-    }
-    /// Construct an [`McpError::ToolNotFound`].
-    pub fn tool_not_found(name: impl Into<String>) -> Self {
-        Self::ToolNotFound(name.into())
-    }
-    /// Construct an [`McpError::ToolExecutionFailed`].
-    pub fn tool_execution_failed(tool: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::ToolExecutionFailed {
-            tool: tool.into(),
-            reason: reason.into(),
+
+    /// The `data` attached with [`with_data`](Self::with_data), if any.
+    ///
+    /// This is the caller's own payload. [`to_jsonrpc_error`](Self::to_jsonrpc_error)
+    /// merges the spec-mandated members derived from the kind over it.
+    #[must_use]
+    pub const fn data(&self) -> Option<&serde_json::Value> {
+        match &self.data {
+            Some(data) => Some(&**data),
+            None => None,
         }
     }
-    /// Construct an [`McpError::ResourceNotFound`].
+
+    /// Attach a cause. The error keeps its kind, message and data; the cause
+    /// is available through [`core::error::Error::source`] and operator logs.
+    #[must_use]
+    pub fn with_source(mut self, source: impl core::error::Error + Send + Sync + 'static) -> Self {
+        self.source = Some(alloc::sync::Arc::new(source));
+        self
+    }
+}
+
+impl fmt::Debug for McpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpError")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .field("data", &self.data)
+            .field(
+                "source",
+                &self.source.as_ref().map(alloc::string::ToString::to_string),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for McpError {
+    fn eq(&self, other: &Self) -> bool {
+        // The cause is diagnostic context, not part of the error's identity:
+        // two failures with the same kind, message and data are the same
+        // error on the wire.
+        self.kind == other.kind && self.message == other.message && self.data == other.data
+    }
+}
+
+impl Eq for McpError {}
+
+impl McpError {
+    fn new(kind: McpErrorKind, message: String) -> Self {
+        Self {
+            kind,
+            message,
+            data: None,
+            source: None,
+        }
+    }
+
+    /// Construct an internal error.
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self::new(McpErrorKind::Internal, msg.into())
+    }
+    /// Construct an invalid-params error.
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
+        Self::new(McpErrorKind::InvalidParams, msg.into())
+    }
+    /// Construct a method-not-found error.
+    pub fn method_not_found(msg: impl Into<String>) -> Self {
+        Self::new(McpErrorKind::MethodNotFound, msg.into())
+    }
+    /// Construct a tool-not-found error.
+    pub fn tool_not_found(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self::new(McpErrorKind::ToolNotFound(name.clone()), name)
+    }
+    /// Construct a tool-execution-failed error.
+    pub fn tool_execution_failed(tool: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::new(
+            McpErrorKind::ToolExecutionFailed { tool: tool.into() },
+            reason.into(),
+        )
+    }
+    /// Construct a resource-not-found error.
     pub fn resource_not_found(uri: impl Into<String>) -> Self {
-        Self::ResourceNotFound(uri.into())
+        let uri = uri.into();
+        Self::new(McpErrorKind::ResourceNotFound(uri.clone()), uri)
     }
-    /// Construct an [`McpError::Authentication`].
+    /// Construct an authentication error.
     pub fn authentication(msg: impl Into<String>) -> Self {
-        Self::Authentication(msg.into())
+        Self::new(McpErrorKind::Authentication, msg.into())
     }
-    /// Construct an [`McpError::PermissionDenied`].
+    /// Construct a permission-denied error.
     pub fn permission_denied(msg: impl Into<String>) -> Self {
-        Self::PermissionDenied(msg.into())
+        Self::new(McpErrorKind::PermissionDenied, msg.into())
     }
-    /// Construct an [`McpError::InsufficientScope`]: the operation needs
+    /// Construct an [`McpErrorKind::InsufficientScope`]: the operation needs
     /// `scopes`.
     pub fn insufficient_scope<I, S>(scopes: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self::InsufficientScope(scopes.into_iter().map(Into::into).collect())
+        let scopes: Vec<String> = scopes.into_iter().map(Into::into).collect();
+        let message = scopes.join(", ");
+        Self::new(McpErrorKind::InsufficientScope(scopes), message)
     }
-    /// Construct an [`McpError::Timeout`].
+    /// Construct a timeout error.
     pub fn timeout(msg: impl Into<String>) -> Self {
-        Self::Timeout(msg.into())
+        Self::new(McpErrorKind::Timeout, msg.into())
     }
-    /// Construct an [`McpError::Transport`].
+    /// Construct a transport error.
     pub fn transport(msg: impl Into<String>) -> Self {
-        Self::Transport(msg.into())
+        Self::new(McpErrorKind::Transport, msg.into())
     }
-    /// Construct an [`McpError::InvalidRequest`].
+    /// Construct an invalid-request error.
     pub fn invalid_request(msg: impl Into<String>) -> Self {
-        Self::InvalidRequest(msg.into())
+        Self::new(McpErrorKind::InvalidRequest, msg.into())
     }
-    /// Construct an [`McpError::MissingRequiredCapability`].
+    /// Construct a missing-required-capability error.
     #[must_use]
     pub fn missing_required_capability(capability: impl Into<String>) -> Self {
-        Self::MissingRequiredCapability(capability.into())
+        let capability = capability.into();
+        Self::new(
+            McpErrorKind::MissingRequiredCapability(capability.clone()),
+            capability,
+        )
     }
-    /// Construct an [`McpError::HeaderMismatch`].
+    /// Construct a header-mismatch error.
     #[must_use]
     pub fn header_mismatch(msg: impl Into<String>) -> Self {
-        Self::HeaderMismatch(msg.into())
+        Self::new(McpErrorKind::HeaderMismatch, msg.into())
     }
-    /// Construct an [`McpError::UnsupportedProtocolVersion`].
+    /// Construct an unsupported-protocol-version error.
     #[must_use]
     pub fn unsupported_protocol_version(
         requested: Option<impl Into<String>>,
         supported: Vec<String>,
     ) -> Self {
-        Self::UnsupportedProtocolVersion {
-            requested: requested.map(Into::into),
-            supported,
-        }
+        let requested = requested.map(Into::into);
+        let message = requested.clone().unwrap_or_default();
+        Self::new(
+            McpErrorKind::UnsupportedProtocolVersion {
+                requested,
+                supported,
+            },
+            message,
+        )
     }
-    /// Construct an [`McpError::Rpc`] with no `data`; add it with
+    /// Construct an [`McpErrorKind::Rpc`] with no `data`; add it with
     /// [`with_data`](Self::with_data).
     pub fn rpc(code: i32, message: impl Into<String>) -> Self {
-        Self::Rpc {
-            code,
-            message: message.into(),
-            data: None,
-        }
+        Self::new(McpErrorKind::Rpc { code }, message.into())
+    }
+
+    /// The internal MRTR suspension sentinel. Dispatchers intercept it; a
+    /// caller that sees one unintercepted is looking at a bug.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn input_required() -> Self {
+        Self::new(McpErrorKind::InputRequired, String::new())
     }
 
     /// Whether this error is the internal MRTR suspension sentinel.
     #[must_use]
-    pub const fn is_input_required(&self) -> bool {
-        matches!(self, Self::InputRequired)
+    pub fn is_input_required(&self) -> bool {
+        matches!(self.kind, McpErrorKind::InputRequired)
     }
 
-    /// The raw internal error detail, if this is [`McpError::Internal`].
+    /// The raw internal error detail, if this is an internal error.
     ///
     /// [`to_jsonrpc_error`](Self::to_jsonrpc_error) redacts internal details
     /// to `"Internal error"` on the wire; inspect this method (or `Display`)
     /// for operator logs.
     #[must_use]
     pub fn internal_detail(&self) -> Option<&str> {
-        match self.without_data() {
-            Self::Internal(detail) => Some(detail),
+        match self.kind {
+            McpErrorKind::Internal => Some(&self.message),
             _ => None,
         }
     }
 
     /// Attach `data`, the JSON-RPC error's `data` member.
     ///
-    /// An [`McpError::Rpc`] takes it as is. Any other error keeps its
-    /// variant inside [`McpError::WithData`], so it still answers each
-    /// revision with that revision's code (`resource_not_found` is `-32002`
-    /// on `2025-11-25` and `-32602` on `2026-07-28`) and an internal error is
-    /// still redacted. Where the spec defines `data` for the code
-    /// (`requiredScopes`, `requiredCapabilities`, `supported`, `uri`), an
-    /// object's members are added beside the spec's, which win on a clash,
-    /// and data that isn't an object is not sent. Attaching data again
-    /// replaces it. The MRTR input-required sentinel takes no data.
+    /// Where the spec defines `data` for the kind (`requiredScopes`,
+    /// `requiredCapabilities`, `supported`, `uri`), an object's members are
+    /// added beside the spec's, which win on a clash, and data that isn't an
+    /// object is not sent. Attaching data again replaces it. The MRTR
+    /// input-required sentinel takes no data.
     #[must_use]
-    pub fn with_data(self, value: serde_json::Value) -> Self {
-        match self {
-            Self::Rpc { code, message, .. } => Self::Rpc {
-                code,
-                message,
-                data: Some(value),
-            },
-            Self::InputRequired => Self::InputRequired,
-            Self::WithData(attached) => Self::WithData(Box::new(McpErrorWithData {
-                error: attached.error,
-                data: value,
-            })),
-            error => Self::WithData(Box::new(McpErrorWithData { error, data: value })),
+    pub fn with_data(mut self, value: serde_json::Value) -> Self {
+        if matches!(self.kind, McpErrorKind::InputRequired) {
+            return self;
         }
-    }
-
-    /// This error without data attached by [`with_data`](Self::with_data):
-    /// what to match on to ask which error it is.
-    #[must_use]
-    pub fn without_data(&self) -> &Self {
-        match self {
-            Self::WithData(attached) => &attached.error,
-            other => other,
-        }
+        self.data = Some(alloc::boxed::Box::new(value));
+        self
     }
 
     /// `URLElicitationRequiredError` (`-32042`, `2025-11-25`): the request
@@ -385,7 +457,7 @@ impl McpError {
     /// revision that peer speaks.
     ///
     /// The codes that differ between revisions come back as their named
-    /// variants, so a gateway relaying a `2026-07-28` server's
+    /// kinds, so a gateway relaying a `2026-07-28` server's
     /// resource-not-found to a `2025-11-25` client sends `-32002`, not the
     /// `-32602` it received. Everything else comes back as
     /// [`McpError::Rpc`], exactly as sent, so relaying it changes nothing.
@@ -394,11 +466,11 @@ impl McpError {
         if let Some(named) = Self::named_from_jsonrpc(error, version) {
             return named;
         }
-        Self::Rpc {
-            code: error.code,
-            message: error.message.clone(),
-            data: error.data.clone(),
+        let mut decoded = Self::rpc(error.code, error.message.clone());
+        if let Some(data) = &error.data {
+            decoded = decoded.with_data(data.clone());
         }
+        decoded
     }
 
     /// The named variant a version-split or structured wire error stands for,
@@ -409,7 +481,7 @@ impl McpError {
         version: &crate::ProtocolVersion,
     ) -> Option<Self> {
         let data = error.data.as_ref()?;
-        let not_found = Self::ResourceNotFound(String::new()).jsonrpc_code(version);
+        let not_found = Self::resource_not_found("").jsonrpc_code(version);
         match error.code {
             // Two revisions, two numbers; on `2026-07-28` where the code is
             // shared with Invalid Params, require `data` to be solely
@@ -423,11 +495,11 @@ impl McpError {
                 obj.get("uri")?
                     .as_str()
                     .map(String::from)
-                    .map(Self::ResourceNotFound)
+                    .map(Self::resource_not_found)
             }
             codes::MISSING_REQUIRED_CLIENT_CAPABILITY => {
                 capability_path(data.get("requiredCapabilities")?)
-                    .map(Self::MissingRequiredCapability)
+                    .map(Self::missing_required_capability)
             }
             codes::UNSUPPORTED_PROTOCOL_VERSION => {
                 let supported = data
@@ -441,10 +513,7 @@ impl McpError {
                     .and_then(serde_json::Value::as_str)
                     .filter(|r| !r.is_empty())
                     .map(String::from);
-                Some(Self::UnsupportedProtocolVersion {
-                    requested,
-                    supported,
-                })
+                Some(Self::unsupported_protocol_version(requested, supported))
             }
             codes::SERVER_ERROR => data
                 .get("requiredScopes")?
@@ -452,7 +521,7 @@ impl McpError {
                 .iter()
                 .map(|v| v.as_str().map(String::from))
                 .collect::<Option<Vec<_>>>()
-                .map(Self::InsufficientScope),
+                .map(Self::insufficient_scope),
             _ => None,
         }
     }
@@ -478,34 +547,36 @@ impl McpError {
         // The revisions before `2026-07-28` renumbered. An unknown version
         // gets the current codes.
         let earlier = version.is_stateful();
-        match self {
-            Self::Internal(_) | Self::ToolExecutionFailed { .. } | Self::InputRequired => {
-                codes::INTERNAL_ERROR
-            }
-            Self::ResourceNotFound(_) if earlier => codes::LEGACY_RESOURCE_NOT_FOUND,
-            Self::MissingRequiredCapability(_) | Self::HeaderMismatch(_) if earlier => {
+        match &self.kind {
+            McpErrorKind::Internal
+            | McpErrorKind::ToolExecutionFailed { .. }
+            | McpErrorKind::InputRequired => codes::INTERNAL_ERROR,
+            McpErrorKind::ResourceNotFound(_) if earlier => codes::LEGACY_RESOURCE_NOT_FOUND,
+            McpErrorKind::MissingRequiredCapability(_) | McpErrorKind::HeaderMismatch
+                if earlier =>
+            {
                 codes::INVALID_PARAMS
             }
-            Self::UnsupportedProtocolVersion { .. } if earlier => codes::INVALID_REQUEST,
-            Self::InvalidParams(_) | Self::ResourceNotFound(_) | Self::ToolNotFound(_) => {
-                codes::INVALID_PARAMS
-            }
-            Self::MethodNotFound(_) => codes::METHOD_NOT_FOUND,
-            Self::Authentication(_)
-            | Self::PermissionDenied(_)
-            | Self::InsufficientScope(_)
-            | Self::Timeout(_)
-            | Self::Transport(_) => codes::SERVER_ERROR,
-            Self::HeaderMismatch(_) => codes::HEADER_MISMATCH,
-            Self::MissingRequiredCapability(_) => codes::MISSING_REQUIRED_CLIENT_CAPABILITY,
-            Self::UnsupportedProtocolVersion { .. } => codes::UNSUPPORTED_PROTOCOL_VERSION,
-            Self::InvalidRequest(_) => codes::INVALID_REQUEST,
+            McpErrorKind::UnsupportedProtocolVersion { .. } if earlier => codes::INVALID_REQUEST,
+            McpErrorKind::InvalidParams
+            | McpErrorKind::ResourceNotFound(_)
+            | McpErrorKind::ToolNotFound(_) => codes::INVALID_PARAMS,
+            McpErrorKind::MethodNotFound => codes::METHOD_NOT_FOUND,
+            McpErrorKind::Authentication
+            | McpErrorKind::PermissionDenied
+            | McpErrorKind::InsufficientScope(_)
+            | McpErrorKind::Timeout
+            | McpErrorKind::Transport => codes::SERVER_ERROR,
+            McpErrorKind::HeaderMismatch => codes::HEADER_MISMATCH,
+            McpErrorKind::MissingRequiredCapability(_) => codes::MISSING_REQUIRED_CLIENT_CAPABILITY,
+            McpErrorKind::UnsupportedProtocolVersion { .. } => codes::UNSUPPORTED_PROTOCOL_VERSION,
+            McpErrorKind::InvalidRequest => codes::INVALID_REQUEST,
             // A code sent as given, except where `2026-07-28` forbids it: a
             // relayed legacy resource-not-found becomes that revision's
             // spelling, and the rest of what it says "MUST NOT" be emitted
             // (`-32042`, and anything in `-32020..-32099` it did not define)
             // is an internal error rather than a code a peer can't read.
-            Self::Rpc { code, .. } if !earlier => match *code {
+            McpErrorKind::Rpc { code } if !earlier => match *code {
                 codes::LEGACY_RESOURCE_NOT_FOUND => codes::INVALID_PARAMS,
                 codes::URL_ELICITATION_REQUIRED => codes::INTERNAL_ERROR,
                 c if (-32099..=-32020).contains(&c)
@@ -514,14 +585,18 @@ impl McpError {
                         codes::HEADER_MISMATCH
                             | codes::MISSING_REQUIRED_CLIENT_CAPABILITY
                             | codes::UNSUPPORTED_PROTOCOL_VERSION
+                            | codes::NOT_FOUND
+                            | codes::FORBIDDEN
+                            | codes::RESOURCE_EXHAUSTED
+                            | codes::UNSUPPORTED
+                            | codes::CALLBACK_ENDPOINT_ERROR
                     ) =>
                 {
                     codes::INTERNAL_ERROR
                 }
                 c => c,
             },
-            Self::Rpc { code, .. } => *code,
-            Self::WithData(attached) => attached.error.jsonrpc_code(version),
+            McpErrorKind::Rpc { code } => *code,
         }
     }
 
@@ -529,7 +604,7 @@ impl McpError {
     /// ([`jsonrpc_code`](Self::jsonrpc_code)), its message, and the `data` the
     /// spec requires for the codes that carry one.
     ///
-    /// **Safe by default:** [`McpError::Internal`] is redacted to
+    /// **Safe by default:** an internal error is redacted to
     /// `"Internal error"` on the wire so raw cause chains, paths, and SQL
     /// errors are never leaked unintentionally. Use
     /// [`to_jsonrpc_error_verbose`](Self::to_jsonrpc_error_verbose) for local
@@ -542,21 +617,22 @@ impl McpError {
     /// it is built with `with_verbose_internal_errors()`.
     #[must_use]
     pub fn to_jsonrpc_error(&self, version: &crate::ProtocolVersion) -> crate::JsonRpcError {
-        let message = match self.without_data() {
-            Self::Internal(_) => alloc::string::String::from("Internal error"),
-            other => other.to_string(),
+        let message = if matches!(self.kind, McpErrorKind::Internal) {
+            alloc::string::String::from("Internal error")
+        } else {
+            self.to_string()
         };
         crate::JsonRpcError {
             code: self.jsonrpc_code(version),
             message,
-            data: self.data(),
+            data: self.wire_data(),
         }
     }
 
     /// Like [`to_jsonrpc_error`](Self::to_jsonrpc_error), but includes the full
-    /// [`Display`](core::fmt::Display) text of [`McpError::Internal`] on the
-    /// wire. Intended for local development and testing, not untrusted
-    /// production traffic.
+    /// [`Display`](core::fmt::Display) text of an internal error on the wire.
+    /// Intended for local development and testing, not untrusted production
+    /// traffic.
     #[must_use]
     pub fn to_jsonrpc_error_verbose(
         &self,
@@ -565,22 +641,25 @@ impl McpError {
         crate::JsonRpcError {
             code: self.jsonrpc_code(version),
             message: self.to_string(),
-            data: self.data(),
+            data: self.wire_data(),
         }
     }
 
-    /// The spec-mandated `error.data` for the errors that carry one.
-    fn data(&self) -> Option<serde_json::Value> {
+    /// The `data` member: what the spec mandates for the kind, with the
+    /// caller's attached [`data`](Self::data) merged beside it. The spec's
+    /// members win on a clash; non-object attached data is not sent when the
+    /// kind has a mandated object.
+    fn wire_data(&self) -> Option<serde_json::Value> {
         use serde_json::json;
-        match self {
-            Self::ResourceNotFound(uri) => Some(json!({ "uri": uri })),
+        let spec = match &self.kind {
+            McpErrorKind::ResourceNotFound(uri) => Some(json!({ "uri": uri })),
             // `MissingRequiredClientCapabilityError` names what the client
             // failed to declare as a `ClientCapabilities` object it can merge
             // into its own declaration and retry. Dotted sub-capabilities
             // (`elicitation.url`) fold into nested objects, while reverse-DNS
             // extension identifiers (`extensions.io.modelcontextprotocol/ui`)
             // keep the extension id intact as a single key under `extensions`.
-            Self::MissingRequiredCapability(capability) => {
+            McpErrorKind::MissingRequiredCapability(capability) => {
                 let required = if let Some(ext) = capability.strip_prefix("extensions.")
                     && !ext.is_empty()
                 {
@@ -595,30 +674,29 @@ impl McpError {
                 Some(json!({ "requiredCapabilities": required }))
             }
             // `data: { supported, requested }`, both required by the schema.
-            Self::UnsupportedProtocolVersion {
+            McpErrorKind::UnsupportedProtocolVersion {
                 requested,
                 supported,
             } => Some(json!({
                 "supported": supported,
                 "requested": requested.as_deref().unwrap_or(""),
             })),
-            Self::InsufficientScope(scopes) => Some(json!({ "requiredScopes": scopes })),
-            Self::Rpc { data, .. } => data.clone(),
-            Self::WithData(attached) => Some(match (attached.error.data(), &attached.data) {
-                (Some(serde_json::Value::Object(mut spec)), serde_json::Value::Object(own)) => {
-                    for (key, value) in own {
-                        spec.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
-                    serde_json::Value::Object(spec)
-                }
-                (Some(spec), _) => spec,
-                (None, own) => own.clone(),
-            }),
+            McpErrorKind::InsufficientScope(scopes) => Some(json!({ "requiredScopes": scopes })),
             _ => None,
+        };
+        match (spec, self.data.as_deref()) {
+            (Some(serde_json::Value::Object(mut spec)), Some(serde_json::Value::Object(own))) => {
+                for (key, value) in own {
+                    spec.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+                Some(serde_json::Value::Object(spec))
+            }
+            (Some(spec), _) => Some(spec),
+            (None, own) => own.cloned(),
         }
     }
 
-    /// The HTTP status equivalent for this variant.
+    /// The HTTP status equivalent for this error.
     ///
     /// An embedder affordance: the bundled Streamable HTTP transport never
     /// calls this — a handler's `McpError` renders as a JSON-RPC error *body*
@@ -627,14 +705,14 @@ impl McpError {
     /// authenticators).
     #[must_use]
     pub fn http_status(&self) -> u16 {
-        match self {
-            Self::Internal(_) | Self::InputRequired => 500,
-            Self::InvalidParams(_)
-            | Self::InvalidRequest(_)
-            | Self::UnsupportedProtocolVersion { .. }
-            | Self::MissingRequiredCapability(_)
-            | Self::HeaderMismatch(_) => 400,
-            Self::Rpc { code, .. } => match *code {
+        match &self.kind {
+            McpErrorKind::Internal | McpErrorKind::InputRequired => 500,
+            McpErrorKind::InvalidParams
+            | McpErrorKind::InvalidRequest
+            | McpErrorKind::UnsupportedProtocolVersion { .. }
+            | McpErrorKind::MissingRequiredCapability(_)
+            | McpErrorKind::HeaderMismatch => 400,
+            McpErrorKind::Rpc { code } => match *code {
                 codes::METHOD_NOT_FOUND | codes::LEGACY_RESOURCE_NOT_FOUND => 404,
                 codes::PARSE_ERROR
                 | codes::INVALID_REQUEST
@@ -644,42 +722,43 @@ impl McpError {
                 | codes::UNSUPPORTED_PROTOCOL_VERSION => 400,
                 _ => 500,
             },
-            Self::MethodNotFound(_) | Self::ToolNotFound(_) | Self::ResourceNotFound(_) => 404,
-            Self::ToolExecutionFailed { .. } => 200,
-            Self::Authentication(_) => 401,
-            Self::PermissionDenied(_) | Self::InsufficientScope(_) => 403,
-            Self::Timeout(_) => 504,
-            Self::Transport(_) => 503,
-            Self::WithData(attached) => attached.error.http_status(),
+            McpErrorKind::MethodNotFound
+            | McpErrorKind::ToolNotFound(_)
+            | McpErrorKind::ResourceNotFound(_) => 404,
+            McpErrorKind::ToolExecutionFailed { .. } => 200,
+            McpErrorKind::Authentication => 401,
+            McpErrorKind::PermissionDenied | McpErrorKind::InsufficientScope(_) => 403,
+            McpErrorKind::Timeout => 504,
+            McpErrorKind::Transport => 503,
         }
     }
 
     /// Whether a caller may reasonably retry after this error.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self.without_data(), Self::Timeout(_) | Self::Transport(_))
+        matches!(self.kind, McpErrorKind::Timeout | McpErrorKind::Transport)
     }
 }
 
 impl fmt::Display for McpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Internal(m) => write!(f, "internal error: {m}"),
-            Self::InvalidParams(m) => write!(f, "invalid params: {m}"),
-            Self::MethodNotFound(m) => write!(f, "method not found: {m}"),
-            Self::ToolNotFound(m) => write!(f, "tool not found: {m}"),
-            Self::ToolExecutionFailed { tool, reason } => {
-                write!(f, "tool '{tool}' failed: {reason}")
+        match &self.kind {
+            McpErrorKind::Internal => write!(f, "internal error: {}", self.message),
+            McpErrorKind::InvalidParams => write!(f, "invalid params: {}", self.message),
+            McpErrorKind::MethodNotFound => write!(f, "method not found: {}", self.message),
+            McpErrorKind::ToolNotFound(name) => write!(f, "tool not found: {name}"),
+            McpErrorKind::ToolExecutionFailed { tool } => {
+                write!(f, "tool '{tool}' failed: {}", self.message)
             }
-            Self::ResourceNotFound(m) => write!(f, "resource not found: {m}"),
-            Self::Authentication(m) => write!(f, "authentication error: {m}"),
-            Self::PermissionDenied(m) => write!(f, "permission denied: {m}"),
-            Self::InsufficientScope(scopes) => {
+            McpErrorKind::ResourceNotFound(uri) => write!(f, "resource not found: {uri}"),
+            McpErrorKind::Authentication => write!(f, "authentication error: {}", self.message),
+            McpErrorKind::PermissionDenied => write!(f, "permission denied: {}", self.message),
+            McpErrorKind::InsufficientScope(scopes) => {
                 write!(f, "insufficient scope: requires {}", scopes.join(", "))
             }
-            Self::Timeout(m) => write!(f, "timeout: {m}"),
-            Self::Transport(m) => write!(f, "transport error: {m}"),
-            Self::UnsupportedProtocolVersion {
+            McpErrorKind::Timeout => write!(f, "timeout: {}", self.message),
+            McpErrorKind::Transport => write!(f, "transport error: {}", self.message),
+            McpErrorKind::UnsupportedProtocolVersion {
                 requested,
                 supported,
             } => {
@@ -690,22 +769,26 @@ impl fmt::Display for McpError {
                     supported.join(", ")
                 )
             }
-            Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
-            Self::Rpc { message, .. } => f.write_str(message),
-            Self::MissingRequiredCapability(m) => {
-                write!(f, "missing required capability: {m}")
+            McpErrorKind::InvalidRequest => write!(f, "invalid request: {}", self.message),
+            McpErrorKind::Rpc { .. } => f.write_str(&self.message),
+            McpErrorKind::MissingRequiredCapability(capability) => {
+                write!(f, "missing required capability: {capability}")
             }
-            Self::HeaderMismatch(m) => write!(f, "header mismatch: {m}"),
-            Self::InputRequired => write!(f, "input required (unintercepted MRTR abort)"),
-            Self::WithData(attached) => attached.error.fmt(f),
+            McpErrorKind::HeaderMismatch => write!(f, "header mismatch: {}", self.message),
+            McpErrorKind::InputRequired => {
+                write!(f, "input required (unintercepted MRTR abort)")
+            }
         }
     }
 }
 
-impl core::error::Error for McpError {}
-
-/// A `requiredCapabilities` object with exactly one leaf, as the dotted path
-/// [`McpError::MissingRequiredCapability`] carries (`{"elicitation":{"url":{}}}`
+impl core::error::Error for McpError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn core::error::Error + 'static))
+    }
+}
 /// is `elicitation.url`). `None` for several capabilities, or a key with a dot
 /// in it that a path could not spell.
 fn capability_path(required: &serde_json::Value) -> Option<String> {
@@ -739,8 +822,32 @@ fn capability_path(required: &serde_json::Value) -> Option<String> {
 /// client's.
 impl From<serde_json::Error> for McpError {
     fn from(e: serde_json::Error) -> Self {
-        Self::Internal(e.to_string())
+        Self::internal(e.to_string()).with_source(e)
     }
+}
+
+/// A snapshot of an error chain, for [`McpError::from_error`], which is
+/// handed a borrowed error it cannot take ownership of.
+#[derive(Clone, Debug)]
+struct ErrorSnapshot(String);
+
+impl fmt::Display for ErrorSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for ErrorSnapshot {}
+
+fn error_chain_text(error: &(dyn core::error::Error + 'static)) -> String {
+    use core::fmt::Write as _;
+    let mut text = alloc::string::ToString::to_string(error);
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        let _ = write!(text, ": {next}");
+        cause = next.source();
+    }
+    text
 }
 
 impl McpError {
@@ -753,14 +860,13 @@ impl McpError {
     /// it to `"Internal error"`.
     #[must_use]
     pub fn from_error(error: &(dyn core::error::Error + 'static)) -> Self {
-        use core::fmt::Write as _;
-        let mut text = alloc::string::ToString::to_string(error);
-        let mut cause = error.source();
-        while let Some(next) = cause {
-            let _ = write!(text, ": {next}");
-            cause = next.source();
+        let text = error_chain_text(error);
+        Self {
+            kind: McpErrorKind::Internal,
+            message: text.clone(),
+            data: None,
+            source: Some(alloc::sync::Arc::new(ErrorSnapshot(text))),
         }
-        Self::Internal(text)
     }
 }
 
@@ -771,9 +877,16 @@ impl McpError {
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl From<std::io::Error> for McpError {
     fn from(e: std::io::Error) -> Self {
-        match e.kind() {
-            std::io::ErrorKind::TimedOut => Self::Timeout(e.to_string()),
-            _ => Self::from_error(&e),
+        let kind = match e.kind() {
+            std::io::ErrorKind::TimedOut => McpErrorKind::Timeout,
+            _ => McpErrorKind::Internal,
+        };
+        let message = error_chain_text(&e);
+        Self {
+            kind,
+            message,
+            data: None,
+            source: Some(alloc::sync::Arc::new(e)),
         }
     }
 }
@@ -794,10 +907,7 @@ mod tests {
         }
         impl std::error::Error for Root {}
         let io = std::io::Error::other(Root);
-        assert_eq!(
-            McpError::from(io),
-            McpError::Internal("disk on fire".into())
-        );
+        assert_eq!(McpError::from(io), McpError::internal("disk on fire"));
 
         #[derive(Debug)]
         struct Outer(Root);
@@ -813,10 +923,13 @@ mod tests {
         }
         assert_eq!(
             McpError::from_error(&Outer(Root)),
-            McpError::Internal("reading config: disk on fire".into())
+            McpError::internal("reading config: disk on fire")
         );
         let timed_out = std::io::Error::new(std::io::ErrorKind::TimedOut, "slow");
-        assert!(matches!(McpError::from(timed_out), McpError::Timeout(_)));
+        assert!(matches!(
+            McpError::from(timed_out).kind(),
+            McpErrorKind::Timeout
+        ));
     }
     use alloc::vec;
 
@@ -837,20 +950,17 @@ mod tests {
         // The frozen `2026-07-28` allocation; the RC used -32004/-32003 and
         // had no header-mismatch code at all.
         assert_eq!(
-            McpError::UnsupportedProtocolVersion {
-                requested: Some("x".into()),
-                supported: Vec::new(),
-            }
-            .jsonrpc_code(&crate::ProtocolVersion::LATEST),
+            McpError::unsupported_protocol_version(Some("x"), Vec::new())
+                .jsonrpc_code(&crate::ProtocolVersion::LATEST),
             -32022
         );
         assert_eq!(
-            McpError::MissingRequiredCapability("x".into())
+            McpError::missing_required_capability("x")
                 .jsonrpc_code(&crate::ProtocolVersion::LATEST),
             -32021
         );
         // `-32021` is a `2026-07-28` allocation; no older schema defines it.
-        let missing = McpError::MissingRequiredCapability("x".into());
+        let missing = McpError::missing_required_capability("x");
         assert_eq!(
             missing.jsonrpc_code(&crate::ProtocolVersion::V2026_07_28),
             -32021
@@ -864,7 +974,7 @@ mod tests {
             -32602
         );
         assert_eq!(
-            McpError::HeaderMismatch("x".into()).jsonrpc_code(&crate::ProtocolVersion::LATEST),
+            McpError::header_mismatch("x").jsonrpc_code(&crate::ProtocolVersion::LATEST),
             -32020
         );
         assert_eq!(McpError::authentication("x").http_status(), 401);
@@ -900,11 +1010,11 @@ mod tests {
         // `HeaderMismatch` and `UnsupportedProtocolVersion` step down on earlier
         // revisions that predate `-32020` / `-32022`.
         assert_eq!(
-            McpError::HeaderMismatch("x".into()).jsonrpc_code(&V::V2026_07_28),
+            McpError::header_mismatch("x").jsonrpc_code(&V::V2026_07_28),
             codes::HEADER_MISMATCH
         );
         assert_eq!(
-            McpError::HeaderMismatch("x".into()).jsonrpc_code(&V::V2025_11_25),
+            McpError::header_mismatch("x").jsonrpc_code(&V::V2025_11_25),
             codes::INVALID_PARAMS
         );
         assert_eq!(
@@ -936,7 +1046,7 @@ mod tests {
             McpError::internal("postgres://secret").to_jsonrpc_error_verbose(&V::V2026_07_28);
         assert!(verbose.message.contains("postgres://secret"));
         let ext_err =
-            McpError::MissingRequiredCapability("extensions.io.modelcontextprotocol/ui".into())
+            McpError::missing_required_capability("extensions.io.modelcontextprotocol/ui")
                 .to_jsonrpc_error(&V::V2026_07_28);
         assert_eq!(
             ext_err.data,
@@ -946,7 +1056,7 @@ mod tests {
         );
         assert_eq!(
             McpError::from_jsonrpc(&ext_err, &V::V2026_07_28),
-            McpError::MissingRequiredCapability("extensions.io.modelcontextprotocol/ui".into())
+            McpError::missing_required_capability("extensions.io.modelcontextprotocol/ui")
         );
     }
 
@@ -972,21 +1082,17 @@ mod tests {
     fn http_status_covers_every_variant() {
         // The whole table: a regression in any arm must fail here.
         assert_eq!(McpError::internal("x").http_status(), 500);
-        assert_eq!(McpError::InputRequired.http_status(), 500);
+        assert_eq!(McpError::input_required().http_status(), 500);
         assert_eq!(McpError::invalid_params("x").http_status(), 400);
         assert_eq!(
-            McpError::UnsupportedProtocolVersion {
-                requested: Some("x".into()),
-                supported: Vec::new(),
-            }
-            .http_status(),
+            McpError::unsupported_protocol_version(Some("x"), Vec::new()).http_status(),
             400
         );
         assert_eq!(
-            McpError::MissingRequiredCapability("x".into()).http_status(),
+            McpError::missing_required_capability("x").http_status(),
             400
         );
-        assert_eq!(McpError::HeaderMismatch("x".into()).http_status(), 400);
+        assert_eq!(McpError::header_mismatch("x").http_status(), 400);
         assert_eq!(McpError::method_not_found("x").http_status(), 404);
         assert_eq!(McpError::tool_not_found("x").http_status(), 404);
         assert_eq!(McpError::resource_not_found("x").http_status(), 404);
@@ -1004,7 +1110,7 @@ mod tests {
     fn serde_json_errors_are_the_servers() {
         let e = serde_json::from_str::<u32>("not json").unwrap_err();
         let mcp: McpError = e.into();
-        assert!(matches!(mcp, McpError::Internal(_)));
+        assert!(matches!(mcp.kind(), McpErrorKind::Internal));
         assert_eq!(
             mcp.jsonrpc_code(&crate::ProtocolVersion::LATEST),
             codes::INTERNAL_ERROR
@@ -1018,14 +1124,13 @@ mod tests {
     #[test]
     fn a_dotted_capability_path_nests() {
         let v = crate::ProtocolVersion::V2026_07_28;
-        let flat = McpError::MissingRequiredCapability("sampling".into()).to_jsonrpc_error(&v);
+        let flat = McpError::missing_required_capability("sampling").to_jsonrpc_error(&v);
         assert_eq!(flat.code, codes::MISSING_REQUIRED_CLIENT_CAPABILITY);
         assert_eq!(
             flat.data,
             Some(serde_json::json!({ "requiredCapabilities": { "sampling": {} } }))
         );
-        let nested =
-            McpError::MissingRequiredCapability("elicitation.url".into()).to_jsonrpc_error(&v);
+        let nested = McpError::missing_required_capability("elicitation.url").to_jsonrpc_error(&v);
         assert_eq!(
             nested.data,
             Some(serde_json::json!({
@@ -1056,17 +1161,11 @@ mod tests {
             McpError::resource_not_found("mem://gone"),
             McpError::permission_denied("x"),
             McpError::insufficient_scope(["files:read", "files:write"]),
-            McpError::HeaderMismatch("x".into()),
-            McpError::MissingRequiredCapability("elicitation.url".into()),
-            McpError::MissingRequiredCapability("sampling".into()),
-            McpError::UnsupportedProtocolVersion {
-                requested: Some("2099-01-01".into()),
-                supported: vec!["2025-11-25".into()],
-            },
-            McpError::UnsupportedProtocolVersion {
-                requested: None,
-                supported: vec!["2026-07-28".into()],
-            },
+            McpError::header_mismatch("x"),
+            McpError::missing_required_capability("elicitation.url"),
+            McpError::missing_required_capability("sampling"),
+            McpError::unsupported_protocol_version(Some("2099-01-01"), vec!["2025-11-25".into()]),
+            McpError::unsupported_protocol_version(None::<String>, vec!["2026-07-28".into()]),
             McpError::rpc(-32005, "quota exceeded")
                 .with_data(serde_json::json!({ "retryAfterMs": 500 })),
         ]
@@ -1123,7 +1222,7 @@ mod tests {
             codes::LEGACY_RESOURCE_NOT_FOUND
         );
 
-        let missing = McpError::MissingRequiredCapability("elicitation.url".into())
+        let missing = McpError::missing_required_capability("elicitation.url")
             .to_jsonrpc_error(&V::V2026_07_28);
         assert_eq!(
             McpError::from_jsonrpc(&missing, &V::V2026_07_28).jsonrpc_code(&V::V2025_11_25),
@@ -1133,12 +1232,10 @@ mod tests {
 
         // A plain Invalid Params isn't mistaken for a missing resource.
         let plain = McpError::invalid_params("bad").to_jsonrpc_error(&V::V2026_07_28);
+        let plain = McpError::from_jsonrpc(&plain, &V::V2026_07_28);
         assert!(matches!(
-            McpError::from_jsonrpc(&plain, &V::V2026_07_28),
-            McpError::Rpc {
-                code: codes::INVALID_PARAMS,
-                ..
-            }
+            plain.kind(),
+            McpErrorKind::Rpc { code } if *code == codes::INVALID_PARAMS
         ));
         // Several missing capabilities can't be one path: kept verbatim.
         let several = crate::JsonRpcError {
@@ -1149,17 +1246,17 @@ mod tests {
             })),
         };
         assert!(matches!(
-            McpError::from_jsonrpc(&several, &V::V2026_07_28),
-            McpError::Rpc { .. }
+            McpError::from_jsonrpc(&several, &V::V2026_07_28).kind(),
+            McpErrorKind::Rpc { .. }
         ));
     }
 
     #[test]
     fn unsupported_version_carries_the_required_data() {
-        let err = McpError::UnsupportedProtocolVersion {
-            requested: None,
-            supported: vec!["2025-11-25".into(), "2026-07-28".into()],
-        }
+        let err = McpError::unsupported_protocol_version(
+            None::<String>,
+            vec!["2025-11-25".into(), "2026-07-28".into()],
+        )
         .to_jsonrpc_error(&crate::ProtocolVersion::V2026_07_28);
         assert_eq!(err.code, codes::UNSUPPORTED_PROTOCOL_VERSION);
         assert_eq!(
@@ -1190,10 +1287,11 @@ mod tests {
         // An `Rpc` takes data as is; every named error keeps its variant.
         for error in samples()
             .into_iter()
-            .filter(|e| !matches!(e, McpError::Rpc { .. }))
+            .filter(|e| !matches!(e.kind(), McpErrorKind::Rpc { .. }))
         {
             let with = error.clone().with_data(extra.clone());
-            assert_eq!(with.without_data(), error.without_data(), "{error:?}");
+            assert_eq!(with.kind(), error.kind(), "{error:?}");
+            assert_eq!(with.message(), error.message(), "{error:?}");
             assert_eq!(with.http_status(), error.http_status(), "{error:?}");
             assert_eq!(with.is_retryable(), error.is_retryable(), "{error:?}");
             assert_eq!(with.to_string(), error.to_string(), "{error:?}");
@@ -1252,8 +1350,8 @@ mod tests {
             .with_data(json!(2));
         assert_eq!(twice.to_jsonrpc_error(&V::V2026_07_28).data, Some(json!(2)));
         assert_eq!(
-            McpError::InputRequired.with_data(json!(1)),
-            McpError::InputRequired
+            McpError::input_required().with_data(json!(1)),
+            McpError::input_required()
         );
     }
 }

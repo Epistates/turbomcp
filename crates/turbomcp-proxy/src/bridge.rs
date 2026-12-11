@@ -183,14 +183,14 @@ impl Bridge {
         asked: Result<T, McpError>,
     ) -> Result<T, McpError> {
         match asked {
-            Err(McpError::InputRequired) => {
+            Err(e) if e.is_input_required() => {
                 self.inner.aborted.notify_one();
                 tokio::select! {
                     () = ctx.cancellation.cancelled() => {}
                     () = self.inner.ended.cancelled() => {}
                     () = tokio::time::sleep(SETTLE_ABORT_GRACE) => {}
                 }
-                Err(McpError::InputRequired)
+                Err(e)
             }
             other => other,
         }

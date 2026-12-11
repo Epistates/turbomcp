@@ -183,7 +183,7 @@ async fn a_session_the_stream_finds_expired_is_re_established() {
     // Give the stream time to meet the 404 and recover.
     tokio::time::sleep(Duration::from_millis(300)).await;
     client
-        .list_tools(None)
+        .list_tools()
         .await
         .expect("the client recovered the session the stream found expired");
 
@@ -301,7 +301,7 @@ async fn a_lost_response_stream_fails_fast_and_reads_are_re_issued() {
         .await
         .unwrap();
 
-    client.list_tools(None).await.expect("re-issued once");
+    client.list_tools().await.expect("re-issued once");
     assert_eq!(
         lists.load(Ordering::SeqCst),
         2,
@@ -310,7 +310,8 @@ async fn a_lost_response_stream_fails_fast_and_reads_are_re_issued() {
 
     let started = Instant::now();
     let err = client
-        .call_tool("t", Map::new())
+        .call_tool("t")
+        .arguments(Map::new())
         .await
         .expect_err("a tool call is not re-run");
     assert!(
@@ -358,7 +359,7 @@ async fn running_out_of_post_slots_fails_one_call_not_the_client() {
         .await
         .unwrap();
 
-    let (first, second) = tokio::join!(client.call_tool("a", Map::new()), async {
+    let (first, second) = tokio::join!(client.call_tool("a").arguments(Map::new()), async {
         // Wait until the first call holds the slot. A fixed head start lost
         // the race on a loaded CI runner, and then the *first* call was the
         // one refused. Bounded, so a first call that never reaches the
@@ -370,14 +371,15 @@ async fn running_out_of_post_slots_fails_one_call_not_the_client() {
         })
         .await
         .expect("the first call reached the server");
-        client.call_tool("b", Map::new()).await
+        client.call_tool("b").arguments(Map::new()).await
     });
     assert!(first.is_ok(), "{first:?}");
     let refused = second.expect_err("no slot for the second call");
     assert!(refused.to_string().contains("max_posts"), "{refused}");
 
     client
-        .call_tool("c", Map::new())
+        .call_tool("c")
+        .arguments(Map::new())
         .await
         .expect("the client is still connected");
 }
@@ -404,7 +406,8 @@ async fn sequential_calls_never_find_their_own_slot_taken() {
         .unwrap();
     for n in 0..300 {
         client
-            .call_tool("t", Map::new())
+            .call_tool("t")
+            .arguments(Map::new())
             .await
             .unwrap_or_else(|e| panic!("call {n} was refused: {e}"));
     }
@@ -451,7 +454,7 @@ async fn calls_racing_a_session_recovery_never_go_out_sessionless() {
     mock.expired.lock().unwrap().push("session-0".into());
     let first = tokio::spawn({
         let client = client.clone();
-        async move { client.list_tools(None).await }
+        async move { client.list_tools().await }
     });
     // The rest start once the recovery handshake is under way.
     while !recovering.load(Ordering::SeqCst) {
@@ -459,7 +462,7 @@ async fn calls_racing_a_session_recovery_never_go_out_sessionless() {
     }
     let racing = (0..3).map(|_| {
         let client = client.clone();
-        async move { client.list_tools(None).await }
+        async move { client.list_tools().await }
     });
     for outcome in futures::future::join_all(racing).await {
         outcome.expect("a call racing the recovery recovers too");
@@ -499,13 +502,16 @@ async fn a_json_answer_that_is_not_the_response_fails_the_call() {
         .await
         .expect("handshake");
 
-    let wrong = tokio::time::timeout(Duration::from_secs(5), client.list_tools(None))
+    let wrong = tokio::time::timeout(Duration::from_secs(5), client.list_tools())
         .await
         .expect("answered, not left waiting");
     assert!(wrong.is_err());
-    let idless = tokio::time::timeout(Duration::from_secs(5), client.call_tool("t", Map::new()))
-        .await
-        .expect("answered, not left waiting");
+    let idless = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool("t").arguments(Map::new()),
+    )
+    .await
+    .expect("answered, not left waiting");
     let err = idless.expect_err("the id-less error is this request's");
     assert_eq!(err.as_rpc().map(|e| e.code), Some(-32600), "{err:?}");
 }
@@ -574,7 +580,7 @@ async fn a_recovered_session_gets_its_subscriptions_and_log_level_back() {
     client.set_level(turbomcp::LogLevel::Warning).await.unwrap();
 
     mock.expired.lock().unwrap().push("session-0".into());
-    client.list_tools(None).await.expect("recovered");
+    client.list_tools().await.expect("recovered");
 
     let on_new = |rpc: &str| {
         mock.seen(rpc)
@@ -612,7 +618,7 @@ async fn a_replacement_session_on_another_revision_is_refused() {
         .await
         .expect("handshake");
     mock.expired.lock().unwrap().push("session-0".into());
-    let err = client.list_tools(None).await.expect_err("refused");
+    let err = client.list_tools().await.expect_err("refused");
     assert!(err.to_string().contains("negotiated 2025-06-18"), "{err}");
 }
 
@@ -714,7 +720,7 @@ async fn a_response_stream_broken_at_the_transport_is_lost_and_a_read_re_issued(
         .unwrap();
 
     client
-        .list_tools(None)
+        .list_tools()
         .await
         .expect("the read is re-issued after its stream broke");
     assert_eq!(
@@ -761,7 +767,7 @@ async fn a_resume_refused_for_a_while_is_tried_again() {
         .unwrap();
 
     let tools = client
-        .list_tools(None)
+        .list_tools()
         .await
         .expect("resumed after two refusals");
     assert!(tools.tools.is_empty());
@@ -885,7 +891,9 @@ async fn a_replay_outlives_the_call_that_started_it() {
     // The replay takes about a second; this call gives up long before.
     let impatient = turbomcp::client::CallOptions::new().with_timeout(Duration::from_millis(200));
     let _ = client
-        .call_tool_with("anything", Map::new(), &impatient)
+        .call_tool("anything")
+        .arguments(Map::new())
+        .options(&impatient)
         .await;
 
     let renewed = || {

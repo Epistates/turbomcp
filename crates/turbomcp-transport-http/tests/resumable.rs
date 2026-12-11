@@ -3,7 +3,7 @@
 //! `Last-Event-ID` catches a client up after a lost connection, then follows
 //! the call live to its response.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-transport-http"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -13,11 +13,11 @@ keywords = ["mcp", "http", "sse", "axum", "transport"]
 categories = ["network-programming", "web-programming::http-server", "web-programming::http-client", "asynchronous"]
 
 [features]
-default = ["server"]
+default = ["http-server"]
 # The axum endpoint: `router`, `serve_http`, `HttpConfig`.
-server = ["dep:axum", "dep:http-body", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:url", "dep:mime", "dep:tower", "dep:tower-http", "dep:uuid", "tokio/net", "turbomcp-service/governor", "dep:tokio-util", "dep:turbomcp-protocol", "dep:sha2"]
+http-server = ["dep:axum", "dep:http-body", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:url", "dep:mime", "dep:tower", "dep:tower-http", "dep:uuid", "tokio/net", "turbomcp-service/governor", "dep:tokio-util", "dep:turbomcp-protocol", "dep:sha2"]
 # `HttpClientTransport` for `turbomcp-client`'s `Client`.
-client = [
+http-client = [
     "dep:reqwest",
     "dep:eventsource-stream",
     "dep:turbomcp-protocol",
@@ -31,13 +31,13 @@ client = [
     "tokio-tungstenite?/rustls-tls-native-roots",
 ]
 # The challenge-driven OAuth 2.1 bearer source (`oauth::OAuthSession`).
-oauth = ["client", "dep:turbomcp-auth", "turbomcp-auth/oauth-client", "dep:sha2"]
+oauth = ["http-client", "dep:turbomcp-auth", "turbomcp-auth/oauth-client", "dep:sha2"]
 # WebSocket (not an MCP-spec transport), one half at a time:
 # `websocket-server` is a route on the HTTP endpoint
 # (`HttpConfig::with_websocket`), and needs nothing axum's `ws` doesn't already
 # compile; `websocket-client` is `WebSocketClientTransport` (`wss://` included)
 # without pulling in `reqwest` or `eventsource-stream`.
-websocket-server = ["server", "axum/ws"]
+websocket-server = ["http-server", "axum/ws"]
 websocket-client = [
     "dep:tokio-tungstenite",
     "tokio-tungstenite/connect",
@@ -47,10 +47,9 @@ websocket-client = [
     "tokio/time",
     "tokio/macros",
 ]
-# Both halves, for whichever of `server` and `client` is on. Cargo can't make
-# a dependency depend on two features, so with `server` alone this still
-# compiles the client's WebSocket library: `websocket-server` doesn't.
-websocket = ["axum?/ws", "dep:tokio-tungstenite"]
+# Both WebSocket halves. Use `websocket-server` or `websocket-client` for one
+# half; this alias is deterministic and never depends on unrelated features.
+websocket = ["websocket-server", "websocket-client"]
 
 [dependencies]
 parking_lot = { workspace = true }

@@ -52,7 +52,7 @@ async fn connect(mode: ConnectMode) -> Client {
 
 async fn assert_metadata_survives(mode: ConnectMode) {
     let client = connect(mode).await;
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     let by_name = |n: &str| {
         tools
             .tools

@@ -1,7 +1,7 @@
 //! How often a legacy request reads the session store. With a store across
 //! the network (Redis, say), each read is a round trip.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

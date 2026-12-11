@@ -42,7 +42,8 @@ async fn an_explicit_rpc_error_is_a_protocol_error() {
     .expect("connect");
 
     let err = client
-        .call_tool("connect", Map::new())
+        .call_tool("connect")
+        .arguments(Map::new())
         .await
         .expect_err("a protocol error");
     let rpc = err.as_rpc().expect("a JSON-RPC error");
@@ -54,7 +55,8 @@ async fn an_explicit_rpc_error_is_a_protocol_error() {
 
     // Any other error is still the tool's, for the model to read.
     let flaky = client
-        .call_tool("flaky", Map::new())
+        .call_tool("flaky")
+        .arguments(Map::new())
         .await
         .expect("a result");
     assert!(flaky.is_error);

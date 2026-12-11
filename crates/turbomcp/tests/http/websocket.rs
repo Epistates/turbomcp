@@ -154,7 +154,8 @@ async fn the_typed_client_works_in_both_modes() {
             .await
             .unwrap_or_else(|e| panic!("{mode:?} handshake: {e}"));
         let result = client
-            .call_tool("echo", args(&[("msg", json!("over-ws"))]))
+            .call_tool("echo")
+            .arguments(args(&[("msg", json!("over-ws"))]))
             .await
             .unwrap();
         assert_eq!(text(&result), "over-ws", "{mode:?}");
@@ -242,10 +243,18 @@ async fn authentication_happens_before_the_upgrade() {
         )
         .await
         .unwrap();
-    let who = client.call_tool("whoami", Map::new()).await.unwrap();
+    let who = client
+        .call_tool("whoami")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(text(&who), "tester");
     // Retained at the upgrade, for every request on the connection.
-    let held = client.call_tool("held_token", Map::new()).await.unwrap();
+    let held = client
+        .call_tool("held_token")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(text(&held), "good");
 }
 
@@ -263,7 +272,11 @@ async fn a_request_built_by_hand_upgrades() {
         .connect(WebSocketClientTransport::connect(request).await.unwrap())
         .await
         .unwrap();
-    let who = client.call_tool("whoami", Map::new()).await.unwrap();
+    let who = client
+        .call_tool("whoami")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(text(&who), "tester");
 }
 
@@ -453,7 +466,7 @@ async fn shutdown_drains_in_flight_calls() {
         .connect(connect_websocket(&server.url).await.unwrap())
         .await
         .unwrap();
-    let call = tokio::spawn(async move { client.call_tool("slow", Map::new()).await });
+    let call = tokio::spawn(async move { client.call_tool("slow").arguments(Map::new()).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     server.shutdown.cancel();

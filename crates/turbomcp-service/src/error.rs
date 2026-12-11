@@ -102,8 +102,8 @@ impl ProtocolError {
 /// else is [`Internal`](ProtocolError::Internal), with the error's text.
 impl From<turbomcp_core::McpError> for ProtocolError {
     fn from(e: turbomcp_core::McpError) -> Self {
-        match e.without_data() {
-            turbomcp_core::McpError::Transport(message) => Self::Transport(message.clone()),
+        match e.kind() {
+            turbomcp_core::McpErrorKind::Transport => Self::Transport(e.message().to_owned()),
             _ => Self::Internal(e.to_string()),
         }
     }

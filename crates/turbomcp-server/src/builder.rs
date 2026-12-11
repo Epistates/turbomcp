@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::config::ServerConfig;
 use crate::dispatcher::{CachePolicies, VersionDispatcher};
-use crate::extension::Extension;
+use crate::extension::{Extension, ServerConfigError};
 use crate::router::MethodRouter;
 use crate::session::SessionBackend;
 use crate::tasks::TaskBackend;
@@ -334,15 +334,34 @@ impl<S: McpServerCore> ServerBuilder<S> {
         self.into_runtime().serve(target).await
     }
 
-    /// Finish: produce the `tower::Service<McpRequest>` for this server.
-    #[must_use]
-    pub fn build(self) -> VersionDispatcher<S> {
+    /// Finish: produce the `tower::Service<McpRequest>` for this server,
+    /// after validating its configuration as a whole.
+    ///
+    /// # Errors
+    /// The first [`ServerConfigError`] found: extension ids, revisions, or
+    /// method ownership that cannot be served together.
+    pub fn try_build(self) -> Result<VersionDispatcher<S>, ServerConfigError> {
         let router = if self.config.logging {
             self.router.with_logging()
         } else {
             self.router
         };
-        VersionDispatcher::with_config(self.server, router, self.config)
+        VersionDispatcher::try_with_config(self.server, router, self.config)
+    }
+
+    /// Finish: produce the `tower::Service<McpRequest>` for this server.
+    ///
+    /// # Panics
+    /// When [`try_build`](Self::try_build) reports an invalid configuration.
+    /// Configuration is code, so the panicking form is convenient for tests
+    /// and fixed deployments; use `try_build` when the configuration is
+    /// assembled from runtime input.
+    #[must_use]
+    pub fn build(self) -> VersionDispatcher<S> {
+        match self.try_build() {
+            Ok(dispatcher) => dispatcher,
+            Err(error) => panic!("invalid server configuration: {error}"),
+        }
     }
 }
 

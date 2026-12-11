@@ -62,7 +62,7 @@ async fn http_requests_carry_the_client_and_the_http_version() {
     )
     .await
     .expect("connect");
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     let seen = seen.lock().unwrap();
     let facts = seen.last().expect("facts on the request");
     assert_eq!(facts.transport, "tcp");
@@ -84,7 +84,7 @@ async fn websocket_requests_carry_the_client() {
         .connect(transport)
         .await
         .expect("connect");
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     let seen = seen.lock().unwrap();
     let facts = seen.last().expect("facts on the request");
     assert_eq!(facts.transport, "tcp");

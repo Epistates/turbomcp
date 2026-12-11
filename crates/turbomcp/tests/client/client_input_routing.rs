@@ -131,8 +131,8 @@ fn answered_by(name: &'static str) -> CallOptions {
 /// Call `tool` twice at once, with `a` and with `b`.
 async fn both(client: &Client, tool: &str, a: CallOptions, b: CallOptions) -> (String, String) {
     let (ra, rb) = tokio::join!(
-        client.call_tool_with(tool, Map::new(), &a),
-        client.call_tool_with(tool, Map::new(), &b),
+        client.call_tool(tool).arguments(Map::new()).options(&a),
+        client.call_tool(tool).arguments(Map::new()).options(&b),
     );
     (text(&ra.unwrap()), text(&rb.unwrap()))
 }
@@ -142,11 +142,13 @@ async fn a_call_with_its_own_handler_gets_its_questions_on_every_revision() {
     for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
         let client = over_stdio(Desk::new(1), mode).await;
         let own = client
-            .call_tool_with("ask", Map::new(), &answered_by("call"))
+            .call_tool("ask")
+            .arguments(Map::new())
+            .options(&answered_by("call"))
             .await
             .unwrap();
         assert_eq!(text(&own), "call", "{mode:?}");
-        let plain = client.call_tool("ask", Map::new()).await.unwrap();
+        let plain = client.call_tool("ask").arguments(Map::new()).await.unwrap();
         assert_eq!(text(&plain), "global", "{mode:?}");
     }
 }
@@ -183,7 +185,7 @@ async fn a_task_routes_its_questions_by_related_task() {
     assert_eq!(b, "b");
 }
 
-#[cfg(feature = "http")]
+#[cfg(feature = "http-server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streamable_http_attributes_concurrent_calls_by_their_stream() {
     use turbomcp::http::{Http, HttpConfig};

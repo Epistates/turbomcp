@@ -145,6 +145,7 @@ impl From<v0728::SubscriptionFilter> for SubscriptionFilter {
             resources_list_changed: f.resources_list_changed.unwrap_or(false),
             prompts_list_changed: f.prompts_list_changed.unwrap_or(false),
             resource_subscriptions: f.resource_subscriptions,
+            extension_notifications: Map::new(),
         }
     }
 }

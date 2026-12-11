@@ -1,0 +1,53 @@
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "resultType": "complete",
+    "skills": [
+      {
+        "uri": "skill://git-workflow/SKILL.md",
+        "frontmatter": {
+          "name": "git-workflow",
+          "description": "Follow this team's Git conventions for branching and commits"
+        },
+        "resources": [
+          {
+            "uri": "skill://git-workflow/SKILL.md",
+            "digest": "sha256:b95a384300adeea2d902f7d19cd7c04b378ef58e09759107b9c7db4dcacbaa25",
+            "size": 190
+          }
+        ]
+      },
+      {
+        "uri": "skill://acme/billing/refunds/SKILL.md",
+        "frontmatter": {
+          "name": "refunds",
+          "description": "Process customer refund requests per company policy",
+          "license": "Apache-2.0"
+        },
+        "resources": [
+          {
+            "uri": "skill://acme/billing/refunds/SKILL.md",
+            "digest": "sha256:ae7bc7e45f44a6381977ef1f772cbad6e38d8ec78903ea7b87abb373815a8f89",
+            "size": 175
+          },
+          {
+            "uri": "skill://acme/billing/refunds/examples/email.md",
+            "digest": "sha256:a724fa5ed3b9e39c0e731fe1f0e866eb46d23969af25ecf0d5f41982e3e36bea",
+            "size": 58
+          }
+        ]
+      },
+      {
+        "uri": "skill://reports/daily/SKILL.md",
+        "frontmatter": {
+          "name": "daily",
+          "description": "Assemble today's operational report from live data"
+        },
+        "resources": "dynamic"
+      }
+    ],
+    "ttlMs": 300000,
+    "cacheScope": "public"
+  }
+}

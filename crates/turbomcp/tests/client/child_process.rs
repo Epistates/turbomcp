@@ -22,13 +22,17 @@ async fn connect_child_spawns_handshakes_and_calls() {
 
     assert_eq!(client.server_info().expect("server info").name, "hello");
 
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     assert_eq!(tools.tools.len(), 1);
     assert_eq!(tools.tools[0].name, "hello");
 
     let mut args = Map::new();
     args.insert("name".into(), json!("world"));
-    let result = client.call_tool("hello", args).await.expect("call_tool");
+    let result = client
+        .call_tool("hello")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     match &result.content[0] {
         turbomcp::neutral::Content::Text { text, .. } => assert_eq!(text, "Hello, world!"),
         other => panic!("expected text content, got {other:?}"),

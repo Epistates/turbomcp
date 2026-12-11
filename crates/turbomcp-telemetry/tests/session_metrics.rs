@@ -102,7 +102,7 @@ async fn both_ends_measure_a_session() {
         .connect(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec))
         .await
         .expect("connect");
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     client.close().await;
     drop(client);
     serving.await.unwrap().unwrap();
@@ -206,7 +206,7 @@ async fn a_session_whose_connection_failed_is_an_error() {
         .connect(LineTransport::new(BufReader::new(c_rd), c_wr, DefaultCodec))
         .await
         .expect("connect");
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     fail.notify_one();
     assert!(serving.await.unwrap().is_err(), "the connection failed");
     drop(client);

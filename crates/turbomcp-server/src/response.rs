@@ -11,7 +11,7 @@
 //!   since `resources/read` and `prompts/get` have no `is_error` channel.
 
 use serde::Serialize;
-use turbomcp_core::{McpError, McpResult};
+use turbomcp_core::{McpError, McpErrorKind, McpResult};
 use turbomcp_protocol::neutral;
 
 /// Convert a `#[tool]` return value into a [`neutral::CallToolResult`].
@@ -245,7 +245,7 @@ impl<T: Serialize> IntoCallToolResult for Json<T> {
 /// which a `CallToolResult` cannot express — a client that saw `isError`
 /// would have no way to learn it needs to re-declare and retry), insufficient
 /// scope, which the router turns into a tool error *and* a step-up challenge
-/// for the HTTP transport, and [`McpError::Rpc`] or an error with data
+/// for the HTTP transport, and [`McpErrorKind::Rpc`] or an error with data
 /// attached ([`McpError::with_data`]), the explicit ways to answer with a
 /// protocol error (`McpError::url_elicitation_required`, say): a
 /// `CallToolResult` has nowhere to carry `data`.
@@ -256,13 +256,18 @@ where
     fn into_call_tool_result(self) -> McpResult<neutral::CallToolResult> {
         match self {
             Ok(v) => v.into_call_tool_result(),
-            Err(
-                e @ (McpError::InputRequired
-                | McpError::MissingRequiredCapability(_)
-                | McpError::InsufficientScope(_)
-                | McpError::Rpc { .. }
-                | McpError::WithData(_)),
-            ) => Err(e),
+            Err(e)
+                if e.data().is_some()
+                    || matches!(
+                        e.kind(),
+                        McpErrorKind::InputRequired
+                            | McpErrorKind::MissingRequiredCapability(_)
+                            | McpErrorKind::InsufficientScope(_)
+                            | McpErrorKind::Rpc { .. }
+                    ) =>
+            {
+                Err(e)
+            }
             Err(e) => Ok(neutral::CallToolResult::error(e.to_string())),
         }
     }
@@ -273,9 +278,15 @@ where
     ) -> McpResult<neutral::CallToolResult> {
         match self {
             Ok(v) => v.into_call_tool_result_for(ctx),
-            Err(e @ McpError::Internal(_)) if crate::masking::enabled(&ctx.base.extensions) => Ok(
-                neutral::CallToolResult::error(crate::masking::masked(&e.to_string())),
-            ),
+            Err(e)
+                if matches!(e.kind(), McpErrorKind::Internal)
+                    && e.data().is_none()
+                    && crate::masking::enabled(&ctx.base.extensions) =>
+            {
+                Ok(neutral::CallToolResult::error(crate::masking::masked(
+                    &e.to_string(),
+                )))
+            }
             other => other.into_call_tool_result(),
         }
     }

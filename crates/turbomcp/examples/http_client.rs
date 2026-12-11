@@ -4,7 +4,7 @@
 //! `client::connect_http`, so it runs on its own:
 //!
 //! ```text
-//! cargo run -p turbomcp --example http_client --features "client http"
+//! cargo run -p turbomcp --example http_client --features http-client
 //! ```
 //!
 //! Against a server of your own, keep the client half and point
@@ -65,13 +65,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `call_tool_as` decodes `structuredContent` into your type. Arguments
     // are anything that serializes to a JSON object.
     let quote: Quote = client
-        .call_tool_as("quote", json!({ "symbol": "ACME" }))
+        .call_tool_as("quote")
+        .arguments(json!({ "symbol": "ACME" }))
         .await?;
     println!("{} is at {} cents", quote.symbol, quote.cents);
 
     // A tool's own failure is an error here, carrying what the tool said.
     match client
-        .call_tool_as::<Quote>("quote", json!({ "symbol": "NOPE" }))
+        .call_tool_as::<Quote>("quote")
+        .arguments(json!({ "symbol": "NOPE" }))
         .await
     {
         Err(ClientError::ToolError { result, .. }) => {

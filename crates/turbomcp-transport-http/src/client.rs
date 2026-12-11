@@ -781,7 +781,7 @@ mod tests {
     use super::*;
 
     /// Serve `app` on an ephemeral loopback port.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "http-server")]
     async fn serve(app: axum::Router) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -793,7 +793,7 @@ mod tests {
     /// method and body, as a server behind a slash redirect needs; one to
     /// another origin, and one that would turn the `POST` into a `GET`, are
     /// not, so a bearer token stays on its origin.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "http-server")]
     #[tokio::test]
     async fn only_a_same_origin_307_or_308_is_followed() {
         use axum::http::{StatusCode, header};

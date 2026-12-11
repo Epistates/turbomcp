@@ -300,7 +300,7 @@ fn print_resource_contents(contents: &Value) -> Result<()> {
 /// Call `tool`. A tool that reports an error makes the command fail.
 pub async fn call(target: &Target, tool: &str, args: Map<String, Value>, json: bool) -> Result<()> {
     let connected = target.connect().await?;
-    let result = connected.client.call_tool(tool, args).await;
+    let result = connected.client.call_tool(tool).arguments(args).await;
     connected.close().await;
     let result = result.map_err(failed(format!("calling `{tool}`")))?;
     let tool_failed = result.is_error;
@@ -344,7 +344,7 @@ pub async fn prompt(
     json: bool,
 ) -> Result<()> {
     let connected = target.connect().await?;
-    let result = connected.client.get_prompt(name, args).await;
+    let result = connected.client.get_prompt(name).arguments(args).await;
     connected.close().await;
     let wire = to_json(wire::GetPromptResult::from(
         result.map_err(failed(format!("getting prompt `{name}`")))?,

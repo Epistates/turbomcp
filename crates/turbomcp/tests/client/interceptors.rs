@@ -74,7 +74,8 @@ impl ElicitationHandler for Agree {
 
 async fn text_of(client: &turbomcp::client::Client, tool: &str) -> String {
     client
-        .call_tool(tool, Map::new())
+        .call_tool(tool)
+        .arguments(Map::new())
         .await
         .expect("call")
         .text_content()
@@ -166,7 +167,8 @@ async fn an_interceptor_can_answer_without_the_handler() {
     .await
     .expect("handshake");
     let result = client
-        .call_tool("reveal", Map::new())
+        .call_tool("reveal")
+        .arguments(Map::new())
         .await
         .expect("a result");
     assert!(result.is_error);
@@ -191,7 +193,7 @@ async fn a_list_rule_shapes_every_page() {
     )
     .await
     .expect("handshake");
-    let tools = client.list_tools(None).await.expect("list").tools;
+    let tools = client.list_tools().await.expect("list").tools;
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "reveal");
     assert_eq!(tools[0].meta["com.example/reviewed"], true);

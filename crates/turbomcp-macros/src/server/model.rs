@@ -73,6 +73,8 @@ pub(super) struct Handler {
     /// `#[resource(audience(…), priority = …)]` → its `Annotations`.
     pub(super) audience: Vec<RoleKind>,
     pub(super) priority: Option<Expr>,
+    /// `#[tool(ui = "ui://…", visibility(…))]` → `_meta.ui`.
+    pub(super) ui: Option<UiToolSpec>,
 }
 
 impl Handler {
@@ -101,6 +103,7 @@ impl Handler {
         self.size = args.size;
         self.audience = args.audience;
         self.priority = args.priority;
+        self.ui = args.ui;
     }
 
     /// Metadata that contradicts the handler: an `output_schema` beside a
@@ -397,6 +400,7 @@ impl Handler {
             size: None,
             audience: Vec::new(),
             priority: None,
+            ui: None,
         })
     }
 

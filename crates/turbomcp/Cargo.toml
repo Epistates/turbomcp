@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -26,17 +26,17 @@ server = ["dep:turbomcp-server", "dep:turbomcp-macros", "turbomcp-server/uri-tem
 # `server`, `client` and `proxy` is on.
 schema-validation = [
   "turbomcp-server?/schema-validation", "turbomcp-client?/schema-validation",
-  "turbomcp-proxy?/schema-validation",
+  "turbomcp-proxy?/schema-validation", "turbomcp-ext-events?/schema-validation",
 ]
 # Streamable HTTP server endpoint (axum 0.8). Never pulls in `reqwest`.
-http-server = ["server", "dep:turbomcp-transport-http", "turbomcp-transport-http/server"]
+http-server = ["server", "dep:turbomcp-transport-http", "turbomcp-transport-http/http-server"]
 # Streamable HTTP client transport (reqwest) without pulling in axum. Implies `client`.
 http-client = [
-  "client", "dep:turbomcp-transport-http", "turbomcp-transport-http/client", "turbomcp-proxy?/http",
+  "client", "dep:turbomcp-transport-http", "turbomcp-transport-http/http-client",
+  "turbomcp-proxy?/http-client",
 ]
-# Streamable HTTP: enables `http-server`, and also lights up the client's
-# Streamable HTTP transport when `client` is on.
-http = ["http-server", "turbomcp-proxy?/http"]
+# Streamable HTTP server convenience alias. It never enables the HTTP client.
+http = ["http-server"]
 # OAuth 2.1 resource-server auth (bearer validation, RFC 9728). Most useful
 # with `http`; the metadata endpoint + challenges are HTTP-level.
 auth = ["dep:turbomcp-auth", "turbomcp-auth/resource-server", "turbomcp-auth/jwt"]
@@ -66,31 +66,43 @@ websocket-server = ["http-server", "turbomcp-transport-http/websocket-server"]
 # WebSocket client transport (`client::connect_websocket`) without pulling in axum.
 websocket-client = [
   "client", "dep:turbomcp-transport-http", "turbomcp-transport-http/websocket-client",
-  "turbomcp-proxy?/websocket",
+  "turbomcp-proxy?/websocket-client",
 ]
-# WebSocket (bidirectional, non-spec): enables `websocket-server`, and with
-# `client` lights up `client::connect_websocket`. Without `client` it also
-# compiles the WebSocket client's library, unused; `websocket-server` doesn't.
-websocket = [
-  "http", "websocket-server", "turbomcp-transport-http/websocket", "turbomcp-proxy?/websocket",
-]
+# WebSocket server convenience alias (bidirectional, non-spec). It never
+# enables the WebSocket client.
+websocket = ["websocket-server"]
 # The MCP client (ClientBuilder, ConnectMode probe, typed neutral API).
 # Opt-in for server-only users; usable without `server` via
-# `default-features = false, features = ["client"]`. With `http` or
-# `websocket` also on, it compiles their client halves too
-# (`client::connect_http`, `client::connect_websocket`).
+# `default-features = false, features = ["client"]`. It has no HTTP or
+# WebSocket transport on its own: add `http-client` or `websocket-client` for
+# those (`client::connect_http`, `client::connect_websocket`).
 # Spawning a server over stdio (`client::connect_child`) and SEP-2549 response
 # caching come with it.
 client = [
   "dep:turbomcp-client", "turbomcp-client/stdio", "turbomcp-client/cache",
-  "turbomcp-telemetry?/client", "turbomcp-transport-http?/client",
+  "turbomcp-telemetry?/client",
 ]
 # The draft Tasks extension (io.modelcontextprotocol/tasks, SEP-2663):
 # resultType:"task" augmentation, tasks/get|update|cancel, notifications/tasks.
 ext-tasks = ["server", "dep:turbomcp-ext-tasks"]
+# The Skills extension (io.modelcontextprotocol/skills): `skills/list`,
+# `skills/get`, and optional `resources/directory/read`. Server half.
+ext-skills = ["server", "dep:turbomcp-ext-skills", "turbomcp-ext-skills/server"]
+# Typed Skills discovery and verification helpers on `client`.
+ext-skills-client = ["client", "dep:turbomcp-ext-skills", "turbomcp-ext-skills/client"]
+# MCP Apps (io.modelcontextprotocol/ui): UI resource metadata, capability
+# gating, and ordinary `resources/read` for `ui://` documents. Server half.
+ext-apps = ["server", "dep:turbomcp-ext-apps", "turbomcp-ext-apps/server"]
+# Typed MCP Apps declaration and `_meta.ui` read helpers on `client`.
+ext-apps-client = ["client", "dep:turbomcp-ext-apps", "turbomcp-ext-apps/client"]
+# The Events extension (io.modelcontextprotocol/events): events/list, poll,
+# push and webhook delivery. Server half.
+ext-events = ["server", "dep:turbomcp-ext-events", "turbomcp-ext-events/server"]
+# Typed Events discovery, delivery and webhook-receiver helpers on `client`.
+ext-events-client = ["client", "dep:turbomcp-ext-events", "turbomcp-ext-events/client"]
 # The gateway: remote MCP servers as mountable, version-translating servers
 # (`turbomcp::proxy::RemoteServer`). Upstreams over stdio, plus HTTP and
-# WebSocket when `http` / `websocket` are on.
+# WebSocket when `http-client` / `websocket-client` are on.
 proxy = ["server", "client", "dep:turbomcp-proxy"]
 # SIMD-accelerated JSON (sonic-rs) as the DefaultCodec on native
 # x86_64/aarch64. Off by default: serde_json is the portable baseline.
@@ -107,7 +119,10 @@ turbomcp-auth = { workspace = true, optional = true }
 turbomcp-telemetry = { workspace = true, optional = true }
 turbomcp-client = { workspace = true, optional = true }
 turbomcp-ext-tasks = { workspace = true, optional = true }
-turbomcp-proxy = { workspace = true, optional = true }
+turbomcp-ext-skills = { workspace = true, optional = true }
+turbomcp-ext-apps = { workspace = true, optional = true }
+turbomcp-ext-events = { workspace = true, optional = true }
+turbomcp-proxy = { workspace = true, optional = true, default-features = false }
 turbomcp-macros = { workspace = true, optional = true }
 async-trait = { workspace = true }
 # Re-exported as `turbomcp::tower`: `McpService` *is* a `tower::Service`, so
@@ -200,11 +215,23 @@ required-features = ["server"]
 
 [[example]]
 name = "gateway"
-required-features = ["server", "proxy", "http"]
+required-features = ["server", "proxy", "http", "http-client"]
 
 [[example]]
 name = "tasks"
 required-features = ["server", "ext-tasks"]
+
+[[example]]
+name = "skills_directory"
+required-features = ["server", "ext-skills"]
+
+[[example]]
+name = "skills_dynamic"
+required-features = ["server", "ext-skills"]
+
+[[example]]
+name = "apps_server"
+required-features = ["server", "ext-apps"]
 
 [[example]]
 name = "client"
@@ -212,7 +239,7 @@ required-features = ["server", "client"]
 
 [[example]]
 name = "http_client"
-required-features = ["server", "client", "http"]
+required-features = ["server", "client", "http-client"]
 
 [[example]]
 name = "http_auth"

@@ -1,0 +1,60 @@
+[package]
+name = "turbomcp-ext-events"
+version = "4.0.0-beta.4"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Nicholas Paterno <nick@epistates.com>"]
+description = "TurboMCP v4 Events extension (io.modelcontextprotocol/events)."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/Epistates/turbomcp"
+homepage = "https://turbomcp.org"
+keywords = ["mcp", "events", "extension", "webhook"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["server", "schema-validation"]
+# Server half: `EventsExtension` for `ServerBuilder::with_extension`.
+server = ["dep:turbomcp-server", "dep:reqwest", "dep:tokio"]
+# Client half: typed discovery, subscription loops and receiver verification.
+client = ["dep:turbomcp-client", "dep:tokio"]
+# Validate subscription arguments, payloads and event occurrences against the
+# event type's JSON Schemas.
+schema-validation = ["dep:jsonschema"]
+
+[dependencies]
+turbomcp-core = { workspace = true, features = ["std"] }
+turbomcp-protocol = { workspace = true }
+turbomcp-server = { workspace = true, optional = true }
+turbomcp-client = { workspace = true, optional = true }
+turbomcp-service = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+getrandom = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+jsonschema = { workspace = true, optional = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_json_canonicalizer = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["formatting", "parsing"] }
+tokio = { workspace = true, optional = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true
+# Lights the `doc(cfg)` labels that name the feature behind each gated item.
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

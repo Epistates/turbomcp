@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-proxy"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -13,19 +13,19 @@ keywords = ["mcp", "proxy", "gateway", "aggregation", "llm"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-default = ["http", "schema-validation"]
+default = ["http-client", "schema-validation"]
 # Check a downstream call's arguments, and an upstream's results, against
 # the tool's schemas (jsonschema).
 schema-validation = ["turbomcp-server/schema-validation", "turbomcp-client/schema-validation"]
 # Upstreams over Streamable HTTP.
-http = [
-  "dep:turbomcp-transport-http", "turbomcp-transport-http/client",
+http-client = [
+  "dep:turbomcp-transport-http", "turbomcp-transport-http/http-client",
   "dep:turbomcp-auth", "turbomcp-auth/network", "dep:http",
 ]
 # OAuth upstream credentials: `OutboundAuth::ClientCredentials`.
-oauth = ["http", "turbomcp-auth/oauth-client", "turbomcp-transport-http/oauth"]
+oauth = ["http-client", "turbomcp-auth/oauth-client", "turbomcp-transport-http/oauth"]
 # Upstreams over WebSocket.
-websocket = ["http", "turbomcp-transport-http/websocket-client", "tokio/net"]
+websocket-client = ["http-client", "turbomcp-transport-http/websocket-client", "tokio/net"]
 
 [dependencies]
 parking_lot = { workspace = true }

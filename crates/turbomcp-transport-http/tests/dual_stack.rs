@@ -3,7 +3,7 @@
 //! flow — minting `Mcp-Session-Id` at `initialize`, 404 on unknown sessions,
 //! 400 on bad version headers, and sanitization of forged internal `_meta`.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};

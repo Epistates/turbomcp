@@ -129,7 +129,7 @@ async fn fixture_with_completion(retry_ms: u64, complete_in_post: bool) -> Fixtu
 #[tokio::test]
 async fn concurrent_post_streams_resume_with_separate_cursors_without_reposting() {
     let f = fixture(80).await;
-    let (a, b) = tokio::join!(f.client.list_tools(None), f.client.list_tools(None));
+    let (a, b) = tokio::join!(f.client.list_tools(), f.client.list_tools());
     let a = a.unwrap();
     let b = b.unwrap();
     assert_ne!(a.tools[0].name, b.tools[0].name);
@@ -141,7 +141,7 @@ async fn concurrent_post_streams_resume_with_separate_cursors_without_reposting(
 async fn cancelling_during_retry_prevents_get_and_close_waits_for_cleanup() {
     let f = fixture(300).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(60), f.client.list_tools(None))
+        tokio::time::timeout(Duration::from_millis(60), f.client.list_tools())
             .await
             .is_err()
     );
@@ -160,7 +160,7 @@ async fn cancelling_during_retry_prevents_get_and_close_waits_for_cleanup() {
 async fn a_long_retry_is_waited_out_never_shortened() {
     let f = fixture(30_001).await;
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), f.client.list_tools(None))
+        tokio::time::timeout(Duration::from_secs(1), f.client.list_tools())
             .await
             .is_err(),
         "still waiting on the server's delay"
@@ -179,7 +179,7 @@ async fn a_long_retry_is_waited_out_never_shortened() {
 async fn a_zero_retry_still_waits_before_resuming() {
     let f = fixture(0).await;
     let start = Instant::now();
-    assert_eq!(f.client.list_tools(None).await.unwrap().tools.len(), 1);
+    assert_eq!(f.client.list_tools().await.unwrap().tools.len(), 1);
     assert!(
         start.elapsed() >= Duration::from_millis(100),
         "resumed at once"
@@ -191,7 +191,7 @@ async fn a_zero_retry_still_waits_before_resuming() {
 #[tokio::test]
 async fn retry_limit_does_not_discard_a_completed_response() {
     let f = fixture_with_completion(30_001, true).await;
-    assert!(f.client.list_tools(None).await.unwrap().tools.is_empty());
+    assert!(f.client.list_tools().await.unwrap().tools.is_empty());
     assert_eq!(f.state.resumes.load(Ordering::SeqCst), 0);
     f.client.connection().close().await;
 }
@@ -282,7 +282,7 @@ async fn an_oversized_event_fails_the_call_without_resuming() {
         .unwrap();
 
     let started = Instant::now();
-    let refused = client.list_tools(None).await;
+    let refused = client.list_tools().await;
     assert!(refused.is_err(), "{refused:?}");
     assert!(
         started.elapsed() < Duration::from_secs(5),

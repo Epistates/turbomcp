@@ -619,7 +619,7 @@ impl ClientHandle {
             // `MissingRequiredCapability` (`-32021`) and propagates past the
             // `is_error` conversion, naming the capability so the client can
             // re-declare and retry.
-            Err(McpError::MissingRequiredCapability(capability.to_owned()))
+            Err(McpError::missing_required_capability(capability))
         }
     }
 
@@ -691,7 +691,7 @@ impl ClientHandle {
     /// flag that says it happened whatever becomes of the sentinel.
     fn abort(&self) -> McpError {
         self.inner.aborted.store(true, Ordering::Release);
-        McpError::InputRequired
+        McpError::input_required()
     }
 
     /// Whether this handle raised the MRTR abort this execution.

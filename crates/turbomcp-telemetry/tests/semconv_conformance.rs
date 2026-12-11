@@ -369,12 +369,21 @@ async fn exchange() -> (Vec<SpanData>, ResourceMetrics) {
         .await
         .expect("connect");
 
-    client.list_tools(None).await.expect("list tools");
-    client.call_tool("works", Map::new()).await.expect("works");
-    let failed = client.call_tool("fails", Map::new()).await.expect("fails");
+    client.list_tools().await.expect("list tools");
+    client
+        .call_tool("works")
+        .arguments(Map::new())
+        .await
+        .expect("works");
+    let failed = client
+        .call_tool("fails")
+        .arguments(Map::new())
+        .await
+        .expect("fails");
     assert!(failed.is_error);
     client
-        .call_tool("missing", Map::new())
+        .call_tool("missing")
+        .arguments(Map::new())
         .await
         .expect_err("no such tool");
     client
@@ -386,7 +395,8 @@ async fn exchange() -> (Vec<SpanData>, ResourceMetrics) {
         .await
         .expect_err("no such resource");
     client
-        .get_prompt("greet", BTreeMap::new())
+        .get_prompt("greet")
+        .arguments(BTreeMap::new())
         .await
         .expect("prompt");
     client.ping().await.expect("ping");
@@ -821,7 +831,11 @@ async fn a_client_traces_what_it_sends_and_what_the_server_sends_it() {
         })
         .await
         .expect("connect");
-    client.call_tool("works", Map::new()).await.expect("works");
+    client
+        .call_tool("works")
+        .arguments(Map::new())
+        .await
+        .expect("works");
     client.notify_roots_changed().await.expect("roots changed");
     client.close().await;
     drop(client);
@@ -982,11 +996,9 @@ async fn a_server_traces_what_it_sends_its_client() {
         .await
         .expect("connect");
     client
-        .call_tool_with(
-            "ask",
-            Map::new(),
-            &turbomcp_client::CallOptions::new().on_progress(|_| {}),
-        )
+        .call_tool("ask")
+        .arguments(Map::new())
+        .options(&turbomcp_client::CallOptions::new().on_progress(|_| {}))
         .await
         .expect("asked");
     notifier.tools_list_changed();
@@ -1204,11 +1216,9 @@ async fn a_server_traces_its_broadcasts_under_the_negotiated_revision() {
     )
     .await;
     let done = client
-        .call_tool_with(
-            "work",
-            Map::new(),
-            &turbomcp_client::CallOptions::new().with_task(Some(60_000)),
-        )
+        .call_tool("work")
+        .arguments(Map::new())
+        .options(&turbomcp_client::CallOptions::new().with_task(Some(60_000)))
         .await
         .expect("worked");
     assert_eq!(done.text_content().as_deref(), Some("done"));

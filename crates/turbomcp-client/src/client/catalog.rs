@@ -1,4 +1,7 @@
 use super::*;
+use turbomcp_service::spi::mcp_headers::HeaderParam;
+#[cfg(test)]
+use turbomcp_service::spi::mcp_headers::header_params_from_schema;
 
 /// What the last `tools/list` said, and which `tools/list_changed` it is
 /// current to.
@@ -175,126 +178,6 @@ impl ToolFacts {
     }
 }
 
-/// One `x-mcp-header`-annotated tool parameter: the header-name portion
-/// (mirrored as `Mcp-Param-{header}`) and the `properties` path to its value
-/// in the call arguments.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct HeaderParam {
-    pub(super) header: String,
-    pub(super) path: Vec<String>,
-}
-
-/// Collect a tool's `x-mcp-header` annotations, enforcing the transports
-/// spec's constraints. `Err` names the violation — a client using Streamable
-/// HTTP MUST then reject the whole tool definition (exclude it from
-/// `tools/list` and warn).
-///
-/// Constraints checked: the annotation is a string (the obsolete boolean form
-/// is tolerated as "use the property name"), a valid RFC 9110 field-name
-/// token, case-insensitively unique within the schema, applied only to
-/// primitive `string`/`integer`/`boolean` parameters (never `number`), and
-/// only on properties *statically reachable* through chains of `properties`
-/// keys — an annotation under `items`, composition/conditional keywords,
-/// `$ref`, or `$defs` invalidates the tool.
-pub(super) fn header_params_from_schema(input_schema: &Value) -> Result<Vec<HeaderParam>, String> {
-    let mut found = Vec::new();
-    scan(input_schema, true, &mut Vec::new(), &mut found)?;
-    let mut seen = std::collections::HashSet::new();
-    for param in &found {
-        if !seen.insert(param.header.to_ascii_lowercase()) {
-            return Err(format!(
-                "duplicate x-mcp-header name {:?} (names are case-insensitively unique)",
-                param.header
-            ));
-        }
-    }
-    return Ok(found);
-
-    /// Walk every node; `reachable` is true only along root→`properties`→…
-    /// chains. An `x-mcp-header` on any other node is invalid.
-    fn scan(
-        node: &Value,
-        reachable: bool,
-        path: &mut Vec<String>,
-        found: &mut Vec<HeaderParam>,
-    ) -> Result<(), String> {
-        let Value::Object(map) = node else {
-            if let Value::Array(items) = node {
-                for item in items {
-                    scan(item, false, path, found)?;
-                }
-            }
-            return Ok(());
-        };
-        if let Some(annotation) = map.get("x-mcp-header") {
-            if !reachable || path.is_empty() {
-                return Err(format!(
-                    "x-mcp-header at {:?} is not statically reachable via `properties` chains",
-                    path.join(".")
-                ));
-            }
-            // The value names the header. A pre-release revision of SEP-2243
-            // spelled it `true` ("mirror under the property's own name"), but
-            // a boolean isn't a name, and a tool breaking the constraints
-            // MUST be rejected.
-            let header = match annotation {
-                Value::String(s) => s.clone(),
-                _ => {
-                    return Err(format!(
-                        "invalid x-mcp-header value at {:?}",
-                        path.join(".")
-                    ));
-                }
-            };
-            if !mcp_headers::is_valid_header_name(&header) {
-                return Err(format!(
-                    "x-mcp-header {header:?} at {:?} is not a valid header-name token",
-                    path.join(".")
-                ));
-            }
-            // One primitive, optionally nullable: the transports spec says a
-            // `null` value omits the header, so nullable annotated parameters
-            // exist, and `Option<T>` renders as `[T, "null"]`.
-            let primitive =
-                |t: &Value| matches!(t.as_str(), Some("string" | "integer" | "boolean"));
-            let typed = match map.get("type") {
-                Some(Value::Array(types)) => {
-                    let mut non_null = types.iter().filter(|t| t.as_str() != Some("null"));
-                    non_null.next().is_some_and(primitive) && non_null.next().is_none()
-                }
-                Some(t) => primitive(t),
-                None => false,
-            };
-            if !typed {
-                return Err(format!(
-                    "x-mcp-header at {:?} requires a primitive string/integer/boolean parameter",
-                    path.join(".")
-                ));
-            }
-            found.push(HeaderParam {
-                header,
-                path: path.clone(),
-            });
-        }
-        for (key, child) in map {
-            if key == "properties" && reachable {
-                if let Value::Object(props) = child {
-                    for (name, prop) in props {
-                        path.push(name.clone());
-                        scan(prop, true, path, found)?;
-                        path.pop();
-                    }
-                }
-            } else if key != "x-mcp-header" {
-                // Everything else (items, oneOf/anyOf/allOf/not, if/then/else,
-                // $defs, …) breaks static reachability for what's below it.
-                scan(child, false, path, found)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod header_param_tests {
     use super::*;
@@ -456,6 +339,7 @@ impl Prepared {
     pub(super) fn wait(&self) -> Wait {
         Wait {
             timeout: self.timeout,
+            no_timeout: false,
             progress: self
                 .progress
                 .as_ref()

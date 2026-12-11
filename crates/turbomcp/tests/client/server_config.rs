@@ -56,7 +56,7 @@ async fn the_inline_request_timeout_is_configurable() {
     .await
     .unwrap();
     let started = std::time::Instant::now();
-    let result = client.call_tool("ask", Map::new()).await;
+    let result = client.call_tool("ask").arguments(Map::new()).await;
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "{:?}",

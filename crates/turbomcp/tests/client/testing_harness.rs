@@ -39,7 +39,11 @@ async fn every_revision_connects_in_memory() {
         .await
         .expect("handshake");
         assert_eq!(client.protocol_version(), &version);
-        let result = client.call_tool("add", args()).await.expect("call");
+        let result = client
+            .call_tool("add")
+            .arguments(args())
+            .await
+            .expect("call");
         assert_eq!(result.text_content().as_deref(), Some("5"));
     }
 }
@@ -62,7 +66,11 @@ async fn a_server_with_middleware_connects_too() {
     )
     .await
     .expect("handshake");
-    client.call_tool("add", args()).await.expect("call");
+    client
+        .call_tool("add")
+        .arguments(args())
+        .await
+        .expect("call");
     assert!(
         seen.load(Ordering::SeqCst) >= 2,
         "the layer saw the traffic"

@@ -4,7 +4,7 @@
 //! stack; this covers the bind + accept loop + shutdown glue, and the limits the
 //! accept loop enforces before any request exists.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;

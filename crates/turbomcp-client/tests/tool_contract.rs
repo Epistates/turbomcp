@@ -100,8 +100,12 @@ fn stats_server(structured: Option<Value>, is_error: bool) -> impl FnMut(&str, &
 async fn structured_content_matching_the_output_schema_passes() {
     for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
         let client = connect(mode, stats_server(Some(json!({ "n": 3 })), false)).await;
-        client.list_tools(None).await.expect("list");
-        let result = client.call_tool("stats", Map::new()).await.expect("valid");
+        client.list_tools().await.expect("list");
+        let result = client
+            .call_tool("stats")
+            .arguments(Map::new())
+            .await
+            .expect("valid");
         assert_eq!(result.structured_content, Some(json!({ "n": 3 })));
     }
 }
@@ -113,9 +117,10 @@ async fn structured_content_matching_the_output_schema_passes() {
 async fn structured_content_violating_the_output_schema_is_refused() {
     for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
         let client = connect(mode, stats_server(Some(json!({ "n": "three" })), false)).await;
-        client.list_tools(None).await.expect("list");
+        client.list_tools().await.expect("list");
         let err = client
-            .call_tool("stats", Map::new())
+            .call_tool("stats")
+            .arguments(Map::new())
             .await
             .expect_err("violates the schema");
         assert!(
@@ -131,9 +136,10 @@ async fn structured_content_violating_the_output_schema_is_refused() {
 #[cfg(feature = "schema-validation")]
 async fn a_missing_structured_result_is_refused() {
     let client = connect(ConnectMode::Stateless, stats_server(None, false)).await;
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     let err = client
-        .call_tool("stats", Map::new())
+        .call_tool("stats")
+        .arguments(Map::new())
         .await
         .expect_err("schema promised structuredContent");
     assert!(
@@ -147,9 +153,10 @@ async fn a_missing_structured_result_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_error_is_not_held_to_the_output_schema() {
     let client = connect(ConnectMode::Stateless, stats_server(None, true)).await;
-    client.list_tools(None).await.expect("list");
+    client.list_tools().await.expect("list");
     let result = client
-        .call_tool("stats", Map::new())
+        .call_tool("stats")
+        .arguments(Map::new())
         .await
         .expect("isError");
     assert!(result.is_error);
@@ -176,7 +183,7 @@ async fn header_annotations_are_ignored_off_http() {
             other => panic!("unexpected method {other}"),
         })
         .await;
-        let tools = client.list_tools(None).await.expect("list");
+        let tools = client.list_tools().await.expect("list");
         assert_eq!(tools.tools.len(), 1, "kept over stdio");
     }
 }

@@ -2,7 +2,7 @@
 //! to loop forever against a server whose cursor never terminates.
 //!
 //! The single-page `list_*` methods are the primitive; these wrappers are what
-//! most callers want, because `list_tools(None)` against a paginating server
+//! most callers want, because `list_tools()` against a paginating server
 //! silently yields only the first page.
 
 use serde_json::{Value, json};
@@ -128,7 +128,7 @@ async fn list_all_tools_follows_every_page() {
 
     // The single-page primitive still returns exactly one page — that
     // difference is the whole reason `list_all_*` exists.
-    let first = client.list_tools(None).await.expect("single page");
+    let first = client.list_tools().await.expect("single page");
     assert_eq!(first.tools.len(), 1);
     assert_eq!(first.next_cursor.as_deref(), Some("p2"));
 }
@@ -192,7 +192,13 @@ async fn a_cursor_that_does_not_advance_is_rejected() {
         .await
         .expect_err("a non-advancing cursor must not loop");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("does not advance")),
+        matches!(
+            &err,
+            ClientError::Pagination {
+                kind: turbomcp_client::PaginationFailure::CursorDidNotAdvance,
+                ..
+            }
+        ),
         "unexpected error: {err}"
     );
 }
@@ -214,7 +220,13 @@ async fn an_empty_cursor_is_rejected() {
         .await
         .expect_err("an empty cursor must not loop");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("does not advance")),
+        matches!(
+            &err,
+            ClientError::Pagination {
+                kind: turbomcp_client::PaginationFailure::CursorDidNotAdvance,
+                ..
+            }
+        ),
         "unexpected error: {err}"
     );
 }
@@ -242,7 +254,13 @@ async fn alternating_cursors_are_rejected() {
         .await
         .expect_err("alternating cursors must not loop");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("does not advance")),
+        matches!(
+            &err,
+            ClientError::Pagination {
+                kind: turbomcp_client::PaginationFailure::CursorDidNotAdvance,
+                ..
+            }
+        ),
         "unexpected error: {err}"
     );
 }
@@ -271,7 +289,14 @@ async fn a_listing_past_the_item_cap_is_refused() {
         .await
         .expect_err("an endless listing must stop");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("more than 100000 items")),
+        matches!(
+            &err,
+            ClientError::Pagination {
+                kind: turbomcp_client::PaginationFailure::ItemLimitExceeded,
+                limit: 100_000,
+                ..
+            }
+        ),
         "unexpected error: {err}"
     );
 }
@@ -321,11 +346,11 @@ async fn list_all_tools_needs_the_tools_capability() {
         .await
         .expect("handshake");
     for err in [
-        client.list_tools(None).await.expect_err("no tools"),
+        client.list_tools().await.expect_err("no tools"),
         client.list_all_tools().await.expect_err("no tools"),
     ] {
         assert!(
-            matches!(&err, ClientError::Protocol(m) if m.contains("did not declare `tools`")),
+            matches!(&err, ClientError::CapabilityMissing { capability, .. } if capability == "tools"),
             "{err:?}"
         );
     }

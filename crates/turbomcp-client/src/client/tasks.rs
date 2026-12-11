@@ -19,20 +19,25 @@ impl Client {
     /// [`subscribe_resource`](Self::subscribe_resource) there instead.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] before `2026-07-28`; otherwise propagates RPC
-    /// failures, and [`ClientError::Timeout`] if neither an acknowledgement
-    /// nor an error arrives within the request timeout.
+    /// [`ClientError::Unsupported`] before `2026-07-28`; otherwise propagates
+    /// RPC failures, and [`ClientError::Timeout`] if neither an
+    /// acknowledgement nor an error arrives within the request timeout.
     pub async fn listen(&self, filter: neutral::SubscriptionFilter) -> ClientResult<Subscription> {
         self.require_stateless(
             request::SUBSCRIPTIONS_LISTEN,
             "use `subscribe_resource`, and list-changed notifications arrive unasked",
         )?;
+        let extension_notifications = filter.extension_notifications.clone();
         let wire: v0728::SubscriptionFilter = filter.into();
+        let wire = serde_json::to_value(wire).map_err(|e| ClientError::Decode(e.to_string()))?;
+        let mut notifications = extension_notifications;
+        if let Some(core) = wire.as_object() {
+            for (name, value) in core {
+                notifications.insert(name.clone(), value.clone());
+            }
+        }
         let mut params = Map::new();
-        params.insert(
-            "notifications".into(),
-            serde_json::to_value(wire).map_err(|e| ClientError::Decode(e.to_string()))?,
-        );
+        params.insert("notifications".into(), Value::Object(notifications));
         let mut facts = Extensions::new();
         self.stamp_version(&mut params, &mut facts);
         // The subscription's id is its listen request's, and its notifications
@@ -52,9 +57,29 @@ impl Client {
             )
             .await?;
         let accepted = match ack.get("notifications") {
-            Some(filter) => match crate::error::decode::<v0728::SubscriptionFilter>(filter.clone())
-            {
-                Ok(filter) => filter.into(),
+            Some(raw) => match crate::error::decode::<v0728::SubscriptionFilter>(raw.clone()) {
+                Ok(filter) => {
+                    let mut accepted: neutral::SubscriptionFilter = filter.into();
+                    // The core wire type has no extension fields. Keep the
+                    // extension-owned filters the server acknowledged (for
+                    // example `eventsListChanged`) instead of dropping them.
+                    if let Some(raw) = raw.as_object() {
+                        for (name, value) in raw {
+                            if !matches!(
+                                name.as_str(),
+                                "toolsListChanged"
+                                    | "resourcesListChanged"
+                                    | "promptsListChanged"
+                                    | "resourceSubscriptions"
+                            ) {
+                                accepted
+                                    .extension_notifications
+                                    .insert(name.clone(), value.clone());
+                            }
+                        }
+                    }
+                    accepted
+                }
                 // The acknowledgement opened the subscription on the server,
                 // and no handle will exist to end it: end it here.
                 Err(e) => {
@@ -78,8 +103,9 @@ impl Client {
     /// and this refuses locally there.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] on `2026-07-28`, or if the server never
-    /// declared `resources.subscribe`; otherwise propagates RPC failures.
+    /// [`ClientError::Unsupported`] on `2026-07-28`, or
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `resources.subscribe`; otherwise propagates RPC failures.
     pub async fn subscribe_resource(&self, uri: impl Into<String>) -> ClientResult<()> {
         self.require_stateful(request::RESOURCES_SUBSCRIBE, LISTEN_INSTEAD)?;
         self.require_server_capability("resources.subscribe", request::RESOURCES_SUBSCRIBE)?;
@@ -94,8 +120,9 @@ impl Client {
     /// (`resources/unsubscribe`, `2025-11-25`).
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] on `2026-07-28`, or if the server never
-    /// declared `resources.subscribe`; otherwise propagates RPC failures.
+    /// [`ClientError::Unsupported`] on `2026-07-28`, or
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `resources.subscribe`; otherwise propagates RPC failures.
     pub async fn unsubscribe_resource(&self, uri: impl Into<String>) -> ClientResult<()> {
         self.require_stateful(request::RESOURCES_UNSUBSCRIBE, LISTEN_INSTEAD)?;
         self.require_server_capability("resources.subscribe", request::RESOURCES_UNSUBSCRIBE)?;
@@ -122,8 +149,9 @@ impl Client {
     /// warn every client using it where it isn't.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] on `2026-07-28`, or if the server never
-    /// declared `logging`; otherwise propagates RPC failures.
+    /// [`ClientError::Unsupported`] on `2026-07-28`, or
+    /// [`ClientError::CapabilityMissing`] if the server never declared
+    /// `logging`; otherwise propagates RPC failures.
     pub async fn set_level(&self, level: LogLevel) -> ClientResult<()> {
         self.require_stateful(
             request::LOGGING_SET_LEVEL,
@@ -186,8 +214,8 @@ impl Client {
     /// task's input requests over the ordinary server→client channel instead.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] before `2026-07-28`; otherwise propagates RPC
-    /// failures (`-32602` for an unknown task).
+    /// [`ClientError::Unsupported`] before `2026-07-28`; otherwise propagates
+    /// RPC failures (`-32602` for an unknown task).
     pub async fn task_update(
         &self,
         task_id: &str,
@@ -226,7 +254,7 @@ impl Client {
     /// cursor yourself.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] on `2026-07-28`; otherwise propagates RPC
+    /// [`ClientError::Unsupported`] on `2026-07-28`; otherwise propagates RPC
     /// failures (`-32601` if the server has no Tasks support).
     pub async fn task_list(&self, cursor: Option<&str>) -> ClientResult<TaskPage> {
         self.require_stateful(
@@ -323,9 +351,9 @@ impl Client {
                 }
                 Some("cancelled") => {
                     guard.disarm();
-                    return Err(ClientError::Protocol(format!(
-                        "task {task_id} was cancelled"
-                    )));
+                    return Err(ClientError::TaskCancelled {
+                        task_id: task_id.clone(),
+                    });
                 }
                 Some("input_required") => {
                     let handler = &match input {
@@ -333,9 +361,16 @@ impl Client {
                         None => self.handler.clone(),
                     };
                     if !handler.has_request_handlers() {
-                        return Err(ClientError::Protocol(
-                            "task requires input but the client registered no handler".into(),
-                        ));
+                        return Err(ClientError::InputHandler {
+                            key: task_id.clone(),
+                            method: "task input".to_owned(),
+                            source: Box::new(turbomcp_core::JsonRpcError {
+                                code: turbomcp_core::codes::METHOD_NOT_FOUND,
+                                message: "task requires input but the client registered no handler"
+                                    .to_owned(),
+                                data: None,
+                            }),
+                        });
                     }
                     // Answer each outstanding request exactly once (the spec
                     // has clients dedup keys across consecutive polls; keys
@@ -375,11 +410,12 @@ impl Client {
                             )
                             .await
                             .map_err(|_| ClientError::Timeout)?
-                            .map_err(|e| {
-                                ClientError::Protocol(format!(
-                                    "input handler for `{key}` ({req_method}) failed: {}",
-                                    e.message
-                                ))
+                            .map_err(|source| {
+                                ClientError::InputHandler {
+                                    key: key.clone(),
+                                    method: req_method.to_owned(),
+                                    source: Box::new(source),
+                                }
                             })?;
                             answered.insert(key.clone());
                             responses.insert(key.clone(), answer);
@@ -462,9 +498,9 @@ impl Client {
                 }
                 Some("cancelled") => {
                     guard.disarm();
-                    return Err(ClientError::Protocol(format!(
-                        "task {task_id} was cancelled"
-                    )));
+                    return Err(ClientError::TaskCancelled {
+                        task_id: task_id.clone(),
+                    });
                 }
                 Some("input_required") if early.is_none() => {
                     early = Some(Box::pin(self.task_result(&task_id, input)));
@@ -634,9 +670,17 @@ impl Client {
                     None => self.handler.clone(),
                 };
                 if !handlers.has_request_handlers() {
-                    return Err(ClientError::Protocol(
-                        "server requires input (MRTR) but the client registered no handler".into(),
-                    ));
+                    return Err(ClientError::InputHandler {
+                        key: String::new(),
+                        method: method.to_owned(),
+                        source: Box::new(turbomcp_core::JsonRpcError {
+                            code: turbomcp_core::codes::METHOD_NOT_FOUND,
+                            message:
+                                "server requires input (MRTR) but the client registered no handler"
+                                    .to_owned(),
+                            data: None,
+                        }),
+                    });
                 }
                 if requests.len() > MAX_INPUT_REQUESTS {
                     return Err(ClientError::Protocol(format!(
@@ -669,11 +713,10 @@ impl Client {
                         .await
                         .map_err(|_| ClientError::Timeout)?
                         .map(|answer| (key.clone(), answer))
-                        .map_err(|e| {
-                            ClientError::Protocol(format!(
-                                "input handler for `{key}` ({req_method}) failed: {}",
-                                e.message
-                            ))
+                        .map_err(|source| ClientError::InputHandler {
+                            key: key.clone(),
+                            method: req_method.to_owned(),
+                            source: Box::new(source),
                         })
                     }
                 }))
@@ -695,9 +738,9 @@ impl Client {
                 params.insert("requestState".into(), state.clone());
             }
         }
-        Err(ClientError::Protocol(format!(
-            "MRTR did not converge after {MAX_MRTR_ROUNDS} rounds"
-        )))
+        Err(ClientError::MrtrExhausted {
+            rounds: MAX_MRTR_ROUNDS,
+        })
     }
 
     /// Hand a result whose `resultType` a client extension claims to that
@@ -851,10 +894,14 @@ impl Client {
         let mut meta = options.checked_meta()?;
         if let Some(level) = options.log_level {
             if !self.version.is_stateless() {
-                return Err(ClientError::Protocol(format!(
-                    "a per-call log level needs 2026-07-28; this {} session sets its level with `set_level`",
-                    self.version.as_str()
-                )));
+                return Err(ClientError::Unsupported {
+                    method: "notifications/message".to_owned(),
+                    revision: self.version.clone(),
+                    instead: format!(
+                        "a per-call log level needs 2026-07-28; this {} session sets its level with `set_level`",
+                        self.version.as_str()
+                    ),
+                });
             }
             meta.insert(keys::LOG_LEVEL.into(), json!(level));
         }

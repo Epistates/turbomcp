@@ -169,8 +169,10 @@ impl ClientBuilder {
         Ok(self)
     }
 
-    /// Declare participation in an extension (`2026-07-28` `extensions`
-    /// capability); older wires have no such field and drop it.
+    /// Declare participation in an extension (`capabilities.extensions`).
+    /// `2026-07-28` carries this natively; `2025-11-25` carries it as an
+    /// extension extra for hosts (MCP Apps in particular) that negotiate
+    /// extensions there. `2025-06-18` has no extension capability and drops it.
     ///
     /// # Panics
     /// If `id` doesn't follow the `_meta` key naming rules with a prefix
@@ -339,8 +341,8 @@ impl ClientBuilder {
     /// ready [`Client`].
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] if no supported version could be negotiated, or
-    /// the underlying connection/handshake failure.
+    /// [`ClientError::VersionNegotiation`] if no supported version could be
+    /// negotiated, or the underlying connection/handshake failure.
     pub async fn connect<T>(self, transport: T) -> ClientResult<Client>
     where
         T: Transport,
@@ -437,7 +439,7 @@ impl ClientBuilder {
     /// The modern, stateless handshake: a single `server/discover`.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] when the server answers but its
+    /// [`ClientError::VersionNegotiation`] when the server answers but its
     /// `supportedVersions` doesn't include the version this client speaks
     /// statelessly. `server/discover` is version-agnostic — a server that
     /// serves only stateful revisions still answers it — so a successful
@@ -456,9 +458,15 @@ impl ClientBuilder {
                 .filter_map(Value::as_str)
                 .any(|v| v == version.as_str())
         {
-            return Err(ClientError::Protocol(format!(
-                "server does not serve `{version}` (it lists {supported:?})"
-            )));
+            return Err(ClientError::VersionNegotiation {
+                method: request::DISCOVER.to_owned(),
+                requested: version,
+                supported: supported
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ProtocolVersion::from_wire)
+                    .collect(),
+            });
         }
 
         Ok(Handshake::from_result(version, &result))
@@ -526,9 +534,11 @@ impl ClientBuilder {
         {
             return Ok(None);
         }
-        Err(ClientError::Protocol(format!(
-            "server serves {listed:?}, none of which this client speaks"
-        )))
+        Err(ClientError::VersionNegotiation {
+            method: request::DISCOVER.to_owned(),
+            requested: ProtocolVersion::LATEST,
+            supported: listed,
+        })
     }
 
     /// One `server/discover`, retried once if the server says the version is
@@ -572,9 +582,9 @@ impl ClientBuilder {
     /// The legacy, stateful handshake: `initialize` then `notifications/initialized`.
     ///
     /// # Errors
-    /// [`ClientError::Protocol`] when the server answers a version this build
-    /// cannot speak — the lifecycle spec's instruction in that case is to
-    /// disconnect, not to keep talking.
+    /// [`ClientError::VersionNegotiation`] when the server answers a version
+    /// this build cannot speak — the lifecycle spec's instruction in that case
+    /// is to disconnect, not to keep talking.
     pub(super) async fn legacy_handshake(&self, conn: &Connection) -> ClientResult<Handshake> {
         let requested = ProtocolVersion::V2025_11_25;
         let params = json!({
@@ -595,11 +605,11 @@ impl ClientBuilder {
             .and_then(Value::as_str)
             .map_or_else(|| requested.clone(), ProtocolVersion::from_wire);
         if !ProtocolVersion::SUPPORTED_STATEFUL.contains(&negotiated) {
-            return Err(ClientError::Protocol(format!(
-                "server negotiated `{negotiated}`, which this client cannot speak \
-                 over the `initialize` handshake (it serves {:?})",
-                ProtocolVersion::SUPPORTED_STATEFUL,
-            )));
+            return Err(ClientError::VersionNegotiation {
+                method: request::INITIALIZE.to_owned(),
+                requested,
+                supported: vec![negotiated],
+            });
         }
 
         // Per the lifecycle spec, the client confirms readiness before issuing
@@ -653,9 +663,11 @@ pub(super) fn probe_error(error: ClientError) -> ClientResult<Option<Handshake>>
             {
                 return Ok(None);
             }
-            return Err(ClientError::Protocol(format!(
-                "server serves {supported:?}, none of which this client speaks"
-            )));
+            return Err(ClientError::VersionNegotiation {
+                method: request::DISCOVER.to_owned(),
+                requested: ProtocolVersion::LATEST,
+                supported,
+            });
         }
         if matches!(
             rpc.code,

@@ -80,7 +80,7 @@ where
     // slot: by a call that runs on after its client leaves too, so one
     // caller's abandoned calls can't fill the pool.
     let client = client_key(subject.as_deref(), client_ip);
-    match state.request_budget.admit(client.clone()) {
+    match streams::charge(&state.request_budget, client.clone(), "requests in flight") {
         Ok(share) => admission.charge(share),
         Err(rejection) => return *rejection,
     }
@@ -469,7 +469,7 @@ where
 {
     // The slot is taken before the listen is dispatched, so a refused stream
     // never subscribes.
-    let slot = match state.stream_budget.admit(client) {
+    let slot = match streams::admit(&state.stream_budget, client, "open streams") {
         Ok(slot) => slot,
         Err(rejection) => return *rejection,
     };
@@ -906,7 +906,7 @@ where
     });
     let unprimed = session_version == Some(ProtocolVersion::V2025_06_18);
     let client = client_key(subject.as_deref(), client_ip);
-    let slot = match state.stream_budget.admit(client.clone()) {
+    let slot = match streams::admit(&state.stream_budget, client.clone(), "open streams") {
         Ok(slot) => slot,
         Err(rejection) => return *rejection,
     };
@@ -1080,7 +1080,7 @@ pub(super) async fn resumable_get<S>(
                             break;
                         }
                     } else {
-                        match detached_budget.admit(client.clone()) {
+                        match streams::admit(&detached_budget, client.clone(), "detached streams") {
                             Ok(place) => detached = Some((tokio::time::Instant::now(), place)),
                             // No room to wait for a resume.
                             Err(_) => break,
@@ -1161,13 +1161,11 @@ where
         .await
     {
         Ok(true) => {
-            state.resumable.terminate_session(sid);
             state.streams.close(sid);
-            if let Some(store) = &state.event_store
-                && let Err(e) = store.forget_session(sid).await
-            {
-                tracing::warn!(error = %e, "could not drop a deleted session's events");
-            }
+            state
+                .resumable
+                .terminate_session(sid, state.event_store.as_deref())
+                .await;
             StatusCode::NO_CONTENT.into_response()
         }
         // Unknown/already-terminated session: the spec maps this to 404 so the

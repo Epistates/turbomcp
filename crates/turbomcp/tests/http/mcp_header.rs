@@ -128,7 +128,7 @@ async fn typed_client_mirrors_marked_param_to_header() {
     .expect("connect");
 
     // list_tools teaches the client that `region` is a #[mcp_header] param.
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     assert!(tools.tools.iter().any(|t| t.name == "locate"));
 
     // call_tool now mirrors `region` to Mcp-Param-region (value also in body);
@@ -136,7 +136,11 @@ async fn typed_client_mirrors_marked_param_to_header() {
     let mut args = Map::new();
     args.insert("city".into(), json!("SF"));
     args.insert("region".into(), json!("us-west"));
-    let result = client.call_tool("locate", args).await.expect("call_tool");
+    let result = client
+        .call_tool("locate")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     assert!(
         matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "SF@us-west")
     );
@@ -157,18 +161,26 @@ async fn an_optional_header_param_is_listed_and_mirrored() {
     .await
     .expect("connect");
 
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     assert!(tools.tools.iter().any(|t| t.name == "locate_in"));
 
     let mut args = Map::new();
     args.insert("city".into(), json!("SF"));
     args.insert("zone".into(), json!("west"));
-    let result = client.call_tool("locate_in", args).await.expect("mirrored");
+    let result = client
+        .call_tool("locate_in")
+        .arguments(args)
+        .await
+        .expect("mirrored");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "SF@west"));
 
     let mut args = Map::new();
     args.insert("city".into(), json!("SF"));
-    let result = client.call_tool("locate_in", args).await.expect("omitted");
+    let result = client
+        .call_tool("locate_in")
+        .arguments(args)
+        .await
+        .expect("omitted");
     assert!(
         matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "SF@anywhere")
     );
@@ -187,7 +199,7 @@ async fn a_64_bit_header_param_round_trips_within_the_safe_range() {
     )
     .await
     .expect("connect");
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     let shard = tools.tools.iter().find(|t| t.name == "shard").unwrap();
     let max_safe: u64 = (1 << 53) - 1;
     assert_eq!(
@@ -197,7 +209,7 @@ async fn a_64_bit_header_param_round_trips_within_the_safe_range() {
     let call = |id: u64| {
         let mut args = Map::new();
         args.insert("id".into(), json!(id));
-        client.call_tool("shard", args)
+        client.call_tool("shard").arguments(args)
     };
     let result = call(max_safe).await.expect("call_tool");
     assert_eq!(

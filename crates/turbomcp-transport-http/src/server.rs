@@ -12,7 +12,7 @@ mod service;
 mod sse;
 mod streams;
 mod validate;
-#[cfg(any(feature = "websocket", feature = "websocket-server"))]
+#[cfg(feature = "websocket-server")]
 mod websocket;
 
 pub use config::{HttpConfig, SsePolling};
@@ -20,7 +20,7 @@ pub use resume::{EventFuture, EventStore, EventStoreError, InMemoryEventStore, S
 pub use service::{BoxError, HttpBody, HttpService};
 mod handlers;
 use handlers::{health, mcp_delete, mcp_get, mcp_post, resource_metadata};
-#[cfg(any(feature = "websocket", feature = "websocket-server"))]
+#[cfg(feature = "websocket-server")]
 pub use websocket::WebSocketConfig;
 
 use std::net::SocketAddr;
@@ -47,8 +47,9 @@ use turbomcp_service::spi::{
     SessionStreams, call_catching_panics, close_then_shut_down, ready_catching_panics,
 };
 use turbomcp_service::{
-    AsyncRateLimiter, CancellationToken, HttpAuthenticator, McpService, NetworkFacts, Peer,
-    ProtocolError, RateKey, ScopeChallenge, Serve, ServerHandle, SessionTerminator,
+    AsyncRateLimiter, BudgetSlot, CancellationToken, HttpAuthenticator, KeyedBudget, McpService,
+    NetworkFacts, Peer, ProtocolError, RateKey, ScopeChallenge, Serve, ServerHandle,
+    SessionTerminator,
 };
 
 use config::{HostPolicy, OriginPolicy, RESOURCE_METADATA_PATH};
@@ -65,7 +66,7 @@ use reject::{
     unknown_event_rejection, unsupported_media_type_rejection, version_header_rejection,
 };
 use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, empty_stream, request_stream, sse_response};
-use streams::{StreamBudget, StreamSlot};
+use streams::StreamSlot;
 use turbomcp_service::spi::{Admission, StreamGuard};
 use validate::{
     declared_version, message_has_version, request_id, validate_request_headers, version_header,
@@ -123,9 +124,10 @@ struct HttpShared<S> {
     /// (for listen streams, the RC's server-side subscription close).
     shutdown: CancellationToken,
     /// What open long-lived streams may hold.
-    stream_budget: StreamBudget,
-    /// Each caller's share of the request admission pool.
-    request_budget: StreamBudget,
+    stream_budget: KeyedBudget<RateKey>,
+    /// The request admission pool: every request's place, and each caller's
+    /// share of it.
+    request_budget: KeyedBudget<RateKey>,
     /// Every request's call, each on a task of its own; graceful shutdown
     /// waits for them.
     calls: TaskTracker,
@@ -139,7 +141,7 @@ struct HttpShared<S> {
     detached_stream_ttl: Duration,
     /// What resumable `GET` streams with no connection attached may hold
     /// while they wait to be resumed.
-    detached_budget: StreamBudget,
+    detached_budget: KeyedBudget<RateKey>,
     /// Maximum POST request body bytes, enforced *after* auth and rate limits.
     max_body_bytes: usize,
 }
@@ -229,14 +231,17 @@ impl<S> HttpState<S> {
             streams: SessionStreams::new(),
             supported_versions: supported_versions.into(),
             shutdown: config.shutdown.clone(),
-            stream_budget: StreamBudget::new(config.max_streams, config.max_streams_per_client),
-            request_budget: StreamBudget::requests(config.max_in_flight_per_client),
+            stream_budget: KeyedBudget::new(config.max_streams, config.max_streams_per_client),
+            request_budget: KeyedBudget::new(
+                config.max_concurrent_requests,
+                config.max_in_flight_per_client,
+            ),
             calls: config.calls.clone(),
             event_store: config.event_store.clone(),
             resumable: resume::ResumableStreams::default(),
             sse_polling: config.sse_polling,
             detached_stream_ttl: config.detached_stream_ttl,
-            detached_budget: StreamBudget::new(
+            detached_budget: KeyedBudget::new(
                 config.max_detached_streams,
                 config.max_streams_per_client,
             ),
@@ -249,7 +254,7 @@ impl<S> HttpState<S> {
 fn routes<H: ServerHandle>(server: H, state: HttpState<H::Service>, config: &HttpConfig) -> Router {
     let server_info = server.server_info();
     let supported_for_card = Arc::clone(&state.supported_versions);
-    let admission = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_requests));
+    let request_budget = state.request_budget.clone();
     let request_timeout = config.request_timeout;
     let ip_rate_limiter = config.ip_rate_limiter.clone();
     let health_path = config.health_path.clone();
@@ -281,16 +286,13 @@ fn routes<H: ServerHandle>(server: H, state: HttpState<H::Service>, config: &Htt
     if let Some(path) = &config.health_path {
         app = app.route(path, axum::routing::get(health::<H::Service>));
     }
-    #[cfg_attr(
-        not(any(feature = "websocket", feature = "websocket-server")),
-        allow(unused_mut)
-    )]
+    #[cfg_attr(not(feature = "websocket-server"), allow(unused_mut))]
     let mut app = app.with_state(state.clone());
-    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     if let Some(ws) = &config.websocket {
         app = app.merge(websocket::routes(server, state, config, ws));
     }
-    #[cfg(not(any(feature = "websocket", feature = "websocket-server")))]
+    #[cfg(not(feature = "websocket-server"))]
     drop((server, state));
     let app = match config.origins.cors_layer() {
         Some(cors) => app.layer(cors),
@@ -304,7 +306,7 @@ fn routes<H: ServerHandle>(server: H, state: HttpState<H::Service>, config: &Htt
     };
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let admission = admission.clone();
+            let request_budget = request_budget.clone();
             let ip_rate_limiter = ip_rate_limiter.clone();
             let health_path = health_path.clone();
             let gate_proxies = Arc::clone(&gate_proxies);
@@ -327,9 +329,9 @@ fn routes<H: ServerHandle>(server: H, state: HttpState<H::Service>, config: &Htt
                         return too_many_requests(retry_after);
                     }
                     let request = axum::extract::Request::from_parts(parts, body);
-                    admit(admission, request_timeout, request, next).await
+                    admit(request_budget, request_timeout, request, next).await
                 } else {
-                    admit(admission, request_timeout, request, next).await
+                    admit(request_budget, request_timeout, request, next).await
                 }
             }
         },
@@ -359,13 +361,18 @@ fn card_routes(
 /// response is a long-lived stream with a slot of its own (see
 /// [`Admission`]).
 async fn admit(
-    admission: Arc<tokio::sync::Semaphore>,
+    request_budget: KeyedBudget<RateKey>,
     request_timeout: Duration,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let Ok(permit) = admission.try_acquire_owned() else {
-        return service_unavailable("too many requests in flight on this endpoint");
+    let permit = match request_budget.try_acquire_global() {
+        Ok(Some(permit)) => permit,
+        // The request budget always has a global half; a per-key-only one
+        // here would be a construction bug.
+        Ok(None) | Err(_) => {
+            return service_unavailable("too many requests in flight on this endpoint");
+        }
     };
     let slot = Admission::new(permit);
     request.extensions_mut().insert(slot.clone());
@@ -521,7 +528,7 @@ impl Deadline {
 #[derive(Clone)]
 struct Remaining {
     calls: TaskTracker,
-    #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     websocket: Option<websocket::WebSocketConfig>,
 }
 
@@ -529,7 +536,7 @@ impl Remaining {
     fn of(config: &HttpConfig) -> Self {
         Self {
             calls: config.calls.clone(),
-            #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+            #[cfg(feature = "websocket-server")]
             websocket: config.websocket.clone(),
         }
     }
@@ -546,7 +553,7 @@ impl Remaining {
                 "requests still running at the end of the shutdown deadline"
             );
         }
-        #[cfg(any(feature = "websocket", feature = "websocket-server"))]
+        #[cfg(feature = "websocket-server")]
         if let Some(websocket) = &self.websocket {
             websocket.drained_by(deadline).await;
         }
@@ -561,10 +568,8 @@ struct Limits {
     header_read_timeout: std::time::Duration,
 }
 
-/// How many connections each client has open.
-type ConnectionCounts = Arc<parking_lot::Mutex<std::collections::HashMap<RateKey, usize>>>;
-
-/// Open connections per client, each counted until it closes.
+/// Open connections per client, each counted until it closes, under the same
+/// [`KeyedBudget`] the endpoint's streams and requests use.
 ///
 /// A client is its address as every per-client limit counts it
 /// ([`RateKey::client`]: an IPv6 address by its `/64`, which one host can
@@ -573,57 +578,45 @@ type ConnectionCounts = Arc<parking_lot::Mutex<std::collections::HashMap<RateKey
 /// address it forwards. Counting it as one capped the whole server at the
 /// per-IP limit, with the proxy dropping the rest.
 #[derive(Clone)]
-struct PerIpConnections {
-    counts: ConnectionCounts,
+struct ConnectionBudget {
+    budget: KeyedBudget<RateKey>,
     trusted_proxies: Arc<[IpNet]>,
 }
 
-/// One connection's place in [`PerIpConnections`], given back when it
-/// closes. A trusted proxy's connection holds none.
-struct IpConnGuard {
-    counted: Option<(ConnectionCounts, RateKey)>,
-}
-
-impl Drop for IpConnGuard {
-    fn drop(&mut self) {
-        let Some((counts, client)) = self.counted.take() else {
-            return;
-        };
-        let mut map = counts.lock();
-        if let Some(n) = map.get_mut(&client) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                map.remove(&client);
-            }
-        }
-    }
-}
-
-impl PerIpConnections {
-    fn new(trusted_proxies: Arc<[IpNet]>) -> Self {
+impl ConnectionBudget {
+    fn new(global: usize, per_client: usize, trusted_proxies: Arc<[IpNet]>) -> Self {
         Self {
-            counts: Arc::default(),
+            budget: KeyedBudget::new(global, per_client),
             trusted_proxies,
         }
     }
 
+    /// The endpoint-wide place, waited for before accepting.
+    async fn acquire_global(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.budget.acquire_global().await
+    }
+
     /// A place for one more connection from `peer`, or `None` when its
-    /// client already has `limit` open.
-    fn try_acquire(&self, peer: std::net::IpAddr, limit: usize) -> Option<IpConnGuard> {
+    /// client already has its share. A trusted proxy holds only the global
+    /// place.
+    fn admit(
+        &self,
+        peer: std::net::IpAddr,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Option<BudgetSlot<RateKey>> {
         let peer = peer.to_canonical();
-        if self.trusted_proxies.iter().any(|net| net.contains(&peer)) {
-            return Some(IpConnGuard { counted: None });
-        }
-        let client = RateKey::client(peer);
-        let mut map = self.counts.lock();
-        let count = map.entry(client.clone()).or_insert(0);
-        if *count >= limit {
-            return None;
-        }
-        *count += 1;
-        Some(IpConnGuard {
-            counted: Some((Arc::clone(&self.counts), client)),
-        })
+        let client = if self.trusted_proxies.iter().any(|net| net.contains(&peer)) {
+            RateKey::Global
+        } else {
+            RateKey::client(peer)
+        };
+        self.budget.admit_with_global(client, permit).ok()
+    }
+
+    #[cfg(test)]
+    fn try_admit(&self, peer: std::net::IpAddr) -> Option<BudgetSlot<RateKey>> {
+        let permit = self.budget.try_acquire_global().ok()?;
+        self.admit(peer, permit)
     }
 }
 
@@ -762,8 +755,11 @@ async fn accept(
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use tower::ServiceExt as _;
 
-    let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
-    let per_ip = PerIpConnections::new(Arc::clone(&limits.trusted_proxies));
+    let connections_budget = ConnectionBudget::new(
+        limits.connections,
+        limits.connections_per_ip,
+        Arc::clone(&limits.trusted_proxies),
+    );
     let connections = TaskTracker::new();
     // Auto HTTP/1.1 + HTTP/2: browsers and HTTP/2 clients multiplex SSE,
     // `subscriptions/listen`, and POSTs over one connection without hitting
@@ -776,10 +772,8 @@ async fn accept(
         .timer(TokioTimer::new())
         .keep_alive_interval(Some(H2_KEEPALIVE_INTERVAL));
     loop {
-        let slot = tokio::select! {
-            slot = Arc::clone(&slots).acquire_owned() => {
-                slot.expect("the connection semaphore is never closed")
-            }
+        let global = tokio::select! {
+            global = connections_budget.acquire_global() => global,
             () = shutdown.cancelled() => break,
         };
         let (tcp, peer) = tokio::select! {
@@ -803,10 +797,9 @@ async fn accept(
             },
             () = shutdown.cancelled() => break,
         };
-        let Some(ip_guard) = per_ip.try_acquire(peer.ip(), limits.connections_per_ip) else {
+        let Some(connection_slot) = connections_budget.admit(peer.ip(), global) else {
             tracing::debug!(%peer, limit = limits.connections_per_ip, "per-IP connection cap reached; closing");
             drop(tcp);
-            drop(slot);
             continue;
         };
         // Small SSE events shouldn't wait on Nagle's algorithm.
@@ -839,8 +832,7 @@ async fn accept(
         connections.spawn(async move {
             use tokio::io::AsyncReadExt as _;
 
-            let _ip_guard = ip_guard;
-            let _slot = slot;
+            let _connection_slot = connection_slot;
             // `auto::Builder` buffers/reads the 24-byte HTTP/2 cleartext preface
             // before handing off to `http1` (where `header_read_timeout` lives).
             // Bound the protocol-detection phase here so a 0-byte or
@@ -959,27 +951,26 @@ mod tests {
     /// rotating through its `/64`.
     #[test]
     fn connections_are_counted_per_client_and_a_trusted_proxy_is_not() {
-        let per_ip = PerIpConnections::new(Arc::from(["10.0.0.0/8".parse::<IpNet>().unwrap()]));
-        let _held = per_ip.try_acquire(ip("2001:db8:1:2::1"), 1).unwrap();
-        assert!(per_ip.try_acquire(ip("2001:db8:1:2::2"), 1).is_none());
-        assert!(per_ip.try_acquire(ip("2001:db8:1:3::1"), 1).is_some());
+        let per_ip =
+            ConnectionBudget::new(16, 1, Arc::from(["10.0.0.0/8".parse::<IpNet>().unwrap()]));
+        let _held = per_ip.try_admit(ip("2001:db8:1:2::1")).unwrap();
+        assert!(per_ip.try_admit(ip("2001:db8:1:2::2")).is_none());
+        assert!(per_ip.try_admit(ip("2001:db8:1:3::1")).is_some());
 
-        let v4 = per_ip.try_acquire(ip("203.0.113.7"), 1).unwrap();
+        let v4 = per_ip.try_admit(ip("203.0.113.7")).unwrap();
         assert!(
-            per_ip.try_acquire(ip("::ffff:203.0.113.7"), 1).is_none(),
+            per_ip.try_admit(ip("::ffff:203.0.113.7")).is_none(),
             "an IPv4-mapped peer is its IPv4 client"
         );
         drop(v4);
-        assert!(per_ip.try_acquire(ip("203.0.113.7"), 1).is_some());
+        assert!(per_ip.try_admit(ip("203.0.113.7")).is_some());
 
         let _proxied: Vec<_> = (0..10)
-            .map(|_| per_ip.try_acquire(ip("10.1.2.3"), 1).unwrap())
+            .map(|_| per_ip.try_admit(ip("10.1.2.3")).unwrap())
             .collect();
-        assert!(
-            !per_ip
-                .counts
-                .lock()
-                .contains_key(&RateKey::client(ip("10.1.2.3"))),
+        assert_eq!(
+            per_ip.budget.open(&RateKey::client(ip("10.1.2.3"))),
+            0,
             "nothing is counted for the proxy"
         );
     }

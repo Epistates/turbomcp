@@ -29,13 +29,10 @@ fn public_error_types_satisfy_the_error_bound() {
     #[cfg(feature = "client")]
     {
         assert_error::<turbomcp::client::ClientError>();
-        #[cfg(any(feature = "http", feature = "http-client"))]
+        #[cfg(feature = "http-client")]
         assert_error::<turbomcp::client::HttpClientError>();
     }
-    #[cfg(all(
-        feature = "client",
-        any(feature = "websocket", feature = "websocket-client")
-    ))]
+    #[cfg(all(feature = "client", feature = "websocket-client"))]
     assert_error::<turbomcp::client::WsError>();
     #[cfg(feature = "auth")]
     assert_error::<turbomcp_auth::AuthError>();
@@ -62,7 +59,7 @@ fn types_users_hold_are_debug() {
         assert_debug::<turbomcp::client::Client>();
         assert_debug::<turbomcp::client::ClientBuilder>();
         assert_debug::<turbomcp_client::Connection>();
-        #[cfg(any(feature = "http", feature = "http-client"))]
+        #[cfg(feature = "http-client")]
         assert_debug::<turbomcp::client::HttpClientTransport>();
     }
     #[cfg(feature = "ext-tasks")]

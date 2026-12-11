@@ -12,7 +12,7 @@
 //!
 //! The client speaks to any [`Transport`]. The
 //! Streamable HTTP one is `turbomcp-transport-http`'s `HttpClientTransport`
-//! (feature `client`), next to the server half of the same protocol.
+//! (feature `http-client`), next to the server half of the same protocol.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -41,13 +41,16 @@ pub use turbomcp_core::{
 pub use turbomcp_protocol::neutral;
 pub use turbomcp_service::Transport;
 
-pub use client::{Client, ClientBuilder, ConnectMode};
+pub use client::{
+    CallToolAsRequest, CallToolRequest, Client, ClientBuilder, CompleteRequest, ConnectMode,
+    GetPromptRequest, ListPromptsRequest, ListResourceTemplatesRequest, ListResourcesRequest,
+    ListToolsRequest, RawRequest, ReadResourceRequest,
+};
 pub use connection::{Connection, DEFAULT_REQUEST_TIMEOUT};
-pub use error::{ClientError, ClientResult};
+pub use error::{ClientError, ClientResult, PaginationFailure};
 pub use extension::ClientExtension;
 pub use handler::{
-    ClientHandlers, ElicitationHandler, HandlerContext, NotificationHandler, RootsHandler,
-    SamplingHandler,
+    ElicitationHandler, HandlerContext, NotificationHandler, RootsHandler, SamplingHandler,
 };
 pub use observe::{
     ClosedSession, InboundRequest, InboundScope, OutboundRequest, RequestObserver, RequestScope,

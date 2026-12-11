@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use turbomcp_core::{
-    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpError, McpResult, ObservedHeaders,
-    ProtocolVersion, RequestContext, RequestId, SessionId, meta,
+    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpError, McpErrorKind, McpResult,
+    ObservedHeaders, ProtocolVersion, RequestContext, RequestId, SessionId, meta,
 };
 use turbomcp_protocol::v2025_06_18::types as v0618;
 use turbomcp_protocol::v2025_11_25::types as legacy;
@@ -43,6 +43,7 @@ use super::{
     Shared, argument_at, collect_header_params, declares_header_params, error_response_for,
     ok_value,
 };
+use crate::extension;
 use crate::subscriptions::Route;
 
 /// The context a list request's handler gets: `ctx`, carrying the cache
@@ -212,6 +213,41 @@ where
     })
 }
 
+/// Run the extensions' list transforms after visibility and before the cache
+/// policy is finalized. `transform` receives the neutral result by value so it
+/// can mutate the entries its extension owns and hand the result back.
+fn with_extension_list_transform<N>(
+    fut: Option<BoxFuture<'static, Result<N, McpError>>>,
+    shared: &Shared,
+    version: &ProtocolVersion,
+    ctx: &RequestContext,
+    transform: impl FnOnce(
+        N,
+        Arc<Vec<Arc<dyn crate::extension::Extension>>>,
+        ProtocolVersion,
+        RequestContext,
+    ) -> BoxFuture<'static, Result<N, McpError>>
+    + Send
+    + 'static,
+) -> Option<BoxFuture<'static, Result<N, McpError>>>
+where
+    N: Send + 'static,
+{
+    if shared.extensions.is_empty() {
+        return fut;
+    }
+    let extensions = Arc::clone(&shared.extensions);
+    let version = version.clone();
+    let ctx = ctx.clone();
+    fut.map(|f| {
+        async move {
+            let result = f.await?;
+            transform(result, extensions, version, ctx).await
+        }
+        .boxed()
+    })
+}
+
 /// What a call is addressing, for the pre-dispatch visibility check.
 enum Component<'a> {
     Resource(&'a str),
@@ -251,7 +287,7 @@ pub(crate) fn check_header_mirrors(
     for param in declared {
         let header = &param.header;
         let mismatch = |why: &str| {
-            Err(McpError::HeaderMismatch(format!(
+            Err(McpError::header_mismatch(format!(
                 "Mcp-Param-{header} {why}"
             )))
         };
@@ -529,8 +565,10 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             // Core Tasks (`2025-11-25`) advertise each tool's `taskSupport`.
             let task_support = (W::VERSION.has_core_tasks() && shared.tasks.is_some())
                 .then_some(shared.undeclared_tasks);
-            let clamp = shared.visibility.is_some();
+            let extension_clamp = extension::caller_specific_lists(&shared.extensions, &W::VERSION);
+            let clamp = shared.visibility.is_some() || extension_clamp;
             let list_ctx = list_context(&ctx, shared.cache.tools_list, clamp);
+            let transform_params = list_params.clone();
             let fut = router
                 .dispatch_list_tools(server, ListToolsContext::new(list_ctx), list_params)
                 .map(|fut| match task_support {
@@ -542,6 +580,25 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     None => fut,
                 });
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_tools);
+            let fut = with_extension_list_transform(
+                fut,
+                shared,
+                &W::VERSION,
+                &ctx,
+                move |mut result, extensions, version, ctx| {
+                    Box::pin(async move {
+                        extension::transform_tools(
+                            &extensions,
+                            &version,
+                            &mut result.tools,
+                            &transform_params,
+                            &ctx,
+                        )
+                        .await?;
+                        Ok(result)
+                    })
+                },
+            );
             let fut = with_cache_default(fut, shared.cache.tools_list, clamp);
             finish::<_, W::ListTools>(id, method, &W::VERSION, fut).await
         }
@@ -562,18 +619,52 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             .await
         }
         methods::request::RESOURCES_LIST => {
-            let clamp = shared.visibility.is_some();
+            let extension_resources =
+                extension::contributes_resources_for(&shared.extensions, &W::VERSION);
+            let clamp = shared.visibility.is_some()
+                || extension::caller_specific_lists(&shared.extensions, &W::VERSION);
+            let transform_params = list_params.clone();
             let fut = router.dispatch_list_resources(
                 server,
                 ListResourcesContext::new(list_context(&ctx, shared.cache.resources_list, clamp)),
                 list_params,
             );
+            let fut = match fut {
+                Some(fut) => Some(fut),
+                None if extension_resources => {
+                    Some(async { Ok(neutral::ListResourcesResult::default()) }.boxed())
+                }
+                None => None,
+            };
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_resources);
+            let fut = with_extension_list_transform(
+                fut,
+                shared,
+                &W::VERSION,
+                &ctx,
+                move |mut result, extensions, version, ctx| {
+                    Box::pin(async move {
+                        extension::transform_resources(
+                            &extensions,
+                            &version,
+                            &mut result.resources,
+                            &transform_params,
+                            &ctx,
+                        )
+                        .await?;
+                        Ok(result)
+                    })
+                },
+            );
             let fut = with_cache_default(fut, shared.cache.resources_list, clamp);
             finish::<_, W::ListResources>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_TEMPLATES_LIST => {
-            let clamp = shared.visibility.is_some();
+            let extension_resources =
+                extension::contributes_resources_for(&shared.extensions, &W::VERSION);
+            let clamp = shared.visibility.is_some()
+                || extension::caller_specific_lists(&shared.extensions, &W::VERSION);
+            let transform_params = list_params.clone();
             let fut = router.dispatch_list_resource_templates(
                 server,
                 ListResourceTemplatesContext::new(list_context(
@@ -583,18 +674,93 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                 )),
                 list_params,
             );
+            let fut = match fut {
+                Some(fut) => Some(fut),
+                None if extension_resources => {
+                    Some(async { Ok(neutral::ListResourceTemplatesResult::default()) }.boxed())
+                }
+                None => None,
+            };
             let fut = with_visibility(fut, shared, &ctx, visibility::filter_resource_templates);
+            let fut = with_extension_list_transform(
+                fut,
+                shared,
+                &W::VERSION,
+                &ctx,
+                move |mut result, extensions, version, ctx| {
+                    Box::pin(async move {
+                        extension::transform_resource_templates(
+                            &extensions,
+                            &version,
+                            &mut result.resource_templates,
+                            &transform_params,
+                            &ctx,
+                        )
+                        .await?;
+                        Ok(result)
+                    })
+                },
+            );
             let fut = with_cache_default(fut, shared.cache.resource_templates_list, clamp);
             finish::<_, W::ListResourceTemplates>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_READ => {
-            if !router.has_resources() {
-                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
-            }
             let params = match parse_read_resource_params(req.params.as_ref()) {
                 Ok(p) => p,
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
             };
+            let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
+                Ok(h) => h,
+                Err(e) => return error_response_for(id, &W::VERSION, &e),
+            };
+            let uri = params.uri.clone();
+            // A result that answered a retry depended on what the client was
+            // asked and said: "Results from requests that include
+            // `inputResponses` or `requestState` MUST NOT be cached", so it
+            // gets no lifetime, whatever the default.
+            let retried = req.params.as_ref().is_some_and(|p| {
+                p.get("inputResponses").is_some() || p.get("requestState").is_some()
+            });
+            // An extension that claims the URI owns the answer, before the
+            // core router decides resources are absent. It also bypasses the
+            // core visibility lookup: its own catalog policy decides.
+            if let Some(result) =
+                extension::read_resource(&shared.extensions, &W::VERSION, &params.uri, &ctx).await
+            {
+                let fut = async move {
+                    let mut read = result?;
+                    if read.contents.is_empty() {
+                        return Err(McpError::resource_not_found(uri));
+                    }
+                    if retried {
+                        *neutral::Cacheable::cache_policy_mut(&mut read) =
+                            Some(neutral::CachePolicy::NO_CACHE);
+                    }
+                    Ok(read)
+                }
+                .boxed();
+                // Only a client that declared the extension reaches this
+                // path; a shared cache must not hand its result to anyone else.
+                let fut = with_cache_default(Some(fut), shared.cache.resources_read, true);
+                return finish_mrtr::<_, W::ReadResource>(
+                    id,
+                    MrtrTurn {
+                        req,
+                        identity: &ctx.identity,
+                        version: &W::VERSION,
+                        handle: &handle,
+                        sealer,
+                        mrtr_enabled: W::MRTR,
+                    },
+                    fut,
+                )
+                .await;
+            }
+            if !router.has_resources()
+                && !extension::contributes_resources_for(&shared.extensions, &W::VERSION)
+            {
+                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
+            }
             if match hidden(
                 shared,
                 router,
@@ -613,18 +779,6 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     &McpError::resource_not_found(params.uri),
                 );
             }
-            let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
-                Ok(h) => h,
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            };
-            let uri = params.uri.clone();
-            // A result that answered a retry depended on what the client was
-            // asked and said: "Results from requests that include
-            // `inputResponses` or `requestState` MUST NOT be cached", so it
-            // gets no lifetime, whatever the default.
-            let retried = req.params.as_ref().is_some_and(|p| {
-                p.get("inputResponses").is_some() || p.get("requestState").is_some()
-            });
             let fut = router
                 .dispatch_read_resource(
                     server,
@@ -812,7 +966,10 @@ pub(super) async fn call_prepared_tool<S: McpServerCore, W: WireFamily>(
                     // could act on (capabilities are fixed at `initialize`),
                     // so a tool that needs one the client lacks reports it as
                     // a tool failure the model can read and route around.
-                    Err(McpError::MissingRequiredCapability(capability)) if !W::MRTR => {
+                    Err(e) if !W::MRTR => {
+                        let McpErrorKind::MissingRequiredCapability(capability) = e.kind() else {
+                            return Err(e);
+                        };
                         return Ok(neutral::CallToolResult::error(format!(
                             "this tool needs the client capability `{capability}`, which \
                              the client did not declare"
@@ -940,17 +1097,17 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
     shared
         .validators
         .input_for(&tool, arguments)
-        .map_err(|e| match e {
+        .map_err(|e| match e.kind() {
             // Arguments that miss the schema are a tool execution error the
             // model can read and correct (tools.mdx: "Input validation errors").
-            McpError::InvalidParams(_) => ok_value(
+            McpErrorKind::InvalidParams => ok_value(
                 id.clone(),
                 &W::CallTool::from(neutral::CallToolResult::error(e.to_string())),
             ),
             // A schema that does not compile is the server's bug. Reported as a
             // tool result, the model would retry different arguments forever
             // and the operator would see nothing.
-            other => error_response_for(id.clone(), &W::VERSION, &other),
+            _ => error_response_for(id.clone(), &W::VERSION, &e),
         })?;
     Ok((params, tool))
 }
@@ -1188,7 +1345,7 @@ where
     match outcome {
         Ok(result) => ok_value(id, &WIRE::from(result)),
         // The sentinel with no abort behind it: a handler returned it by hand.
-        Err(McpError::InputRequired) if mrtr_enabled => error_response_for(
+        Err(e) if mrtr_enabled && e.is_input_required() => error_response_for(
             id,
             version,
             &McpError::internal("MRTR abort recorded no input requests"),

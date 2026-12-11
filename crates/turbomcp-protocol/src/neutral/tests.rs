@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use turbomcp_core::McpErrorKind;
 
 /// One declaration, three wires. A revision that cannot express a
 /// sub-capability must not be told about it: `2025-06-18` has bare
@@ -1547,8 +1548,8 @@ fn wire_type_refuses_a_version_it_has_no_wire_form_for() {
         let err = tool.clone().into_wire_value(&version).unwrap_err();
         assert!(
             matches!(
-                &err,
-                McpError::UnsupportedProtocolVersion { requested: Some(r), supported }
+                err.kind(),
+                McpErrorKind::UnsupportedProtocolVersion { requested: Some(r), supported }
                     if r == version.as_str() && supported.len() == ProtocolVersion::SUPPORTED.len()
             ),
             "{version}: {err:?}"
@@ -1559,7 +1560,7 @@ fn wire_type_refuses_a_version_it_has_no_wire_form_for() {
         )
         .unwrap_err();
         assert!(
-            matches!(err, McpError::UnsupportedProtocolVersion { .. }),
+            matches!(err.kind(), McpErrorKind::UnsupportedProtocolVersion { .. }),
             "{version}: {err:?}"
         );
     }

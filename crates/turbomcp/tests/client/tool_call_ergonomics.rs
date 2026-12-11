@@ -51,7 +51,8 @@ async fn client() -> turbomcp::client::Client {
 async fn arguments_are_anything_that_serializes_to_an_object() {
     let client = client().await;
     let from_json = client
-        .call_tool("add", json!({ "a": 2, "b": 3 }))
+        .call_tool("add")
+        .arguments(json!({ "a": 2, "b": 3 }))
         .await
         .unwrap();
     assert_eq!(
@@ -61,7 +62,8 @@ async fn arguments_are_anything_that_serializes_to_an_object() {
 
     let three = 3;
     let from_struct = client
-        .call_tool("add", &AddArgs { a: 4, b: &three })
+        .call_tool("add")
+        .arguments(&AddArgs { a: 4, b: &three })
         .await
         .unwrap();
     assert_eq!(
@@ -69,7 +71,7 @@ async fn arguments_are_anything_that_serializes_to_an_object() {
         Some(Sum { total: 7 })
     );
 
-    let none = client.call_tool("ping", ()).await.unwrap();
+    let none = client.call_tool("ping").arguments(()).await.unwrap();
     assert_eq!(none.text_content().as_deref(), Some("pong"));
 }
 
@@ -77,14 +79,18 @@ async fn arguments_are_anything_that_serializes_to_an_object() {
 async fn arguments_that_are_not_an_object_are_refused_before_sending() {
     let client = client().await;
     for bad in [json!([1, 2]), json!("a"), json!(3)] {
-        let err = client.call_tool("add", bad.clone()).await.unwrap_err();
+        let err = client
+            .call_tool("add")
+            .arguments(bad.clone())
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, ClientError::InvalidArguments(why) if why.contains("JSON object")),
             "{bad}: {err:?}"
         );
         assert!(matches!(
             err.to_mcp_error(client.protocol_version()),
-            McpError::InvalidParams(_)
+            e if matches!(e.kind(), turbomcp::McpErrorKind::InvalidParams)
         ));
     }
 }
@@ -93,7 +99,8 @@ async fn arguments_that_are_not_an_object_are_refused_before_sending() {
 async fn call_tool_as_reads_the_structured_result() {
     let client = client().await;
     let sum: Sum = client
-        .call_tool_as("add", json!({ "a": 20, "b": 22 }))
+        .call_tool_as("add")
+        .arguments(json!({ "a": 20, "b": 22 }))
         .await
         .unwrap();
     assert_eq!(sum, Sum { total: 42 });
@@ -102,7 +109,11 @@ async fn call_tool_as_reads_the_structured_result() {
 #[tokio::test]
 async fn call_tool_as_makes_a_tool_failure_an_error() {
     let client = client().await;
-    let err = client.call_tool_as::<Sum>("broken", ()).await.unwrap_err();
+    let err = client
+        .call_tool_as::<Sum>("broken")
+        .arguments(())
+        .await
+        .unwrap_err();
     let ClientError::ToolError { tool, result } = &err else {
         panic!("{err:?}");
     };
@@ -114,7 +125,11 @@ async fn call_tool_as_makes_a_tool_failure_an_error() {
 #[tokio::test]
 async fn call_tool_as_refuses_a_result_without_structured_content() {
     let client = client().await;
-    let err = client.call_tool_as::<Sum>("ping", ()).await.unwrap_err();
+    let err = client
+        .call_tool_as::<Sum>("ping")
+        .arguments(())
+        .await
+        .unwrap_err();
     assert!(
         matches!(&err, ClientError::Decode(why) if why.contains("no structuredContent")),
         "{err:?}"

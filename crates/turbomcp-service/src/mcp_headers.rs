@@ -25,6 +25,9 @@ pub fn name_field_for(method: &str) -> Option<&'static str> {
     match method {
         "tools/call" | "prompts/get" => Some("name"),
         "resources/read" => Some("uri"),
+        // Events (SEP-3415): every subscription-bearing method routes by the
+        // event type. `events/list` has no name and carries no `Mcp-Name`.
+        "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => Some("name"),
         _ => None,
     }
 }
@@ -109,6 +112,119 @@ pub fn render_argument(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// One `x-mcp-header`-annotated parameter: the header-name portion (mirrored
+/// as `Mcp-Param-{header}`) and the `properties` path to its value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderParam {
+    /// Header-name portion, without the `Mcp-Param-` prefix.
+    pub header: String,
+    /// Path through `properties` keys to the value in the arguments.
+    pub path: Vec<String>,
+}
+
+/// Collect `x-mcp-header` annotations from a JSON Schema, enforcing the
+/// transport's constraints.
+///
+/// The annotation must be a header-name string, be case-insensitively unique,
+/// apply only to primitive `string`/`integer`/`boolean` parameters (never
+/// `number`), and sit on a property statically reachable through `properties`
+/// chains. An annotation under `items`, composition/conditional keywords,
+/// `$ref`, or `$defs` invalidates the whole definition: the caller must
+/// exclude it and warn, rather than silently dropping the header.
+///
+/// # Errors
+/// A description of the first violation.
+pub fn header_params_from_schema(
+    input_schema: &serde_json::Value,
+) -> Result<Vec<HeaderParam>, String> {
+    let mut found = Vec::new();
+    scan(input_schema, true, &mut Vec::new(), &mut found)?;
+    let mut seen = std::collections::HashSet::new();
+    for param in &found {
+        if !seen.insert(param.header.to_ascii_lowercase()) {
+            return Err(format!(
+                "duplicate x-mcp-header name {:?} (names are case-insensitively unique)",
+                param.header
+            ));
+        }
+    }
+    Ok(found)
+}
+
+fn scan(
+    node: &serde_json::Value,
+    reachable: bool,
+    path: &mut Vec<String>,
+    found: &mut Vec<HeaderParam>,
+) -> Result<(), String> {
+    use serde_json::Value;
+
+    let Value::Object(map) = node else {
+        if let Value::Array(items) = node {
+            for item in items {
+                scan(item, false, path, found)?;
+            }
+        }
+        return Ok(());
+    };
+    if let Some(annotation) = map.get("x-mcp-header") {
+        if !reachable || path.is_empty() {
+            return Err(format!(
+                "x-mcp-header at {:?} is not statically reachable via `properties` chains",
+                path.join(".")
+            ));
+        }
+        let header = match annotation {
+            Value::String(s) => s.clone(),
+            _ => {
+                return Err(format!(
+                    "invalid x-mcp-header value at {:?}",
+                    path.join(".")
+                ));
+            }
+        };
+        if !is_valid_header_name(&header) {
+            return Err(format!(
+                "x-mcp-header {header:?} at {:?} is not a valid header-name token",
+                path.join(".")
+            ));
+        }
+        let primitive = |t: &Value| matches!(t.as_str(), Some("string" | "integer" | "boolean"));
+        let typed = match map.get("type") {
+            Some(Value::Array(types)) => {
+                let mut non_null = types.iter().filter(|t| t.as_str() != Some("null"));
+                non_null.next().is_some_and(primitive) && non_null.next().is_none()
+            }
+            Some(t) => primitive(t),
+            None => false,
+        };
+        if !typed {
+            return Err(format!(
+                "x-mcp-header at {:?} requires a primitive string/integer/boolean parameter",
+                path.join(".")
+            ));
+        }
+        found.push(HeaderParam {
+            header,
+            path: path.clone(),
+        });
+    }
+    for (key, child) in map {
+        if key == "properties" && reachable {
+            if let Value::Object(props) = child {
+                for (name, prop) in props {
+                    path.push(name.clone());
+                    scan(prop, true, path, found)?;
+                    path.pop();
+                }
+            }
+        } else if key != "x-mcp-header" {
+            scan(child, false, path, found)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `name` is a valid `x-mcp-header` value: non-empty RFC 9110
 /// field-name token characters only (`tchar`).
 #[must_use]
@@ -152,6 +268,22 @@ mod tests {
         assert_eq!(routing_name_field("tools/call"), Some("name"));
         assert_eq!(routing_name_field("resources/read"), Some("uri"));
         assert_eq!(routing_name_field("tools/list"), None);
+    }
+
+    /// Events route by `params.name`; `events/list` has none.
+    #[test]
+    fn event_methods_route_by_name() {
+        for method in [
+            "events/poll",
+            "events/stream",
+            "events/subscribe",
+            "events/unsubscribe",
+        ] {
+            assert_eq!(name_field_for(method), Some("name"), "{method}");
+            assert_eq!(routing_name_field(method), Some("name"), "{method}");
+        }
+        assert_eq!(name_field_for("events/list"), None);
+        assert_eq!(routing_name_field("events/list"), None);
     }
 
     /// The spec's §Value Encoding examples table, verbatim.

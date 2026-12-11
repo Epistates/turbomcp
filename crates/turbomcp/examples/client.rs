@@ -100,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("instructions: {instructions}");
     }
 
-    // Enumerate tools. Use `list_all_tools` rather than `list_tools(None)`:
+    // Enumerate tools. Use `list_all_tools` rather than `list_tools()`:
     // a paginating server answers the latter with only the first page.
     let tools = client.list_all_tools().await?;
     println!("\n{} tool(s):", tools.len());
@@ -115,7 +115,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Arguments are anything that serializes to a JSON object: `json!`, a
     // `Map`, or a `#[derive(Serialize)]` struct of your own.
     let result = client
-        .call_tool("hello", json!({ "name": "world" }))
+        .call_tool("hello")
+        .arguments(json!({ "name": "world" }))
         .await?;
     println!("\ncall_tool(hello) -> is_error={:?}", result.is_error);
     for block in &result.content {

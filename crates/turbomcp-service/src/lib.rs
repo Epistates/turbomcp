@@ -28,6 +28,7 @@
 
 mod admission;
 mod auth;
+mod budget;
 mod error;
 mod host;
 #[cfg(feature = "stdio")]
@@ -50,6 +51,7 @@ mod transport;
 pub use auth::{
     AuthDecision, AuthFuture, HttpAuthenticator, ScopeChallenge, SubjectToken, bearer_of,
 };
+pub use budget::{BudgetExceeded, BudgetKey, BudgetSlot, KeyedBudget};
 pub use error::ProtocolError;
 pub use host::{Pipe, Serve, ServerHandle};
 pub use middleware::{
@@ -81,6 +83,7 @@ pub use turbomcp_core::CancellationToken;
 /// helpers.
 pub mod spi {
     pub use crate::admission::{Admission, AdmissionSlot, ReleaseOnDrop};
+    pub use crate::budget::{BudgetExceeded, BudgetKey, BudgetSlot, KeyedBudget};
     pub use crate::host::close_then_shut_down;
     /// `Mcp-Param-*` / `x-mcp-header` mirror encoding and validation (SEP-2243).
     pub mod mcp_headers {

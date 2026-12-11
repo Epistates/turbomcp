@@ -74,7 +74,8 @@ async fn scoped_tool_allows_caller_with_scope() {
 #[tokio::test]
 async fn scoped_tool_denies_caller_without_scope() {
     match call("secret", &ctx(Some("read write"))).await {
-        Err(McpError::InsufficientScope(scopes)) => assert_eq!(scopes, ["admin"]),
+        Err(e) if matches!(e.kind(), turbomcp::McpErrorKind::InsufficientScope(scopes) if scopes.as_slice() == ["admin"]) =>
+            {}
         other => panic!("should deny naming the scope, got {other:?}"),
     }
 }
@@ -83,7 +84,7 @@ async fn scoped_tool_denies_caller_without_scope() {
 async fn scoped_tool_denies_anonymous() {
     assert!(matches!(
         call("secret", &ctx(None)).await,
-        Err(McpError::InsufficientScope(_))
+        Err(e) if matches!(e.kind(), turbomcp::McpErrorKind::InsufficientScope(_))
     ));
 }
 

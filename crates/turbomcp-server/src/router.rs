@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 
-use turbomcp_core::{McpError, McpResult};
+use turbomcp_core::{McpError, McpErrorKind, McpResult};
 use turbomcp_protocol::neutral;
 
 use crate::context::{
@@ -45,7 +45,7 @@ pub(crate) fn scope_refusal(
     if let Some(challenge) = challenge {
         challenge.demand(&scopes);
     }
-    neutral::CallToolResult::error(McpError::InsufficientScope(scopes).to_string())
+    neutral::CallToolResult::error(McpError::insufficient_scope(scopes).to_string())
 }
 
 /// Where this request's step-up challenge goes, when its transport takes one.
@@ -58,7 +58,7 @@ fn scope_challenge(
 }
 
 /// `op`, filling `challenge` with the scopes an
-/// [`InsufficientScope`](McpError::InsufficientScope) it fails with names,
+/// [`InsufficientScope`](McpErrorKind::InsufficientScope) it fails with names,
 /// so the HTTP transport answers with the step-up challenge.
 fn challenging<R: Send + 'static>(
     challenge: Option<turbomcp_service::ScopeChallenge>,
@@ -70,7 +70,7 @@ fn challenging<R: Send + 'static>(
     Box::pin(async move {
         let out = op.await;
         if let Err(e) = &out
-            && let McpError::InsufficientScope(scopes) = e.without_data()
+            && let McpErrorKind::InsufficientScope(scopes) = e.kind()
         {
             challenge.demand(scopes);
         }
@@ -562,11 +562,11 @@ impl<S: McpServerCore> MethodRouter<S> {
         let call = self.intercept(&self.call_tool, hooks::call_tool, server, ctx, params)?;
         Some(Box::pin(async move {
             match call.await {
-                Err(e @ McpError::ToolExecutionFailed { .. }) => {
-                    Ok(neutral::CallToolResult::error(e.to_string()))
-                }
-                Err(e) => match e.without_data() {
-                    McpError::InsufficientScope(scopes) => {
+                Err(e) => match e.kind() {
+                    McpErrorKind::ToolExecutionFailed { .. } if e.data().is_none() => {
+                        Ok(neutral::CallToolResult::error(e.to_string()))
+                    }
+                    McpErrorKind::InsufficientScope(scopes) => {
                         Ok(scope_refusal(challenge.as_ref(), scopes.clone()))
                     }
                     _ => Err(e),

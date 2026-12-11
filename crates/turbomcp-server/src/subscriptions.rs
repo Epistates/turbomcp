@@ -1218,6 +1218,7 @@ fn deliver_list_changed(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use turbomcp_core::McpErrorKind;
 
     /// A request with no identity, for a subscription whose caller doesn't
     /// matter.
@@ -1422,7 +1423,10 @@ pub(crate) mod tests {
                 let refused = reg
                     .insert_with(&peer, &over, filter(true, &[]), anyone(), || {})
                     .expect_err("one connection is held to its limit");
-                assert!(matches!(refused, McpError::InvalidParams(_)), "{refused:?}");
+                assert!(
+                    matches!(refused.kind(), McpErrorKind::InvalidParams),
+                    "{refused:?}"
+                );
             }
             open.push((tx, rx));
         }

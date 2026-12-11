@@ -26,11 +26,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use turbomcp_core::Identity;
-use turbomcp_service::{ServeConfig, ServerHandle};
+use turbomcp_service::{KeyedBudget, RateKey, ServeConfig, ServerHandle};
 
 use super::{
-    HttpConfig, HttpState, PeerIp, StreamBudget, StreamSlot, check_host, check_origin, client_key,
-    enforce_auth, enforce_rate_limit, expires_at, lapsed_token_rejection, token_lapsed,
+    HttpConfig, HttpState, PeerIp, StreamSlot, check_host, check_origin, client_key, enforce_auth,
+    enforce_rate_limit, expires_at, lapsed_token_rejection, token_lapsed,
 };
 use crate::ws_link::{Frame, Keepalive, Link, Read, WsError, close};
 
@@ -48,7 +48,7 @@ pub struct WebSocketConfig {
     max_idle_pings: Option<u32>,
     max_connections: u32,
     max_connections_per_client: u32,
-    budget: StreamBudget,
+    budget: KeyedBudget<RateKey>,
     serve: ServeConfig,
 }
 
@@ -94,7 +94,7 @@ impl WebSocketConfig {
             max_idle_pings: Some(2),
             max_connections: 1024,
             max_connections_per_client: 64,
-            budget: StreamBudget::new(1024, 64),
+            budget: KeyedBudget::new(1024, 64),
             serve: ServeConfig::new(),
         }
     }
@@ -157,8 +157,8 @@ impl WebSocketConfig {
         self
     }
 
-    fn budget(&self) -> StreamBudget {
-        StreamBudget::new(
+    fn budget(&self) -> KeyedBudget<RateKey> {
+        KeyedBudget::new(
             self.max_connections as usize,
             self.max_connections_per_client as usize,
         )
@@ -282,7 +282,7 @@ async fn upgrade<H: ServerHandle>(
         .rate_limiter
         .clone()
         .map(|limiter| (limiter, key.clone()));
-    let slot = match state.config.budget.admit(key) {
+    let slot = match super::streams::admit(&state.config.budget, key, "connections") {
         Ok(slot) => slot,
         Err(refusal) => return *refusal,
     };

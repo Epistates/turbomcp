@@ -159,7 +159,7 @@ async fn typed_surface_round_trips_on_both_wires() {
     for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
         let client = connect(mode).await;
 
-        let resources = client.list_resources(None).await.expect("list_resources");
+        let resources = client.list_resources().await.expect("list_resources");
         assert_eq!(resources.resources.len(), 1);
         assert_eq!(resources.resources[0].uri, "mem://a");
         assert_eq!(
@@ -168,7 +168,7 @@ async fn typed_surface_round_trips_on_both_wires() {
         );
 
         let templates = client
-            .list_resource_templates(None)
+            .list_resource_templates()
             .await
             .expect("list_resource_templates");
         assert_eq!(templates.resource_templates.len(), 1);
@@ -194,11 +194,15 @@ async fn typed_surface_round_trips_on_both_wires() {
 async fn pagination_cursor_round_trips_through_the_typed_client() {
     for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
         let client = connect(mode).await;
-        let first = client.list_tools(None).await.expect("first page");
+        let first = client.list_tools().await.expect("first page");
         assert_eq!(first.tools[0].name, "page-first");
         assert_eq!(first.next_cursor.as_deref(), Some("next-42"));
 
-        let cont = client.list_tools(Some("p2")).await.expect("continuation");
+        let cont = client
+            .list_tools()
+            .cursor("p2")
+            .await
+            .expect("continuation");
         assert_eq!(cont.tools[0].name, "page-p2");
     }
 }
@@ -210,7 +214,8 @@ async fn handler_errors_surface_as_rpc_errors_through_typed_methods() {
     for mode in [ConnectMode::Stateless, ConnectMode::Stateful] {
         let client = connect(mode).await;
         let err = client
-            .get_prompt("nope", Default::default())
+            .get_prompt("nope")
+            .arguments(Default::default())
             .await
             .expect_err("unknown prompt");
         match &err {

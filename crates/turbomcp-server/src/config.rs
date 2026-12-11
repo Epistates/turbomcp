@@ -2,6 +2,7 @@
 //!
 //! [`ServerBuilder`](crate::ServerBuilder)'s methods of the same names write
 //! into one, and [`VersionDispatcher::with_config`](crate::VersionDispatcher::with_config)
+//! [`VersionDispatcher::try_with_config`](crate::VersionDispatcher::try_with_config)
 //! builds the dispatcher from it, so a setting means the same thing however
 //! it is made. Build one on its own to share it (`ServerBuilder::with_config`):
 //! a deployment's settings read once from its environment, applied to every
@@ -206,14 +207,14 @@ impl ServerConfig {
     /// in `initialize` or `server/discover`, and owning its methods there.
     /// The reference extension is the Tasks extension (`turbomcp-ext-tasks`).
     ///
-    /// # Panics
-    /// When it collides: an id already registered, a method the core protocol
-    /// defines on a revision it speaks, or a method another extension claims
-    /// on a revision both speak. Registration is configuration, so a conflict
-    /// is a bug to fix rather than a request to answer.
+    /// Registration is checked as a whole by
+    /// [`ServerBuilder::try_build`](crate::ServerBuilder::try_build): an id
+    /// collision, an unsupported revision, or a method the core protocol or
+    /// another extension already owns is a configuration error, not a request
+    /// to answer. The panicking [`ServerBuilder::build`](crate::ServerBuilder::build)
+    /// convenience wrapper reports the same diagnostics.
     #[must_use]
     pub fn with_extension(mut self, extension: Arc<dyn Extension>) -> Self {
-        crate::extension::check_registration(&self.extensions, extension.as_ref());
         self.extensions.push(extension);
         self.mark("with_extension")
     }

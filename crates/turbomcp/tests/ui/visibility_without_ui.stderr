@@ -1,0 +1,5 @@
+error: `visibility` requires `ui = "ui://…"` on the same #[tool]
+ --> tests/ui/visibility_without_ui.rs:9:12
+  |
+9 |     #[tool(visibility(app))]
+  |            ^^^^^^^^^^

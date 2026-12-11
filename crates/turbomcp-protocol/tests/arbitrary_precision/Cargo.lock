@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-core"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "bytes",
  "serde",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
 dependencies = [
  "serde",
  "serde_json",

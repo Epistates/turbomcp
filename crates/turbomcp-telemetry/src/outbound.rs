@@ -12,7 +12,7 @@ use opentelemetry::metrics::Histogram;
 use serde_json::{Map, Value};
 use tracing::field::Empty;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-use turbomcp_core::{McpError, McpRequest, ProtocolVersion};
+use turbomcp_core::{McpError, McpErrorKind, McpRequest, ProtocolVersion};
 use turbomcp_service::spi::SessionStreams;
 use turbomcp_service::{NetworkFacts, OutboundRequest, Peer, PeerObserver, PeerScope};
 
@@ -254,16 +254,16 @@ fn sent_outcome(target: Option<&Target>, outcome: Result<&Value, &McpError>) -> 
     let error = match outcome {
         Ok(value) if matches!(target, Some(Target::Tool(_))) => return Outcome::result(value),
         Ok(_) => return Outcome::default(),
-        Err(error) => error.without_data(),
+        Err(error) => error,
     };
-    let mut outcome = match error {
-        McpError::Rpc { code, message, .. } => return Outcome::client_rpc_error(*code, message),
-        McpError::Timeout(_) => Outcome::unanswered("timeout"),
-        McpError::Transport(_) => Outcome::unanswered("connection_lost"),
-        other => {
+    let mut outcome = match error.kind() {
+        McpErrorKind::Rpc { code } => return Outcome::client_rpc_error(*code, error.message()),
+        McpErrorKind::Timeout => Outcome::unanswered("timeout"),
+        McpErrorKind::Transport => Outcome::unanswered("connection_lost"),
+        _ => {
             return Outcome::client_rpc_error(
-                other.jsonrpc_code(&ProtocolVersion::LATEST),
-                &other.to_string(),
+                error.jsonrpc_code(&ProtocolVersion::LATEST),
+                &error.to_string(),
             );
         }
     };

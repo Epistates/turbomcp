@@ -1,0 +1,5 @@
+error: duplicate `visibility` audience
+ --> tests/ui/duplicate_visibility.rs:9:53
+  |
+9 |     #[tool(ui = "ui://dashboard", visibility(model, model))]
+  |                                                     ^^^^^

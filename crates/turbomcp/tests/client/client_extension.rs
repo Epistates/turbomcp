@@ -124,7 +124,8 @@ async fn a_claimed_result_type_settles_and_its_notification_arrives() {
     .await
     .expect("handshake");
     let result = client
-        .call_tool("answer", Map::new())
+        .call_tool("answer")
+        .arguments(Map::new())
         .await
         .expect("settled");
     assert_eq!(result.text_content().as_deref(), Some("42"));
@@ -149,7 +150,11 @@ async fn an_unclaimed_result_type_is_refused() {
     )
     .await
     .expect("handshake");
-    let err = client.call_tool("answer", Map::new()).await.unwrap_err();
+    let err = client
+        .call_tool("answer")
+        .arguments(Map::new())
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("unrecognized resultType"), "{err}");
 }
 

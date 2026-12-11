@@ -61,7 +61,7 @@ pub(super) fn insufficient_scope(
     www_authenticate: &str,
 ) -> Response {
     // The code and data are the same on every revision.
-    let error = turbomcp_core::McpError::InsufficientScope(scopes.to_vec())
+    let error = turbomcp_core::McpError::insufficient_scope(scopes.to_vec())
         .to_jsonrpc_error(&ProtocolVersion::V2026_07_28);
     let mut response = transport_error(
         StatusCode::FORBIDDEN,

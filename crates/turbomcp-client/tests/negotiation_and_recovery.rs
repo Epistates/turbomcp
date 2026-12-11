@@ -122,7 +122,7 @@ async fn auto_falls_back_on_any_non_modern_answer() {
             .unwrap_or_else(|e| panic!("fallback after {answer} failed: {e}"));
         assert_eq!(client.protocol_version(), &ProtocolVersion::V2025_11_25);
         assert_eq!(client.server_info().unwrap().name, "legacy-only");
-        let tools = client.list_tools(None).await.expect("legacy list works");
+        let tools = client.list_tools().await.expect("legacy list works");
         assert!(tools.tools.is_empty());
     }
 }
@@ -176,7 +176,7 @@ async fn auto_does_not_fall_back_on_a_modern_error() {
         };
         assert!(
             matches!(&err, ClientError::Rpc(e) if e.code == -32021)
-                || matches!(&err, ClientError::Protocol(_)),
+                || matches!(&err, ClientError::VersionNegotiation { .. }),
             "{err:?}"
         );
     }
@@ -230,7 +230,8 @@ async fn header_mismatch_retry_case(mismatch_code: i64) {
         .await
         .unwrap();
     let result = client
-        .call_tool("echo", Map::new())
+        .call_tool("echo")
+        .arguments(Map::new())
         .await
         .expect("the single retry succeeds");
     assert!(!result.is_error);
@@ -272,7 +273,7 @@ async fn parallel_header_mismatches_share_one_refresh() {
         .connect(transport_for(client_io))
         .await
         .unwrap();
-    let calls = (0..10).map(|_| client.call_tool("echo", Map::new()));
+    let calls = (0..10).map(|_| client.call_tool("echo").arguments(Map::new()));
     for outcome in futures::future::join_all(calls).await {
         assert!(!outcome.expect("each retry succeeds").is_error);
     }
@@ -308,11 +309,12 @@ async fn mrtr_without_a_handler_is_a_protocol_error() {
         .await
         .unwrap();
     let err = client
-        .call_tool("needs-input", Map::new())
+        .call_tool("needs-input")
+        .arguments(Map::new())
         .await
         .expect_err("no handler to answer with");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("no handler")),
+        matches!(&err, ClientError::InputHandler { source, .. } if source.message.contains("no handler")),
         "{err:?}"
     );
 }
@@ -354,7 +356,11 @@ async fn each_mrtr_retry_carries_only_what_its_round_issued() {
         .connect(transport_for(client_io))
         .await
         .unwrap();
-    client.call_tool("t", Map::new()).await.expect("converges");
+    client
+        .call_tool("t")
+        .arguments(Map::new())
+        .await
+        .expect("converges");
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 3);
@@ -399,7 +405,8 @@ async fn a_state_only_round_needs_no_handler() {
         .await
         .unwrap();
     client
-        .call_tool("t", Map::new())
+        .call_tool("t")
+        .arguments(Map::new())
         .await
         .expect("no questions, so no handler needed");
 }
@@ -419,7 +426,11 @@ async fn an_unrecognized_result_type_is_invalid() {
         .connect(transport_for(client_io))
         .await
         .unwrap();
-    let err = client.call_tool("t", Map::new()).await.unwrap_err();
+    let err = client
+        .call_tool("t")
+        .arguments(Map::new())
+        .await
+        .unwrap_err();
     assert!(
         matches!(&err, ClientError::Protocol(m) if m.contains("banana")),
         "{err:?}"
@@ -448,7 +459,11 @@ async fn an_implementation_defined_code_does_not_rerun_the_tool() {
         .connect(transport_for(client_io))
         .await
         .unwrap();
-    let err = client.call_tool("t", Map::new()).await.unwrap_err();
+    let err = client
+        .call_tool("t")
+        .arguments(Map::new())
+        .await
+        .unwrap_err();
     assert_eq!(err.rpc_code(), Some(-32001));
     assert_eq!(calls.load(SeqCst), 1, "the tool ran exactly once");
 }
@@ -486,11 +501,12 @@ async fn mrtr_gives_up_after_the_round_cap() {
         .await
         .unwrap();
     let err = client
-        .call_tool("never-settles", Map::new())
+        .call_tool("never-settles")
+        .arguments(Map::new())
         .await
         .expect_err("must not loop forever");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("did not converge")),
+        matches!(&err, ClientError::MrtrExhausted { rounds: 16 }),
         "{err:?}"
     );
     assert_eq!(rounds.load(SeqCst), 16, "the documented round cap");
@@ -526,7 +542,8 @@ async fn one_round_asks_for_at_most_64_inputs() {
         .await
         .unwrap();
     let err = client
-        .call_tool("asks-too-much", Map::new())
+        .call_tool("asks-too-much")
+        .arguments(Map::new())
         .await
         .expect_err("refused");
     assert!(
@@ -556,11 +573,12 @@ async fn packaged_sampling_is_refused_by_default() {
         .await
         .unwrap();
     let err = client
-        .call_tool("wants-sampling", Map::new())
+        .call_tool("wants-sampling")
+        .arguments(Map::new())
         .await
         .expect_err("default handler refuses sampling");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("does not support sampling")),
+        matches!(&err, ClientError::InputHandler { source, .. } if source.message.contains("does not support sampling")),
         "{err:?}"
     );
 }
@@ -640,7 +658,8 @@ async fn packaged_sampling_and_roots_reach_the_handler_and_return() {
         .await
         .unwrap();
     let result = client
-        .call_tool("wants-both", Map::new())
+        .call_tool("wants-both")
+        .arguments(Map::new())
         .await
         .expect("both answers gathered");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "done"));
@@ -691,7 +710,8 @@ async fn driven_task_terminal_states_map_to_client_errors() {
     )
     .await;
     let err = client
-        .call_tool("t", Map::new())
+        .call_tool("t")
+        .arguments(Map::new())
         .await
         .expect_err("failed task");
     match &err {
@@ -704,17 +724,19 @@ async fn driven_task_terminal_states_map_to_client_errors() {
 
     let client = task_client(json!({ "taskId": "t1", "status": "cancelled" }), 5_000).await;
     let err = client
-        .call_tool("t", Map::new())
+        .call_tool("t")
+        .arguments(Map::new())
         .await
         .expect_err("cancelled task");
     assert!(
-        matches!(&err, ClientError::Protocol(m) if m.contains("t1") && m.contains("cancelled")),
+        matches!(&err, ClientError::TaskCancelled { task_id } if task_id == "t1"),
         "{err:?}"
     );
 
     let client = task_client(json!({ "taskId": "t1", "status": "completed" }), 5_000).await;
     let err = client
-        .call_tool("t", Map::new())
+        .call_tool("t")
+        .arguments(Map::new())
         .await
         .expect_err("completed without result");
     assert!(matches!(&err, ClientError::Decode(_)), "{err:?}");
@@ -725,10 +747,13 @@ async fn driven_task_terminal_states_map_to_client_errors() {
         25,
     )
     .await;
-    let err = tokio::time::timeout(Duration::from_secs(5), client.call_tool("t", Map::new()))
-        .await
-        .expect("ttl backstop fires promptly")
-        .expect_err("ttl exceeded");
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool("t").arguments(Map::new()),
+    )
+    .await
+    .expect("ttl backstop fires promptly")
+    .expect_err("ttl exceeded");
     assert!(matches!(&err, ClientError::Timeout), "{err:?}");
 }
 
@@ -741,10 +766,13 @@ async fn a_poll_interval_longer_than_the_ttl_still_times_out_at_the_ttl() {
         100,
     )
     .await;
-    let err = tokio::time::timeout(Duration::from_secs(5), client.call_tool("t", Map::new()))
-        .await
-        .expect("the ttl ends the wait")
-        .expect_err("ttl exceeded");
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool("t").arguments(Map::new()),
+    )
+    .await
+    .expect("the ttl ends the wait")
+    .expect_err("ttl exceeded");
     assert!(matches!(&err, ClientError::Timeout), "{err:?}");
 }
 
@@ -1045,7 +1073,7 @@ async fn notifications_arrive_in_order_and_a_burst_does_not_disconnect() {
     }
     let seen = spy.seen.lock().unwrap().clone();
     assert_eq!(seen, (0..300).collect::<Vec<_>>(), "every one, in order");
-    client.list_tools(None).await.expect("still connected");
+    client.list_tools().await.expect("still connected");
 }
 
 /// Holds its elicitation open until cancelled.
@@ -1230,9 +1258,7 @@ async fn a_task_question_ahead_of_its_task_reaches_the_calls_handler() {
         .unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        client.call_tool_with(
-            "slow",
-            Map::new(),
+        client.call_tool("slow").arguments(Map::new()).options(
             &turbomcp_client::CallOptions::new()
                 .with_elicitation(Answerer("call"))
                 .with_task(Some(60_000)),
@@ -1399,9 +1425,9 @@ async fn a_task_route_does_not_answer_another_callers_question() {
         let client = client.clone();
         tokio::spawn(async move {
             client
-                .call_tool_with(
-                    "long",
-                    Map::new(),
+                .call_tool("long")
+                .arguments(Map::new())
+                .options(
                     &turbomcp_client::CallOptions::new()
                         .with_elicitation(Answerer("call"))
                         .with_task(Some(600_000)),
@@ -1418,7 +1444,7 @@ async fn a_task_route_does_not_answer_another_callers_question() {
     // Caller Y: a plain call, the only request in flight.
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        client.call_tool("other", Map::new()),
+        client.call_tool("other").arguments(Map::new()),
     )
     .await
     .expect("the other call finishes")
@@ -1544,9 +1570,12 @@ async fn an_id_less_error_after_a_reply_does_not_fail_the_call_in_flight() {
         .connect(transport_for(client_io))
         .await
         .unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), client.call_tool("slow", Map::new()))
-        .await
-        .expect("the call is answered")
-        .expect("by its own answer");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool("slow").arguments(Map::new()),
+    )
+    .await
+    .expect("the call is answered")
+    .expect("by its own answer");
     assert_eq!(result.text_content().as_deref(), Some("done"));
 }

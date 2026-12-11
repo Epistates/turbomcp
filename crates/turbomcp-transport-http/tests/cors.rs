@@ -1,7 +1,7 @@
 //! CORS follows the Origin policy: an allowed origin gets headers a browser
 //! can use with bearer auth, anything else gets none.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};

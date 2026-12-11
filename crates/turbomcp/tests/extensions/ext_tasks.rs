@@ -170,7 +170,8 @@ async fn call_tool_transparently_drives_a_task_to_completion() {
     let mut args = Map::new();
     args.insert("topic".into(), json!("latency"));
     let result = client
-        .call_tool("generate_report", args)
+        .call_tool("generate_report")
+        .arguments(args)
         .await
         .expect("call_tool auto-drives the task");
     match &result.content[0] {
@@ -188,7 +189,8 @@ async fn mid_task_elicitation_flows_through_tasks_update() {
     let mut args = Map::new();
     args.insert("topic".into(), json!("throughput"));
     let result = client
-        .call_tool("guarded_report", args)
+        .call_tool("guarded_report")
+        .arguments(args)
         .await
         .expect("mid-task elicitation should round-trip");
     match &result.content[0] {
@@ -277,7 +279,11 @@ async fn mrtr_elicitation_composes_with_the_tasks_extension() {
     let client = connect().await;
     let mut args = Map::new();
     args.insert("path".into(), json!("/tmp/x"));
-    let result = client.call_tool("delete", args).await.expect("call_tool");
+    let result = client
+        .call_tool("delete")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     match &result.content[0] {
         neutral::Content::Text { text, .. } => assert_eq!(text, "deleted /tmp/x"),
         other => panic!("unexpected content {other:?}"),

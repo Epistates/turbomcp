@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -610,11 +611,27 @@ impl DeletedSessions {
 /// end is the dispatcher's to signal, and it reaches every stream from there:
 /// it cancels the session's calls, which ends their streams, and closes its
 /// `GET` stream through `SessionStreams`, on `DELETE` and idle expiry alike.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct ResumableStreams {
     live: Arc<Mutex<HashMap<(String, String), LiveStream>>>,
     deleted: Arc<Mutex<DeletedSessions>>,
+    /// Serializes an [`EventStore`] write against the session deletion that
+    /// must follow it. Sharded so forgetting one session doesn't block
+    /// recording on every other one.
+    store_gates: Arc<[tokio::sync::RwLock<()>; STORE_GATE_SHARDS]>,
 }
+
+impl Default for ResumableStreams {
+    fn default() -> Self {
+        Self {
+            live: Arc::default(),
+            deleted: Arc::default(),
+            store_gates: Arc::new(std::array::from_fn(|_| tokio::sync::RwLock::new(()))),
+        }
+    }
+}
+
+const STORE_GATE_SHARDS: usize = 64;
 
 /// One stream: what its task records and forwards through.
 pub(super) struct Recorder(Handle);
@@ -642,10 +659,34 @@ struct Handle {
 
 impl ResumableStreams {
     /// `session` was deleted: tombstone it against `EventStore` writes from
-    /// calls still winding down, and stop following its streams.
-    pub(super) fn terminate_session(&self, session: &str) {
+    /// calls still winding down, stop following its streams, wait for writes
+    /// that already passed the tombstone, then drop the session's events.
+    ///
+    /// The tombstone is set before taking a gate's write side, so a writer
+    /// either observes it or finishes before this call forgets the session.
+    pub(super) async fn terminate_session(&self, session: &str, store: Option<&dyn EventStore>) {
         self.deleted.lock().mark(session);
         self.live.lock().retain(|(s, _), _| s != session);
+        {
+            let _gate = self.store_gate(session).write().await;
+            // A writer that had already passed the tombstone may have inserted
+            // its stream while this call waited for it.
+            self.live.lock().retain(|(s, _), _| s != session);
+        }
+        // The tombstone is set and every writer that passed it has finished:
+        // no new writer can reach the store, so forgetting doesn't need to hold
+        // up the other sessions that share this gate shard.
+        if let Some(store) = store
+            && let Err(e) = store.forget_session(session).await
+        {
+            tracing::warn!(error = %e, "could not drop a deleted session's events");
+        }
+    }
+
+    fn store_gate(&self, session: &str) -> &tokio::sync::RwLock<()> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        session.hash(&mut hasher);
+        &self.store_gates[hasher.finish() as usize % STORE_GATE_SHARDS]
     }
 
     /// How many sessions the endpoint keeps anything for here.
@@ -795,6 +836,7 @@ impl Publisher {
         let Some(held) = live.held.take() else {
             return;
         };
+        let _gate = streams.store_gate(session).read().await;
         if streams.is_deleted(session) {
             return;
         }
@@ -878,10 +920,13 @@ impl Recorder {
                     return;
                 }
                 held.push((seq, message.clone()));
-            } else if self.0.streams.is_deleted(session) {
+            } else if !self
+                .0
+                .streams
+                .append_event(store.as_ref(), session, stream, seq, &message)
+                .await
+            {
                 return;
-            } else if let Err(e) = store.append(session, stream, seq, &message).await {
-                tracing::warn!(error = %e, "could not record an event; it can't be replayed");
             }
             let Some(tx) = live.attached.clone() else {
                 return;
@@ -931,10 +976,43 @@ impl Recorder {
                 return;
             }
         }
-        if let Err(e) = store.complete(&session, &stream).await {
+        streams
+            .complete_stream(store.as_ref(), &session, &stream)
+            .await;
+        streams.live.lock().remove(&(session, stream));
+    }
+}
+
+impl ResumableStreams {
+    /// Record one event unless the session has been deleted. The caller holds
+    /// the stream's lock, so events of one stream stay ordered.
+    async fn append_event(
+        &self,
+        store: &dyn EventStore,
+        session: &str,
+        stream: &str,
+        seq: u64,
+        message: &JsonRpcMessage,
+    ) -> bool {
+        let _gate = self.store_gate(session).read().await;
+        if self.is_deleted(session) {
+            return false;
+        }
+        if let Err(e) = store.append(session, stream, seq, message).await {
+            tracing::warn!(error = %e, "could not record an event; it can't be replayed");
+        }
+        true
+    }
+
+    /// Mark a stream complete unless its session has been deleted.
+    async fn complete_stream(&self, store: &dyn EventStore, session: &str, stream: &str) {
+        let _gate = self.store_gate(session).read().await;
+        if self.is_deleted(session) {
+            return;
+        }
+        if let Err(e) = store.complete(session, stream).await {
             tracing::warn!(error = %e, "could not mark a stream complete");
         }
-        streams.live.lock().remove(&(session, stream));
     }
 }
 
@@ -1065,6 +1143,7 @@ pub(super) fn resumable_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::Notify;
     use turbomcp_core::JsonRpcNotification;
 
     fn note(n: u64) -> JsonRpcMessage {
@@ -1074,6 +1153,129 @@ mod tests {
     /// A notification whose serialized form is about `bytes` long.
     fn sized(bytes: usize) -> JsonRpcMessage {
         JsonRpcNotification::new("n", Some(serde_json::json!({ "pad": "x".repeat(bytes) }))).into()
+    }
+
+    struct GatedStore {
+        inner: InMemoryEventStore,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+        append_started: Notify,
+        release_append: Notify,
+    }
+
+    impl GatedStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryEventStore::new(),
+                calls: std::sync::Mutex::new(Vec::new()),
+                append_started: Notify::new(),
+                release_append: Notify::new(),
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl EventStore for GatedStore {
+        fn append<'a>(
+            &'a self,
+            session: &'a str,
+            stream: &'a str,
+            seq: u64,
+            message: &'a JsonRpcMessage,
+        ) -> EventFuture<'a, Result<(), EventStoreError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push("append:start");
+                self.append_started.notify_one();
+                self.release_append.notified().await;
+                let result = self.inner.append(session, stream, seq, message).await;
+                self.calls.lock().unwrap().push("append:end");
+                result
+            })
+        }
+
+        fn replay<'a>(
+            &'a self,
+            session: &'a str,
+            stream: &'a str,
+            after: u64,
+            before: u64,
+        ) -> EventFuture<'a, Result<Option<Vec<StoredEvent>>, EventStoreError>> {
+            self.inner.replay(session, stream, after, before)
+        }
+
+        fn complete<'a>(
+            &'a self,
+            session: &'a str,
+            stream: &'a str,
+        ) -> EventFuture<'a, Result<(), EventStoreError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push("complete");
+                self.inner.complete(session, stream).await
+            })
+        }
+
+        fn forget_session<'a>(
+            &'a self,
+            session: &'a str,
+        ) -> EventFuture<'a, Result<(), EventStoreError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push("forget");
+                self.inner.forget_session(session).await
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deletion_waits_for_an_append_that_already_passed_the_tombstone() {
+        let store = Arc::new(GatedStore::new());
+        let streams = ResumableStreams::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let recorder = streams.open(store.clone(), "s", tx);
+        let emit = tokio::spawn(async move { recorder.emit(note(1)).await });
+
+        store.append_started.notified().await;
+        let deleting = {
+            let streams = streams.clone();
+            let store = store.clone();
+            tokio::spawn(async move { streams.terminate_session("s", Some(store.as_ref())).await })
+        };
+        let mut deleting = deleting;
+        while !streams.is_deleted("s") {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut deleting)
+                .await
+                .is_err(),
+            "deletion passed an append that was already in flight"
+        );
+        assert_eq!(store.calls(), ["append:start"]);
+
+        store.release_append.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), emit)
+            .await
+            .expect("append did not finish")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), deleting)
+            .await
+            .expect("deletion did not finish")
+            .unwrap();
+        assert_eq!(store.calls(), ["append:start", "append:end", "forget"]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_finishing_after_its_session_was_deleted_does_not_write() {
+        let store = Arc::new(GatedStore::new());
+        let streams = ResumableStreams::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let recorder = streams.open(store.clone(), "s", tx);
+
+        streams.terminate_session("s", Some(store.as_ref())).await;
+        recorder.finish().await;
+
+        assert_eq!(store.calls(), ["forget"]);
     }
 
     /// The store stays within its byte budget: finished streams go first,

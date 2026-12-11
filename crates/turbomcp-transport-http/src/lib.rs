@@ -115,8 +115,8 @@
 pub mod headers;
 
 // Standalone re-exports for types that appear in this crate's public signatures.
-#[cfg(feature = "server")]
-#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+#[cfg(feature = "http-server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub use ipnet::IpNet;
 pub use turbomcp_core::{Identity, ProtocolVersion};
 pub use turbomcp_service::{
@@ -124,109 +124,64 @@ pub use turbomcp_service::{
     SessionTerminator,
 };
 
-#[cfg(any(
-    feature = "client",
-    feature = "websocket-client",
-    all(feature = "client", feature = "websocket")
-))]
+#[cfg(any(feature = "http-client", feature = "websocket-client"))]
 mod bearer;
-#[cfg(any(
-    feature = "client",
-    feature = "websocket-client",
-    all(feature = "client", feature = "websocket")
-))]
+#[cfg(any(feature = "http-client", feature = "websocket-client"))]
 #[cfg_attr(
     docsrs,
-    doc(cfg(any(
-        feature = "client",
-        feature = "websocket-client",
-        all(feature = "client", feature = "websocket")
-    )))
+    doc(cfg(any(feature = "http-client", feature = "websocket-client")))
 )]
 pub use bearer::{BearerSource, Zeroizing};
 
-#[cfg(any(
-    feature = "websocket-server",
-    feature = "websocket-client",
-    all(feature = "websocket", any(feature = "server", feature = "client"))
-))]
+#[cfg(any(feature = "websocket-server", feature = "websocket-client"))]
 mod ws_link;
-#[cfg(any(
-    feature = "websocket-server",
-    feature = "websocket-client",
-    all(feature = "websocket", any(feature = "server", feature = "client"))
-))]
+#[cfg(any(feature = "websocket-server", feature = "websocket-client"))]
 #[cfg_attr(
     docsrs,
-    doc(cfg(any(
-        feature = "websocket-server",
-        feature = "websocket-client",
-        all(feature = "websocket", any(feature = "server", feature = "client"))
-    )))
+    doc(cfg(any(feature = "websocket-server", feature = "websocket-client")))
 )]
 pub use ws_link::WsError;
 
-#[cfg(any(
-    feature = "websocket-client",
-    all(feature = "client", feature = "websocket")
-))]
+#[cfg(feature = "websocket-client")]
 mod ws_client;
-#[cfg(any(
-    feature = "websocket-client",
-    all(feature = "client", feature = "websocket")
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "websocket-client",
-        all(feature = "client", feature = "websocket")
-    )))
-)]
+#[cfg(feature = "websocket-client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket-client")))]
 pub use ws_client::{WebSocketClientConfig, WebSocketClientTransport, connect_websocket};
 
-#[cfg(feature = "server")]
+#[cfg(feature = "http-server")]
 mod server;
-#[cfg(any(
-    feature = "websocket-server",
-    all(feature = "server", feature = "websocket")
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    )))
-)]
+#[cfg(feature = "websocket-server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket-server")))]
 pub use server::WebSocketConfig;
-#[cfg(feature = "server")]
-#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+#[cfg(feature = "http-server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub use server::{
     BoxError, EventFuture, EventStore, EventStoreError, Http, HttpBody, HttpConfig, HttpService,
     InMemoryEventStore, SsePolling, StoredEvent, service,
 };
 
-#[cfg(feature = "client")]
+#[cfg(feature = "http-client")]
 mod client;
 
 /// The HTTP client [`HttpClientTransport`] sends through, re-exported so a
 /// client you hand it (your own proxy, roots, client certificate) is the
 /// same `reqwest` it takes. It is a public dependency: a `reqwest` major is a
 /// TurboMCP major.
-#[cfg(feature = "client")]
-#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+#[cfg(feature = "http-client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
 pub use reqwest;
 
 /// Entry points for `fuzz/`; compiled only under `cfg(fuzzing)`. Not API.
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
-    #[cfg(feature = "client")]
+    #[cfg(feature = "http-client")]
     pub use crate::client::fuzz_sse;
-    #[cfg(feature = "server")]
+    #[cfg(feature = "http-server")]
     pub use crate::server::fuzzing::{client_ip, request_headers};
 }
-#[cfg(feature = "client")]
-#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+#[cfg(feature = "http-client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
 pub use client::{
     FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, fetch_server_card,
     fetch_server_card_with,

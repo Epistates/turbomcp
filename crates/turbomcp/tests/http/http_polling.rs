@@ -56,7 +56,8 @@ async fn a_polled_call_completes() {
     .await
     .expect("connect");
     let result = client
-        .call_tool("crunch", Map::new())
+        .call_tool("crunch")
+        .arguments(Map::new())
         .await
         .expect("the call completes across polls");
     assert_eq!(result.text_content().as_deref(), Some("crunched"));

@@ -95,7 +95,11 @@ async fn a_generic_server_with_expression_attributes() {
         Some("Build a report from the week's numbers."),
         "an included doc, reflowed, rustdoc-only sections dropped"
     );
-    let read = client.call_tool("read", Map::new()).await.unwrap();
+    let read = client
+        .call_tool("read")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(read.text_content().as_deref(), Some("from memory"));
 
     let phantom = turbomcp::testing::connect(
@@ -200,7 +204,7 @@ async fn whole_and_typed_inputs() {
     let mut args = Map::new();
     args.insert("query".into(), "rust".into());
     args.insert("limit".into(), 3.into());
-    let found = client.call_tool("search", args).await.unwrap();
+    let found = client.call_tool("search").arguments(args).await.unwrap();
     assert_eq!(found.text_content().as_deref(), Some("rust x3"));
 
     let get = |name: &'static str, pairs: &[(&str, &str)]| {
@@ -208,7 +212,7 @@ async fn whole_and_typed_inputs() {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        client.get_prompt(name, args)
+        client.get_prompt(name).arguments(args)
     };
     let text = |r: turbomcp::neutral::GetPromptResult| match &r.messages[0].content {
         turbomcp::neutral::Content::Text { text, .. } => text.clone(),
@@ -351,7 +355,11 @@ async fn attributes_carry_icons_meta_and_schemas() {
         .as_ref()
         .expect("an explicit output schema");
     assert!(output["properties"]["celsius"].is_object(), "{output}");
-    let called = client.call_tool("weather", Map::new()).await.unwrap();
+    let called = client
+        .call_tool("weather")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(called.structured_content.unwrap()["celsius"], 21.5);
 
     let resource = client.list_all_resources().await.unwrap().remove(0);

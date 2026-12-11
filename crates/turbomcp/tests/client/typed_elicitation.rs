@@ -86,7 +86,11 @@ async fn a_typed_elicitation_round_trips() {
         )
         .await
         .unwrap();
-        let booked = client.call_tool("book", Map::new()).await.unwrap();
+        let booked = client
+            .call_tool("book")
+            .arguments(Map::new())
+            .await
+            .unwrap();
         assert_eq!(
             booked.text_content().as_deref(),
             Some("2026-11-02 for 3 nights, double"),

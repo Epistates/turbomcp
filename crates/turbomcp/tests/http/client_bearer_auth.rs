@@ -120,7 +120,7 @@ async fn every_request_kind_carries_the_bearer_token() {
         .await
         .expect("handshake");
 
-    let _ = client.list_tools(None).await;
+    let _ = client.list_tools().await;
 
     // The DELETE goes out when the connection actor winds down, which happens
     // after the last clone drops rather than inside it.
@@ -177,9 +177,9 @@ async fn a_refreshed_token_applies_without_reconnecting() {
         .await
         .expect("handshake");
 
-    let _ = client.list_tools(None).await;
+    let _ = client.list_tools().await;
     *rotating.lock().unwrap() = Some("second".to_string().into());
-    let _ = client.list_tools(None).await;
+    let _ = client.list_tools().await;
 
     let posts: Vec<Option<String>> = seen
         .lock()

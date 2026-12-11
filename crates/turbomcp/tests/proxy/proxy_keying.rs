@@ -186,7 +186,8 @@ async fn caller(remote: &RemoteServer, name: &'static str, authenticated: bool) 
 
 async fn call(client: &Client, tool: &str) -> String {
     client
-        .call_tool(tool, Map::new())
+        .call_tool(tool)
+        .arguments(Map::new())
         .await
         .unwrap_or_else(|e| panic!("{tool}: {e}"))
         .text_content()
@@ -336,7 +337,10 @@ async fn a_dial_taken_over_from_a_caller_who_gave_up_stays_in_the_pool() {
     .await
     .unwrap();
     let give_up = CallOptions::new().with_timeout(Duration::from_millis(100));
-    let gives_up = bob.call_tool_with("whoami", Map::new(), &give_up);
+    let gives_up = bob
+        .call_tool("whoami")
+        .arguments(Map::new())
+        .options(&give_up);
     let waits = async {
         tokio::time::sleep(Duration::from_millis(20)).await;
         call(&bob, "whoami").await
@@ -383,7 +387,10 @@ async fn a_waiter_giving_up_leaves_the_dial_in_place() {
     let dials = call(&bob, "whoami");
     let waits_then_gives_up = async {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        bob.call_tool_with("whoami", Map::new(), &give_up).await
+        bob.call_tool("whoami")
+            .arguments(Map::new())
+            .options(&give_up)
+            .await
     };
     let comes_later = async {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -416,7 +423,7 @@ async fn a_dial_retried_after_a_failure_stays_in_the_pool() {
     *farm.dial_takes.lock().unwrap() = Duration::from_millis(200);
     farm.fail_next.store(true, Ordering::SeqCst);
     let bob = caller(&remote, "bob", true).await;
-    let fails = bob.call_tool("whoami", Map::new());
+    let fails = bob.call_tool("whoami").arguments(Map::new());
     let waits = async {
         tokio::time::sleep(Duration::from_millis(20)).await;
         call(&bob, "whoami").await
@@ -444,7 +451,7 @@ async fn a_dead_upstream_is_replaced() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         // A call racing the closure may fail; the next one reconnects.
-        if let Ok(result) = ada.call_tool("whoami", Map::new()).await
+        if let Ok(result) = ada.call_tool("whoami").arguments(Map::new()).await
             && result.text_content().as_deref() == Some("2")
         {
             break;
@@ -589,9 +596,13 @@ async fn a_failed_dial_is_not_retried_at_once() {
 
     farm.down.store(true, Ordering::SeqCst);
     let bob = caller(&remote, "bob", true).await;
-    assert!(bob.call_tool("whoami", Map::new()).await.is_err());
+    assert!(bob.call_tool("whoami").arguments(Map::new()).await.is_err());
     assert_eq!(farm.opened(), 2);
-    let refused = bob.call_tool("whoami", Map::new()).await.unwrap_err();
+    let refused = bob
+        .call_tool("whoami")
+        .arguments(Map::new())
+        .await
+        .unwrap_err();
     assert!(refused.to_string().contains("trying again"), "{refused}");
     assert_eq!(farm.opened(), 2, "a failed dial was retried at once");
     // Another caller's connection is not held back by bob's failures.
@@ -600,7 +611,7 @@ async fn a_failed_dial_is_not_retried_at_once() {
     farm.down.store(false, Ordering::SeqCst);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(result) = bob.call_tool("whoami", Map::new()).await {
+        if let Ok(result) = bob.call_tool("whoami").arguments(Map::new()).await {
             assert_eq!(result.text_content().as_deref(), Some("3"));
             break;
         }

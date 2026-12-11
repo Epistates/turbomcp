@@ -186,7 +186,7 @@ async fn await_cancellation_of(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_pipe_fails_pending_requests_closed_promptly() {
     let client = connect(OnList::DropPipe, Duration::from_secs(60)).await;
-    let result = tokio::time::timeout(Duration::from_secs(2), client.list_tools(None))
+    let result = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
         .await
         .expect("failure arrives promptly, not after the 60s request timeout");
     assert!(
@@ -198,7 +198,7 @@ async fn dropped_pipe_fails_pending_requests_closed_promptly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_server_yields_timeout() {
     let client = connect(OnList::StaySilent, Duration::from_millis(150)).await;
-    let result = client.list_tools(None).await;
+    let result = client.list_tools().await;
     assert!(
         matches!(result, Err(ClientError::Timeout)),
         "expected Timeout, got {result:?}"
@@ -209,7 +209,7 @@ async fn silent_server_yields_timeout() {
 async fn unknown_response_id_is_ignored_and_correlation_survives() {
     let client = connect(OnList::UnknownIdFirst, Duration::from_secs(5)).await;
     let tools = client
-        .list_tools(None)
+        .list_tools()
         .await
         .expect("the stray response must not disturb the real one");
     assert!(tools.tools.is_empty());
@@ -228,7 +228,7 @@ async fn a_garbage_line_is_skipped_and_the_connection_survives() {
         Duration::from_secs(5),
     )
     .await;
-    let tools = tokio::time::timeout(Duration::from_secs(2), client.list_tools(None))
+    let tools = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
         .await
         .expect("the answer behind the garbage arrives")
         .expect("and decodes");
@@ -247,7 +247,7 @@ async fn a_garbage_line_is_skipped_and_the_connection_survives() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broken_response_fails_its_request_promptly() {
     let client = connect(OnList::BrokenResponse, Duration::from_secs(60)).await;
-    let result = tokio::time::timeout(Duration::from_secs(2), client.list_tools(None))
+    let result = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
         .await
         .expect("failure arrives promptly");
     assert!(
@@ -268,7 +268,7 @@ async fn timing_out_tells_the_server_to_stop() {
         Duration::from_millis(150),
     )
     .await;
-    let result = client.list_tools(None).await;
+    let result = client.list_tools().await;
     assert!(
         matches!(result, Err(ClientError::Timeout)),
         "expected Timeout, got {result:?}"
@@ -299,7 +299,7 @@ async fn dropping_the_request_future_tells_the_server_to_stop() {
 
     // The caller's own deadline fires long before the client's 60s timeout, so
     // the future is dropped mid-flight rather than resolving to `Timeout`.
-    let abandoned = tokio::time::timeout(Duration::from_millis(150), client.list_tools(None)).await;
+    let abandoned = tokio::time::timeout(Duration::from_millis(150), client.list_tools()).await;
     assert!(
         abandoned.is_err(),
         "the caller's deadline should fire first"
@@ -325,7 +325,7 @@ async fn an_inbound_ping_is_answered_without_a_handler() {
     )
     .await;
 
-    let tools = client.list_tools(None).await.expect("the list is answered");
+    let tools = client.list_tools().await.expect("the list is answered");
     assert!(tools.tools.is_empty());
 
     // The reply is written independently of the `tools/list` answer, so wait
@@ -422,7 +422,11 @@ async fn a_server_negotiating_an_unsupported_stateful_revision_is_refused() {
             .connect(transport)
             .await;
         assert!(
-            matches!(&result, Err(ClientError::Protocol(m)) if m.contains(answered)),
+            matches!(
+                &result,
+                Err(ClientError::VersionNegotiation { supported, .. })
+                    if supported.iter().any(|version| version.as_str() == answered)
+            ),
             "{answered} must be refused, got {:?}",
             result.map(|_| ())
         );

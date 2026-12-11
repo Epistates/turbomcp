@@ -1,0 +1,5 @@
+error: use either `ui = "ui://…"` or `meta("ui" = …)`, not both
+ --> tests/ui/ui_and_meta_conflict.rs:9:17
+  |
+9 |     #[tool(ui = "ui://dashboard", meta("ui" = {}))]
+  |                 ^^^^^^^^^^^^^^^^

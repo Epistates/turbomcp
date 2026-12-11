@@ -39,7 +39,7 @@ use turbomcp_protocol::neutral::{CachePolicy, TaskSupport};
 use turbomcp_protocol::{methods, version};
 use turbomcp_service::ProtocolError;
 
-use crate::extension::{Extension, ExtensionRequest};
+use crate::extension::{Extension, ExtensionRequest, ServerConfigError};
 use crate::inflight::InFlightRegistry;
 use crate::mrtr::{PendingRequests, StateSealer};
 use crate::router::MethodRouter;
@@ -535,8 +535,34 @@ impl<S: McpServerCore> VersionDispatcher<S> {
     /// A dispatcher for `server` with `router`'s registered capabilities,
     /// set up as `config` says. (`ServerBuilder` makes one of these; this is
     /// for assembling a dispatcher by hand.)
+    ///
+    /// # Panics
+    /// When the configuration is invalid, exactly as
+    /// [`ServerBuilder::build`](crate::ServerBuilder::build) does. Use
+    /// [`try_with_config`](Self::try_with_config) to handle it instead.
     #[must_use]
     pub fn with_config(server: S, router: MethodRouter<S>, config: ServerConfig) -> Self {
+        match Self::try_with_config(server, router, config) {
+            Ok(dispatcher) => dispatcher,
+            Err(error) => panic!("invalid server configuration: {error}"),
+        }
+    }
+
+    /// A dispatcher for `server` with `router`'s registered capabilities,
+    /// set up as `config` says, after validating the configuration as a whole.
+    ///
+    /// This is the fallible form of [`with_config`](Self::with_config): an
+    /// extension that collides with the core, another extension, or the
+    /// revisions this server accepts is reported before any request is served.
+    ///
+    /// # Errors
+    /// The first [`ServerConfigError`] found, in registration order.
+    pub fn try_with_config(
+        server: S,
+        router: MethodRouter<S>,
+        config: ServerConfig,
+    ) -> Result<Self, ServerConfigError> {
+        crate::extension::validate_extensions(&config.extensions, server.supported_versions())?;
         let supported: Arc<[ProtocolVersion]> = server.supported_versions().into();
         let pending = Arc::new(PendingRequests::with_timeout(config.inline_request_timeout));
         let router = Arc::new(router);
@@ -583,7 +609,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
         }
         let validators = match config.schema_cache_capacity {
             Some(capacity) => crate::catalog::Validators::with_capacity(capacity),
-            None => crate::catalog::Validators::default(),
+            None => crate::catalog::Validators::with_capacity(crate::catalog::DEFAULT_SCHEMA_CACHE),
         };
         // Observers accumulate: each one added is told.
         let session_observer = match config.session_observers.len() {
@@ -624,7 +650,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
             },
         };
         dispatcher.warn_on_public_per_caller_results();
-        dispatcher
+        Ok(dispatcher)
     }
 
     /// A visibility policy makes lists and reads a function of the caller,
@@ -752,9 +778,7 @@ impl<S: McpServerCore> Service<McpRequest> for VersionDispatcher<S> {
             // MCP lifecycle spec: "The initialize request MUST NOT be cancelled
             // by clients." Skip registering `initialize` in `inflight` so a
             // `notifications/cancelled` targeting it cannot cancel the handshake.
-            JsonRpcMessage::Request(req)
-                if msg.has_valid_version() && req.method != methods::request::INITIALIZE =>
-            {
+            JsonRpcMessage::Request(req) if req.method != methods::request::INITIALIZE => {
                 // A child of the connection's own: when the peer hangs up,
                 // every call it left in flight stops with it.
                 let cancel = ext
@@ -800,19 +824,6 @@ async fn handle<S: McpServerCore>(
     ext: Extensions,
     tracked: Option<(CancellationToken, Option<crate::inflight::InFlightGuard>)>,
 ) -> Result<Option<JsonRpcMessage>, ProtocolError> {
-    // JSON-RPC 2.0 §4: a frame declaring a version other than "2.0" is an
-    // Invalid Request (`-32600`). A frame *omitting* the field is tolerated —
-    // decode defaults it to "2.0" — so only explicit wrong versions land here.
-    if !msg.has_valid_version() {
-        return Ok(match msg {
-            JsonRpcMessage::Request(req) => Some(error_response(
-                req.id,
-                &McpError::invalid_request("invalid jsonrpc version (expected \"2.0\")"),
-            )),
-            // No id to answer with: drop the frame.
-            JsonRpcMessage::Notification(_) | JsonRpcMessage::Response(_) => None,
-        });
-    }
     match msg {
         JsonRpcMessage::Request(req) => {
             // Registered in `call`; held until the request finishes.
@@ -1937,9 +1948,9 @@ pub(super) fn unsupported_version(
     requested: Option<String>,
     supported: &[ProtocolVersion],
 ) -> JsonRpcMessage {
-    let err = McpError::UnsupportedProtocolVersion {
+    let err = McpError::unsupported_protocol_version(
         requested,
-        supported: supported.iter().map(|v| v.as_str().to_owned()).collect(),
-    };
+        supported.iter().map(|v| v.as_str().to_owned()).collect(),
+    );
     error_response_for(id, &ProtocolVersion::LATEST, &err)
 }

@@ -145,9 +145,17 @@ fn assert_stepped_up(forms: &Forms) {
 }
 
 async fn status_then_restart(client: &turbomcp::client::Client) {
-    let status = client.call_tool("status", Map::new()).await.unwrap();
+    let status = client
+        .call_tool("status")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(status.text_content().as_deref(), Some("green"));
-    let restart = client.call_tool("restart", Map::new()).await.unwrap();
+    let restart = client
+        .call_tool("restart")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(restart.text_content().as_deref(), Some("restarted"));
 }
 

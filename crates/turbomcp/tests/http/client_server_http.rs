@@ -72,12 +72,16 @@ async fn exercise(client: &Client) {
         _ => client.ping().await.expect("ping"),
     }
 
-    let tools = client.list_tools(None).await.expect("list_tools");
+    let tools = client.list_tools().await.expect("list_tools");
     assert!(tools.tools.iter().any(|t| t.name == "shout"));
 
     let mut args = Map::new();
     args.insert("word".into(), json!("hi"));
-    let result = client.call_tool("shout", args).await.expect("call_tool");
+    let result = client
+        .call_tool("shout")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "HI"));
 
     let read = client
@@ -169,7 +173,11 @@ async fn a_tool_slower_than_the_request_deadline_answers() {
         )
         .await
         .expect("connect");
-        let result = client.call_tool("build", Map::new()).await.expect("build");
+        let result = client
+            .call_tool("build")
+            .arguments(Map::new())
+            .await
+            .expect("build");
         assert_eq!(result.text_content().as_deref(), Some("built"), "{mode:?}");
     }
     shutdown.cancel();

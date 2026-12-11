@@ -85,10 +85,7 @@ pub(crate) trait Frame: Send + Sized + 'static {
 pub(crate) mod close {
     pub(crate) const NORMAL: u16 = 1000;
     pub(crate) const GOING_AWAY: u16 = 1001;
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     pub(crate) const POLICY: u16 = 1008;
 }
 
@@ -106,10 +103,7 @@ pub(crate) struct Keepalive {
 pub(crate) struct CloseWith(Arc<Mutex<Option<(u16, &'static str)>>>);
 
 impl CloseWith {
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     pub(crate) fn set(&self, code: u16, reason: &'static str) {
         *self.0.lock() = Some((code, reason));
     }
@@ -134,28 +128,19 @@ pub(crate) struct Link<M, R> {
     going_away: Option<CancellationToken>,
     network: turbomcp_service::NetworkFacts,
     /// Charged once per inbound request; see [`Link::rate_limited`].
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     rate: Option<(
         Arc<dyn turbomcp_service::AsyncRateLimiter>,
         turbomcp_service::RateKey,
     )>,
     /// Decoded inbound message waiting on an async rate-limit check, kept on
     /// `self` so cancelling `recv()` mid-check never silently drops a frame.
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     pending_inbound: Option<JsonRpcMessage>,
     /// The refusal of a request over the rate limit, waiting for room in the
     /// write queue: kept on `self` for the same reason, and so a busy writer
     /// delays it rather than losing it.
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     pending_outbound: Option<M>,
 }
 
@@ -188,20 +173,11 @@ where
             close_with: CloseWith(Arc::default()),
             going_away: None,
             network: turbomcp_service::NetworkFacts::websocket(),
-            #[cfg(any(
-                feature = "websocket-server",
-                all(feature = "server", feature = "websocket")
-            ))]
+            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
             rate: None,
-            #[cfg(any(
-                feature = "websocket-server",
-                all(feature = "server", feature = "websocket")
-            ))]
+            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
             pending_inbound: None,
-            #[cfg(any(
-                feature = "websocket-server",
-                all(feature = "server", feature = "websocket")
-            ))]
+            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
             pending_outbound: None,
         }
     }
@@ -215,10 +191,7 @@ impl<M, R> Link<M, R> {
         self
     }
 
-    #[cfg(any(
-        feature = "websocket-client",
-        all(feature = "client", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-client", feature = "websocket-client"))]
     pub(crate) fn set_keepalive(&mut self, keepalive: Option<Keepalive>) {
         self.keepalive = keepalive;
     }
@@ -227,10 +200,7 @@ impl<M, R> Link<M, R> {
     /// POST: one over budget is answered with an error naming when to retry,
     /// and never dispatched. Charging only the upgrade let one connection
     /// call tools without limit.
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     pub(crate) fn rate_limited(
         mut self,
         limiter: Arc<dyn turbomcp_service::AsyncRateLimiter>,
@@ -241,20 +211,14 @@ impl<M, R> Link<M, R> {
     }
 
     /// Where to set the code this link closes with.
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     pub(crate) fn close_with(&self) -> CloseWith {
         self.close_with.clone()
     }
 
     /// Close with `1001 Going Away` rather than `1000` once `token` fires:
     /// the peer should know the server left, not that the exchange finished.
-    #[cfg(any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    ))]
+    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
     pub(crate) fn going_away_on(mut self, token: CancellationToken) -> Self {
         self.going_away = Some(token);
         self
@@ -264,20 +228,14 @@ impl<M, R> Link<M, R> {
 /// The answer to `msg` when it's a request over the rate limit: the error HTTP
 /// sends with its `429`, with the wait in `data`. Free function (rather than
 /// `&self`) so `Link::recv` stays `Send` without requiring `R: Sync`.
-#[cfg(any(
-    feature = "websocket-server",
-    all(feature = "server", feature = "websocket")
-))]
+#[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
 enum RateCheck {
     Allow,
     Refuse(Box<JsonRpcMessage>),
     Drop,
 }
 
-#[cfg(any(
-    feature = "websocket-server",
-    all(feature = "server", feature = "websocket")
-))]
+#[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
 async fn check_budget(
     rate: Option<&(
         Arc<dyn turbomcp_service::AsyncRateLimiter>,
@@ -434,20 +392,14 @@ where
             // the server answers. Dropping it when the queue was full (when
             // the server is busiest) left the client waiting on that id
             // forever.
-            #[cfg(any(
-                feature = "websocket-server",
-                all(feature = "server", feature = "websocket")
-            ))]
+            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
             if self.pending_outbound.is_some() {
                 let room = self.out.reserve().await.map_err(|_| WsError::Closed)?;
                 if let Some(refusal) = self.pending_outbound.take() {
                     room.send(refusal);
                 }
             }
-            #[cfg(any(
-                feature = "websocket-server",
-                all(feature = "server", feature = "websocket")
-            ))]
+            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
             if let Some(msg) = self.pending_inbound.as_ref() {
                 match check_budget(self.rate.as_ref(), msg).await {
                     RateCheck::Allow => return Ok(self.pending_inbound.take()),
@@ -470,17 +422,11 @@ where
                     let msg = decode_message(&self.codec, bytes).map_err(WsError::InvalidFrame)?;
                     // Keep `msg` in `pending_inbound` across the async rate-limit
                     // check so cancelling `recv` mid-check never drops a frame.
-                    #[cfg(any(
-                        feature = "websocket-server",
-                        all(feature = "server", feature = "websocket")
-                    ))]
+                    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
                     {
                         self.pending_inbound = Some(msg);
                     }
-                    #[cfg(not(any(
-                        feature = "websocket-server",
-                        all(feature = "server", feature = "websocket")
-                    )))]
+                    #[cfg(not(any(feature = "websocket-server", feature = "websocket-server")))]
                     {
                         return Ok(Some(msg));
                     }
@@ -526,13 +472,7 @@ where
     }
 }
 
-#[cfg(all(
-    test,
-    any(
-        feature = "websocket-server",
-        all(feature = "server", feature = "websocket")
-    )
-))]
+#[cfg(all(test, any(feature = "websocket-server", feature = "websocket-server")))]
 mod tests {
     use super::*;
     use std::pin::Pin;

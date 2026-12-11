@@ -47,6 +47,54 @@ impl IconSpec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolVisibilityKind {
+    Model,
+    App,
+}
+
+impl ToolVisibilityKind {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "model" => Some(Self::Model),
+            "app" => Some(Self::App),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::App => "app",
+        }
+    }
+}
+
+pub(super) struct UiToolSpec {
+    pub(super) resource_uri: LitStr,
+    pub(super) visibility: Vec<ToolVisibilityKind>,
+}
+
+impl UiToolSpec {
+    pub(super) fn to_tokens_with(&self, facade: &TokenStream) -> TokenStream {
+        let uri = &self.resource_uri;
+        if self.visibility.is_empty() {
+            return quote!(.with_meta_entry(
+                "ui",
+                #facade::__macros::serde_json::json!({ "resourceUri": #uri }),
+            ));
+        }
+        let visibility = self.visibility.iter().map(|visibility| visibility.as_str());
+        quote!(.with_meta_entry(
+            "ui",
+            #facade::__macros::serde_json::json!({
+                "resourceUri": #uri,
+                "visibility": [#(#visibility),*],
+            }),
+        ))
+    }
+}
+
 /// Explicit `#[tool(task = ...)]` support mode.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TaskSupportKind {
@@ -372,6 +420,8 @@ impl MarkerKind {
                     | "icon"
                     | "meta"
                     | "output_schema"
+                    | "ui"
+                    | "visibility"
             ),
             Self::Prompt => matches!(
                 key,
@@ -400,7 +450,8 @@ impl MarkerKind {
             Self::Tool => {
                 "`description = \"…\"`, `name = \"…\"`, `title = \"…\"`, `task`, \
                  `scopes(\"…\", …)`, `tags(\"…\", …)`, `schema_extend = \"{…}\"`, \
-                 `icon(…)`, `meta(\"key\" = …)`, `output_schema = Type`, or a behavior hint \
+                 `icon(…)`, `meta(\"key\" = …)`, `output_schema = Type`, \
+                 `ui = \"ui://…\"`, `visibility(app|model)`, or a behavior hint \
                  (`read_only`, `destructive`, `idempotent`, `open_world`)"
             }
             Self::Prompt => {
@@ -452,6 +503,8 @@ pub(super) enum ArgKind {
     Size(Expr),
     Audience(Vec<RoleKind>),
     Priority(Expr),
+    Ui(LitStr),
+    Visibility(Vec<ToolVisibilityKind>),
     Unknown(String),
 }
 
@@ -475,6 +528,8 @@ impl ArgKind {
             Self::Size(_) => "size",
             Self::Audience(_) => "audience",
             Self::Priority(_) => "priority",
+            Self::Ui(_) => "ui",
+            Self::Visibility(_) => "visibility",
             Self::Unknown(k) => k,
         }
     }
@@ -563,6 +618,8 @@ impl Parse for MarkerArg {
             "size" => ArgKind::Size(name_value_expr(&meta, &key)?),
             "audience" => ArgKind::Audience(audience_arg(&meta)?),
             "priority" => ArgKind::Priority(priority_arg(&meta)?),
+            "ui" => ArgKind::Ui(ui_arg(&meta)?),
+            "visibility" => ArgKind::Visibility(visibility_arg(&meta)?),
             _ => match HintKind::from_key(&key) {
                 Some(hint) => ArgKind::Hint(hint, hint_value(&meta)?),
                 None => ArgKind::Unknown(key),
@@ -982,6 +1039,8 @@ pub(super) struct MarkerArgs {
     pub(super) size: Option<Expr>,
     pub(super) audience: Vec<RoleKind>,
     pub(super) priority: Option<Expr>,
+    pub(super) ui: Option<UiToolSpec>,
+    pub(super) visibility: Option<(Vec<ToolVisibilityKind>, Span)>,
 }
 
 impl MarkerArgs {
@@ -1075,12 +1134,119 @@ impl MarkerArgs {
                     parsed.audience = aud;
                 }
                 ArgKind::Priority(p) => set_once(&mut parsed.priority, p, a.span, "priority")?,
+                ArgKind::Ui(uri) => {
+                    set_once(
+                        &mut parsed.ui,
+                        UiToolSpec {
+                            resource_uri: uri,
+                            visibility: Vec::new(),
+                        },
+                        a.span,
+                        "ui",
+                    )?;
+                }
+                ArgKind::Visibility(visibility) => {
+                    set_once(
+                        &mut parsed.visibility,
+                        (visibility, a.span),
+                        a.span,
+                        "visibility",
+                    )?;
+                }
                 // Unreachable: the gate above rejects unknown keys.
                 ArgKind::Unknown(_) => {}
             }
         }
+        if let Some((visibility, span)) = parsed.visibility.take() {
+            let Some(ui) = &mut parsed.ui else {
+                return Err(syn::Error::new(
+                    span,
+                    "`visibility` requires `ui = \"ui://…\"` on the same #[tool]",
+                ));
+            };
+            ui.visibility = visibility;
+        }
         Ok(parsed)
     }
+}
+
+fn ui_arg(meta: &Meta) -> syn::Result<LitStr> {
+    let uri = name_value_lit(meta, "ui")?;
+    if !uri.value().starts_with("ui://") {
+        return Err(syn::Error::new(
+            uri.span(),
+            "an Apps tool URI must start with `ui://`",
+        ));
+    }
+    Ok(uri)
+}
+
+fn visibility_arg(meta: &Meta) -> syn::Result<Vec<ToolVisibilityKind>> {
+    struct Value {
+        value: String,
+        span: Span,
+    }
+    impl Parse for Value {
+        fn parse(input: ParseStream) -> syn::Result<Self> {
+            if input.peek(LitStr) {
+                let lit: LitStr = input.parse()?;
+                return Ok(Self {
+                    value: lit.value(),
+                    span: lit.span(),
+                });
+            }
+            if input.peek(Ident) {
+                let ident: Ident = input.parse()?;
+                return Ok(Self {
+                    value: ident.to_string(),
+                    span: ident.span(),
+                });
+            }
+            Err(input.error("visibility is `app`, `model`, or a list of them"))
+        }
+    }
+
+    let values = match meta {
+        Meta::List(list) => {
+            list.parse_args_with(Punctuated::<Value, Token![,]>::parse_terminated)?
+        }
+        Meta::NameValue(nv) => match &nv.value {
+            Expr::Lit(ExprLit {
+                lit: Lit::Str(lit), ..
+            }) => Punctuated::from_iter([Value {
+                value: lit.value(),
+                span: lit.span(),
+            }]),
+            _ => {
+                return Err(syn::Error::new(
+                    meta.span(),
+                    "expected `visibility(app)`, `visibility(model, app)`, or `visibility = \"app\"`",
+                ));
+            }
+        },
+        _ => {
+            return Err(syn::Error::new(
+                meta.span(),
+                "expected `visibility(app)`, `visibility(model, app)`, or `visibility = \"app\"`",
+            ));
+        }
+    };
+    if values.is_empty() {
+        return Err(syn::Error::new(meta.span(), "visibility is empty"));
+    }
+    let mut seen = Vec::with_capacity(values.len());
+    for value in values {
+        let visibility = ToolVisibilityKind::parse(&value.value)
+            .ok_or_else(|| syn::Error::new(value.span, "visibility is `app` or `model`"))?;
+        if seen.contains(&visibility) {
+            return Err(syn::Error::new(
+                value.span,
+                "duplicate `visibility` audience",
+            ));
+        }
+        seen.push(visibility);
+    }
+    Ok(seen)
 }
 
 /// Whether `attr` is the helper attribute `name`, however it is spelled:
@@ -1160,6 +1326,14 @@ pub(super) fn take_marker(attrs: &mut Vec<Attribute>) -> syn::Result<Option<Mark
         MarkerKind::Resource
     };
     let mut args = MarkerArgs::parse(&attr, marker)?;
+    if let Some(ui) = &args.ui
+        && args.meta.iter().any(|(key, _)| key.value() == "ui")
+    {
+        return Err(syn::Error::new(
+            ui.resource_uri.span(),
+            "use either `ui = \"ui://…\"` or `meta(\"ui\" = …)`, not both",
+        ));
+    }
     let kind = match marker {
         MarkerKind::Tool => HandlerKind::Tool,
         MarkerKind::Prompt => HandlerKind::Prompt,

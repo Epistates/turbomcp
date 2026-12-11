@@ -317,8 +317,11 @@ const MAX_OUTSTANDING_ELICITATIONS: usize = 1024;
 /// not declare (SEP-2322), so the two failure modes a hand-written capability
 /// object produces — a handler the server never calls, and a call the handler
 /// refuses — stop being expressible.
+///
+/// Crate-internal: callers register handlers through
+/// [`ClientBuilder`](crate::ClientBuilder), never by assembling this set.
 #[derive(Clone, Default)]
-pub struct ClientHandlers {
+pub(crate) struct ClientHandlers {
     pub(crate) elicitation: Option<Arc<dyn ElicitationHandler>>,
     pub(crate) sampling: Option<Arc<dyn SamplingHandler>>,
     pub(crate) roots: Option<Arc<dyn RootsHandler>>,
@@ -383,13 +386,6 @@ impl ClientHandlers {
     /// cannot answer `inputRequests` or inline server requests.
     pub(crate) fn has_request_handlers(&self) -> bool {
         self.elicitation.is_some() || self.sampling.is_some() || self.roots.is_some()
-    }
-
-    /// Whether any handler is registered (nothing answers server→client
-    /// requests otherwise).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        !self.has_request_handlers() && self.notifications.is_none()
     }
 
     /// The extension claiming `result_type`, if one does.

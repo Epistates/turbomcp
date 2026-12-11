@@ -109,8 +109,8 @@ extern crate self as turbomcp;
 pub use turbomcp_core::{
     Claims, ConnectionId, DropGuard, Extensions, Identity, Implementation, JsonRpcError,
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, LogLevel, McpError,
-    McpRequest, McpResult, ObservedHeaders, ProtocolVersion, RequestContext, RequestId, SessionId,
-    TraceContext, codes,
+    McpErrorKind, McpRequest, McpResult, ObservedHeaders, ProtocolVersion, RequestContext,
+    RequestId, SessionId, TraceContext, codes,
 };
 
 /// Scope hierarchies: when a broader OAuth scope covers a narrower one
@@ -132,8 +132,7 @@ pub use turbomcp_protocol::methods;
 /// MCP Server Cards (SEP-2127): the public document that describes a remote
 /// server before anyone connects. Serve one with
 /// `HttpConfig::with_server_card` (feature `http-server`); fetch one with
-/// `client::fetch_server_card` (feature `http-client`, or `client` with
-/// `http`).
+/// `client::fetch_server_card` (feature `http-client`).
 pub use turbomcp_protocol::server_card;
 
 /// Reading the component tags that `#[tool(tags(…))]` / `#[resource(tags(…))]`
@@ -435,7 +434,7 @@ pub mod testing {
     ///
     /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
     /// let client = turbomcp::testing::connect(Adder.into_server(), ClientBuilder::new("t", "1")).await?;
-    /// let tools = client.list_tools(None).await?;
+    /// let tools = client.list_tools().await?;
     /// assert_eq!(tools.tools[0].name, "add");
     /// # Ok(()) }
     /// ```
@@ -452,9 +451,9 @@ pub mod testing {
     }
 }
 
-/// Streamable HTTP transport (axum 0.8). Enable with the `http-server`
-/// feature, or `http`, which also brings the client's HTTP transport when
-/// `client` is on.
+/// Streamable HTTP transport (axum 0.8). Enable the server half with the
+/// `http-server` feature (or its `http` alias); the client half is the
+/// independent `http-client` feature.
 ///
 /// Serve a builder on [`Http`](http::Http), with or without middleware; the
 /// runtime wires supported revisions, `DELETE` session termination and
@@ -490,8 +489,7 @@ pub mod testing {
 /// alone; not an MCP-spec transport) is a route on the same endpoint, behind
 /// the same guards:
 /// `HttpConfig::new().with_websocket(WebSocketConfig::new("/ws"))`. Connect
-/// to it with `client::connect_websocket` (features `client` + `websocket`,
-/// or `websocket-client`).
+/// to it with `client::connect_websocket` (feature `websocket-client`).
 #[cfg(feature = "http-server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub mod http {
@@ -548,43 +546,23 @@ pub use turbomcp_telemetry as telemetry;
 
 /// The MCP client: [`client::ClientBuilder`] runs the handshake + version
 /// negotiation, then [`client::Client`] speaks the typed [`neutral`] API.
-/// Enable with the `client` feature; add `http-client` (or `http`) for
-/// `client::HttpClientTransport` and `client::connect_http`.
+/// Enable with the `client` feature; add `http-client` for
+/// `client::HttpClientTransport` / `client::connect_http`, or
+/// `websocket-client` for `client::connect_websocket`.
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client {
     pub use turbomcp_client::*;
 
-    // `client` compiles the HTTP transport's client half whenever the
-    // transport is in the build at all, so it is exported whenever it is.
-    #[cfg(any(
-        feature = "http-client",
-        feature = "http-server",
-        feature = "websocket-client"
-    ))]
+    #[cfg(any(feature = "http-client", feature = "websocket-client"))]
     #[cfg_attr(
         docsrs,
-        doc(cfg(any(
-            feature = "http-client",
-            feature = "http-server",
-            feature = "websocket-client"
-        )))
+        doc(cfg(any(feature = "http-client", feature = "websocket-client")))
     )]
     pub use turbomcp_transport_http::{BearerSource, Zeroizing};
 
-    #[cfg(any(
-        feature = "http-client",
-        feature = "http-server",
-        feature = "websocket-client"
-    ))]
-    #[cfg_attr(
-        docsrs,
-        doc(cfg(any(
-            feature = "http-client",
-            feature = "http-server",
-            feature = "websocket-client"
-        )))
-    )]
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
     pub use turbomcp_transport_http::{
         FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, fetch_server_card,
         fetch_server_card_with, reqwest,
@@ -596,19 +574,8 @@ pub mod client {
     /// # Errors
     /// Propagates handshake failures; a transport that can't be built is
     /// [`ClientError::Protocol`].
-    #[cfg(any(
-        feature = "http-client",
-        feature = "http-server",
-        feature = "websocket-client"
-    ))]
-    #[cfg_attr(
-        docsrs,
-        doc(cfg(any(
-            feature = "http-client",
-            feature = "http-server",
-            feature = "websocket-client"
-        )))
-    )]
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
     pub async fn connect_http(
         builder: ClientBuilder,
         url: impl Into<String>,
@@ -618,11 +585,8 @@ pub mod client {
         builder.connect(transport).await
     }
 
-    #[cfg(any(feature = "websocket-client", feature = "websocket"))]
-    #[cfg_attr(
-        docsrs,
-        doc(cfg(any(feature = "websocket-client", feature = "websocket")))
-    )]
+    #[cfg(feature = "websocket-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket-client")))]
     pub use turbomcp_transport_http::{
         WebSocketClientConfig, WebSocketClientTransport, WsError, connect_websocket,
     };
@@ -640,6 +604,45 @@ pub mod client {
 #[cfg(feature = "ext-tasks")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ext-tasks")))]
 pub use turbomcp_ext_tasks as ext_tasks;
+
+/// The Skills extension (`io.modelcontextprotocol/skills`): register
+/// [`skills::SkillsExtension`] with `ServerBuilder::with_extension` to publish
+/// Agent Skills as resources, and use the typed discovery/verification helpers
+/// on `client`. Enable with `ext-skills` and/or `ext-skills-client`.
+#[cfg(any(feature = "ext-skills", feature = "ext-skills-client"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "ext-skills", feature = "ext-skills-client")))
+)]
+pub mod skills {
+    pub use turbomcp_ext_skills::*;
+}
+
+/// MCP Apps (`io.modelcontextprotocol/ui`): register
+/// [`apps::AppsExtension`] with `ServerBuilder::with_extension` to associate
+/// tools with `ui://` HTML resources and negotiate host UI support. Enable
+/// with `ext-apps` and/or `ext-apps-client`.
+#[cfg(any(feature = "ext-apps", feature = "ext-apps-client"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "ext-apps", feature = "ext-apps-client")))
+)]
+pub mod apps {
+    pub use turbomcp_ext_apps::*;
+}
+
+/// The Events extension (`io.modelcontextprotocol/events`): register
+/// [`events::EventsExtension`] with `ServerBuilder::with_extension` to expose
+/// poll, push and webhook event delivery, and use the typed client helpers to
+/// subscribe. Enable with `ext-events` and/or `ext-events-client`.
+#[cfg(any(feature = "ext-events", feature = "ext-events-client"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "ext-events", feature = "ext-events-client")))
+)]
+pub mod events {
+    pub use turbomcp_ext_events::*;
+}
 
 /// The gateway: [`proxy::RemoteServer`] serves an upstream MCP server (a
 /// command over stdio; with `http`/`websocket`, an endpoint) as if it were
@@ -687,7 +690,7 @@ pub mod __macros {
 pub mod prelude {
     pub use crate::neutral;
     pub use turbomcp_core::{
-        Implementation, LogLevel, McpError, McpResult, RequestContext, RequestId,
+        Implementation, LogLevel, McpError, McpErrorKind, McpResult, RequestContext, RequestId,
     };
     #[cfg(feature = "server")]
     #[cfg_attr(docsrs, doc(cfg(feature = "server")))]

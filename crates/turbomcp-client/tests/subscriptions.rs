@@ -316,10 +316,7 @@ async fn an_unmatched_acknowledgement_is_harmless() {
     .await;
 
     // The stray ack doesn't steal or break this request.
-    let tools = client
-        .list_tools(None)
-        .await
-        .expect("list_tools still works");
+    let tools = client.list_tools().await.expect("list_tools still works");
     assert!(tools.tools.is_empty());
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
@@ -450,10 +447,7 @@ async fn stateful_only_methods_are_refused_locally_on_2026_07_28() {
     ];
     for refusal in refusals {
         let err = refusal.expect_err("refused locally");
-        assert!(
-            matches!(&err, ClientError::Protocol(m) if m.contains("removed in 2026-07-28")),
-            "{err}"
-        );
+        assert!(matches!(&err, ClientError::Unsupported { .. }), "{err}");
     }
 }
 
@@ -468,12 +462,14 @@ async fn stateless_only_methods_are_refused_locally_before_2026_07_28() {
         .listen(neutral::SubscriptionFilter::all_list_changed())
         .await
         .expect_err("listen arrived in 2026-07-28");
-    assert!(matches!(&listen, ClientError::Protocol(m) if m.contains("subscribe_resource")));
+    assert!(
+        matches!(&listen, ClientError::Unsupported { instead, .. } if instead.contains("subscribe_resource"))
+    );
     let update = client
         .task_update("t1", Map::new())
         .await
         .expect_err("tasks/update is the SEP-2663 extension");
-    assert!(matches!(update, ClientError::Protocol(_)));
+    assert!(matches!(update, ClientError::Unsupported { .. }));
 }
 
 /// `with_log_level` opts into server logs on either wire: the per-request
@@ -495,7 +491,7 @@ async fn with_log_level_opts_in_on_both_wires() {
         },
     )
     .await;
-    modern.list_tools(None).await.expect("list");
+    modern.list_tools().await.expect("list");
     assert_eq!(
         seen.lock().unwrap()[0]["_meta"]["io.modelcontextprotocol/logLevel"],
         "warning"
@@ -627,10 +623,7 @@ async fn an_acknowledgement_naming_another_request_completes_nothing() {
     })
     .await;
 
-    let tools = client
-        .list_tools(None)
-        .await
-        .expect("the request's own answer");
+    let tools = client.list_tools().await.expect("the request's own answer");
     assert_eq!(tools.tools.len(), 1);
 }
 
@@ -697,5 +690,5 @@ async fn a_refused_log_level_does_not_fail_the_connection() {
         },
     )
     .await;
-    assert!(client.list_tools(None).await.unwrap().tools.is_empty());
+    assert!(client.list_tools().await.unwrap().tools.is_empty());
 }

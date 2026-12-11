@@ -127,9 +127,15 @@ pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `description = …`, `name = "…"`, `title = …`, `task` (or
 /// `task = "optional"` / `task = "required"` / `task = "forbidden"`),
 /// `scopes("…", …)`, `tags("…", …)`, `icon(…)`, `meta("key" = …)`,
-/// `output_schema = T`, and the behavior hints `read_only` /
+/// `output_schema = T`, `ui = "ui://…"`, `visibility(app|model)`, and the
+/// behavior hints `read_only` /
 /// `destructive` / `idempotent` / `open_world` (bare = true, or `= false` to
 /// declare the opposite — distinct from leaving a hint unset).
+///
+/// `ui` adds neutral MCP Apps metadata (`_meta.ui.resourceUri`) without
+/// requiring a dependency on `turbomcp-ext-apps`. `visibility` restricts the
+/// audiences allowed to use the tool and requires `ui`; it accepts
+/// `visibility(app)`, `visibility(model, app)`, or `visibility = "app"`.
 ///
 /// `task` lets the tool run as a task (`taskSupport: optional`); `task =
 /// "required"` lets it run *only* as one, and `task = "forbidden"` never.

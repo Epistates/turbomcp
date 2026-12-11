@@ -89,7 +89,7 @@ impl WithTools for Asker {
             }
             // A handler that returns the abort sentinel by hand, having asked
             // for nothing — the misuse `finish_mrtr` has to catch.
-            "leak" => Err(McpError::InputRequired),
+            "leak" => Err(McpError::input_required()),
             // Stores more resume state than a `requestState` may carry, so the
             // failure lands at signing time, after the handler is done.
             "hoard" => {

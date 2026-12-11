@@ -193,7 +193,11 @@ async fn task_augmented_call_round_trips_against_a_real_server() {
     assert_eq!(text_of(&result), "well rested");
     assert_eq!(backend.creates.load(SeqCst), 1, "took the task path");
 
-    let result = client.call_tool("nap", Map::new()).await.expect("inline");
+    let result = client
+        .call_tool("nap")
+        .arguments(Map::new())
+        .await
+        .expect("inline");
     assert_eq!(text_of(&result), "well rested");
     assert_eq!(backend.creates.load(SeqCst), 1, "plain call stays inline");
 }
@@ -396,9 +400,9 @@ async fn a_failed_task_surfaces_the_underlying_rpc_error() {
 }
 
 /// A task that lands `cancelled` (e.g. another connection cancelled it) is a
-/// protocol error — there is no result to retrieve.
+/// typed cancellation — there is no result to retrieve.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_task_is_a_protocol_error() {
+async fn a_cancelled_task_is_typed() {
     let client = connect_scripted(|method, _| match method {
         "initialize" => Some(initialize_ok()),
         "tools/list" => Some(tools_list(Some("optional"))),
@@ -408,10 +412,10 @@ async fn a_cancelled_task_is_a_protocol_error() {
     .await;
 
     match client.call_tool_task("nap", Map::new(), None).await {
-        Err(ClientError::Protocol(msg)) => {
-            assert!(msg.contains("t-1") && msg.contains("cancelled"), "{msg}");
+        Err(ClientError::TaskCancelled { task_id }) => {
+            assert_eq!(task_id, "t-1");
         }
-        other => panic!("expected a protocol error, got {other:?}"),
+        other => panic!("expected a typed cancellation, got {other:?}"),
     }
 }
 
@@ -493,7 +497,8 @@ async fn an_unsolicited_task_handle_is_still_driven() {
     .await;
 
     let result = client
-        .call_tool("nap", Map::new())
+        .call_tool("nap")
+        .arguments(Map::new())
         .await
         .expect("driven anyway");
     match &result.content[0] {
@@ -588,7 +593,11 @@ async fn an_unlisted_tool_is_listed_for_once() {
 async fn a_required_tool_is_always_augmented() {
     let (sent, respond) = recording_inline(Some("required"), tasks_capable());
     let client = connect_scripted(respond).await;
-    client.call_tool("nap", Map::new()).await.expect("call");
+    client
+        .call_tool("nap")
+        .arguments(Map::new())
+        .await
+        .expect("call");
     assert_eq!(*sent.lock().unwrap(), vec![Some(json!({}))]);
 }
 

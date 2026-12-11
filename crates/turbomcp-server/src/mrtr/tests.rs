@@ -33,6 +33,7 @@ fn a_form_schema_is_flat_and_a_nested_type_is_refused() {
 use super::handle::{elicit_url_request_value, parse_elicit_outcome};
 use super::*;
 use serde_json::Map;
+use turbomcp_core::McpErrorKind;
 
 /// A minimal schema inside the form subset, for the tests that care about
 /// delivery rather than what is being asked.
@@ -176,7 +177,7 @@ fn oversized_state_is_the_servers_error_and_names_the_knob() {
     let sealer = StateSealer::new();
     let big = json!({ "blob": "x".repeat(DEFAULT_STATE_BYTES) });
     let err = sealer.seal("tools/call", None, &big).unwrap_err();
-    assert!(matches!(err, McpError::Internal(_)), "{err:?}");
+    assert!(matches!(err.kind(), McpErrorKind::Internal), "{err:?}");
     assert!(err.to_string().contains("request_state_limit"), "{err}");
     // And a larger configured limit admits it.
     let roomy = StateSealer::new().with_limit(2 * DEFAULT_STATE_BYTES);
@@ -201,7 +202,7 @@ async fn elicit_without_declared_capability_is_an_error_not_an_abort() {
         .await
         .expect_err("must not send undeclared input requests");
     assert!(
-        matches!(&err, McpError::MissingRequiredCapability(c) if c == "elicitation"),
+        matches!(err.kind(), McpErrorKind::MissingRequiredCapability(c) if c == "elicitation"),
         "got {err:?}"
     );
     assert!(handle.collected().is_empty(), "nothing may be recorded");
@@ -225,7 +226,7 @@ async fn elicit_url_records_url_mode_request() {
         )
         .await
         .expect_err("no cached response → abort");
-    assert!(matches!(err, McpError::InputRequired));
+    assert!(err.is_input_required());
     let collected = handle.collected();
     let params = &collected["k"]["params"];
     assert_eq!(params["mode"], "url");
@@ -374,7 +375,7 @@ async fn strict_keys_reject_shape_conflict() {
         )
         .await
         .expect_err("strict keys reject a shape conflict");
-    assert!(matches!(err, McpError::InvalidParams(_)));
+    assert!(matches!(err.kind(), McpErrorKind::InvalidParams));
 }
 
 // ---- requestState verification edges ------------------------------------
@@ -389,8 +390,9 @@ fn crafted(sealer: &StateSealer, payload: &Value) -> String {
 #[track_caller]
 fn assert_uniform_rejection(result: McpResult<Value>, what: &str) {
     match result {
-        Err(McpError::InvalidParams(m)) => assert_eq!(
-            m, "requestState failed verification",
+        Err(e) if matches!(e.kind(), McpErrorKind::InvalidParams) => assert_eq!(
+            e.message(),
+            "requestState failed verification",
             "{what}: the message must not reveal which check failed"
         ),
         Err(other) => panic!("{what}: expected InvalidParams, got {other:?}"),
@@ -683,14 +685,16 @@ async fn an_empty_client_answer_is_an_error_not_a_hang() {
 
     let req = next_request(&mut rx).await;
     pending.complete_unscoped(JsonRpcResponse {
-        jsonrpc: "2.0".into(),
+        jsonrpc: turbomcp_core::JsonRpcVersion::V2,
         id: Some(req.id),
         result: None,
         error: None,
     });
 
     let err = task.await.unwrap().expect_err("neither result nor error");
-    assert!(matches!(err, McpError::Internal(ref m) if m.contains("empty response")));
+    assert!(
+        matches!(err.kind(), McpErrorKind::Internal) && err.message().contains("empty response")
+    );
 }
 
 /// No server→client channel (the GET stream was never opened, or the pipe
@@ -709,7 +713,7 @@ async fn an_elicit_with_no_server_to_client_channel_fails_fast() {
         .await
         .expect_err("nothing to write to");
     assert!(
-        matches!(err, McpError::Transport(ref m) if m.contains("GET stream")),
+        matches!(err.kind(), McpErrorKind::Transport) && err.message().contains("GET stream"),
         "{err:?}"
     );
 }
@@ -728,7 +732,7 @@ async fn an_unanswered_inline_request_times_out() {
     // Paused time auto-advances once nothing is runnable, so this is
     // instant rather than the inline-request timeout of wall clock.
     let err = task.await.unwrap().expect_err("the client never answered");
-    assert!(matches!(err, McpError::Timeout(_)), "{err:?}");
+    assert!(matches!(err.kind(), McpErrorKind::Timeout), "{err:?}");
 }
 
 /// `elicit_all` has no batched form on the inline path — there is no
@@ -790,7 +794,7 @@ async fn elicit_all_records_every_missing_request_in_one_abort() {
         ])
         .await
         .expect_err("two of three are missing");
-    assert!(matches!(err, McpError::InputRequired));
+    assert!(err.is_input_required());
 
     let collected = handle.collected();
     assert_eq!(
@@ -872,7 +876,7 @@ async fn tool_enabled_sampling_needs_the_declared_sub_capability() {
             .await
             .expect_err("undeclared sub-capability");
         assert!(
-            matches!(&err, McpError::MissingRequiredCapability(c) if c == want),
+            matches!(err.kind(), McpErrorKind::MissingRequiredCapability(c) if c == want),
             "{label} -> {err:?}"
         );
     }
@@ -884,7 +888,7 @@ async fn tool_enabled_sampling_needs_the_declared_sub_capability() {
     ] {
         assert!(matches!(
             plain.create_message("k", params).await,
-            Err(McpError::InputRequired)
+            Err(e) if e.is_input_required()
         ));
     }
     // And a client that declared tools gets them.
@@ -902,7 +906,7 @@ async fn tool_enabled_sampling_needs_the_declared_sub_capability() {
                 neutral::CreateMessageParams::new(Vec::new(), 16).with_tools(vec![offered])
             )
             .await,
-        Err(McpError::InputRequired)
+        Err(e) if e.is_input_required()
     ));
 }
 
@@ -922,7 +926,7 @@ async fn a_request_needing_two_sampling_capabilities_checks_both() {
         .with_include_context(neutral::IncludeContext::ThisServer);
     let err = tools_only.create_message("k", both).await.unwrap_err();
     assert!(
-        matches!(&err, McpError::MissingRequiredCapability(c) if c == "sampling.context"),
+        matches!(err.kind(), McpErrorKind::MissingRequiredCapability(c) if c == "sampling.context"),
         "{err:?}"
     );
 }
@@ -953,7 +957,7 @@ async fn an_accepted_answer_that_misses_the_schema_is_refused() {
         .elicit("age", neutral::ElicitParams::new("Age?", schema.clone()))
         .await
         .unwrap_err();
-    assert!(matches!(bad, McpError::InvalidParams(_)), "{bad:?}");
+    assert!(matches!(bad.kind(), McpErrorKind::InvalidParams), "{bad:?}");
 
     let good = answered(json!({ "age": 41 }))
         .elicit("age", neutral::ElicitParams::new("Age?", schema.clone()))
@@ -997,7 +1001,7 @@ async fn elicit_all_refuses_an_unrenderable_form_like_elicit_does() {
         .elicit_all(vec![("a", neutral::ElicitParams::new("?", nested))])
         .await
         .unwrap_err();
-    assert!(matches!(err, McpError::InvalidParams(_)), "{err:?}");
+    assert!(matches!(err.kind(), McpErrorKind::InvalidParams), "{err:?}");
     assert!(handle.collected().is_empty(), "nothing went out");
 }
 
@@ -1028,7 +1032,7 @@ async fn a_url_only_client_is_not_sent_a_form() {
         .await
         .expect_err("this client renders no forms");
     assert!(
-        matches!(&err, McpError::MissingRequiredCapability(c) if c == "elicitation.form"),
+        matches!(err.kind(), McpErrorKind::MissingRequiredCapability(c) if c == "elicitation.form"),
         "{err:?}"
     );
 
@@ -1049,7 +1053,7 @@ async fn a_url_only_client_is_not_sent_a_form() {
                 handle
                     .elicit("k", neutral::ElicitParams::new("?", form_schema()))
                     .await,
-                Err(McpError::InputRequired)
+                Err(e) if e.is_input_required()
             ),
             "{caps}"
         );
@@ -1067,7 +1071,7 @@ async fn a_url_only_client_is_not_sent_a_form() {
         .elicit("k", neutral::ElicitParams::new("?", form_schema()))
         .await
         .expect_err("no writer is registered");
-    assert!(matches!(err, McpError::Transport(_)), "{err:?}");
+    assert!(matches!(err.kind(), McpErrorKind::Transport), "{err:?}");
 }
 
 /// A form a client cannot render never leaves the server, and neither does
@@ -1099,7 +1103,7 @@ async fn an_unrenderable_elicitation_is_refused_before_it_is_sent() {
         .await
         .expect_err("a nested schema is outside the subset");
     assert!(
-        matches!(&err, McpError::InvalidParams(m) if m.contains("address")),
+        matches!(err.kind(), McpErrorKind::InvalidParams) && err.message().contains("address"),
         "{err:?}"
     );
 
@@ -1116,7 +1120,10 @@ async fn an_unrenderable_elicitation_is_refused_before_it_is_sent() {
             .elicit_url("k", neutral::ElicitUrlParams::new("Sign in", bad))
             .await
             .expect_err("not somewhere to send a user");
-        assert!(matches!(&err, McpError::InvalidParams(_)), "{bad}: {err:?}");
+        assert!(
+            matches!(err.kind(), McpErrorKind::InvalidParams),
+            "{bad}: {err:?}"
+        );
     }
 
     // A real one gets as far as being recorded for the retry (schemes are
@@ -1128,7 +1135,7 @@ async fn an_unrenderable_elicitation_is_refused_before_it_is_sent() {
                 neutral::ElicitUrlParams::new("Sign in", "HTTPS://auth.example/go")
             )
             .await,
-        Err(McpError::InputRequired)
+        Err(e) if e.is_input_required()
     ));
     assert!(matches!(
         handle
@@ -1137,7 +1144,7 @@ async fn an_unrenderable_elicitation_is_refused_before_it_is_sent() {
                 neutral::ElicitUrlParams::new("Sign in", "https://auth.example/go")
             )
             .await,
-        Err(McpError::InputRequired)
+        Err(e) if e.is_input_required()
     ));
 }
 
@@ -1171,7 +1178,8 @@ async fn the_2025_06_18_wire_refuses_what_it_cannot_express() {
             .await
             .expect_err("2025-06-18 cannot carry this");
         assert!(
-            matches!(&err, McpError::InvalidParams(m) if m.contains("2025-06-18")),
+            matches!(err.kind(), McpErrorKind::InvalidParams)
+                && err.message().contains("2025-06-18"),
             "{err:?}"
         );
     }
@@ -1192,7 +1200,7 @@ async fn the_2025_06_18_wire_refuses_what_it_cannot_express() {
             .create_message("k", params)
             .await
             .expect_err("no writer is registered");
-        assert!(matches!(err, McpError::Transport(_)), "{err:?}");
+        assert!(matches!(err.kind(), McpErrorKind::Transport), "{err:?}");
     }
 }
 
@@ -1222,7 +1230,8 @@ async fn an_unbalanced_tool_conversation_never_reaches_the_client() {
         .await
         .expect_err("unanswered tool call");
     assert!(
-        matches!(&err, McpError::InvalidParams(m) if m.contains("never answers")),
+        matches!(err.kind(), McpErrorKind::InvalidParams)
+            && err.message().contains("never answers"),
         "{err:?}"
     );
 
@@ -1245,7 +1254,8 @@ async fn an_unbalanced_tool_conversation_never_reaches_the_client() {
         .await
         .expect_err("mixed tool-result message");
     assert!(
-        matches!(&err, McpError::InvalidParams(m) if m.contains("must carry nothing else")),
+        matches!(err.kind(), McpErrorKind::InvalidParams)
+            && err.message().contains("must carry nothing else"),
         "{err:?}"
     );
 
@@ -1264,7 +1274,7 @@ async fn an_unbalanced_tool_conversation_never_reaches_the_client() {
                 neutral::CreateMessageParams::new(vec![call, answer], 16)
             )
             .await,
-        Err(McpError::InputRequired)
+        Err(e) if e.is_input_required()
     ));
 }
 
@@ -1292,7 +1302,7 @@ async fn url_mode_is_refused_when_only_form_was_declared() {
         .await
         .expect_err("a form-only client cannot open a URL");
     assert!(
-        matches!(&err, McpError::MissingRequiredCapability(c) if c == "elicitation.url"),
+        matches!(err.kind(), McpErrorKind::MissingRequiredCapability(c) if c == "elicitation.url"),
         "{err:?}"
     );
     // Form mode still works: `2025-06-18` has no sub-capabilities at all,
@@ -1308,7 +1318,7 @@ async fn url_mode_is_refused_when_only_form_was_declared() {
         form_only
             .elicit("k", neutral::ElicitParams::new("?", form_schema()))
             .await,
-        Err(McpError::InputRequired)
+        Err(e) if e.is_input_required()
     ));
 }
 
@@ -1356,11 +1366,11 @@ async fn sampling_and_roots_record_their_spec_methods() {
                 ),
             )
             .await,
-        Err(McpError::InputRequired)
+        Err(e) if e.is_input_required()
     ));
     assert!(matches!(
         handle.list_roots("r").await,
-        Err(McpError::InputRequired)
+        Err(e) if e.is_input_required()
     ));
 
     let collected = handle.collected();
@@ -1386,7 +1396,7 @@ async fn sampling_and_roots_record_their_spec_methods() {
     assert!(matches!(
         bare.create_message("s", neutral::CreateMessageParams::new(Vec::new(), 16))
             .await,
-        Err(McpError::MissingRequiredCapability(c)) if c == "sampling"
+        Err(e) if matches!(e.kind(), McpErrorKind::MissingRequiredCapability(c) if c == "sampling")
     ));
 }
 
@@ -1407,7 +1417,8 @@ async fn a_task_mediated_handle_that_never_became_a_task_reports_it() {
         .await
         .expect_err("it never became a task");
     assert!(
-        matches!(err, McpError::Internal(ref m) if m.contains("never became a task")),
+        matches!(err.kind(), McpErrorKind::Internal)
+            && err.message().contains("never became a task"),
         "{err:?}"
     );
 }
@@ -1500,7 +1511,8 @@ async fn an_unavailable_handle_reports_its_reason() {
             .expect_err("unavailable"),
     ] {
         assert!(
-            matches!(err, McpError::Internal(ref m) if m == "no client channel on this path"),
+            matches!(err.kind(), McpErrorKind::Internal)
+                && err.message() == "no client channel on this path",
             "{err:?}"
         );
     }
@@ -1545,7 +1557,7 @@ fn stored_state_round_trips_and_a_shape_mismatch_is_a_param_error() {
     // param error, not a panic in the middle of a retry.
     assert!(matches!(
         retry.load_state::<Vec<u8>>(),
-        Err(McpError::InvalidParams(_))
+        Err(e) if matches!(e.kind(), McpErrorKind::InvalidParams)
     ));
     // An explicit JSON null is "no state", the same as absent.
     let null_state = ClientHandle::mrtr(
@@ -1633,7 +1645,7 @@ fn a_malformed_elicit_response_is_a_param_error() {
         json!("accept"),
     ] {
         assert!(
-            matches!(parse_elicit_outcome(&raw), Err(McpError::InvalidParams(_))),
+            matches!(parse_elicit_outcome(&raw), Err(e) if matches!(e.kind(), McpErrorKind::InvalidParams)),
             "accepted a malformed response: {raw}"
         );
     }
@@ -1662,5 +1674,5 @@ async fn non_strict_keys_only_warn_on_conflict() {
         )
         .await
         .expect_err("still aborts");
-    assert!(matches!(err, McpError::InputRequired));
+    assert!(err.is_input_required());
 }

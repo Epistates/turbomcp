@@ -231,13 +231,15 @@ async fn a_remote_server_bridges_every_pair_of_revisions() {
             assert_eq!(client.instructions(), Some("Upstairs tools."), "{pair}");
 
             let result = client
-                .call_tool("add", args(json!({ "a": 2, "b": 3 })))
+                .call_tool("add")
+                .arguments(args(json!({ "a": 2, "b": 3 })))
                 .await
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             assert_eq!(result.text_content().as_deref(), Some("5"), "{pair}");
 
             let prompt = client
-                .get_prompt("greet", BTreeMap::from([("name".into(), "Ada".into())]))
+                .get_prompt("greet")
+                .arguments(BTreeMap::from([("name".into(), "Ada".into())]))
                 .await
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             assert!(format!("{prompt:?}").contains("Hello, Ada!"), "{pair}");
@@ -249,7 +251,11 @@ async fn a_remote_server_bridges_every_pair_of_revisions() {
             assert!(format!("{read:?}").contains("debug"), "{pair}");
 
             // An unknown tool is unknown downstream too, as a protocol error.
-            let unknown = client.call_tool("nope", Map::new()).await.unwrap_err();
+            let unknown = client
+                .call_tool("nope")
+                .arguments(Map::new())
+                .await
+                .unwrap_err();
             assert!(unknown.to_string().contains("nope"), "{pair}: {unknown}");
         }
     }
@@ -357,17 +363,20 @@ async fn a_composite_mounts_a_remote_beside_local_tools_under_its_visibility() {
         "the upstream's internal tool is hidden: {names:?}"
     );
     let result = client
-        .call_tool("up__add", args(json!({ "a": 20, "b": 22 })))
+        .call_tool("up__add")
+        .arguments(args(json!({ "a": 20, "b": 22 })))
         .await
         .unwrap();
     assert_eq!(result.text_content().as_deref(), Some("42"));
     // Hidden means unreachable, and indistinguishable from absent.
     let hidden = client
-        .call_tool("up__reindex", Map::new())
+        .call_tool("up__reindex")
+        .arguments(Map::new())
         .await
         .unwrap_err();
     let absent = client
-        .call_tool("up__nothing", Map::new())
+        .call_tool("up__nothing")
+        .arguments(Map::new())
         .await
         .unwrap_err();
     assert_eq!(
@@ -386,7 +395,9 @@ async fn progress_crosses_the_hop() {
     let sink = Arc::clone(&seen);
     let options = CallOptions::new().on_progress(move |p| sink.lock().unwrap().push(p.message));
     let result = client
-        .call_tool_with("crunch", Map::new(), &options)
+        .call_tool("crunch")
+        .arguments(Map::new())
+        .options(&options)
         .await
         .unwrap();
     assert_eq!(result.text_content().as_deref(), Some("crunched"));
@@ -413,7 +424,9 @@ async fn cancellation_crosses_the_hop() {
     let options = CallOptions::new().with_timeout(Duration::from_millis(200));
     assert!(
         client
-            .call_tool_with("wait", Map::new(), &options)
+            .call_tool("wait")
+            .arguments(Map::new())
+            .options(&options)
             .await
             .is_err()
     );
@@ -559,7 +572,8 @@ async fn upstream_questions_reach_the_caller_on_every_pair_of_revisions() {
                     .unwrap();
             let pair = format!("{upstream:?} upstream, {downstream:?} downstream");
             let result = client
-                .call_tool("interview", Map::new())
+                .call_tool("interview")
+                .arguments(Map::new())
                 .await
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             assert_eq!(
@@ -590,8 +604,8 @@ async fn ada_and_bob(
     .await
     .unwrap();
     let (a, b) = tokio::join!(
-        ada.call_tool("who", Map::new()),
-        bob.call_tool("who", Map::new()),
+        ada.call_tool("who").arguments(Map::new()),
+        bob.call_tool("who").arguments(Map::new()),
     );
     let text = |r: ClientResult<neutral::CallToolResult>| match r {
         Ok(r) if !r.is_error => Ok(r.text_content().unwrap_or_default()),
@@ -926,7 +940,11 @@ async fn a_changed_upstream_after_a_reconnect_is_announced() {
     )
     .await
     .unwrap();
-    let echo = || client.call_tool("echo", args(json!({ "text": "hi" })));
+    let echo = || {
+        client
+            .call_tool("echo")
+            .arguments(args(json!({ "text": "hi" })))
+    };
     assert_eq!(echo().await.unwrap().text_content().as_deref(), Some("hi"));
 
     first.abort();
@@ -1011,7 +1029,7 @@ async fn a_forwarded_question_names_its_upstream() {
         )
         .await
         .unwrap();
-        client.call_tool("ask", Map::new()).await.unwrap();
+        client.call_tool("ask").arguments(Map::new()).await.unwrap();
         let expected = if attribute {
             "upstairs: Who is this?"
         } else {
@@ -1103,7 +1121,7 @@ async fn sampling_and_roots_reach_the_caller_only_when_allowed() {
         turbomcp::testing::connect(remote.into_server(), caller("ada", ConnectMode::Stateful))
             .await
             .unwrap();
-    let refused = match client.call_tool("interview", Map::new()).await {
+    let refused = match client.call_tool("interview").arguments(Map::new()).await {
         Ok(result) => {
             assert!(result.is_error, "{result:?}");
             result.text_content().unwrap_or_default()
@@ -1144,7 +1162,11 @@ async fn a_vendor_key_on_a_result_crosses_the_gateway() {
             )
             .await
             .expect("downstream handshake");
-            let result = client.call_tool("traced", Map::new()).await.unwrap();
+            let result = client
+                .call_tool("traced")
+                .arguments(Map::new())
+                .await
+                .unwrap();
             assert_eq!(
                 result.extra.get("x-vendor-trace"),
                 Some(&json!({ "span": "abc", "hops": [1, 2] })),
@@ -1191,7 +1213,9 @@ async fn trace_context_crosses_the_hop_and_baggage_only_when_asked() {
             .with_meta(keys::TRACESTATE, json!("vendor=1"))
             .with_meta(keys::BAGGAGE, json!("tenant=acme"));
         let result = client
-            .call_tool_with("context", Map::new(), &options)
+            .call_tool("context")
+            .arguments(Map::new())
+            .options(&options)
             .await
             .unwrap();
         let seen: Value = serde_json::from_str(&result.text_content().unwrap()).unwrap();
@@ -1362,7 +1386,11 @@ async fn a_retried_url_elicitation_may_reuse_its_id() {
     )
     .await
     .unwrap();
-    let result = client.call_tool("sign_in", Map::new()).await.unwrap();
+    let result = client
+        .call_tool("sign_in")
+        .arguments(Map::new())
+        .await
+        .unwrap();
     assert_eq!(
         result.text_content().as_deref(),
         Some("Accept"),
@@ -1396,7 +1424,7 @@ async fn consent_to_one_url_is_not_consent_to_another() {
     .unwrap();
     // An upstream that asks something new every run never settles; what
     // matters is who was asked what.
-    let _ = client.call_tool("sign_in", Map::new()).await;
+    let _ = client.call_tool("sign_in").arguments(Map::new()).await;
     let visits = visits.0.lock().unwrap();
     assert!(
         visits.contains(&"https://auth.example/sign-in?state=2".to_owned()),
@@ -1462,7 +1490,8 @@ async fn a_result_breaking_its_output_schema_is_a_tool_error_that_says_why() {
             .unwrap();
         client.list_all_tools().await.unwrap();
         let result = client
-            .call_tool("stats", Map::new())
+            .call_tool("stats")
+            .arguments(Map::new())
             .await
             .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
         assert!(result.is_error, "{mode:?}: {result:?}");

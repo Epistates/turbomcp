@@ -106,21 +106,67 @@ impl From<&str> for RequestId {
     }
 }
 
-const JSONRPC_VERSION: &str = "2.0";
+/// The JSON-RPC protocol version: the zero-sized type of the `jsonrpc` field.
+///
+/// A message that type-checks carries the only version JSON-RPC 2.0 permits,
+/// so the envelope cannot represent a wrong version and validation cannot be
+/// forgotten. It serializes as the string `"2.0"` and deserializes only that
+/// string; a missing, non-string, or different value is a decode error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JsonRpcVersion;
 
-fn jsonrpc_version() -> String {
-    JSONRPC_VERSION.into()
+impl JsonRpcVersion {
+    /// The one version there is.
+    pub const V2: Self = Self;
+
+    /// The wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        "2.0"
+    }
 }
 
-fn is_jsonrpc_version(s: &str) -> bool {
-    s == JSONRPC_VERSION
+impl core::fmt::Display for JsonRpcVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for JsonRpcVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for JsonRpcVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct VersionVisitor;
+
+        impl serde::de::Visitor<'_> for VersionVisitor {
+            type Value = JsonRpcVersion;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("the JSON-RPC version string \"2.0\"")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == JsonRpcVersion::V2.as_str() {
+                    Ok(JsonRpcVersion::V2)
+                } else {
+                    Err(E::custom("jsonrpc version must be \"2.0\""))
+                }
+            }
+        }
+
+        deserializer.deserialize_str(VersionVisitor)
+    }
 }
 
 /// A JSON-RPC request: has an `id` and a `method`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JsonRpcRequest {
-    /// Always `"2.0"`.
-    pub jsonrpc: String,
+    /// Always [`JsonRpcVersion::V2`]; the field exists for the wire shape.
+    pub jsonrpc: JsonRpcVersion,
     /// Correlation id (required for requests).
     pub id: RequestId,
     /// Method name (e.g. `"tools/call"`).
@@ -134,7 +180,7 @@ impl JsonRpcRequest {
     /// Build a request with the canonical `jsonrpc` field set.
     pub fn new(id: impl Into<RequestId>, method: impl Into<String>, params: Option<Value>) -> Self {
         Self {
-            jsonrpc: jsonrpc_version(),
+            jsonrpc: JsonRpcVersion::V2,
             id: id.into(),
             method: method.into(),
             params,
@@ -145,8 +191,8 @@ impl JsonRpcRequest {
 /// A JSON-RPC notification: a `method` with no `id` (no response expected).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JsonRpcNotification {
-    /// Always `"2.0"`.
-    pub jsonrpc: String,
+    /// Always [`JsonRpcVersion::V2`]; the field exists for the wire shape.
+    pub jsonrpc: JsonRpcVersion,
     /// Notification method (e.g. `"notifications/cancelled"`).
     pub method: String,
     /// Notification parameters, if any.
@@ -158,7 +204,7 @@ impl JsonRpcNotification {
     /// Build a notification with the canonical `jsonrpc` field set.
     pub fn new(method: impl Into<String>, params: Option<Value>) -> Self {
         Self {
-            jsonrpc: jsonrpc_version(),
+            jsonrpc: JsonRpcVersion::V2,
             method: method.into(),
             params,
         }
@@ -182,6 +228,14 @@ pub struct JsonRpcError {
     pub data: Option<Value>,
 }
 
+impl core::fmt::Display for JsonRpcError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "JSON-RPC error {}: {}", self.code, self.message)
+    }
+}
+
+impl core::error::Error for JsonRpcError {}
+
 /// Any JSON value, keeping a present `null` distinct from an absent field
 /// (which the field's `default` makes `None`). The generated wire types use
 /// the same rule (`turbomcp_protocol`'s `lenient::present`).
@@ -202,8 +256,8 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<V
 /// `"id": null`, which JSON-RPC 2.0 uses for the same case, decodes to `None`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JsonRpcResponse {
-    /// Always `"2.0"`.
-    pub jsonrpc: String,
+    /// Always [`JsonRpcVersion::V2`]; the field exists for the wire shape.
+    pub jsonrpc: JsonRpcVersion,
     /// Correlation id (matches the originating request); `None` only on an
     /// error answering a frame whose id was unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,7 +278,7 @@ impl JsonRpcResponse {
     /// Build a success response.
     pub fn success(id: impl Into<RequestId>, result: Value) -> Self {
         Self {
-            jsonrpc: jsonrpc_version(),
+            jsonrpc: JsonRpcVersion::V2,
             id: Some(id.into()),
             result: Some(result),
             error: None,
@@ -234,7 +288,7 @@ impl JsonRpcResponse {
     /// Build an error response.
     pub fn error(id: impl Into<RequestId>, error: JsonRpcError) -> Self {
         Self {
-            jsonrpc: jsonrpc_version(),
+            jsonrpc: JsonRpcVersion::V2,
             id: Some(id.into()),
             result: None,
             error: Some(error),
@@ -246,7 +300,7 @@ impl JsonRpcResponse {
     /// omitted, as the schema's `id?: RequestId` allows.
     pub fn error_without_id(error: JsonRpcError) -> Self {
         Self {
-            jsonrpc: jsonrpc_version(),
+            jsonrpc: JsonRpcVersion::V2,
             id: None,
             result: None,
             error: Some(error),
@@ -291,7 +345,7 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 use serde::de::Error;
-                let mut jsonrpc: Option<String> = None;
+                let mut jsonrpc: Option<JsonRpcVersion> = None;
                 let mut has_id = false;
                 let mut id: Option<RequestId> = None;
                 let mut method: Option<String> = None;
@@ -355,9 +409,6 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
 
                 let jsonrpc =
                     jsonrpc.ok_or_else(|| A::Error::custom("JSON-RPC version is required"))?;
-                if !is_jsonrpc_version(&jsonrpc) {
-                    return Err(A::Error::custom("jsonrpc version must be \"2.0\""));
-                }
 
                 if let Some(method) = method {
                     if has_result || has_error {
@@ -474,17 +525,6 @@ impl<'de> serde::Deserialize<'de> for ValidatedIgnored {
 }
 
 impl JsonRpcMessage {
-    /// Validate the `jsonrpc` version field, if present.
-    #[must_use]
-    pub fn has_valid_version(&self) -> bool {
-        let v = match self {
-            Self::Request(r) => &r.jsonrpc,
-            Self::Notification(n) => &n.jsonrpc,
-            Self::Response(r) => &r.jsonrpc,
-        };
-        is_jsonrpc_version(v)
-    }
-
     /// The method name, for requests and notifications.
     #[must_use]
     pub fn method(&self) -> Option<&str> {
@@ -671,7 +711,12 @@ mod tests {
     #[test]
     fn version_field_validation() {
         let m: JsonRpcMessage = JsonRpcRequest::new(1, "ping", None).into();
-        assert!(m.has_valid_version());
+        // The marker is the only version the envelope can hold.
+        assert_eq!(m, JsonRpcRequest::new(1, "ping", None).into());
+        assert_eq!(
+            serde_json::to_value(JsonRpcRequest::new(1, "ping", None)).unwrap()["jsonrpc"],
+            "2.0"
+        );
         // A wrong version string is rejected at decode time.
         let raw = json!({"jsonrpc":"1.0","id":1,"method":"ping"}).to_string();
         assert!(serde_json::from_str::<JsonRpcMessage>(&raw).is_err());

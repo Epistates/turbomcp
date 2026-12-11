@@ -1,0 +1,68 @@
+//! TurboMCP v4 Skills extension — `io.modelcontextprotocol/skills`.
+//!
+//! Servers publish Agent Skills as ordinary resources. The extension adds
+//! `skills/list`, `skills/get`, and (optionally) `resources/directory/read`;
+//! file bytes always flow through the base `resources/read` method. Each
+//! entry carries verbatim frontmatter and a complete digest manifest, so a
+//! host can verify every file it later reads.
+//!
+//! ```ignore
+//! use turbomcp_ext_skills::{SkillCatalog, SkillsExtension};
+//!
+//! let catalog = SkillCatalog::from_dir("./skills")?;
+//! let extension = SkillsExtension::new(catalog).with_directory_read(true);
+//! let dispatcher = my_server
+//!     .into_server()
+//!     .with_extension(std::sync::Arc::new(extension))
+//!     .build();
+//! ```
+//!
+//! The `client` feature adds typed discovery and verification helpers. Skill
+//! activation, approval, and model-context insertion are host decisions.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod catalog;
+pub mod wire;
+
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod client;
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub mod server;
+
+mod frontmatter;
+
+pub use catalog::{
+    CatalogError, CatalogFile, DirectoryEntry, SkillCatalog, SkillCatalogBuilder, SkillLimits,
+    digest_of,
+};
+pub use frontmatter::FrontmatterError;
+pub use wire::{
+    CacheScope, DIRECTORY_MIME_TYPE, EXTENSION_ID, RESOURCES_DIRECTORY_READ, SKILL_MIME_TYPE,
+    SKILLS_GET, SKILLS_LIST, Skill, SkillResource, SkillResources,
+};
+
+#[cfg(feature = "client")]
+pub use client::{
+    SkillRef, VerifyError, declare, get_skill, list_skills, read_skill_directory, read_skill_file,
+    verify_file, verify_frontmatter,
+};
+#[cfg(feature = "server")]
+pub use server::SkillsExtension;
+
+impl Skill {
+    /// Build an entry from a `SKILL.md`'s bytes. The manifest starts empty;
+    /// [`SkillCatalogBuilder`](catalog::SkillCatalogBuilder) fills it from the
+    /// files registered under the skill's URI.
+    ///
+    /// # Errors
+    /// Returns [`FrontmatterError`] when `bytes` has no valid Skills
+    /// frontmatter.
+    pub fn from_skill_md(uri: impl Into<String>, bytes: &[u8]) -> Result<Self, FrontmatterError> {
+        let frontmatter = frontmatter::parse(bytes.to_vec())?;
+        Ok(Self::new(uri, frontmatter))
+    }
+}

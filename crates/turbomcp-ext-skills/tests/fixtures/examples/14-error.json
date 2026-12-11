@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "error": {
+    "code": -32602,
+    "message": "No skill is served at skill://acme/billing/chargebacks/SKILL.md"
+  }
+}

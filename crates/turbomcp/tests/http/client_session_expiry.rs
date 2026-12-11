@@ -116,12 +116,12 @@ async fn an_expired_session_is_re_established_rather_than_failing_the_call() {
         .expect("handshake");
 
     // Succeeds on the original session, which the server then forgets.
-    client.list_tools(None).await.expect("first call");
+    client.list_tools().await.expect("first call");
 
     // This one meets the 404. The client must re-handshake and retry rather
     // than handing the caller an error.
     let tools = client
-        .list_tools(None)
+        .list_tools()
         .await
         .expect("an expired session must be re-established, not surfaced");
     assert_eq!(tools.tools.len(), 1);
@@ -311,7 +311,7 @@ async fn a_replaced_session_takes_its_questions_with_it() {
         .expect("the first session asks");
 
     // Meets the restart, recovers, and is answered on the new session.
-    client.list_tools(None).await.expect("recovered");
+    client.list_tools().await.expect("recovered");
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

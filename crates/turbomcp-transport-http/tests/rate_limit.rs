@@ -3,7 +3,7 @@
 //! (no peer IP under oneshot), and authenticated requests are bucketed
 //! per-subject so one principal can't exhaust another's budget.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use std::num::NonZeroU32;
 use std::sync::Arc;

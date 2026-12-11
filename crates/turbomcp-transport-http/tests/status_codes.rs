@@ -4,7 +4,7 @@
 //! stateless envelope is a `400`, and every refusal carries a JSON-RPC body a
 //! client can classify.
 
-#![cfg(feature = "server")]
+#![cfg(feature = "http-server")]
 
 use std::sync::Arc;
 

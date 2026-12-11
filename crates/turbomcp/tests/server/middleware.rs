@@ -369,7 +369,7 @@ async fn a_timeout_and_a_tower_layer_compose_onto_a_server() {
     let wait = |ms: u64| {
         let mut args = serde_json::Map::new();
         args.insert("ms".into(), json!(ms));
-        client.call_tool("wait", args)
+        client.call_tool("wait").arguments(args)
     };
     let quick = wait(10).await.unwrap();
     assert_eq!(quick.text_content().as_deref(), Some("done"));

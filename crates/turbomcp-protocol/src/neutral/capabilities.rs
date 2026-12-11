@@ -110,8 +110,9 @@ pub struct ClientCapabilities {
     pub roots: Option<RootsCapability>,
     /// Non-standard capabilities, passed through untouched.
     pub experimental: Option<Map<String, Value>>,
-    /// Extensions this client participates in, keyed by extension id. Only the
-    /// `2026-07-28` shape has this field, so it is dropped on the older wires.
+    /// Extensions this client participates in, keyed by extension id. On
+    /// `2025-11-25` this travels as an extension extra (the schema has no
+    /// named field); on `2025-06-18` it is dropped.
     pub extensions: Option<Map<String, Value>>,
 }
 
@@ -257,7 +258,7 @@ impl ClientCapabilities {
         }
         if let Some(x) = &self.extensions
             && !x.is_empty()
-            && version.supports_extensions()
+            && (version.supports_extensions() || *version == ProtocolVersion::V2025_11_25)
         {
             out.insert("extensions".into(), Value::Object(x.clone()));
         }
