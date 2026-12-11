@@ -31,7 +31,7 @@
 //! own work, names the owner, and a task another owner holds answers exactly
 //! as an unknown one does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -626,11 +626,6 @@ impl Entry {
         Some(ttl.saturating_add(i64::try_from(ran.as_millis()).unwrap_or(i64::MAX)))
     }
 
-    /// Past its time while still running.
-    fn overdue(&self, now: Instant) -> bool {
-        !self.status.is_terminal() && self.deadline().is_some_and(|deadline| now >= deadline)
-    }
-
     /// Counts against its owner's running limit: not yet finished, or its
     /// work still unwinding after it was.
     fn holds_slot(&self) -> bool {
@@ -724,7 +719,7 @@ type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 /// Bounded, in-memory task registry: the default [`TaskBackend`] for both
 /// wires.
 pub struct TaskStore {
-    inner: Mutex<HashMap<String, Entry>>,
+    inner: Mutex<Store>,
     next_seq: AtomicU64,
     /// Per-store HMAC-SHA256 key signing opaque `tasks/list` pagination
     /// cursors so forged, tampered, or cross-store cursors are rejected.
@@ -761,7 +756,7 @@ impl Default for TaskStore {
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *key).expect("the OS random source is unavailable");
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(Store::default()),
             next_seq: AtomicU64::new(1),
             cursor_key: key,
             capacity: Self::DEFAULT_CAPACITY,
@@ -889,28 +884,16 @@ impl TaskStore {
         self
     }
 
-    fn lock(&self) -> parking_lot::MutexGuard<'_, HashMap<String, Entry>> {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Store> {
         self.inner.lock()
     }
 
-    /// The store, with every task that ran out its TTL failed and every
-    /// finished one past retention gone.
-    fn live(&self) -> parking_lot::MutexGuard<'_, HashMap<String, Entry>> {
+    /// The store, with every task that ran out its time failed and every
+    /// finished one past retention gone. Maintenance follows the deadline
+    /// indexes, so a read doesn't scan every task in the registry.
+    fn live(&self) -> parking_lot::MutexGuard<'_, Store> {
         let mut map = self.lock();
-        let now = Instant::now();
-        for entry in map.values_mut() {
-            if entry.overdue(now) {
-                entry.cancel.cancel();
-                let error = expired_error(entry.max_run_ms.unwrap_or_default());
-                entry.finish(
-                    TaskStatus::Failed,
-                    Some(error.message.clone()),
-                    Err(error),
-                    0,
-                );
-            }
-        }
-        map.retain(|_, entry| !entry.collectable(now));
+        map.maintain(Instant::now());
         map
     }
 
@@ -982,45 +965,264 @@ fn serialized_size_capped(value: &Value, limit: usize) -> Option<usize> {
 
 /// Whose limits a task counts against: its quota key when it has one (an
 /// anonymous caller's address), else its owner.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Account<'a> {
-    Key(&'a str),
-    Owner(&'a TaskOwner),
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AccountKey {
+    Key(String),
+    Owner(TaskOwner),
 }
 
-impl<'a> Account<'a> {
-    fn of(quota_key: Option<&'a str>, owner: &'a TaskOwner) -> Self {
-        quota_key.map_or(Self::Owner(owner), Self::Key)
+impl AccountKey {
+    fn of(quota_key: Option<&str>, owner: &TaskOwner) -> Self {
+        quota_key.map_or_else(
+            || Self::Owner(owner.clone()),
+            |key| Self::Key(key.to_owned()),
+        )
     }
 }
 
 impl Entry {
-    fn account(&self) -> Account<'_> {
-        Account::of(self.quota_key.as_deref(), &self.owner)
+    fn account(&self) -> AccountKey {
+        AccountKey::of(self.quota_key.as_deref(), &self.owner)
+    }
+}
+
+#[derive(Default)]
+struct AccountIndex {
+    tasks: usize,
+    running: usize,
+    settled: BTreeSet<(Instant, String)>,
+    outcome_bytes: usize,
+}
+
+#[derive(Clone)]
+struct IndexState {
+    account: AccountKey,
+    owner: TaskOwner,
+    seq: u64,
+    forgotten: bool,
+    holds_slot: bool,
+    settled_at: Option<Instant>,
+    outcome_bytes: usize,
+    deadline: Option<Instant>,
+    expires_at: Option<Instant>,
+}
+
+impl IndexState {
+    fn of(entry: &Entry) -> Self {
+        let deadline = if entry.status.is_terminal() {
+            None
+        } else {
+            entry.deadline()
+        };
+        let expires_at = entry.settled_at().and_then(|settled| {
+            entry
+                .ttl()
+                .and_then(|ttl| settled.checked_add(ttl))
+                // `collectable` is strictly past the TTL.
+                .and_then(|at| at.checked_add(Duration::from_nanos(1)))
+        });
+        Self {
+            account: entry.account(),
+            owner: entry.owner.clone(),
+            seq: entry.seq,
+            forgotten: entry.forgotten,
+            holds_slot: entry.holds_slot(),
+            settled_at: entry.settled_at(),
+            outcome_bytes: entry.outcome_bytes,
+            deadline,
+            expires_at,
+        }
+    }
+}
+
+/// The registry and the indexes that keep lifecycle maintenance, owner
+/// pagination, and quota accounting off a full-map scan.
+#[derive(Default)]
+struct Store {
+    entries: HashMap<String, Entry>,
+    accounts: HashMap<AccountKey, AccountIndex>,
+    owners: HashMap<TaskOwner, BTreeSet<(u64, String)>>,
+    deadlines: BTreeSet<(Instant, String)>,
+    expirations: BTreeSet<(Instant, String)>,
+    total_outcome_bytes: usize,
+}
+
+impl Store {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, id: &str) -> Option<&Entry> {
+        self.entries.get(id)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut Entry> {
+        self.entries.get_mut(id)
+    }
+
+    fn insert(&mut self, id: String, entry: Entry) {
+        debug_assert!(!self.entries.contains_key(&id));
+        let state = IndexState::of(&entry);
+        self.entries.insert(id.clone(), entry);
+        self.apply_index(&id, None, Some(state));
+    }
+
+    fn remove(&mut self, id: &str) -> Option<Entry> {
+        let entry = self.entries.remove(id)?;
+        let state = IndexState::of(&entry);
+        self.apply_index(id, Some(state), None);
+        Some(entry)
+    }
+
+    fn update_entry<R>(&mut self, id: &str, update: impl FnOnce(&mut Entry) -> R) -> Option<R> {
+        let old = IndexState::of(self.entries.get(id)?);
+        let result = update(self.entries.get_mut(id)?);
+        let new = IndexState::of(self.entries.get(id)?);
+        self.apply_index(id, Some(old), Some(new));
+        Some(result)
+    }
+
+    fn apply_index(&mut self, id: &str, old: Option<IndexState>, new: Option<IndexState>) {
+        if let Some(old) = old {
+            if let Some(account) = self.accounts.get_mut(&old.account) {
+                account.tasks = account.tasks.saturating_sub(1);
+                if old.holds_slot {
+                    account.running = account.running.saturating_sub(1);
+                }
+                if let Some(at) = old.settled_at {
+                    account.settled.remove(&(at, id.to_owned()));
+                }
+                account.outcome_bytes = account.outcome_bytes.saturating_sub(old.outcome_bytes);
+            }
+            if self
+                .accounts
+                .get(&old.account)
+                .is_some_and(|account| account.tasks == 0)
+            {
+                self.accounts.remove(&old.account);
+            }
+            if !old.forgotten {
+                let mut empty = false;
+                if let Some(owner) = self.owners.get_mut(&old.owner) {
+                    owner.remove(&(old.seq, id.to_owned()));
+                    empty = owner.is_empty();
+                }
+                if empty {
+                    self.owners.remove(&old.owner);
+                }
+            }
+            if let Some(deadline) = old.deadline {
+                self.deadlines.remove(&(deadline, id.to_owned()));
+            }
+            if let Some(expires_at) = old.expires_at {
+                self.expirations.remove(&(expires_at, id.to_owned()));
+            }
+            self.total_outcome_bytes = self.total_outcome_bytes.saturating_sub(old.outcome_bytes);
+        }
+        if let Some(new) = new {
+            let account = self.accounts.entry(new.account).or_default();
+            account.tasks += 1;
+            if new.holds_slot {
+                account.running += 1;
+            }
+            if let Some(at) = new.settled_at {
+                account.settled.insert((at, id.to_owned()));
+            }
+            account.outcome_bytes = account.outcome_bytes.saturating_add(new.outcome_bytes);
+            if !new.forgotten {
+                self.owners
+                    .entry(new.owner)
+                    .or_default()
+                    .insert((new.seq, id.to_owned()));
+            }
+            if let Some(deadline) = new.deadline {
+                self.deadlines.insert((deadline, id.to_owned()));
+            }
+            if let Some(expires_at) = new.expires_at {
+                self.expirations.insert((expires_at, id.to_owned()));
+            }
+            self.total_outcome_bytes = self.total_outcome_bytes.saturating_add(new.outcome_bytes);
+        }
+    }
+
+    /// Fail overdue work and collect finished tasks whose retention passed.
+    fn maintain(&mut self, now: Instant) {
+        while let Some(&(deadline, ref id)) = self.deadlines.iter().next() {
+            if deadline > now {
+                break;
+            }
+            let id = id.clone();
+            let Some(entry) = self.entries.get(&id) else {
+                self.deadlines.remove(&(deadline, id));
+                continue;
+            };
+            if entry.status.is_terminal() || entry.deadline() != Some(deadline) {
+                self.deadlines.remove(&(deadline, id));
+                continue;
+            }
+            let error = expired_error(entry.max_run_ms.unwrap_or_default());
+            let message = error.message.clone();
+            self.update_entry(&id, |entry| {
+                entry.cancel.cancel();
+                entry.finish(TaskStatus::Failed, Some(message), Err(error), 0);
+            });
+        }
+        let mut deferred = Vec::new();
+        while let Some(&(expires_at, ref id)) = self.expirations.iter().next() {
+            if expires_at > now {
+                break;
+            }
+            let id = id.clone();
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.collectable(now))
+            {
+                self.remove(&id);
+                continue;
+            }
+            // Normally the +1 ns in `IndexState` makes a due entry
+            // collectable. A coarse platform clock can land on the same
+            // instant instead; defer it rather than dropping the index or
+            // spinning here.
+            self.expirations.remove(&(expires_at, id.clone()));
+            let retry = now.checked_add(Duration::from_nanos(1)).unwrap_or(now);
+            deferred.push((retry, id));
+        }
+        for (at, id) in deferred {
+            self.expirations.insert((at, id));
+        }
     }
 }
 
 /// `account`'s oldest settled task, other than `except`, and its result's
 /// size.
 fn oldest_settled(
-    map: &HashMap<String, Entry>,
-    account: Account<'_>,
+    store: &Store,
+    account: &AccountKey,
     except: Option<&str>,
 ) -> Option<(String, usize)> {
-    map.iter()
-        .filter(|(id, e)| Some(id.as_str()) != except && e.account() == account)
-        .filter_map(|(id, e)| e.settled_at().map(|at| (at, id, e.outcome_bytes)))
-        .min()
-        .map(|(_, id, bytes)| (id.clone(), bytes))
+    store
+        .accounts
+        .get(account)?
+        .settled
+        .iter()
+        .filter(|(_, id)| Some(id.as_str()) != except)
+        .find_map(|(_, id)| {
+            store
+                .entries
+                .get(id)
+                .map(|entry| (id.clone(), entry.outcome_bytes))
+        })
 }
 
 /// `id`'s entry, if `owner` holds it.
 fn owned<'a>(
-    map: &'a mut HashMap<String, Entry>,
+    store: &'a mut Store,
     owner: &TaskOwner,
     id: &str,
 ) -> Result<&'a mut Entry, TaskError> {
-    match map.get_mut(id) {
+    match store.get_mut(id) {
         Some(entry) if &entry.owner == owner && !entry.forgotten => Ok(entry),
         _ => Err(TaskError::NotFound),
     }
@@ -1034,31 +1236,30 @@ impl TaskBackend for TaskStore {
         task: NewTask,
         cancel: CancellationToken,
     ) -> Result<TaskSnapshot, TaskError> {
-        let mut map = self.live();
-        let account = Account::of(task.quota_key.as_deref(), owner);
-        let (mut running, mut settled) = (0, 0);
-        for entry in map.values().filter(|e| e.account() == account) {
-            running += usize::from(entry.holds_slot());
-            settled += usize::from(entry.settled_at().is_some());
-        }
+        let mut store = self.live();
+        let account = AccountKey::of(task.quota_key.as_deref(), owner);
+        let (running, mut settled) = store
+            .accounts
+            .get(&account)
+            .map_or((0, 0), |account| (account.running, account.settled.len()));
         if running >= self.owner_limit {
             return Err(TaskError::OwnerLimitReached);
         }
         // The account's oldest finished tasks make room, for its retention
         // budget and in a full store. Running tasks, and other accounts'
         // results, are never evicted.
-        while settled >= self.owner_retention() || map.len() >= self.capacity {
-            let Some((id, _)) = oldest_settled(&map, account, None) else {
+        while settled >= self.owner_retention() || store.len() >= self.capacity {
+            let Some((id, _)) = oldest_settled(&store, &account, None) else {
                 break;
             };
-            map.remove(&id);
+            store.remove(&id);
             settled -= 1;
         }
-        if map.len() >= self.capacity {
+        if store.len() >= self.capacity {
             return Err(TaskError::CapacityExhausted);
         }
         let id = (self.ids)();
-        if map.contains_key(&id) {
+        if store.get(&id).is_some() {
             return Err(TaskError::Unavailable(
                 "the task id generator returned an id already in use".to_owned(),
             ));
@@ -1091,7 +1292,7 @@ impl TaskBackend for TaskStore {
             forgotten: false,
         };
         let snapshot = entry.snapshot(&id);
-        map.insert(id, entry);
+        store.insert(id, entry);
         Ok(snapshot)
     }
 
@@ -1130,35 +1331,30 @@ impl TaskBackend for TaskStore {
             }
             TaskOutcome::Error(e) => (TaskStatus::Failed, Some(e.message.clone()), Err(e)),
         };
-        let mut map = self.lock();
-        let now = Instant::now();
-        map.retain(|id, entry| id == task_id || !entry.collectable(now));
-        if map.get(task_id).is_none_or(|e| e.status.is_terminal()) {
+        let mut store = self.live();
+        if store.get(task_id).is_none_or(|e| e.status.is_terminal()) {
             return;
         }
         // The account's oldest finished tasks make room, for its share of
         // the bytes and then for the store's; another account's results are
         // never evicted, so a result there is no room for fails its task.
-        let (quota_key, owner) = match map.get(task_id) {
+        let (quota_key, owner) = match store.get(task_id) {
             Some(entry) => (entry.quota_key.clone(), entry.owner.clone()),
             None => return,
         };
-        let account = Account::of(quota_key.as_deref(), &owner);
-        let mut total = 0usize;
-        let mut own = 0usize;
-        for entry in map.values() {
-            total = total.saturating_add(entry.outcome_bytes);
-            if entry.account() == account {
-                own = own.saturating_add(entry.outcome_bytes);
-            }
-        }
+        let account = AccountKey::of(quota_key.as_deref(), &owner);
+        let mut total = store.total_outcome_bytes;
+        let mut own = store
+            .accounts
+            .get(&account)
+            .map_or(0, |account| account.outcome_bytes);
         while own.saturating_add(outcome_bytes) > self.owner_max_bytes()
             || total.saturating_add(outcome_bytes) > self.max_total_bytes
         {
-            let Some((id, freed)) = oldest_settled(&map, account, Some(task_id)) else {
+            let Some((id, freed)) = oldest_settled(&store, &account, Some(task_id)) else {
                 break;
             };
-            map.remove(&id);
+            store.remove(&id);
             own = own.saturating_sub(freed);
             total = total.saturating_sub(freed);
         }
@@ -1178,14 +1374,14 @@ impl TaskBackend for TaskStore {
             } else {
                 (status, message, outcome, outcome_bytes)
             };
-        if let Some(entry) = map.get_mut(task_id) {
+        store.update_entry(task_id, |entry| {
             entry.finish(status, message, outcome, outcome_bytes);
-        }
+        });
     }
 
     async fn update(&self, task_id: &str, update: TaskUpdate) -> Result<bool, TaskError> {
-        let mut map = self.live();
-        let entry = map.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        let mut store = self.live();
+        let entry = store.get_mut(task_id).ok_or(TaskError::NotFound)?;
         if entry.status.is_terminal() {
             return Ok(false);
         }
@@ -1209,8 +1405,8 @@ impl TaskBackend for TaskStore {
     }
 
     async fn get(&self, owner: &TaskOwner, task_id: &str) -> Result<TaskSnapshot, TaskError> {
-        let mut map = self.live();
-        owned(&mut map, owner, task_id).map(|entry| entry.snapshot(task_id))
+        let mut store = self.live();
+        owned(&mut store, owner, task_id).map(|entry| entry.snapshot(task_id))
     }
 
     async fn list(
@@ -1229,30 +1425,39 @@ impl TaskBackend for TaskStore {
             None => None,
             Some(c) => Some(self.verify_cursor(c)?),
         };
-        let map = self.live();
-        let key = |id: &String, e: &Entry| (e.seq, id.clone());
-        let mut all: Vec<((u64, String), &Entry)> = map
+        let store = self.live();
+        let take = page_size.saturating_add(1);
+        let mut keys: Vec<(u64, String)> = match store.owners.get(owner) {
+            Some(indexed) => match &after {
+                Some(after) => indexed
+                    .range((
+                        std::ops::Bound::Excluded(after.clone()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take(take)
+                    .cloned()
+                    .collect(),
+                None => indexed.iter().take(take).cloned().collect(),
+            },
+            None => Vec::new(),
+        };
+        let more = keys.len() > page_size;
+        keys.truncate(page_size);
+        let next = if more {
+            keys.last().map(|(seq, id)| self.sign_cursor(*seq, id))
+        } else {
+            None
+        };
+        let page = keys
             .iter()
-            .filter(|(_, e)| &e.owner == owner && !e.forgotten)
-            .map(|(id, e)| (key(id, e), e))
-            .filter(|(k, _)| after.as_ref().is_none_or(|after| k > after))
-            .collect();
-        all.sort_by(|a, b| a.0.cmp(&b.0));
-        let more = all.len() > page_size;
-        all.truncate(page_size);
-        let next = more
-            .then(|| all.last().map(|((seq, id), _)| self.sign_cursor(*seq, id)))
-            .flatten();
-        let page = all
-            .iter()
-            .map(|((_, id), e)| e.snapshot_summary(id))
+            .filter_map(|(_, id)| store.get(id).map(|entry| entry.snapshot_summary(id)))
             .collect();
         Ok((page, next))
     }
 
     async fn cancel(&self, owner: &TaskOwner, task_id: &str) -> Result<TaskSnapshot, TaskError> {
-        let mut map = self.live();
-        let entry = owned(&mut map, owner, task_id)?;
+        let mut store = self.live();
+        let entry = owned(&mut store, owner, task_id)?;
         if entry.status.is_terminal() {
             return Err(TaskError::AlreadyTerminal);
         }
@@ -1266,13 +1471,18 @@ impl TaskBackend for TaskStore {
             message: "task cancelled".to_owned(),
             data: None,
         };
-        entry.finish(
-            TaskStatus::Cancelled,
-            Some("the task was cancelled by request".to_owned()),
-            Err(error),
-            0,
-        );
-        Ok(entry.snapshot(task_id))
+        store.update_entry(task_id, |entry| {
+            entry.finish(
+                TaskStatus::Cancelled,
+                Some("the task was cancelled by request".to_owned()),
+                Err(error),
+                0,
+            );
+        });
+        Ok(store
+            .get(task_id)
+            .expect("the entry was just updated")
+            .snapshot(task_id))
     }
 
     async fn wait_result(
@@ -1282,8 +1492,8 @@ impl TaskBackend for TaskStore {
     ) -> Result<Result<Value, JsonRpcError>, TaskError> {
         loop {
             let (mut changed, deadline) = {
-                let mut map = self.live();
-                let entry = owned(&mut map, owner, task_id)?;
+                let mut store = self.live();
+                let entry = owned(&mut store, owner, task_id)?;
                 if entry.status.is_terminal() {
                     return Ok(entry.outcome.as_deref().cloned().unwrap_or_else(|| {
                         Err(JsonRpcError {
@@ -1319,8 +1529,8 @@ impl TaskBackend for TaskStore {
         key: &str,
         request: Value,
     ) -> Result<InputWaiter, TaskError> {
-        let mut map = self.live();
-        let entry = map.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        let mut store = self.live();
+        let entry = store.get_mut(task_id).ok_or(TaskError::NotFound)?;
         if entry.status.is_terminal() {
             return Err(TaskError::AlreadyTerminal);
         }
@@ -1348,8 +1558,8 @@ impl TaskBackend for TaskStore {
         task_id: &str,
         responses: &Map<String, Value>,
     ) -> Result<bool, TaskError> {
-        let mut map = self.live();
-        let entry = owned(&mut map, owner, task_id)?;
+        let mut store = self.live();
+        let entry = owned(&mut store, owner, task_id)?;
         for (key, value) in responses {
             if entry.inputs.outstanding.remove(key).is_some()
                 && let Some(waiter) = entry.inputs.waiters.remove(key)
@@ -1369,8 +1579,8 @@ impl TaskBackend for TaskStore {
         key: &str,
         error: JsonRpcError,
     ) -> Result<bool, TaskError> {
-        let mut map = self.live();
-        let entry = owned(&mut map, owner, task_id)?;
+        let mut store = self.live();
+        let entry = owned(&mut store, owner, task_id)?;
         if entry.inputs.outstanding.remove(key).is_some()
             && let Some(waiter) = entry.inputs.waiters.remove(key)
         {
@@ -1380,33 +1590,42 @@ impl TaskBackend for TaskStore {
     }
 
     async fn end_session(&self, session_id: &SessionId) {
-        let mut map = self.lock();
-        map.retain(|_, e| {
-            if !matches!(&e.owner, TaskOwner::Session(s) if s == session_id.as_str()) {
-                return true;
+        let mut store = self.lock();
+        let owner = TaskOwner::Session(session_id.as_str().to_owned());
+        let ids: Vec<String> = store
+            .owners
+            .get(&owner)
+            .map(|indexed| indexed.iter().map(|(_, id)| id.clone()).collect())
+            .unwrap_or_default();
+        for id in ids {
+            let work_running = store.update_entry(&id, |entry| {
+                if !entry.status.is_terminal() {
+                    entry.cancel.cancel();
+                }
+                entry.forgotten = true;
+                entry.work_running
+            });
+            // Work still unwinding keeps its slot and accounting until it
+            // stops; everything else is gone now.
+            if work_running == Some(false) {
+                store.remove(&id);
             }
-            if !e.status.is_terminal() {
-                e.cancel.cancel();
-            }
-            // Work still unwinding keeps its slot (see `work_started`).
-            e.forgotten = true;
-            e.work_running
-        });
-    }
-
-    async fn work_started(&self, task_id: &str) {
-        if let Some(entry) = self.lock().get_mut(task_id) {
-            entry.work_running = true;
         }
     }
 
+    async fn work_started(&self, task_id: &str) {
+        self.lock()
+            .update_entry(task_id, |entry| entry.work_running = true);
+    }
+
     async fn work_ended(&self, task_id: &str) {
-        let mut map = self.lock();
-        if let Some(entry) = map.get_mut(task_id) {
+        let mut store = self.lock();
+        let forgotten = store.update_entry(task_id, |entry| {
             entry.work_running = false;
-            if entry.forgotten {
-                map.remove(task_id);
-            }
+            entry.forgotten
+        });
+        if forgotten == Some(true) {
+            store.remove(task_id);
         }
     }
 }
@@ -1428,6 +1647,55 @@ mod tests {
         s.create(owner, NewTask::new(ttl_ms), CancellationToken::new())
             .await
             .unwrap()
+    }
+
+    /// Check every derived index against the entries, so a lifecycle change
+    /// cannot quietly leave quota, pagination, expiry, or byte accounting
+    /// answering from stale state.
+    fn assert_indexes_match_entries(s: &TaskStore) {
+        let store = s.inner.lock();
+        let mut accounts: HashMap<AccountKey, AccountIndex> = HashMap::new();
+        let mut owners: HashMap<TaskOwner, BTreeSet<(u64, String)>> = HashMap::new();
+        let mut deadlines = BTreeSet::new();
+        let mut expirations = BTreeSet::new();
+        let mut total_outcome_bytes = 0usize;
+
+        for (id, entry) in &store.entries {
+            let state = IndexState::of(entry);
+            let account = accounts.entry(state.account).or_default();
+            account.tasks += 1;
+            account.running += usize::from(state.holds_slot);
+            if let Some(at) = state.settled_at {
+                account.settled.insert((at, id.clone()));
+            }
+            account.outcome_bytes += state.outcome_bytes;
+            if !state.forgotten {
+                owners
+                    .entry(state.owner)
+                    .or_default()
+                    .insert((state.seq, id.clone()));
+            }
+            if let Some(at) = state.deadline {
+                deadlines.insert((at, id.clone()));
+            }
+            if let Some(at) = state.expires_at {
+                expirations.insert((at, id.clone()));
+            }
+            total_outcome_bytes += state.outcome_bytes;
+        }
+
+        assert_eq!(store.accounts.len(), accounts.len());
+        for (key, expected) in accounts {
+            let actual = store.accounts.get(&key).expect("account index");
+            assert_eq!(actual.tasks, expected.tasks);
+            assert_eq!(actual.running, expected.running);
+            assert_eq!(actual.settled, expected.settled);
+            assert_eq!(actual.outcome_bytes, expected.outcome_bytes);
+        }
+        assert_eq!(store.owners, owners);
+        assert_eq!(store.deadlines, deadlines);
+        assert_eq!(store.expirations, expirations);
+        assert_eq!(store.total_outcome_bytes, total_outcome_bytes);
     }
 
     /// Spawn work for `task_id` that has started when this returns, ignores
@@ -1502,6 +1770,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s.lock().len(), 1);
+        assert_indexes_match_entries(&s);
+    }
+
+    /// Lifecycle operations update all derived indexes together: owner
+    /// pagination, quota/running counts, retention, byte budgets, expiry and
+    /// the hidden remainder of an ended session.
+    #[tokio::test]
+    async fn lifecycle_operations_keep_every_index_consistent() {
+        let s = Arc::new(
+            TaskStore::default()
+                .with_capacity(256)
+                .with_owner_limit(64)
+                .with_owner_retention(4)
+                .with_max_total_bytes(4096)
+                .with_owner_max_bytes(1024),
+        );
+        let owner = session("indexed");
+        let quota = || NewTask::new(Some(5_000)).with_quota_key(Some("192.0.2.9".into()));
+        let mut ids = Vec::new();
+        for _ in 0..12 {
+            let task = s
+                .create(&owner, quota(), CancellationToken::new())
+                .await
+                .unwrap();
+            ids.push(task.task_id);
+        }
+        for id in &ids[..6] {
+            s.work_started(id).await;
+        }
+        for id in ids.iter().step_by(2) {
+            s.complete(
+                id,
+                TaskOutcome::Completed(json!({"payload": "x".repeat(32)})),
+            )
+            .await;
+        }
+        for id in ids[1..6].iter().step_by(2) {
+            s.cancel(&owner, id).await.unwrap();
+        }
+        for id in &ids[..6] {
+            s.work_ended(id).await;
+        }
+        assert_indexes_match_entries(&s);
+
+        // The owner's retention budget and result-byte budget both evict
+        // through the settled index.
+        for _ in 0..12 {
+            let task = s
+                .create(&owner, quota(), CancellationToken::new())
+                .await
+                .unwrap();
+            s.complete(&task.task_id, TaskOutcome::Completed(json!("y".repeat(64))))
+                .await;
+        }
+        assert_indexes_match_entries(&s);
+
+        let (page, cursor) = s.list(&owner, None, 3).await.unwrap();
+        assert_eq!(page.len(), 3);
+        assert!(cursor.is_some());
+        let (next, _) = s.list(&owner, cursor.as_deref(), 3).await.unwrap();
+        assert_eq!(next.len(), 3);
+        assert!(
+            page.iter()
+                .all(|task| next.iter().all(|n| n.task_id != task.task_id))
+        );
+        assert_indexes_match_entries(&s);
+
+        s.end_session(&SessionId::from("indexed")).await;
+        assert!(s.list(&owner, None, 10).await.unwrap().0.is_empty());
+        assert_indexes_match_entries(&s);
     }
 
     /// A result over the byte bound fails its task with an error saying so,
