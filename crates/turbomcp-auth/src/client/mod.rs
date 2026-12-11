@@ -47,6 +47,7 @@ pub use registration::{
 pub use store::{CredentialStore, CredentialStoreError, MemoryCredentialStore, StoreResult};
 #[cfg(feature = "jwt")]
 pub use token_endpoint::ClientAssertion;
+pub use token_endpoint::ClientAuthMethod;
 
 /// The tokens one authorization produced.
 ///
@@ -164,6 +165,17 @@ pub enum OAuthClientError {
         error: String,
         /// The `error_description`, if given.
         description: Option<String>,
+    },
+    /// The selected token-endpoint authentication method cannot be used
+    /// with the material this flow was given (a secret, or a
+    /// `private_key_jwt` assertion). Never silently falls back to a
+    /// different method the authorization server may not accept.
+    #[error("token-endpoint authentication `{method}` requires {requirement}")]
+    ClientAuthUnavailable {
+        /// The method that could not be used.
+        method: ClientAuthMethod,
+        /// What the caller must configure.
+        requirement: &'static str,
     },
     /// The token endpoint issued an access token of a type this client
     /// can't present: it sends tokens as `Bearer` (RFC 6750) only. A

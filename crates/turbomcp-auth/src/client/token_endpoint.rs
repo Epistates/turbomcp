@@ -6,7 +6,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 /// Generate `n` cryptographically random bytes encoded as unpadded base64url
@@ -22,23 +22,181 @@ use super::discovery::{AuthorizationServerMetadata, require_secure_url};
 use super::registration::ClientCredentials;
 use super::{OAuthClientError, TokenSet};
 
-/// How the client authenticates at the token endpoint.
+/// How an OAuth client authenticates at an authorization server's token
+/// endpoint (RFC 6749 §2.3, RFC 7523).
+///
+/// This is the token-endpoint counterpart to the resource server's
+/// introspection `ClientAuth`: the two are deliberately separate because a
+/// bearer token authenticates a resource server, not an OAuth client grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ClientAuthMethod {
+    /// No client authentication: only the `client_id` in the form body.
+    #[serde(rename = "none")]
+    None,
+    /// The client secret in `Authorization: Basic`.
+    #[serde(rename = "client_secret_basic")]
+    #[default]
+    ClientSecretBasic,
+    /// The client id and secret in the form body.
+    #[serde(rename = "client_secret_post")]
+    ClientSecretPost,
+    /// A signed client assertion (RFC 7523 `private_key_jwt`).
+    #[serde(rename = "private_key_jwt")]
+    PrivateKeyJwt,
+}
+
+impl ClientAuthMethod {
+    /// The RFC 8414 / RFC 7591 wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ClientSecretBasic => "client_secret_basic",
+            Self::ClientSecretPost => "client_secret_post",
+            Self::PrivateKeyJwt => "private_key_jwt",
+        }
+    }
+
+    /// Parse a wire name; `None` for a method this client does not implement
+    /// (for example `tls_client_auth`).
+    #[must_use]
+    pub fn from_wire(method: &str) -> Option<Self> {
+        match method {
+            "none" => Some(Self::None),
+            "client_secret_basic" => Some(Self::ClientSecretBasic),
+            "client_secret_post" => Some(Self::ClientSecretPost),
+            "private_key_jwt" => Some(Self::PrivateKeyJwt),
+            _ => None,
+        }
+    }
+
+    /// The method `credentials` were registered with, when it is one this
+    /// client implements.
+    #[must_use]
+    pub fn from_credentials(credentials: &ClientCredentials) -> Option<Self> {
+        credentials
+            .token_endpoint_auth_method
+            .as_deref()
+            .and_then(Self::from_wire)
+    }
+
+    /// How `credentials` authenticate at `server`: the method registration
+    /// recorded, else what the authorization server advertises, else the
+    /// RFC 8414 default (`client_secret_basic` for a confidential client,
+    /// `none` for a public one).
+    #[must_use]
+    pub fn for_server(
+        server: &AuthorizationServerMetadata,
+        credentials: &ClientCredentials,
+    ) -> Self {
+        if let Some(method) = Self::from_credentials(credentials) {
+            return method;
+        }
+        let Some(methods) = &server.token_endpoint_auth_methods_supported else {
+            return Self::default_for(credentials);
+        };
+        let supports = |name: &str| methods.iter().any(|method| method == name);
+        if credentials.client_secret.is_none() {
+            if supports("none") {
+                return Self::None;
+            }
+            if supports("private_key_jwt") {
+                return Self::PrivateKeyJwt;
+            }
+        }
+        if supports("client_secret_basic") {
+            Self::ClientSecretBasic
+        } else if supports("client_secret_post") {
+            Self::ClientSecretPost
+        } else if supports("private_key_jwt") {
+            Self::PrivateKeyJwt
+        } else if supports("none") {
+            Self::None
+        } else {
+            Self::default_for(credentials)
+        }
+    }
+
+    /// How `credentials` authenticate when no authorization-server metadata
+    /// is available (an identity provider's token endpoint, for example).
+    #[must_use]
+    pub fn for_credentials(credentials: &ClientCredentials) -> Self {
+        Self::from_credentials(credentials).unwrap_or_else(|| Self::default_for(credentials))
+    }
+
+    fn default_for(credentials: &ClientCredentials) -> Self {
+        if credentials.client_secret.is_some() {
+            Self::ClientSecretBasic
+        } else {
+            Self::None
+        }
+    }
+}
+
+impl core::fmt::Display for ClientAuthMethod {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for ClientAuthMethod {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_wire(s).ok_or(())
+    }
+}
+
+/// The resolved authentication one token request uses. Kept private: the
+/// public choice is [`ClientAuthMethod`], and key material lives only in the
+/// flow configured with it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ClientAuth<'a> {
+pub(crate) enum TokenEndpointAuth<'a> {
     /// No client authentication: the `client_id` in the body, even when the
     /// client holds a secret (`none`).
     None,
     /// The secret in `Authorization: Basic`.
-    Basic,
+    ClientSecretBasic,
     /// The secret in the body (`client_secret_post`).
-    Post,
+    ClientSecretPost,
     /// A signed assertion (`private_key_jwt`, RFC 7523), audienced to the
     /// named issuer.
-    #[cfg(feature = "jwt")]
     PrivateKeyJwt(&'a ClientAssertion, &'a str),
-    #[cfg(not(feature = "jwt"))]
-    #[allow(dead_code)]
-    Never(core::marker::PhantomData<&'a ()>),
+}
+
+impl<'a> TokenEndpointAuth<'a> {
+    /// Resolve the configured/derived method into the material one request
+    /// needs, refusing a method this client has no credentials for rather
+    /// than silently downgrading to another.
+    pub(crate) fn resolve(
+        method: ClientAuthMethod,
+        credentials: &ClientCredentials,
+        assertion: Option<(&'a ClientAssertion, &'a str)>,
+    ) -> Result<Self, OAuthClientError> {
+        match method {
+            ClientAuthMethod::None => Ok(Self::None),
+            ClientAuthMethod::ClientSecretBasic if credentials.client_secret.is_some() => {
+                Ok(Self::ClientSecretBasic)
+            }
+            ClientAuthMethod::ClientSecretPost if credentials.client_secret.is_some() => {
+                Ok(Self::ClientSecretPost)
+            }
+            ClientAuthMethod::PrivateKeyJwt => match assertion {
+                Some((assertion, audience)) => Ok(Self::PrivateKeyJwt(assertion, audience)),
+                None => Err(OAuthClientError::ClientAuthUnavailable {
+                    method,
+                    requirement: "a ClientAssertion (with_private_key_jwt)",
+                }),
+            },
+            ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
+                Err(OAuthClientError::ClientAuthUnavailable {
+                    method,
+                    requirement: "a client secret",
+                })
+            }
+        }
+    }
 }
 
 /// A key this client signs `private_key_jwt` assertions with (RFC 7523
@@ -46,12 +204,14 @@ pub(crate) enum ClientAuth<'a> {
 /// shared secret travels or sits in configuration. The OAuth client
 /// credentials extension recommends it over `client_secret`.
 ///
-/// `Debug` names the algorithm and key id, never the key.
-#[cfg(feature = "jwt")]
+/// `Debug` names the algorithm and key id, never the key or an assertion.
 #[derive(Clone)]
 pub struct ClientAssertion {
+    #[cfg(feature = "jwt")]
     key: crate::SigningKey,
+    #[cfg(feature = "jwt")]
     algorithm: crate::Algorithm,
+    #[cfg(feature = "jwt")]
     key_id: Option<String>,
 }
 
@@ -101,48 +261,19 @@ impl ClientAssertion {
     }
 }
 
-#[cfg(feature = "jwt")]
 impl core::fmt::Debug for ClientAssertion {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ClientAssertion")
-            .field("algorithm", &self.algorithm)
-            .field("key_id", &self.key_id)
-            .finish_non_exhaustive()
+        let mut out = f.debug_struct("ClientAssertion");
+        #[cfg(feature = "jwt")]
+        out.field("algorithm", &self.algorithm)
+            .field("key_id", &self.key_id);
+        out.finish_non_exhaustive()
     }
 }
 
 /// The assertion type `private_key_jwt` sends (RFC 7523 §2.2).
 #[cfg(feature = "jwt")]
 const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-
-impl ClientAuth<'_> {
-    /// How `credentials` authenticate at `server`: the method they were
-    /// registered with, which the server may hold the client to. Failing
-    /// that, RFC 8414 §2's default is Basic; an authorization server that
-    /// offers only `client_secret_post` gets the secret in the body.
-    pub(crate) fn for_server(
-        server: &AuthorizationServerMetadata,
-        credentials: &ClientCredentials,
-    ) -> Self {
-        match credentials.token_endpoint_auth_method.as_deref() {
-            Some("client_secret_basic") => return Self::Basic,
-            Some("client_secret_post") => return Self::Post,
-            Some("none") => return Self::None,
-            // A method this client has no means for (`private_key_jwt`
-            // without a key, `tls_client_auth`): the server's list decides.
-            _ => {}
-        }
-        let Some(methods) = &server.token_endpoint_auth_methods_supported else {
-            return Self::Basic;
-        };
-        let supports = |name: &str| methods.iter().any(|m| m == name);
-        if supports("client_secret_basic") || !supports("client_secret_post") {
-            Self::Basic
-        } else {
-            Self::Post
-        }
-    }
-}
 
 /// A token endpoint's success answer (RFC 6749 §5.1, with RFC 8693's
 /// `issued_token_type`).
@@ -213,7 +344,7 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
     endpoint: &str,
     what: &str,
     credentials: &ClientCredentials,
-    auth: ClientAuth<'_>,
+    auth: TokenEndpointAuth<'_>,
     mut form: Vec<(&str, &str)>,
 ) -> Result<T, OAuthClientError> {
     require_secure_url(endpoint, what)?;
@@ -224,26 +355,46 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
     #[cfg(feature = "jwt")]
     let assertion;
     match (&credentials.client_secret, auth) {
-        #[cfg(feature = "jwt")]
-        (_, ClientAuth::PrivateKeyJwt(key, audience)) => {
-            assertion = key.sign(&credentials.client_id, audience)?;
-            form.push(("client_id", &credentials.client_id));
-            form.push(("client_assertion_type", JWT_BEARER_ASSERTION));
-            form.push(("client_assertion", &assertion));
+        (_, TokenEndpointAuth::PrivateKeyJwt(key, audience)) => {
+            #[cfg(feature = "jwt")]
+            {
+                assertion = key.sign(&credentials.client_id, audience)?;
+                form.push(("client_id", &credentials.client_id));
+                form.push(("client_assertion_type", JWT_BEARER_ASSERTION));
+                form.push(("client_assertion", &assertion));
+            }
+            #[cfg(not(feature = "jwt"))]
+            {
+                let _ = (key, audience);
+                return Err(OAuthClientError::ClientAuthUnavailable {
+                    method: ClientAuthMethod::PrivateKeyJwt,
+                    requirement: "the `jwt` feature",
+                });
+            }
         }
-        (Some(secret), ClientAuth::Basic) => {
+        (Some(secret), TokenEndpointAuth::ClientSecretBasic) => {
             request = request.basic_auth(
                 crate::network::form_urlencode(&credentials.client_id),
                 Some(crate::network::form_urlencode(secret)),
             );
         }
-        (Some(secret), ClientAuth::Post) => {
+        (Some(secret), TokenEndpointAuth::ClientSecretPost) => {
             form.push(("client_id", &credentials.client_id));
             form.push(("client_secret", secret.as_str()));
         }
-        (None, _) | (_, ClientAuth::None) => form.push(("client_id", &credentials.client_id)),
-        #[cfg(not(feature = "jwt"))]
-        (Some(_), ClientAuth::Never(_)) => unreachable!("never constructed"),
+        (None, TokenEndpointAuth::ClientSecretBasic | TokenEndpointAuth::ClientSecretPost) => {
+            return Err(OAuthClientError::ClientAuthUnavailable {
+                method: if matches!(auth, TokenEndpointAuth::ClientSecretBasic) {
+                    ClientAuthMethod::ClientSecretBasic
+                } else {
+                    ClientAuthMethod::ClientSecretPost
+                },
+                requirement: "a client secret",
+            });
+        }
+        (None, _) | (_, TokenEndpointAuth::None) => {
+            form.push(("client_id", &credentials.client_id));
+        }
     }
     let response = network
         .send(http, request.form(&form))
@@ -291,4 +442,116 @@ pub(crate) fn require_grant(
 
 pub(crate) fn split_scopes(scope: &str) -> Vec<String> {
     scope.split_whitespace().map(str::to_owned).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(methods: &[&str]) -> AuthorizationServerMetadata {
+        serde_json::from_value(serde_json::json!({
+            "issuer": "https://as.example",
+            "token_endpoint": "https://as.example/token",
+            "token_endpoint_auth_methods_supported": methods,
+        }))
+        .expect("metadata")
+    }
+
+    #[test]
+    fn client_auth_method_has_one_wire_name_in_each_direction() {
+        for (method, wire) in [
+            (ClientAuthMethod::None, "none"),
+            (ClientAuthMethod::ClientSecretBasic, "client_secret_basic"),
+            (ClientAuthMethod::ClientSecretPost, "client_secret_post"),
+            (ClientAuthMethod::PrivateKeyJwt, "private_key_jwt"),
+        ] {
+            assert_eq!(method.as_str(), wire);
+            assert_eq!(wire.parse::<ClientAuthMethod>(), Ok(method));
+            assert_eq!(ClientAuthMethod::from_wire(wire), Some(method));
+            assert_eq!(serde_json::to_value(method).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ClientAuthMethod>(serde_json::json!(wire)).unwrap(),
+                method
+            );
+            assert_eq!(method.to_string(), wire);
+        }
+        assert_eq!(ClientAuthMethod::from_wire("tls_client_auth"), None);
+        assert!("tls_client_auth".parse::<ClientAuthMethod>().is_err());
+    }
+
+    #[test]
+    fn auth_method_uses_registration_then_server_metadata_then_defaults() {
+        let registered = ClientCredentials::public("client")
+            .with_client_auth_method(ClientAuthMethod::PrivateKeyJwt);
+        assert_eq!(
+            ClientAuthMethod::for_server(&metadata(&["none"]), &registered),
+            ClientAuthMethod::PrivateKeyJwt,
+            "what DCR registered is what the server will enforce"
+        );
+
+        let public = ClientCredentials::public("client");
+        assert_eq!(
+            ClientAuthMethod::for_server(&metadata(&["none", "private_key_jwt"]), &public),
+            ClientAuthMethod::None
+        );
+
+        let confidential = ClientCredentials::confidential("client", "secret");
+        assert_eq!(
+            ClientAuthMethod::for_server(&metadata(&["client_secret_post"]), &confidential),
+            ClientAuthMethod::ClientSecretPost
+        );
+        assert_eq!(
+            ClientAuthMethod::for_server(
+                &metadata(&["private_key_jwt", "client_secret_basic"]),
+                &confidential
+            ),
+            ClientAuthMethod::ClientSecretBasic
+        );
+        assert_eq!(
+            ClientAuthMethod::for_credentials(&confidential),
+            ClientAuthMethod::ClientSecretBasic
+        );
+        assert_eq!(
+            ClientAuthMethod::for_credentials(&public),
+            ClientAuthMethod::None
+        );
+    }
+
+    #[test]
+    fn resolving_auth_refuses_to_downgrade_when_material_is_missing() {
+        let public = ClientCredentials::public("client");
+        for method in [
+            ClientAuthMethod::ClientSecretBasic,
+            ClientAuthMethod::ClientSecretPost,
+        ] {
+            let err = TokenEndpointAuth::resolve(method, &public, None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OAuthClientError::ClientAuthUnavailable {
+                        method: actual,
+                        requirement: "a client secret"
+                    } if actual == method
+                ),
+                "{err}"
+            );
+        }
+
+        let err = TokenEndpointAuth::resolve(
+            ClientAuthMethod::PrivateKeyJwt,
+            &ClientCredentials::confidential("client", "secret"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OAuthClientError::ClientAuthUnavailable {
+                    method: ClientAuthMethod::PrivateKeyJwt,
+                    requirement: "a ClientAssertion (with_private_key_jwt)"
+                }
+            ),
+            "{err}"
+        );
+    }
 }

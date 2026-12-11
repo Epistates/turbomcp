@@ -63,7 +63,7 @@ async fn as_metadata(State((mock, base)): State<(Shared, String)>) -> impl IntoR
         "issuer": base,
         "token_endpoint": format!("{base}/token"),
         "grant_types_supported": ["urn:ietf:params:oauth:grant-type:jwt-bearer"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["client_secret_post", "private_key_jwt"],
     });
     if !mock.lock().unwrap().no_profile {
         meta["authorization_grant_profiles_supported"] = json!([ID_JAG_PROFILE]);
@@ -177,6 +177,62 @@ async fn an_id_token_becomes_an_access_token_through_the_idp() {
     assert_eq!(form["assertion"], "the-id-jag");
     assert_eq!(form["client_id"], "mcp-client");
     assert_eq!(form["client_secret"], "mcp-secret");
+}
+
+/// Both token endpoints can use RFC 7523: the IdP that issues the ID-JAG and
+/// the MCP authorization server that exchanges it.
+#[cfg(feature = "jwt")]
+#[tokio::test]
+async fn private_key_jwt_authenticates_to_the_idp_and_authorization_server() {
+    use turbomcp_auth::client::ClientAssertion;
+
+    let mock: Shared = Arc::default();
+    let base = spawn(Arc::clone(&mock)).await;
+    let assertion = || {
+        ClientAssertion::new(
+            turbomcp_auth::SigningKey::from_secret(b"enterprise-private-key-jwt-key")
+                .expect("a non-empty HMAC key"),
+            turbomcp_auth::Algorithm::HS256,
+        )
+        .with_key_id("enterprise-key")
+    };
+    let idp = IdentityProvider::new(
+        format!("{base}/idp/token"),
+        ClientCredentials::confidential("sso-client", "sso-secret"),
+    )
+    .with_private_key_jwt(assertion());
+    let flow = EnterpriseAuthorization::new(
+        format!("{base}/mcp"),
+        base,
+        idp,
+        ClientCredentials::confidential("mcp-client", "mcp-secret"),
+    )
+    .with_private_key_jwt(assertion())
+    .with_network_policy(NetworkPolicy::default())
+    .unwrap();
+
+    flow.authorize(&IdentityAssertion::id_token("the-id-token"), None)
+        .await
+        .expect("both token endpoints accept the signed assertions");
+
+    let mock = mock.lock().unwrap();
+    let (idp_form, idp_auth) = &mock.idp_forms[0];
+    assert!(idp_auth.is_none(), "no Basic credentials");
+    assert!(!idp_form.contains_key("client_secret"));
+    assert_eq!(
+        idp_form["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    );
+    assert!(idp_form["client_assertion"].contains('.'));
+
+    let as_form = &mock.as_forms[0];
+    assert!(!as_form.contains_key("client_secret"));
+    assert_eq!(
+        as_form["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    );
+    assert!(as_form["client_assertion"].contains('.'));
+    assert_eq!(as_form["assertion"], "the-id-jag");
 }
 
 #[tokio::test]

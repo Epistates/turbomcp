@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use super::OAuthClientError;
 use super::discovery::AuthorizationServerMetadata;
+use super::token_endpoint::ClientAuthMethod;
 
 /// A client identity usable at one authorization server.
 ///
@@ -29,11 +30,13 @@ pub struct ClientCredentials {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_expires_at: Option<u64>,
     /// How this client authenticates at the token endpoint
-    /// (`token_endpoint_auth_method`: `client_secret_basic`,
-    /// `client_secret_post`, `none`), as it was registered. Dynamic
-    /// registration fills it in from the server's answer, which may differ
-    /// from what was asked for (RFC 7591 §3.2.1), and the server may refuse
-    /// any other method. `None` picks one from the server's metadata.
+    /// (`token_endpoint_auth_method`: `none`, `client_secret_basic`,
+    /// `client_secret_post`, `private_key_jwt`), as it was registered.
+    /// Dynamic registration fills it in from the server's answer, which may
+    /// differ from what was asked for (RFC 7591 §3.2.1), and the server may
+    /// refuse any other method. `None` picks one from the server's metadata.
+    /// Kept as the wire name so an unregistered extension method such as
+    /// `tls_client_auth` round-trips instead of failing to deserialize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_endpoint_auth_method: Option<String>,
 }
@@ -78,11 +81,25 @@ impl ClientCredentials {
     }
 
     /// The token-endpoint authentication method this client was registered
-    /// with (`client_secret_basic`, `client_secret_post`, `none`), for
-    /// pre-registered credentials at a server that holds clients to it.
+    /// with, for pre-registered credentials at a server that holds clients
+    /// to it.
     #[must_use]
     pub fn with_token_endpoint_auth_method(mut self, method: impl Into<String>) -> Self {
         self.token_endpoint_auth_method = Some(method.into());
+        self
+    }
+
+    /// The registered method as a typed [`ClientAuthMethod`], when it is one
+    /// this client implements.
+    #[must_use]
+    pub fn client_auth_method(&self) -> Option<ClientAuthMethod> {
+        ClientAuthMethod::from_credentials(self)
+    }
+
+    /// Record a typed token-endpoint authentication method.
+    #[must_use]
+    pub fn with_client_auth_method(mut self, method: ClientAuthMethod) -> Self {
+        self.token_endpoint_auth_method = Some(method.as_str().to_owned());
         self
     }
 
@@ -235,7 +252,7 @@ pub struct DynamicRegistration {
     /// Response types; defaults to `code`.
     pub response_types: Vec<String>,
     /// Token-endpoint auth; defaults to `none` (public client + PKCE).
-    pub token_endpoint_auth_method: String,
+    pub token_endpoint_auth_method: ClientAuthMethod,
 }
 
 impl DynamicRegistration {
@@ -249,7 +266,7 @@ impl DynamicRegistration {
             application_type: ApplicationType::Native,
             grant_types: vec!["authorization_code".into(), "refresh_token".into()],
             response_types: vec!["code".into()],
-            token_endpoint_auth_method: "none".into(),
+            token_endpoint_auth_method: ClientAuthMethod::None,
         }
     }
 
@@ -260,6 +277,15 @@ impl DynamicRegistration {
             application_type: ApplicationType::Web,
             ..Self::native(client_name, redirect_uris)
         }
+    }
+}
+
+impl DynamicRegistration {
+    /// Ask for a specific token-endpoint authentication method.
+    #[must_use]
+    pub fn with_token_endpoint_auth_method(mut self, method: ClientAuthMethod) -> Self {
+        self.token_endpoint_auth_method = method;
+        self
     }
 }
 

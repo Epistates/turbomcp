@@ -22,7 +22,9 @@ use super::challenge::BearerChallenge;
 use super::discovery::discover_with_policy;
 use super::flow::Discovered;
 use super::registration::ClientCredentials;
-use super::token_endpoint::{ClientAuth, TokenResponse, post_form, require_grant};
+use super::token_endpoint::{
+    ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form, require_grant,
+};
 use super::{OAuthClientError, TokenSet};
 
 const CLIENT_CREDENTIALS_GRANT: &str = "client_credentials";
@@ -38,6 +40,8 @@ pub struct MachineAuthorization {
     credentials: ClientCredentials,
     http: reqwest::Client,
     network: crate::NetworkPolicy,
+    /// The token-endpoint method to use instead of deriving one.
+    auth_method: Option<ClientAuthMethod>,
     /// Authenticate with a signed assertion rather than the secret.
     #[cfg(feature = "jwt")]
     assertion: Option<std::sync::Arc<super::token_endpoint::ClientAssertion>>,
@@ -87,6 +91,7 @@ impl MachineAuthorization {
             credentials,
             http,
             network,
+            auth_method: None,
             #[cfg(feature = "jwt")]
             assertion: None,
         })
@@ -119,6 +124,16 @@ impl MachineAuthorization {
         assertion: super::token_endpoint::ClientAssertion,
     ) -> Self {
         self.assertion = Some(std::sync::Arc::new(assertion));
+        self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
+        self
+    }
+
+    /// Use `method` at the token endpoint instead of deriving one from the
+    /// credentials and the authorization server's metadata. `private_key_jwt`
+    /// also requires [`with_private_key_jwt`](Self::with_private_key_jwt).
+    #[must_use]
+    pub fn with_client_auth_method(mut self, method: ClientAuthMethod) -> Self {
+        self.auth_method = Some(method);
         self
     }
 
@@ -176,7 +191,7 @@ impl MachineAuthorization {
         discovered: &Discovered,
         scopes: &[String],
     ) -> Result<TokenSet, OAuthClientError> {
-        self.require_secret(CLIENT_CREDENTIALS_GRANT)?;
+        self.require_client_authentication(discovered, CLIENT_CREDENTIALS_GRANT)?;
         require_grant(&discovered.server, CLIENT_CREDENTIALS_GRANT)?;
         let scope = scopes.join(" ");
         let mut form = vec![
@@ -204,7 +219,7 @@ impl MachineAuthorization {
         subject_token: &Zeroizing<String>,
         scopes: &[String],
     ) -> Result<TokenSet, OAuthClientError> {
-        self.require_secret(TOKEN_EXCHANGE_GRANT)?;
+        self.require_client_authentication(discovered, TOKEN_EXCHANGE_GRANT)?;
         require_grant(&discovered.server, TOKEN_EXCHANGE_GRANT)?;
         let scope = scopes.join(" ");
         let mut form = vec![
@@ -232,14 +247,17 @@ impl MachineAuthorization {
         response.into_token_set(scopes)
     }
 
-    fn require_secret(&self, grant: &str) -> Result<(), OAuthClientError> {
-        #[cfg(feature = "jwt")]
-        if self.assertion.is_some() {
-            return Ok(());
-        }
-        if self.credentials.client_secret.is_none() {
+    fn require_client_authentication(
+        &self,
+        discovered: &Discovered,
+        grant: &str,
+    ) -> Result<(), OAuthClientError> {
+        let method = self
+            .auth_method
+            .unwrap_or_else(|| ClientAuthMethod::for_server(&discovered.server, &self.credentials));
+        if method == ClientAuthMethod::None {
             return Err(OAuthClientError::Discovery(format!(
-                "the `{grant}` grant authenticates the client, and client `{}` has no secret",
+                "the `{grant}` grant authenticates the client, and client `{}` has no secret or client assertion",
                 self.credentials.client_id
             )));
         }
@@ -251,13 +269,17 @@ impl MachineAuthorization {
         discovered: &Discovered,
         form: Vec<(&str, &str)>,
     ) -> Result<T, OAuthClientError> {
+        let method = self
+            .auth_method
+            .unwrap_or_else(|| ClientAuthMethod::for_server(&discovered.server, &self.credentials));
         #[cfg(feature = "jwt")]
-        let auth = match &self.assertion {
-            Some(key) => ClientAuth::PrivateKeyJwt(key, &discovered.server.issuer),
-            None => ClientAuth::for_server(&discovered.server, &self.credentials),
-        };
+        let assertion = self
+            .assertion
+            .as_deref()
+            .map(|assertion| (assertion, discovered.server.issuer.as_str()));
         #[cfg(not(feature = "jwt"))]
-        let auth = ClientAuth::for_server(&discovered.server, &self.credentials);
+        let assertion = None;
+        let auth = TokenEndpointAuth::resolve(method, &self.credentials, assertion)?;
         post_form(
             &self.http,
             &self.network,

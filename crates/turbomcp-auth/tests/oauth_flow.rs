@@ -121,9 +121,12 @@ async fn as_metadata(State((state, base)): State<(Shared, String)>) -> impl Into
     if !s.omit_pkce {
         meta["code_challenge_methods_supported"] = json!(["S256"]);
     }
-    if s.registered_auth_method.is_some() {
-        meta["token_endpoint_auth_methods_supported"] =
-            json!(["client_secret_basic", "client_secret_post"]);
+    if let Some(method) = s.registered_auth_method.as_deref() {
+        meta["token_endpoint_auth_methods_supported"] = if method == "private_key_jwt" {
+            json!(["private_key_jwt"])
+        } else {
+            json!(["client_secret_basic", "client_secret_post"])
+        };
     }
     axum::Json(meta)
 }
@@ -136,7 +139,11 @@ async fn register(
     s.registrations.push(body);
     // RFC 7591 §3.2.1: the answer carries the metadata actually registered,
     // which may differ from what the client asked for.
-    match &s.registered_auth_method {
+    match s.registered_auth_method.as_deref() {
+        Some("private_key_jwt") => axum::Json(json!({
+            "client_id": "dyn-client-1",
+            "token_endpoint_auth_method": "private_key_jwt",
+        })),
         Some(method) => axum::Json(json!({
             "client_id": "dyn-client-1",
             "client_secret": REGISTERED_SECRET,
@@ -193,6 +200,13 @@ async fn token(
     let authenticated = match s.registered_auth_method.as_deref() {
         Some("client_secret_post") => post && !basic,
         Some("client_secret_basic") => basic && !post,
+        Some("private_key_jwt") => {
+            !basic
+                && !post
+                && form.get("client_assertion_type").map(String::as_str)
+                    == Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+                && form.contains_key("client_assertion")
+        }
         _ => true,
     };
     if !authenticated {
@@ -853,6 +867,113 @@ async fn a_refresh_after_another_session_rotated_the_token_redeems_the_stored_on
     );
 }
 
+/// The cross-process guard is only useful if the refresh re-reads the store
+/// after taking it. This store rotates the grant while the guard is held, as
+/// another process would just before releasing its own guard.
+#[tokio::test]
+async fn refresh_rereads_a_token_rotated_while_the_guard_was_acquired() {
+    use turbomcp_auth::client::{CredentialStore, MemoryCredentialStore, StoreResult, TokenSet};
+
+    struct RotatingStore {
+        inner: MemoryCredentialStore,
+        rotated: Mutex<Option<TokenSet>>,
+    }
+
+    impl CredentialStore for RotatingStore {
+        fn load_client<'a>(
+            &'a self,
+            issuer: &'a str,
+        ) -> futures::future::BoxFuture<
+            'a,
+            StoreResult<Option<turbomcp_auth::client::ClientCredentials>>,
+        > {
+            self.inner.load_client(issuer)
+        }
+
+        fn store_client<'a>(
+            &'a self,
+            issuer: &'a str,
+            credentials: &'a turbomcp_auth::client::ClientCredentials,
+        ) -> futures::future::BoxFuture<'a, StoreResult<()>> {
+            self.inner.store_client(issuer, credentials)
+        }
+
+        fn load_tokens<'a>(
+            &'a self,
+            issuer: &'a str,
+            resource: &'a str,
+        ) -> futures::future::BoxFuture<'a, StoreResult<Option<TokenSet>>> {
+            self.inner.load_tokens(issuer, resource)
+        }
+
+        fn store_tokens<'a>(
+            &'a self,
+            issuer: &'a str,
+            resource: &'a str,
+            tokens: &'a TokenSet,
+        ) -> futures::future::BoxFuture<'a, StoreResult<()>> {
+            self.inner.store_tokens(issuer, resource, tokens)
+        }
+
+        fn clear<'a>(&'a self, issuer: &'a str) -> futures::future::BoxFuture<'a, StoreResult<()>> {
+            self.inner.clear(issuer)
+        }
+
+        fn refresh_guard<'a>(
+            &'a self,
+            issuer: &'a str,
+            resource: &'a str,
+        ) -> futures::future::BoxFuture<'a, StoreResult<Box<dyn Send + 'a>>> {
+            Box::pin(async move {
+                let guard = self.inner.refresh_guard(issuer, resource).await?;
+                let rotated = self.rotated.lock().unwrap().take();
+                if let Some(rotated) = rotated {
+                    self.inner.store_tokens(issuer, resource, &rotated).await?;
+                }
+                Ok(guard)
+            })
+        }
+    }
+
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let rotated = serde_json::from_value(json!({
+        "access_token": "rotated-access",
+        "refresh_token": "rotated-refresh",
+        "expires_at_epoch_secs": u64::MAX,
+        "scopes": ["mcp:tools"],
+    }))
+    .unwrap();
+    let store = Arc::new(RotatingStore {
+        inner: MemoryCredentialStore::default(),
+        rotated: Mutex::new(Some(rotated)),
+    });
+    let engine = engine(&base).with_store(store);
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = turbomcp_auth::client::ClientCredentials::public("client");
+    let stale = serde_json::from_value(json!({
+        "access_token": "stale-access",
+        "refresh_token": "stale-refresh",
+        "expires_at_epoch_secs": 0,
+        "scopes": [],
+    }))
+    .unwrap();
+
+    let refreshed = engine
+        .refresh(&discovered, &credentials, &stale)
+        .await
+        .expect("the set stored under the guard is the live one");
+    assert_eq!(refreshed.access_token.as_str(), "rotated-access");
+    assert_eq!(
+        refreshed.refresh_token.as_ref().map(|t| t.as_str()),
+        Some("rotated-refresh")
+    );
+    assert!(
+        state.lock().unwrap().token_forms.is_empty(),
+        "a still-valid stored set must not be redeemed again"
+    );
+}
+
 /// Refreshing a token set that never had a refresh token is a caller mistake
 /// with an obvious remedy, so it must say so rather than fail somewhere inside
 /// the token endpoint.
@@ -1284,5 +1405,50 @@ async fn the_auth_method_a_client_registered_with_is_used() {
         // A store keeps the method with the client, so a later run uses it.
         let stored = serde_json::to_value(&credentials).unwrap();
         assert_eq!(stored["token_endpoint_auth_method"], method);
+    }
+}
+
+/// RFC 7523 client authentication for both halves of the authorization-code
+/// lifecycle: the code exchange and the refresh that rotates the grant.
+#[cfg(feature = "jwt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_key_jwt_authenticates_code_exchange_and_refresh() {
+    let state = Shared::default();
+    state.lock().unwrap().registered_auth_method = Some("private_key_jwt".to_owned());
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let engine = engine(&base).with_private_key_jwt(
+        turbomcp_auth::client::ClientAssertion::new(
+            turbomcp_auth::SigningKey::from_secret(b"oauth-client-private-key-jwt-key")
+                .expect("a non-empty HMAC key"),
+            turbomcp_auth::Algorithm::HS256,
+        )
+        .with_key_id("oauth-client-key"),
+    );
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+    assert_eq!(
+        credentials.client_auth_method(),
+        Some(turbomcp_auth::client::ClientAuthMethod::PrivateKeyJwt)
+    );
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .expect("code exchange authenticated by a signed assertion");
+    engine
+        .refresh(&discovered, &credentials, &tokens)
+        .await
+        .expect("refresh authenticated by a signed assertion");
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.token_forms.len(), 2);
+    for form in &state.token_forms {
+        assert!(!form.contains_key("client_secret"));
+        assert_eq!(
+            form["client_assertion_type"],
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        );
+        assert!(form["client_assertion"].contains('.'));
     }
 }

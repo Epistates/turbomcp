@@ -14,6 +14,7 @@
 //! [RFC 8414]: https://datatracker.ietf.org/doc/html/rfc8414
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,7 +28,9 @@ use super::discovery::{
 };
 use super::registration::{ClientCredentials, RegistrationStrategy};
 use super::store::{CredentialStore, MemoryCredentialStore};
-use super::token_endpoint::{ClientAuth, TokenResponse, post_form, random_urlsafe};
+use super::token_endpoint::{
+    ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form, random_urlsafe,
+};
 use super::{OAuthClientError, TokenSet};
 
 /// The most authorization servers discovery tries from one resource's
@@ -52,6 +55,13 @@ pub struct Discovered {
 /// `Debug` is redacted: the PKCE verifier is a secret (a leaked verifier lets
 /// an attacker who also has the code complete the exchange), so it never
 /// renders.
+///
+/// Serializable so a native app can persist it across a process restart
+/// between opening the browser and receiving the callback. The PKCE verifier
+/// and `state` are credentials: store them with the same protection as
+/// tokens, and validate the callback with
+/// [`complete`](OAuthClient::complete) after deserializing.
+#[derive(Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PendingAuthorization {
     /// Where to send the user's browser.
@@ -63,8 +73,25 @@ pub struct PendingAuthorization {
     expected_resource: String,
     iss_advertised: bool,
     scopes: Vec<String>,
-    /// When `begin` made it; a callback past [`PENDING_TTL`] is refused.
-    created: std::time::Instant,
+    /// When `begin` made it, as Unix epoch seconds; a callback past
+    /// [`PENDING_TTL`] is refused. Wall-clock time is used instead of
+    /// `Instant` so the value survives serialization.
+    created_at_epoch_secs: u64,
+}
+
+impl PendingAuthorization {
+    /// Whether this authorization has waited longer than [`PENDING_TTL`].
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        epoch_secs().saturating_sub(self.created_at_epoch_secs) > PENDING_TTL.as_secs()
+    }
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// How long an authorization may wait for its callback. A user finishes in
@@ -82,6 +109,7 @@ impl std::fmt::Debug for PendingAuthorization {
             .field("expected_resource", &self.expected_resource)
             .field("iss_advertised", &self.iss_advertised)
             .field("scopes", &self.scopes)
+            .field("created_at_epoch_secs", &self.created_at_epoch_secs)
             .finish()
     }
 }
@@ -148,6 +176,12 @@ pub struct OAuthClient {
     redirect_uri: String,
     strategy: RegistrationStrategy,
     store: Arc<dyn CredentialStore>,
+    /// An explicit token-endpoint method, instead of the one registration
+    /// and authorization-server metadata imply.
+    auth_method: Option<ClientAuthMethod>,
+    /// The key `private_key_jwt` signs client assertions with.
+    #[cfg(feature = "jwt")]
+    assertion: Option<super::token_endpoint::ClientAssertion>,
     /// In-process per-issuer refresh serialization so concurrent tasks sharing
     /// an `OAuthClient` never redeem a rotating refresh token twice, even when
     /// using a custom `CredentialStore` whose `refresh_guard` is the no-op default.
@@ -234,6 +268,9 @@ impl OAuthClient {
             redirect_uri,
             strategy,
             store: Arc::new(MemoryCredentialStore::default()),
+            auth_method: None,
+            #[cfg(feature = "jwt")]
+            assertion: None,
             refresh_locks: parking_lot::Mutex::new(BTreeMap::new()),
         })
     }
@@ -279,6 +316,47 @@ impl OAuthClient {
     pub fn with_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
         self.store = store;
         self
+    }
+
+    /// Use `method` at the token endpoint instead of the one registration
+    /// and authorization-server metadata imply. `private_key_jwt` also needs
+    /// [`with_private_key_jwt`](Self::with_private_key_jwt).
+    #[must_use]
+    pub fn with_client_auth_method(mut self, method: ClientAuthMethod) -> Self {
+        self.auth_method = Some(method);
+        self
+    }
+
+    /// Authenticate at the token endpoint with a `private_key_jwt` assertion
+    /// signed by `assertion` (RFC 7523): no client secret is sent.
+    #[cfg(feature = "jwt")]
+    #[must_use]
+    pub fn with_private_key_jwt(
+        mut self,
+        assertion: super::token_endpoint::ClientAssertion,
+    ) -> Self {
+        self.assertion = Some(assertion);
+        self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
+        self
+    }
+
+    /// Resolve the configured/derived token-endpoint authentication.
+    fn token_auth<'a>(
+        &'a self,
+        server: &'a AuthorizationServerMetadata,
+        credentials: &ClientCredentials,
+    ) -> Result<TokenEndpointAuth<'a>, OAuthClientError> {
+        let method = self
+            .auth_method
+            .unwrap_or_else(|| ClientAuthMethod::for_server(server, credentials));
+        #[cfg(feature = "jwt")]
+        let assertion = self
+            .assertion
+            .as_ref()
+            .map(|assertion| (assertion, server.issuer.as_str()));
+        #[cfg(not(feature = "jwt"))]
+        let assertion = None;
+        TokenEndpointAuth::resolve(method, credentials, assertion)
     }
 
     /// The MCP server URL this engine authorizes for. The `resource`
@@ -550,7 +628,7 @@ impl OAuthClient {
                 .authorization_response_iss_parameter_supported
                 == Some(true),
             scopes: scopes.to_vec(),
-            created: std::time::Instant::now(),
+            created_at_epoch_secs: epoch_secs(),
         })
     }
 
@@ -575,7 +653,7 @@ impl OAuthClient {
         pending: PendingAuthorization,
         callback: &CallbackParams,
     ) -> Result<TokenSet, OAuthClientError> {
-        if pending.created.elapsed() > PENDING_TTL {
+        if pending.is_expired() {
             return Err(OAuthClientError::Authorization(format!(
                 "the authorization response came after {PENDING_TTL:?}; start again"
             )));
@@ -651,7 +729,7 @@ impl OAuthClient {
                 .map_err(OAuthClientError::Discovery)?;
         }
         require_secure_url(&self.redirect_uri, "the redirect URI")?;
-        let auth = ClientAuth::for_server(&discovered.server, credentials);
+        let auth = self.token_auth(&discovered.server, credentials)?;
         let form = vec![
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
@@ -779,7 +857,7 @@ impl OAuthClient {
                 .validate_url(endpoint)
                 .map_err(OAuthClientError::Discovery)?;
         }
-        let auth = ClientAuth::for_server(&discovered.server, credentials);
+        let auth = self.token_auth(&discovered.server, credentials)?;
         let form = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
@@ -893,7 +971,7 @@ mod tests {
             expected_resource: "https://mcp.example".into(),
             iss_advertised: true,
             scopes: vec![],
-            created: std::time::Instant::now(),
+            created_at_epoch_secs: epoch_secs(),
         };
         let dbg = format!("{pending:?}");
         assert!(!dbg.contains("super-secret"), "pkce verifier leaked: {dbg}");
@@ -904,5 +982,36 @@ mod tests {
         assert!(ct_eq(b"abc123", b"abc123"));
         assert!(!ct_eq(b"abc123", b"abc124"));
         assert!(!ct_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn pending_authorization_round_trips_and_expires() {
+        let pending = PendingAuthorization {
+            authorize_url: "https://as.example/authorize?state=state".into(),
+            state: "state".into(),
+            pkce_verifier: "pkce-verifier".to_owned().into(),
+            expected_issuer: "https://as.example".into(),
+            expected_resource: "https://mcp.example/mcp".into(),
+            iss_advertised: true,
+            scopes: vec!["mcp:tools".into()],
+            created_at_epoch_secs: epoch_secs(),
+        };
+        let encoded = serde_json::to_string(&pending).expect("serialize");
+        let decoded: PendingAuthorization = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.authorize_url, pending.authorize_url);
+        assert_eq!(decoded.state, pending.state);
+        assert_eq!(decoded.pkce_verifier, pending.pkce_verifier);
+        assert_eq!(decoded.expected_issuer, pending.expected_issuer);
+        assert_eq!(decoded.expected_resource, pending.expected_resource);
+        assert_eq!(decoded.iss_advertised, pending.iss_advertised);
+        assert_eq!(decoded.scopes, pending.scopes);
+        assert_eq!(decoded.created_at_epoch_secs, pending.created_at_epoch_secs);
+        assert!(!decoded.is_expired());
+
+        let stale = PendingAuthorization {
+            created_at_epoch_secs: epoch_secs() - PENDING_TTL.as_secs() - 1,
+            ..pending
+        };
+        assert!(stale.is_expired());
     }
 }

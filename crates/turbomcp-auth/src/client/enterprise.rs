@@ -29,7 +29,9 @@ use super::challenge::BearerChallenge;
 use super::discovery::{AuthorizationServerMetadata, discover_with_policy};
 use super::flow::Discovered;
 use super::registration::ClientCredentials;
-use super::token_endpoint::{ClientAuth, TokenResponse, post_form, require_grant, split_scopes};
+use super::token_endpoint::{
+    ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form, require_grant, split_scopes,
+};
 
 /// The extension's identifier, declared in the client's capabilities.
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/enterprise-managed-authorization";
@@ -109,7 +111,9 @@ impl IdentityAssertion {
 pub struct IdentityProvider {
     token_endpoint: String,
     credentials: ClientCredentials,
-    auth: ClientAuth<'static>,
+    auth_method: Option<ClientAuthMethod>,
+    #[cfg(feature = "jwt")]
+    assertion: Option<super::token_endpoint::ClientAssertion>,
 }
 
 impl IdentityProvider {
@@ -123,7 +127,9 @@ impl IdentityProvider {
         Self {
             token_endpoint: token_endpoint.into(),
             credentials,
-            auth: ClientAuth::Basic,
+            auth_method: None,
+            #[cfg(feature = "jwt")]
+            assertion: None,
         }
     }
 
@@ -132,8 +138,50 @@ impl IdentityProvider {
     /// only that.
     #[must_use]
     pub fn with_secret_in_body(mut self) -> Self {
-        self.auth = ClientAuth::Post;
+        self.auth_method = Some(ClientAuthMethod::ClientSecretPost);
         self
+    }
+
+    /// Use `method` at the identity provider's token endpoint.
+    #[must_use]
+    pub fn with_client_auth_method(mut self, method: ClientAuthMethod) -> Self {
+        self.auth_method = Some(method);
+        self
+    }
+
+    /// Authenticate to the identity provider with a `private_key_jwt`
+    /// assertion signed by `assertion` (RFC 7523).
+    #[cfg(feature = "jwt")]
+    #[must_use]
+    pub fn with_private_key_jwt(
+        mut self,
+        assertion: super::token_endpoint::ClientAssertion,
+    ) -> Self {
+        self.assertion = Some(assertion);
+        self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
+        self
+    }
+
+    /// Resolve this provider's token-endpoint authentication. The IdP has no
+    /// MCP discovery document, so its token endpoint is the assertion
+    /// audience and the credentials' recorded method is the default.
+    fn token_auth<'a>(
+        &'a self,
+        audience: &'a str,
+    ) -> Result<TokenEndpointAuth<'a>, OAuthClientError> {
+        #[cfg(not(feature = "jwt"))]
+        let _ = audience;
+        let method = self
+            .auth_method
+            .unwrap_or_else(|| ClientAuthMethod::for_credentials(&self.credentials));
+        #[cfg(feature = "jwt")]
+        let assertion = self
+            .assertion
+            .as_ref()
+            .map(|assertion| (assertion, audience));
+        #[cfg(not(feature = "jwt"))]
+        let assertion = None;
+        TokenEndpointAuth::resolve(method, &self.credentials, assertion)
     }
 }
 
@@ -165,6 +213,9 @@ pub struct EnterpriseAuthorization {
     credentials: ClientCredentials,
     http: reqwest::Client,
     network: crate::NetworkPolicy,
+    auth_method: Option<ClientAuthMethod>,
+    #[cfg(feature = "jwt")]
+    assertion: Option<super::token_endpoint::ClientAssertion>,
 }
 
 impl EnterpriseAuthorization {
@@ -215,7 +266,47 @@ impl EnterpriseAuthorization {
             credentials,
             http,
             network,
+            auth_method: None,
+            #[cfg(feature = "jwt")]
+            assertion: None,
         })
+    }
+
+    /// Use `method` at the MCP authorization server's token endpoint.
+    #[must_use]
+    pub fn with_client_auth_method(mut self, method: ClientAuthMethod) -> Self {
+        self.auth_method = Some(method);
+        self
+    }
+
+    /// Authenticate to the MCP authorization server with a `private_key_jwt`
+    /// assertion signed by `assertion` (RFC 7523).
+    #[cfg(feature = "jwt")]
+    #[must_use]
+    pub fn with_private_key_jwt(
+        mut self,
+        assertion: super::token_endpoint::ClientAssertion,
+    ) -> Self {
+        self.assertion = Some(assertion);
+        self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
+        self
+    }
+
+    fn token_auth<'a>(
+        &'a self,
+        discovered: &'a Discovered,
+    ) -> Result<TokenEndpointAuth<'a>, OAuthClientError> {
+        let method = self
+            .auth_method
+            .unwrap_or_else(|| ClientAuthMethod::for_server(&discovered.server, &self.credentials));
+        #[cfg(feature = "jwt")]
+        let assertion = self
+            .assertion
+            .as_ref()
+            .map(|assertion| (assertion, discovered.server.issuer.as_str()));
+        #[cfg(not(feature = "jwt"))]
+        let assertion = None;
+        TokenEndpointAuth::resolve(method, &self.credentials, assertion)
     }
 
     /// Customize the HTTP client (TLS roots, client certs, headers) while
@@ -321,12 +412,13 @@ impl EnterpriseAuthorization {
         if !scope.is_empty() {
             form.push(("scope", &scope));
         }
+        let auth = self.idp.token_auth(&self.idp.token_endpoint)?;
         let response: TokenResponse = self
             .post_form(
                 &self.idp.token_endpoint,
                 "the IdP token endpoint",
                 &self.idp.credentials,
-                self.idp.auth,
+                auth,
                 form,
             )
             .await?;
@@ -362,7 +454,7 @@ impl EnterpriseAuthorization {
             ("assertion", id_jag.token.as_str()),
             ("resource", discovered.resource.resource.as_str()),
         ];
-        let auth = ClientAuth::for_server(&discovered.server, &self.credentials);
+        let auth = self.token_auth(discovered)?;
         let response: TokenResponse = self
             .post_form(
                 &discovered.server.token_endpoint,
@@ -399,7 +491,7 @@ impl EnterpriseAuthorization {
         endpoint: &str,
         what: &str,
         credentials: &ClientCredentials,
-        auth: ClientAuth<'_>,
+        auth: TokenEndpointAuth<'_>,
         form: Vec<(&str, &str)>,
     ) -> Result<T, OAuthClientError> {
         post_form(
