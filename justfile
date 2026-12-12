@@ -6,7 +6,7 @@
 
 # Project configuration
 project_name := "TurboMCP"
-rust_version := "1.89.0"
+rust_version := "1.95.0"
 
 # Build flags
 release_flags := "--release"
@@ -114,7 +114,7 @@ build:
 [group: 'build']
 build-release:
   @echo "Building {{project_name}} release..."
-  cargo build {{workspace_flags}} {{release_flags}}
+  cargo build --locked {{workspace_flags}} {{release_flags}}
   @echo "Release build completed"
 
 # Build with all features enabled
@@ -131,21 +131,9 @@ build-all-features:
 # Run comprehensive test suite (tests + clippy + fmt)
 [group: 'test']
 test:
-  echo "Running comprehensive test suite..."
-  echo "Step 1/5: Running unit and integration tests..."
-  cargo test --workspace --lib --exclude turbomcp-transport
-  cargo test -p turbomcp --tests -- --test-threads=1
-  cargo test --workspace --tests --exclude turbomcp --exclude turbomcp-transport
-  cargo test -p turbomcp-transport --lib --tests --features stdio,tcp
-  echo "Step 2/5: Running clippy linter on all crates and binaries..."
-  cargo clippy {{workspace_flags}} --all-targets --all-features -- -D warnings
-  echo "Step 3/5: Running clippy linter on all examples..."
-  cargo clippy --examples --all-features -- -D warnings
-  echo "Step 4/5: Checking formatting on all code..."
   cargo fmt --all -- --check
-  echo "Step 5/5: Verifying all examples compile..."
-  cargo check --examples --all-features
-  echo "All tests, linting, and formatting checks passed!"
+  cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+  cargo test --locked --workspace --all-features
 
 # Run tests only (no linting/formatting)
 [group: 'test']
@@ -265,14 +253,10 @@ check-deps:
 # Security audit of dependencies
 [group: 'security']
 audit:
-  #!/usr/bin/env bash
-  echo "Running security audit..."
-  if command -v cargo-audit >/dev/null 2>&1; then
-    cargo audit
-    echo "Security audit completed"
-  else
-    echo "cargo-audit not installed. Install with: cargo install cargo-audit"
-  fi
+  cargo audit
+  cargo audit --file crates/turbomcp-protocol/fuzz/Cargo.lock
+  cargo deny --locked check
+  cargo deny --locked --all-features check
 
 # Comprehensive security analysis
 [group: 'security']
@@ -458,7 +442,7 @@ demo-tcp:
 
 # Build and test release version
 [group: 'release']
-release: clean build-release test
+release: pre-release build-release
   #!/usr/bin/env bash
   echo "{{project_name}} v{{version}} release ready!"
   echo "Binary size analysis:"
@@ -467,7 +451,7 @@ release: clean build-release test
 
 # Prepare for release (version bump, changelog, etc.)
 [group: 'release']
-pre-release: test audit docs-check
+pre-release: audit test publish-check
   #!/usr/bin/env bash
   echo "Preparing release..."
   echo "Current version: {{version}}"
@@ -475,12 +459,11 @@ pre-release: test audit docs-check
   echo "Git hash: {{git_hash}}"
   echo "Pre-release checks completed"
 
-# Dry-run publish to check everything
+# Verify all publishable crates from their packaged sources
 [group: 'release']
 publish-check:
   @echo "Checking publish readiness..."
-  cargo publish --dry-run -p turbomcp-macros
-  cargo publish --dry-run -p turbomcp
+  cargo package --locked --workspace --exclude turbomcp-demo
   @echo "Publish check completed"
 
 # =============================================================================
@@ -639,7 +622,7 @@ docker-build:
   if [ -f Dockerfile ]; then
     echo "Building Docker image..."
     docker build -t turbomcp:{{version}} .
-    docker build -t turbomcp:latest .
+
     echo "Docker image built"
   else
     echo "No Dockerfile found"

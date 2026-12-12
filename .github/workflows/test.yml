@@ -3,33 +3,120 @@ name: Tests
 on:
   push:
     branches: [ main, v3.x ]
+    tags: [ 'v3.*' ]
+  workflow_dispatch:
   pull_request:
     branches: [ main, v3.x ]
+
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   CARGO_NET_RETRY: 2
-  CARGO_NET_TIMEOUT: 10
+  CARGO_HTTP_TIMEOUT: 30
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
 
+permissions:
+  contents: read
+
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.changes.outputs.rust }}
+      container: ${{ steps.changes.outputs.container }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Check release version consistency
+      if: startsWith(github.ref, 'refs/tags/v3.') || github.event_name == 'workflow_dispatch'
+      run: |
+        python3 - <<'PYTHON'
+        import os, pathlib, tomllib
+        root = pathlib.Path(".")
+        manifest = tomllib.loads((root / "Cargo.toml").read_text())
+        versions = {tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["version"]
+                    for member in manifest["workspace"]["members"]}
+        if len(versions) != 1:
+            raise SystemExit(f"Inconsistent workspace versions {versions}")
+        version = versions.pop()
+        if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+            raise SystemExit(f"Expected tag v{version}")
+        if version not in (root / "CHANGELOG.md").read_text():
+            raise SystemExit(f"Missing release notes for {version}")
+        PYTHON
+    - id: changes
+      env:
+        BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      run: |
+        # A shallow checkout can lack the base of a multi-commit push. Run everything then.
+        rust=true
+        container=true
+        if [[ "$GITHUB_REF" != refs/tags/* && -n "$BASE" ]] &&
+           git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/paths"; then
+          rust=false
+          container=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              docs/*|CHANGELOG.md|MIGRATION.md) continue ;;
+              Dockerfile|docker-compose.yml|.dockerignore|demo/check_stdio.py) container=true; continue ;;
+              .github/workflows/test.yml|Cargo.*|demo/*) container=true ;;
+            esac
+            rust=true
+          done < "$RUNNER_TEMP/paths"
+        fi
+        echo "rust=$rust" >> "$GITHUB_OUTPUT"
+        echo "container=$container" >> "$GITHUB_OUTPUT"
+
+  dependency-policy:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      with:
+        tool: cargo-deny@0.20.2
+    - name: Check default and all-feature dependency policies
+      run: |
+        cargo deny --locked check
+        cargo deny --locked --all-features check
+        cargo deny --locked --manifest-path crates/turbomcp-protocol/fuzz/Cargo.toml check advisories
+    - name: Keep optional YubiHSM dependencies out of default builds
+      run: |
+        cargo tree --locked --workspace --target all -e normal,build --prefix none > "$RUNNER_TEMP/default-tree"
+        if grep -E '^(yubihsm2? |crypto-bigint v0[.]5[.])' "$RUNNER_TEMP/default-tree"; then
+          exit 1
+        fi
+
+  container:
+    needs: scope
+    if: needs.scope.outputs.container == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - run: docker compose config -q
+    - run: docker compose build server
+    - run: python3 demo/check_stdio.py -- docker compose run --rm -T server
+
   test:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
     name: Lint & Test
     runs-on: ubuntu-latest
-
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Free up disk space
-      run: |
-        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
-        sudo rm -rf /usr/local/.ghcup /usr/local/lib/android
-        sudo rm -rf /usr/local/share/powershell /usr/share/swift
-        sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
-
-    - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+    - name: Install test dependencies
+      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler redis-server redis-tools
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -37,83 +124,60 @@ jobs:
         toolchain: stable
         components: rustfmt, clippy
 
-    - name: Cache cargo registry & target
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
-        path: |
-          ~/.cargo/bin/
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          target/
-        key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: ${{ runner.os }}-cargo-test-
+        cache-bin: false
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: Check formatting
       run: cargo fmt --all -- --check
 
-    # Clippy with --all-targets compiles libs, tests, benches, examples, and bins.
-    # Using dev profile (default) — no LTO/optimization overhead.
-    # All subsequent steps reuse these artifacts via matching features + profile.
     - name: Clippy
-      run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-    # Same --all-features as clippy so cargo reuses compiled artifacts.
-    - name: Unit tests
-      run: cargo test --workspace --all-features --lib --bins
+    # One invocation covers unit, integration and doc tests.
+    - name: Workspace tests
+      run: cargo test --locked --workspace --all-features
 
-    # Integration tests live in each crate's `tests/` directory. Pre-3.1 these
-    # were never executed in CI — only `--lib --bins` ran, so integration tests
-    # across compliance, fault-injection, transport conformance, and performance
-    # silently never ran.
-    - name: Integration tests
-      run: cargo test --workspace --all-features --tests
+    - name: Redis standalone and cluster tests with and without TLS
+      run: bash .github/ci/redis.sh
 
-    - name: Doc tests
-      run: cargo test --workspace --all-features --doc
-
-    - name: Cleanup
-      if: always()
-      run: cargo clean 2>/dev/null || true
+    - name: Package release candidates
+      if: startsWith(github.ref, 'refs/tags/v3.') || github.event_name == 'workflow_dispatch'
+      run: cargo package --locked --workspace --exclude turbomcp-demo
 
   msrv:
-    name: MSRV (1.89.0)
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
+    name: MSRV (1.95.0)
     runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Free up disk space
-      run: |
-        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
-        sudo rm -rf /usr/local/.ghcup /usr/local/lib/android
-
     - name: Install system dependencies
       run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-    # All crates in this workspace declare `rust-version = "1.89.0"`. The other
+    # All crates in this workspace declare `rust-version = "1.95.0"`. The other
     # CI jobs use `stable`, so an MSRV regression (e.g. an `&raw const` use,
     # let-else in a const context) would pass CI and break downstream consumers
-    # pinned to 1.89. This job catches that.
-    - name: Install Rust 1.89.0
+    # pinned to 1.95. This job catches that.
+    - name: Install Rust 1.95.0
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
       with:
-        toolchain: '1.89.0'
+        toolchain: '1.95.0'
 
-    - name: Cache cargo registry
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-        key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: ${{ runner.os }}-cargo-msrv-
+        cache-bin: false
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: cargo check at MSRV
-      run: cargo check --workspace --all-features
+      run: cargo check --locked --workspace --all-features
 
   wasm:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
     name: WASM
     runs-on: ubuntu-latest
 
@@ -124,51 +188,43 @@ jobs:
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
       with:
         toolchain: stable
-        targets: wasm32-unknown-unknown
+        targets: wasm32-unknown-unknown,wasm32-wasip2
 
-    - name: Cache cargo registry
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
-        path: |
-          ~/.cargo/bin/
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-        key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: ${{ runner.os }}-cargo-wasm-
+        cache-bin: false
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: Build & test WASM
       run: |
-        cargo build -p turbomcp-wasm --target wasm32-unknown-unknown --profile wasm-release
-        cargo test -p turbomcp-wasm --lib
+        cargo build --locked -p turbomcp-wasm --target wasm32-unknown-unknown --profile wasm-release
+        cargo test --locked -p turbomcp-wasm --lib
 
     # The default build is the browser client only. The server features —
     # and `auth`, which compiles for wasm32 alone — are otherwise never built
     # for the target they exist for.
     - name: Check WASM server features
-      run: cargo check -p turbomcp-wasm --target wasm32-unknown-unknown --no-default-features --features wasm-server,streamable,auth,macros
+      run: cargo check --locked -p turbomcp-wasm --target wasm32-unknown-unknown --no-default-features --features wasm-server,streamable,auth,macros
+
+    - name: Check WASI
+      run: cargo check --locked -p turbomcp-wasm --target wasm32-wasip2 --no-default-features --features wasi
 
     - name: Check binary size
       run: |
         SIZE=$(stat -c%s target/wasm32-unknown-unknown/wasm-release/turbomcp_wasm.wasm 2>/dev/null || stat -f%z target/wasm32-unknown-unknown/wasm-release/turbomcp_wasm.wasm)
-        echo "WASM binary size: ${SIZE} bytes ($(numfmt --to=iec ${SIZE}))"
-        if [ $SIZE -gt 2097152 ]; then
+        echo "WASM binary size: ${SIZE} bytes ($(numfmt --to=iec "$SIZE"))"
+        if [ "$SIZE" -gt 2097152 ]; then
           echo "::warning::WASM binary exceeds 2MB"
         fi
 
   coverage:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Coverage
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Free up disk space
-      run: |
-        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
-        sudo rm -rf /usr/local/lib/android /usr/local/share/powershell
-        sudo apt-get clean
 
     - name: Install system dependencies
       run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
@@ -182,34 +238,17 @@ jobs:
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
       with:
-        tool: cargo-llvm-cov
+        tool: cargo-llvm-cov@0.9.4
 
-    - name: Cache cargo registry
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
-        path: |
-          ~/.cargo/bin/
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-        key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: ${{ runner.os }}-cargo-coverage-
+        cache-bin: false
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: Generate coverage
-      env:
-        CARGO_TARGET_DIR: /tmp/cargo-coverage
       run: |
-        cargo llvm-cov --workspace --lib --lcov --output-path lcov.info \
-          --ignore-filename-regex '(tests?/|benches/|examples/)'
-
-        COVERAGE=$(cargo llvm-cov report --workspace --lib 2>/dev/null | grep -E 'TOTAL' | awk '{print $NF}' | tr -d '%')
-        echo "Coverage: ${COVERAGE}%"
-
-        MIN_COVERAGE=70
-        if [ "$(echo "$COVERAGE < $MIN_COVERAGE" | bc -l)" -eq 1 ]; then
-          echo "::error::Coverage ${COVERAGE}% is below minimum ${MIN_COVERAGE}%"
-          exit 1
-        fi
+        cargo llvm-cov --locked --workspace --lib --lcov --output-path lcov.info \
+          --ignore-filename-regex '(tests?/|benches/|examples/)' --fail-under-lines 70
 
     - name: Upload coverage
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
