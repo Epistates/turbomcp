@@ -5,15 +5,9 @@ services:
     container_name: turbomcp-server
     environment:
       - RUST_LOG=info
-      - MCP_SSE_PORT=8080
+    # Attach a client with docker compose run --rm -T server
     stdin_open: true
-    tty: true
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "sh", "-c", "curl -sf http://localhost:8080/health | grep -q healthy"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+    tty: false
 
   dev:
     build:

@@ -84,7 +84,6 @@ flamegraph.svg
 profile.pb.gz
 
 # Docker artifacts
-.dockerignore
 docker-compose.override.yml
 
 # Node.js (if any JS tooling is used)

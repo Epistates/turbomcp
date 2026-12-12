@@ -1,0 +1,9 @@
+.git
+**/target
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.turboedit
