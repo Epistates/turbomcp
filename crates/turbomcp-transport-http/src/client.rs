@@ -142,6 +142,7 @@ type Inbound = (JsonRpcMessage, Option<RequestId>);
 #[non_exhaustive]
 pub struct HttpClientLimits {
     /// Maximum concurrent POSTs, including their response streams.
+    /// Clamped to 1 through Tokio’s maximum semaphore capacity.
     pub max_posts: usize,
     /// Maximum JSON response body or individual SSE event in bytes.
     pub max_response_bytes: usize,
@@ -430,9 +431,12 @@ impl HttpClientTransport {
     /// # Panics
     /// If the transport is already connected; set limits before.
     #[must_use]
-    pub fn with_limits(mut self, limits: HttpClientLimits) -> Self {
+    pub fn with_limits(mut self, mut limits: HttpClientLimits) -> Self {
         let shared = Arc::get_mut(&mut self.shared).expect("configure limits before connecting");
-        shared.permits = Arc::new(tokio::sync::Semaphore::new(limits.max_posts.max(1)));
+        limits.max_posts = limits
+            .max_posts
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        shared.permits = Arc::new(tokio::sync::Semaphore::new(limits.max_posts));
         shared.limits = limits;
         self
     }
@@ -779,6 +783,24 @@ impl Transport for HttpClientTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn post_limit_matches_the_effective_capacity() {
+        for (max_posts, expected) in [
+            (0, 1),
+            (7, 7),
+            (usize::MAX, tokio::sync::Semaphore::MAX_PERMITS),
+        ] {
+            let transport = HttpClientTransport::new("http://localhost/mcp")
+                .unwrap()
+                .with_limits(HttpClientLimits {
+                    max_posts,
+                    ..Default::default()
+                });
+            assert_eq!(transport.shared.limits.max_posts, expected);
+            assert_eq!(transport.shared.permits.available_permits(), expected);
+        }
+    }
 
     /// Serve `app` on an ephemeral loopback port.
     #[cfg(feature = "http-server")]

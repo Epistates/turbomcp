@@ -17,6 +17,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::ratelimit::RateKey;
 
+/// Tokio takes a usize at construction but a u32 when acquiring a batch.
+pub(crate) fn drainable_capacity(requested: usize) -> u32 {
+    requested.min(Semaphore::MAX_PERMITS).min(u32::MAX as usize) as u32
+}
+
 /// A key a [`KeyedBudget`] counts. Implement it for the identity a transport
 /// already uses; a key that represents one shared bucket returns `true` from
 /// [`is_shared`](BudgetKey::is_shared) and is held only to the global limit.
@@ -64,17 +69,20 @@ type Counts<K> = Arc<Mutex<HashMap<K, usize>>>;
 #[derive(Clone)]
 pub struct KeyedBudget<K: BudgetKey = RateKey> {
     global: Option<Arc<Semaphore>>,
-    global_max: usize,
+    global_max: u32,
     per_key: usize,
     counts: Counts<K>,
 }
 
 impl<K: BudgetKey> KeyedBudget<K> {
     /// At most `global` places in all and `per_key` for any one caller.
+    /// The global capacity is capped at the smaller of Tokio's semaphore
+    /// limit and `u32::MAX` so shutdown can acquire every permit at once.
     #[must_use]
     pub fn new(global: usize, per_key: usize) -> Self {
+        let global = drainable_capacity(global);
         Self {
-            global: Some(Arc::new(Semaphore::new(global))),
+            global: Some(Arc::new(Semaphore::new(global as usize))),
             global_max: global,
             per_key,
             counts: Arc::default(),
@@ -192,8 +200,7 @@ impl<K: BudgetKey> KeyedBudget<K> {
         let Some(slots) = &self.global else {
             return;
         };
-        let all = u32::try_from(self.global_max).unwrap_or(u32::MAX);
-        let _ = tokio::time::timeout_at(deadline, slots.acquire_many(all)).await;
+        let _ = tokio::time::timeout_at(deadline, slots.acquire_many(self.global_max)).await;
     }
 
     /// How many places `key` holds.
@@ -238,6 +245,22 @@ mod tests {
 
     fn ip(last: u8) -> RateKey {
         RateKey::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)))
+    }
+
+    #[test]
+    fn extreme_limits_preserve_zero_and_drain_every_permit() {
+        let closed = KeyedBudget::<RateKey>::global(0);
+        assert!(matches!(
+            closed.try_admit(ip(1)),
+            Err(BudgetExceeded::Global)
+        ));
+
+        let budget = KeyedBudget::<RateKey>::global(usize::MAX);
+        let held = budget.try_admit(ip(1)).unwrap();
+        let slots = budget.global.as_ref().unwrap();
+        assert!(slots.try_acquire_many(budget.global_max).is_err());
+        drop(held);
+        assert!(slots.try_acquire_many(budget.global_max).is_ok());
     }
 
     #[test]

@@ -7,10 +7,17 @@
 //! than first in production. A frame that doesn't decode is answered like a
 //! bad stdio line: the connection carries on.
 //!
-//! ```ignore
-//! let (server_end, client_end) = turbomcp_service::memory::pair();
-//! tokio::spawn(MyServer.into_server().serve(server_end));
-//! let client = ClientBuilder::new("test", "1.0.0").connect(client_end).await?;
+//! ```
+//! use turbomcp_core::JsonRpcRequest;
+//! use turbomcp_service::{Transport, memory};
+//! # async fn round_trip() -> Result<(), Box<dyn std::error::Error>> {
+//! let (mut server, mut client) = memory::pair();
+//! let ping = JsonRpcRequest::new(1, "ping", None);
+//! client.send(ping.into()).await?;
+//! assert!(server.recv().await?.is_some());
+//! # Ok(())
+//! # }
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(round_trip()).unwrap();
 //! ```
 
 use tokio::sync::mpsc;

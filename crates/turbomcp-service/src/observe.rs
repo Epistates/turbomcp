@@ -83,7 +83,7 @@ pub trait PeerScope: Send {
     }
 
     /// It ended with `outcome`: the client's result, or why there is none
-    /// (the client's own error is an [`McpError::Rpc`] with its code). A
+    /// (the client's own error is an [`McpErrorKind::Rpc`](turbomcp_core::McpErrorKind::Rpc) with its code). A
     /// notification ends with `Ok(&Value::Null)` once it is queued.
     fn finish(self: Box<Self>, outcome: Result<&Value, &McpError>);
 }

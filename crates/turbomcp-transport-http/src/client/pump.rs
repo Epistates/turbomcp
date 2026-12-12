@@ -189,7 +189,7 @@ pub(super) async fn post_and_pump(
                 // Surface the failure to the one waiting caller. This is a
                 // locally synthesized *transport* error, so it takes the
                 // implementation-defined floor — the same code
-                // `McpError::Transport` maps to.
+                // `McpErrorKind::Transport` maps to.
                 let resp = JsonRpcResponse::error(
                     id,
                     JsonRpcError {

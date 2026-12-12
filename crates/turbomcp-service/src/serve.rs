@@ -314,7 +314,7 @@ where
     } = config;
     // What a semaphore can hold, and at most `u32::MAX`, so `await_handlers`
     // can take every permit back at once: `usize::MAX` reads as no limit.
-    let capacity = max_in_flight.clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
+    let capacity = crate::budget::drainable_capacity(max_in_flight.max(1)) as usize;
     let network = transport.capabilities().network;
 
     let (tx, mut rx) = mpsc::channel::<JsonRpcMessage>(capacity);

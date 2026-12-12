@@ -130,7 +130,7 @@ pub fn bearer_of(authorization: Option<&str>) -> Option<SubjectToken> {
 /// ([`HttpAuthenticator::insufficient_scope`]).
 ///
 /// The transport attaches one to each authenticated request's extensions; the
-/// dispatcher fills it from an [`McpError::InsufficientScope`](turbomcp_core::McpError)
+/// dispatcher fills it from an [`McpErrorKind::InsufficientScope`](turbomcp_core::McpErrorKind::InsufficientScope)
 /// that a `tools/call`, `resources/read` or `prompts/get` handler returned.
 /// The first demand wins.
 #[derive(Clone, Debug, Default)]

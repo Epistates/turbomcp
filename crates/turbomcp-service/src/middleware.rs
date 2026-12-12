@@ -91,7 +91,7 @@ where
 
 /// A [`tower::Layer`] that bounds each request: one the inner service hasn't
 /// answered within the deadline gets a JSON-RPC timeout error (the code its
-/// caller's revision uses for [`McpError::Timeout`](turbomcp_core::McpError::Timeout)),
+/// caller's revision uses for [`McpErrorKind::Timeout`](turbomcp_core::McpErrorKind::Timeout)),
 /// and the handler is dropped, which ends it as a client's cancellation
 /// does.
 ///
