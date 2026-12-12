@@ -4,16 +4,38 @@
 //! tracking and replay protection when the `redis-storage` feature is enabled.
 
 use super::{DpopError, NonceStorage, Result};
-use redis::{AsyncCommands, Client, RedisResult};
+use fred::{prelude::*, types::scan::Scanner};
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{debug, error, trace, warn};
+use tracing::debug;
+
+#[derive(Debug)]
+struct Connection {
+    client: Client,
+    task: tokio::task::AbortHandle,
+    clustered: bool,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn storage_error(error: fred::error::Error) -> DpopError {
+    DpopError::StorageError {
+        reason: format!("Redis operation failed ({:?})", error.kind()),
+    }
+}
 
 /// Redis-based nonce storage for DPoP tracking
 #[derive(Debug, Clone)]
 pub struct RedisNonceStorage {
     /// Redis client for async operations
-    client: Client,
+    connection: Arc<Connection>,
 
     /// Key prefix for nonce storage
     nonce_prefix: String,
@@ -23,9 +45,6 @@ pub struct RedisNonceStorage {
 
     /// Default expiration time for nonces (5 minutes as per RFC 9449)
     default_ttl: Duration,
-
-    /// Maximum number of retries for Redis operations
-    max_retries: u32,
 }
 
 /// Stored nonce information with metadata
@@ -54,36 +73,61 @@ struct StoredNonce {
 }
 
 impl RedisNonceStorage {
-    /// Create a new Redis nonce storage instance
+    fn parse_config(connection_string: &str) -> Result<Config> {
+        let invalid = || DpopError::ConfigurationError {
+            reason: "Expected a Redis URL with a supported scheme and database".into(),
+        };
+        let url = url::Url::parse(connection_string).map_err(|_| invalid())?;
+        let clustered = match url.scheme() {
+            "redis" | "rediss" => false,
+            "redis-cluster" | "rediss-cluster" => true,
+            _ => return Err(invalid()),
+        };
+        if url.host().is_none()
+            || url.fragment().is_some()
+            || (clustered && !matches!(url.path(), "" | "/" | "/0"))
+        {
+            return Err(invalid());
+        }
+        let config = if clustered {
+            Config::from_url_clustered(connection_string)
+        } else {
+            Config::from_url_centralized(connection_string)
+        }
+        .map_err(storage_error)?;
+        if config.tls.is_some() != matches!(url.scheme(), "rediss" | "rediss-cluster") {
+            return Err(invalid());
+        }
+        Ok(config)
+    }
+
+    /// Connect to standalone Redis or Redis Cluster. Use rediss or rediss-cluster for TLS.
     pub async fn new(connection_string: &str) -> Result<Self> {
-        let client = Client::open(connection_string).map_err(|e| DpopError::StorageError {
-            reason: format!("Failed to create Redis client: {}", e),
-        })?;
-
-        // Test connection
-        let mut conn = client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(|e| DpopError::StorageError {
-                reason: format!("Failed to connect to Redis: {}", e),
-            })?;
-
-        // Verify Redis is responsive
-        let _: String = redis::cmd("PING")
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| DpopError::StorageError {
-                reason: format!("Redis ping failed: {}", e),
-            })?;
-
-        debug!("Redis connection established successfully");
-
-        Ok(Self {
+        let config = Self::parse_config(connection_string)?;
+        let clustered = config.server.is_clustered();
+        let client = Builder::from_config(config)
+            .with_performance_config(|config| {
+                config.default_command_timeout = Duration::from_secs(5)
+            })
+            .with_connection_config(|config| config.max_command_attempts = 3)
+            .build()
+            .map_err(storage_error)?;
+        let task = client.init().await.map_err(storage_error)?.abort_handle();
+        let connection = Arc::new(Connection {
             client,
+            task,
+            clustered,
+        });
+        connection
+            .client
+            .ping::<String>(None)
+            .await
+            .map_err(storage_error)?;
+        Ok(Self {
+            connection,
             nonce_prefix: "turbomcp:dpop:nonce:".to_string(),
             jti_prefix: "turbomcp:dpop:jti:".to_string(),
             default_ttl: Duration::from_secs(300), // 5 minutes per RFC 9449
-            max_retries: 3,
         })
     }
 
@@ -94,47 +138,42 @@ impl RedisNonceStorage {
         key_prefix: String,
     ) -> Result<Self> {
         let mut storage = Self::new(connection_string).await?;
+        if storage.connection.clustered && key_prefix.contains(['{', '}']) {
+            return Err(DpopError::ConfigurationError {
+                reason: "Cluster key prefixes cannot contain Redis hash tags".into(),
+            });
+        }
         storage.default_ttl = nonce_ttl;
         storage.nonce_prefix = format!("{}:dpop:nonce:", key_prefix);
         storage.jti_prefix = format!("{}:dpop:jti:", key_prefix);
         Ok(storage)
     }
 
-    /// Execute Redis operation with retry logic
-    async fn with_retries<F, T>(&self, operation: F) -> Result<T>
-    where
-        F: Fn() -> futures::future::BoxFuture<'static, RedisResult<T>>,
-        T: Send + 'static,
-    {
-        let mut attempts = 0;
-
-        loop {
-            attempts += 1;
-
-            match operation().await {
-                Ok(result) => return Ok(result),
-                Err(e) if attempts >= self.max_retries => {
-                    error!("Redis operation failed after {} attempts: {}", attempts, e);
-                    return Err(DpopError::StorageError {
-                        reason: format!("Redis operation failed: {}", e),
-                    });
-                }
-                Err(e) => {
-                    warn!("Redis operation failed (attempt {}): {}", attempts, e);
-                    tokio::time::sleep(Duration::from_millis(100 * attempts as u64)).await;
-                }
-            }
+    async fn count_keys(&self, prefix: &str) -> Result<u64> {
+        let client = &self.connection.client;
+        let pattern = format!("{prefix}*");
+        let mut pages = if self.connection.clustered {
+            client.scan_cluster(pattern, Some(100), None).left_stream()
+        } else {
+            client.scan(pattern, Some(100), None).right_stream()
+        };
+        let mut count = 0;
+        while let Some(mut page) = pages.try_next().await.map_err(storage_error)? {
+            count += page.take_results().unwrap_or_default().len() as u64;
+            page.next();
         }
+        Ok(count)
     }
 
-    /// Generate unique key for nonce storage
-    fn nonce_key(&self, nonce: &str, client_id: &str) -> String {
-        format!("{}{}__{}", self.nonce_prefix, client_id, nonce)
-    }
-
-    /// Generate unique key for JTI tracking
-    fn jti_key(&self, jti: &str, client_id: &str) -> String {
-        format!("{}{}__{}", self.jti_prefix, client_id, jti)
+    // Cluster EVAL requires both keys in one slot. Digest the client identifier
+    // so braces in untrusted input cannot change the slot. Keep standalone keys stable.
+    fn key(&self, prefix: &str, value: &str, client_id: &str) -> String {
+        if self.connection.clustered {
+            let tag = hex::encode(Sha256::digest(client_id.as_bytes()));
+            format!("{prefix}{{{tag}}}__{value}")
+        } else {
+            format!("{prefix}{client_id}__{value}")
+        }
     }
 
     /// Current timestamp as Unix seconds
@@ -157,8 +196,8 @@ impl NonceStorage for RedisNonceStorage {
         ttl: Option<Duration>,
     ) -> Result<bool> {
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let nonce_key = self.nonce_key(nonce, client_id);
-        let jti_key = self.jti_key(jti, client_id);
+        let nonce_key = self.key(&self.nonce_prefix, nonce, client_id);
+        let jti_key = self.key(&self.jti_prefix, jti, client_id);
 
         let stored_nonce = StoredNonce {
             nonce: nonce.to_string(),
@@ -175,81 +214,38 @@ impl NonceStorage for RedisNonceStorage {
                 reason: format!("Failed to serialize nonce data: {}", e),
             })?;
 
-        let client = self.client.clone();
-        let ttl_secs = ttl.as_secs();
-
-        self.with_retries(|| {
-            let client = client.clone();
-            let nonce_key = nonce_key.clone();
-            let jti_key = jti_key.clone();
-            let serialized = serialized.clone();
-
-            Box::pin(async move {
-                let mut conn = client.get_multiplexed_async_connection().await?;
-
-                // Use atomic SET NX EX to prevent TOCTOU race condition
-                // SET key value NX EX ttl returns OK if set, nil if key already exists
-                let nonce_set: Option<String> = redis::cmd("SET")
-                    .arg(&nonce_key)
-                    .arg(&serialized)
-                    .arg("NX")
-                    .arg("EX")
-                    .arg(ttl_secs)
-                    .query_async(&mut conn)
-                    .await?;
-
-                if nonce_set.is_none() {
-                    // Nonce already exists - replay attack detected
-                    return Ok(false);
-                }
-
-                // Also store JTI atomically
-                let jti_set: Option<String> = redis::cmd("SET")
-                    .arg(&jti_key)
-                    .arg(&serialized)
-                    .arg("NX")
-                    .arg("EX")
-                    .arg(ttl_secs)
-                    .query_async(&mut conn)
-                    .await?;
-
-                if jti_set.is_none() {
-                    // JTI already exists - replay attack detected
-                    // Clean up the nonce we just set
-                    let _: () = conn.del(&nonce_key).await?;
-                    return Ok(false);
-                }
-
-                Ok(true)
-            })
-        })
-        .await
-        .inspect(|&success| {
-            if success {
-                trace!("Stored DPoP nonce: {} for client: {}", nonce, client_id);
-            } else {
-                warn!(
-                    "DPoP replay attack detected: nonce {} for client {}",
-                    nonce, client_id
-                );
-            }
-        })
+        // Claim both records in one server operation. A duplicate leaves both keys unchanged.
+        const CLAIM: &str = r#"
+            if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then return 0 end
+            redis.call('PSETEX', KEYS[1], ARGV[1], ARGV[2])
+            redis.call('PSETEX', KEYS[2], ARGV[1], ARGV[2])
+            return 1
+        "#;
+        let millis = ttl.as_nanos().div_ceil(1_000_000);
+        if millis == 0 || millis > i64::MAX as u128 {
+            return Err(DpopError::ConfigurationError {
+                reason: "Invalid Redis nonce lifetime".into(),
+            });
+        }
+        let claimed: i64 = self
+            .connection
+            .client
+            .eval(
+                CLAIM,
+                vec![nonce_key, jti_key],
+                vec![millis.to_string(), serialized],
+            )
+            .await
+            .map_err(storage_error)?;
+        Ok(claimed == 1)
     }
 
     async fn is_nonce_used(&self, nonce: &str, client_id: &str) -> Result<bool> {
-        let nonce_key = self.nonce_key(nonce, client_id);
-        let client = self.client.clone();
-
-        self.with_retries(|| {
-            let client = client.clone();
-            let nonce_key = nonce_key.clone();
-
-            Box::pin(async move {
-                let mut conn = client.get_multiplexed_async_connection().await?;
-                conn.exists(&nonce_key).await
-            })
-        })
-        .await
+        self.connection
+            .client
+            .exists(self.key(&self.nonce_prefix, nonce, client_id))
+            .await
+            .map_err(storage_error)
     }
 
     async fn cleanup_expired(&self) -> Result<u64> {
@@ -260,87 +256,41 @@ impl NonceStorage for RedisNonceStorage {
     }
 
     async fn get_usage_stats(&self) -> Result<super::StorageStats> {
-        let client = self.client.clone();
-        let nonce_prefix = self.nonce_prefix.clone();
-        let jti_prefix = self.jti_prefix.clone();
-
-        self.with_retries(|| {
-            let client = client.clone();
-            let nonce_prefix = nonce_prefix.clone();
-            let jti_prefix = jti_prefix.clone();
-
-            Box::pin(async move {
-                let mut conn = client.get_multiplexed_async_connection().await?;
-
-                // Count keys using SCAN to avoid blocking Redis
-                let nonce_pattern = format!("{}*", nonce_prefix);
-                let jti_pattern = format!("{}*", jti_prefix);
-
-                let mut nonce_count = 0u64;
-                let mut jti_count = 0u64;
-
-                // Use SCAN for non-blocking key counting
-                let mut nonce_iter: redis::AsyncIter<'_, String> =
-                    conn.scan_match(&nonce_pattern).await?;
-                #[allow(clippy::redundant_pattern_matching)] // Preserve drop semantics
-                while let Some(_) = nonce_iter.next_item().await {
-                    nonce_count += 1;
-                }
-
-                // Create new connection for second scan to avoid borrowing conflicts
-                let mut conn2 = client.get_multiplexed_async_connection().await?;
-                let mut jti_iter: redis::AsyncIter<'_, String> =
-                    conn2.scan_match(&jti_pattern).await?;
-                #[allow(clippy::redundant_pattern_matching)] // Preserve drop semantics
-                while let Some(_) = jti_iter.next_item().await {
-                    jti_count += 1;
-                }
-
-                Ok((nonce_count, jti_count))
-            })
-        })
-        .await
-        .map(|(nonce_count, jti_count)| {
-            super::StorageStats {
-                total_nonces: nonce_count,
-                active_nonces: nonce_count, // In Redis, all stored nonces are active
-                expired_nonces: 0,          // Redis handles expiration automatically
-                cleanup_runs: 0,
-                average_nonce_age: Duration::ZERO, // Would require additional tracking
-                storage_size_bytes: nonce_count * 200, // Rough estimate
-                additional_metrics: vec![
-                    ("jti_count".to_string(), jti_count.to_string()),
-                    ("storage_backend".to_string(), "Redis".to_string()),
-                ],
-            }
+        let (nonce_count, jti_count) = tokio::try_join!(
+            self.count_keys(&self.nonce_prefix),
+            self.count_keys(&self.jti_prefix)
+        )?;
+        Ok(super::StorageStats {
+            total_nonces: nonce_count,
+            active_nonces: nonce_count, // In Redis, all stored nonces are active
+            expired_nonces: 0,          // Redis handles expiration automatically
+            cleanup_runs: 0,
+            average_nonce_age: Duration::ZERO, // Would require additional tracking
+            storage_size_bytes: nonce_count * 200, // Rough estimate
+            additional_metrics: vec![
+                ("jti_count".to_string(), jti_count.to_string()),
+                ("storage_backend".to_string(), "Redis".to_string()),
+            ],
         })
     }
 }
 
-/// Redis storage implementation when feature is disabled
-/// This provides clear error messages for misconfiguration
-#[cfg(not(feature = "redis-storage"))]
-#[derive(Debug)]
-pub struct RedisNonceStorage;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(not(feature = "redis-storage"))]
-impl RedisNonceStorage {
-    /// Create a new Redis nonce storage instance (feature disabled)
-    ///
-    /// Returns a configuration error directing users to enable the 'redis-storage' feature
-    /// to use Redis-backed DPoP nonce storage.
-    pub async fn new(_connection_string: &str) -> super::Result<Self> {
-        Err(super::DpopError::ConfigurationError {
-            reason: "Redis storage feature not enabled. Enable 'redis-storage' feature in Cargo.toml to use Redis backend.".to_string(),
-        })
-    }
-
-    /// Create Redis storage with custom configuration (feature disabled)
-    pub async fn with_config(
-        _connection_string: &str,
-        _nonce_ttl: std::time::Duration,
-        _key_prefix: String,
-    ) -> super::Result<Self> {
-        Self::new(_connection_string).await
+    #[test]
+    fn url_selects_topology_and_tls_independently() {
+        for (scheme, tls, cluster) in [
+            ("redis", false, false),
+            ("rediss", true, false),
+            ("redis-cluster", false, true),
+            ("rediss-cluster", true, true),
+        ] {
+            let config =
+                RedisNonceStorage::parse_config(&format!("{scheme}://localhost:6379")).unwrap();
+            assert_eq!(config.tls.is_some(), tls);
+            assert_eq!(config.server.is_clustered(), cluster);
+        }
     }
 }

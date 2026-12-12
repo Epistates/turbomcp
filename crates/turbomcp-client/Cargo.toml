@@ -1,7 +1,7 @@
 [package]
 name = "turbomcp-client"
 
-version = "3.7.3"
+version = "3.8.0-rc.1"
 
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -12,7 +12,7 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "client", "connection", "recovery", "async"]
 categories = ["development-tools", "network-programming", "asynchronous"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [dependencies]
 turbomcp-protocol = { workspace = true }
@@ -32,7 +32,7 @@ tower = { workspace = true }
 tower-service = "0.3"
 tower-layer = "0.3"
 futures-util = "0.3"
-parking_lot = "0.12"
+parking_lot.workspace = true
 
 [dev-dependencies]
 bytes = { workspace = true }

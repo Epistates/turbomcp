@@ -1,8 +1,8 @@
 [package]
 name = "turbomcp-telemetry"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
-rust-version = "1.89.0"
+rust-version.workspace = true
 license = "MIT"
 description = "OpenTelemetry integration and observability for TurboMCP SDK"
 repository = "https://github.com/Epistates/turbomcp"
@@ -24,8 +24,8 @@ opentelemetry-otlp = { version = "0.33", default-features = false, optional = tr
 tracing-opentelemetry = { version = "0.34", optional = true }
 
 # Prometheus metrics (alternative to OTLP)
-metrics = { version = "0.24", optional = true }
-metrics-exporter-prometheus = { version = "0.18", optional = true, default-features = false, features = ["http-listener"] }
+metrics = { workspace = true, optional = true }
+metrics-exporter-prometheus = { version = "0.19", optional = true, default-features = false, features = ["http-listener"] }
 # To run the exporter's listener; the exporter already depends on tokio.
 tokio = { version = "1", optional = true, default-features = false, features = ["rt"] }
 

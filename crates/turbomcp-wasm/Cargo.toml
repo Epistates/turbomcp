@@ -1,8 +1,8 @@
 [package]
 name = "turbomcp-wasm"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
-rust-version = "1.89.0"
+rust-version.workspace = true
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 description = "WebAssembly bindings for TurboMCP - MCP client for browsers and WASI environments"
 license = "MIT"
@@ -57,7 +57,7 @@ turbomcp-core = { workspace = true, default-features = false, features = ["wasm"
 turbomcp-types = { workspace = true, features = ["experimental-tasks"] }
 
 # MCP protocol wire wrappers (only when wasm-server feature is enabled)
-turbomcp-protocol = { version = "3.7.3", path = "../turbomcp-protocol", default-features = false, features = ["std", "experimental-tasks"], optional = true }
+turbomcp-protocol = { version = "3.8.0-rc.1", path = "../turbomcp-protocol", default-features = false, features = ["std", "experimental-tasks"], optional = true }
 
 # Serialization
 serde = { workspace = true }
@@ -87,7 +87,7 @@ url = { version = "2.5.9", optional = true }
 urlencoding = { version = "2.1", optional = true }
 
 # Cloudflare Workers SDK (optional - for cloudflare feature)
-worker = { version = "0.8.5", optional = true }
+worker = { version = "0.9.0", optional = true }
 
 # JSON Schema generation (optional - for cloudflare feature typed tools)
 schemars = { workspace = true, optional = true }

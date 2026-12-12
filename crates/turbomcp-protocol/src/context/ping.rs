@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::capabilities::PingOrigin;
@@ -39,5 +38,5 @@ pub struct ConnectionMetrics {
     /// Bytes received
     pub bytes_received: Option<u64>,
     /// Last successful communication timestamp
-    pub last_success: Option<DateTime<Utc>>,
+    pub last_success: Option<jiff::Timestamp>,
 }

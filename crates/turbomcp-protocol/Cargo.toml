@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-protocol"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 description = "Complete MCP protocol implementation with types, traits, context management, and message handling"
@@ -10,7 +10,7 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "protocol", "jsonrpc", "llm", "ai"]
 categories = ["development-tools", "encoding", "parser-implementations"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [dependencies]
 # v3.0: Core types with rich error features (UUID, timestamps)
@@ -51,7 +51,7 @@ sonic-rs = { workspace = true, optional = true }
 simdutf8 = { version = "0.1", optional = true }
 
 # Time
-chrono = { workspace = true }
+jiff = { workspace = true }
 uuid = { workspace = true }
 
 # Concurrency

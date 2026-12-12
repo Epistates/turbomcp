@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-core"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 description = "Core MCP types and primitives - no_std compatible for WASM targets"
@@ -10,7 +10,7 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "protocol", "types", "no_std", "wasm"]
 categories = ["no-std", "encoding", "parser-implementations"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [dependencies]
 # Types (single source of truth)
@@ -33,7 +33,7 @@ rkyv = { version = ">=0.8.13", default-features = false, optional = true, featur
 rancor = { version = "0.1", default-features = false, optional = true, features = ["alloc"] }
 
 # Optional std features (for rich-errors)
-chrono = { version = "0.4", default-features = false, features = ["serde", "clock", "std"], optional = true }
+jiff = { workspace = true, optional = true }
 # UUID v4 for RequestContext::new() request-id generation (std-only; WASM builds
 # skip the UUID path and keep the empty default). Small dep, worth the ergonomics.
 uuid = { version = "1.29", default-features = false, features = ["serde", "v4", "std"], optional = true }
@@ -60,7 +60,7 @@ required-features = ["zero-copy"]
 default = ["std"]
 std = ["serde/std", "serde_json/std", "rkyv?/std", "base64", "uuid", "tokio-util"]
 # Enable rich error context with UUID tracking and timestamps
-rich-errors = ["std", "uuid", "chrono"]
+rich-errors = ["std", "uuid", "dep:jiff"]
 # WASM-specific optimizations
 wasm = []
 # Zero-copy serialization with rkyv

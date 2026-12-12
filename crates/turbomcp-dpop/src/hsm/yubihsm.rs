@@ -104,7 +104,7 @@ impl Default for PerformanceTracker {
 impl YubiHsmManager {
     /// Create a new YubiHSM manager
     pub async fn new(config: YubiHsmConfig) -> Result<Self> {
-        info!("Initializing YubiHSM 2 connection: {:?}", config.connector);
+        info!("Initializing YubiHSM 2 connection");
 
         // Create appropriate connector
         let connector = Self::create_connector(&config.connector)?;
@@ -145,7 +145,7 @@ impl YubiHsmManager {
     fn create_connector(connector_config: &YubiHsmConnector) -> Result<Connector> {
         let connector = match connector_config {
             YubiHsmConnector::Http { url } => {
-                info!("Creating YubiHSM HTTP connector to: {}", url);
+                info!("Creating YubiHSM HTTP connector");
 
                 // Parse URL to extract address and port (simplified)
                 let parsed_url =
@@ -153,12 +153,24 @@ impl YubiHsmManager {
                         reason: format!("Invalid HTTP URL: {}", e),
                     })?;
 
-                let addr = parsed_url.host_str().unwrap_or("localhost").to_string();
-                let port = parsed_url.port().unwrap_or(12345);
+                if !matches!(parsed_url.scheme(), "http" | "https") {
+                    return Err(DpopError::ConfigurationError {
+                        reason: "Expected an HTTP or HTTPS connector URL".into(),
+                    });
+                }
+                let addr = parsed_url
+                    .host_str()
+                    .ok_or_else(|| DpopError::ConfigurationError {
+                        reason: "Missing connector hostname".into(),
+                    })?
+                    .to_string();
+                let tls = parsed_url.scheme() == "https";
+                let port = parsed_url.port().unwrap_or(if tls { 443 } else { 12345 });
 
                 let http_config = yubihsm::connector::http::HttpConfig {
                     addr,
                     port,
+                    tls,
                     timeout_ms: 5000,
                 };
 
@@ -327,19 +339,24 @@ impl YubiHsmManager {
         })
     }
 
+    fn new_key_label() -> String {
+        // The 8-byte prefix and 32 hex digits fill the device's 40-byte label.
+        format!("dpop_ec_{}", uuid::Uuid::new_v4().simple())
+    }
+
     /// Generate ECDSA key pair on YubiHSM
     async fn generate_ecdsa_key_pair(&self, _algorithm: DpopAlgorithm) -> Result<(u16, String)> {
         let key_id = self.get_next_key_id()?;
-        let key_label = format!(
-            "dpop_ec_{}_{}",
-            chrono::Utc::now().timestamp(),
-            uuid::Uuid::new_v4()
-        );
+        let key_label = Self::new_key_label();
 
         let client = self.client.read();
 
         // Generate ECDSA P-256 key
-        let label = yubihsm::object::Label::from(key_label.as_str());
+        let label = yubihsm::object::Label::from_bytes(key_label.as_bytes()).map_err(|e| {
+            DpopError::ConfigurationError {
+                reason: format!("Invalid key label: {e}"),
+            }
+        })?;
         let domains = yubihsm::Domain::DOM1;
         let capabilities = yubihsm::Capability::SIGN_ECDSA;
         let algorithm = yubihsm::asymmetric::Algorithm::EcP256;
@@ -759,4 +776,12 @@ impl Drop for YubiHsmManager {
         info!("Shutting down YubiHSM 2 manager");
         // YubiHSM client handles cleanup automatically
     }
+}
+
+#[test]
+fn generated_labels_round_trip_through_yubihsm2() {
+    let name = YubiHsmManager::new_key_label();
+    let label = yubihsm::object::Label::from_bytes(name.as_bytes()).unwrap();
+    assert_eq!(label.try_as_str().unwrap(), name);
+    assert_ne!(name, YubiHsmManager::new_key_label());
 }

@@ -120,7 +120,7 @@ impl WebSocketBidirectionalTransport {
                 .insert("session_id".to_string(), json!(self.session_id));
             conn_state
                 .metadata
-                .insert("connected_at".to_string(), json!(chrono::Utc::now()));
+                .insert("connected_at".to_string(), json!(jiff::Timestamp::now()));
             conn_state.metadata.insert(
                 "transport_type".to_string(),
                 json!("websocket_bidirectional"),
@@ -329,7 +329,7 @@ impl WebSocketBidirectionalTransport {
             conn_state.server_initiated_enabled = false;
             conn_state
                 .metadata
-                .insert("disconnected_at".to_string(), json!(chrono::Utc::now()));
+                .insert("disconnected_at".to_string(), json!(jiff::Timestamp::now()));
         }
 
         // Emit disconnected event
@@ -361,10 +361,9 @@ impl WebSocketBidirectionalTransport {
 
         // Extract connection time from metadata
         if let Some(connected_at) = conn_state.metadata.get("connected_at")
-            && let Ok(timestamp) =
-                serde_json::from_value::<chrono::DateTime<chrono::Utc>>(connected_at.clone())
+            && let Ok(timestamp) = serde_json::from_value::<jiff::Timestamp>(connected_at.clone())
         {
-            stats.connected_at = Some(timestamp.into());
+            stats.connected_at = timestamp.try_into().ok();
         }
 
         stats

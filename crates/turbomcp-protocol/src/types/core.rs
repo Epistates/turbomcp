@@ -16,48 +16,47 @@
 //! - [`Timestamp`] - UTC timestamp wrapper
 
 use crate::MessageId;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Timestamp wrapper for consistent time handling
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Timestamp(pub DateTime<Utc>);
+pub struct Timestamp(pub jiff::Timestamp);
 
 impl Timestamp {
     /// Create a new timestamp with current time
     #[must_use]
     pub fn now() -> Self {
-        Self(Utc::now())
+        Self(jiff::Timestamp::now())
     }
 
-    /// Create a timestamp from a DateTime
+    /// Create a timestamp from a Jiff timestamp
     #[must_use]
-    pub const fn from_datetime(dt: DateTime<Utc>) -> Self {
+    pub const fn from_datetime(dt: jiff::Timestamp) -> Self {
         Self(dt)
     }
 
-    /// Get the inner DateTime
+    /// Get the inner Jiff timestamp
     #[must_use]
-    pub const fn datetime(&self) -> DateTime<Utc> {
+    pub const fn datetime(&self) -> jiff::Timestamp {
         self.0
     }
 
     /// Get duration since this timestamp
     #[must_use]
-    pub fn elapsed(&self) -> chrono::Duration {
-        Utc::now() - self.0
+    pub fn elapsed(&self) -> jiff::SignedDuration {
+        jiff::Timestamp::now() - self.0
     }
 }
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.to_rfc3339())
+        write!(f, "{}", self.0)
     }
 }
 
-impl From<DateTime<Utc>> for Timestamp {
-    fn from(dt: DateTime<Utc>) -> Self {
+impl From<jiff::Timestamp> for Timestamp {
+    fn from(dt: jiff::Timestamp) -> Self {
         Self(dt)
     }
 }
@@ -135,3 +134,13 @@ pub type EmptyResult = Result;
 // `Icon`, `IconTheme` — canonical in `turbomcp_types::definitions`, re-exported
 // above. See Decision 9 in the consolidation plan for the String-typed `src`
 // rationale.
+
+#[test]
+fn timestamp_accepts_v3_offsets_and_preserves_nanoseconds() {
+    let timestamp: Timestamp =
+        serde_json::from_value(serde_json::json!("2025-11-25T01:00:00.123456789+01:00")).unwrap();
+    assert_eq!(
+        serde_json::to_value(timestamp).unwrap(),
+        "2025-11-25T00:00:00.123456789Z"
+    );
+}

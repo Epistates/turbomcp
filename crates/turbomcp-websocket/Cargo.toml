@@ -1,8 +1,8 @@
 [package]
 name = "turbomcp-websocket"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
-rust-version = "1.89.0"
+rust-version.workspace = true
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 license = "MIT"
 description = "WebSocket transport implementation for TurboMCP SDK"
@@ -38,7 +38,7 @@ serde_json = { workspace = true }
 
 # Utilities
 uuid = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 tracing = { workspace = true }
 fastrand = { workspace = true }
 backon = { workspace = true }

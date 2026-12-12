@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::types::Timestamp;
@@ -60,7 +59,7 @@ pub enum ResponseStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestInfo {
     /// The timestamp when the request was received.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: jiff::Timestamp,
     /// The identifier of the client that made the request.
     pub client_id: String,
     /// The name of the tool or method that was called.
@@ -116,7 +115,7 @@ impl RequestInfo {
     #[must_use]
     pub fn new(client_id: String, method_name: String, parameters: serde_json::Value) -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             client_id,
             method_name,
             parameters,

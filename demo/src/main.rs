@@ -7,7 +7,7 @@ use turbomcp::prelude::*;
 #[derive(Clone)]
 struct DemoServer;
 
-#[server(name = "turbomcp-demo", version = "3.7.0")]
+#[server(name = "turbomcp-demo", version = "3.8.0-rc.1")]
 impl DemoServer {
     /// Say hello to someone
     #[tool]
@@ -18,14 +18,15 @@ impl DemoServer {
 
     /// Add two numbers together
     #[tool]
-    async fn add(&self, a: i64, b: i64) -> i64 {
-        a + b
+    async fn add(&self, a: i64, b: i64) -> McpResult<i64> {
+        a.checked_add(b)
+            .ok_or_else(|| McpError::invalid_params("sum exceeds i64 range"))
     }
 
     /// Get the current time
     #[tool]
     async fn current_time(&self) -> String {
-        chrono::Utc::now().to_rfc3339()
+        jiff::Timestamp::now().to_string()
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-macros"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
 description = "Procedural macros for ergonomic MCP tool and resource registration"
 license = "MIT"
@@ -10,7 +10,7 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "macros", "procedural", "derive", "codegen"]
 categories = ["development-tools"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [lints]
 workspace = true

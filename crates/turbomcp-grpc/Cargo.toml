@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-grpc"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 description = "gRPC transport for TurboMCP - high-performance MCP over HTTP/2"
@@ -10,7 +10,7 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "grpc", "tonic", "protocol", "transport"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [dependencies]
 # gRPC framework

@@ -2,6 +2,41 @@
 
 RFC 9449 compliant DPoP (Demonstrating Proof-of-Possession) implementation for OAuth 2.0.
 
+## Storage and device requirements
+
+The `hsm-yubico` feature uses yubihsm2 for HTTP, HTTPS and USB connectors.
+Existing object labels remain discoverable. New labels use the device's
+40-byte limit and contain a UUID without hyphens.
+
+The `redis-storage` feature uses Fred. Select the topology and encryption
+with the connection URL.
+
+| Deployment | Example |
+| --- | --- |
+| Standalone | `redis://localhost:6379/0` |
+| Standalone with TLS | `rediss://redis.example.org:6380/0` |
+| Cluster | `redis-cluster://localhost:7000?node=localhost:7001` |
+| Cluster with TLS | `rediss-cluster://a.example.org:6380?node=b.example.org:6380` |
+
+Use TLS outside trusted local connections. The client uses native trust roots
+and checks server identities. Cluster nodes must advertise reachable addresses
+covered by their certificates. Use database zero in cluster mode.
+
+Allow PING, SCAN, EXISTS, EVAL and PSETEX on the storage namespace and cluster
+discovery commands for clustered deployments. Fred also performs connection
+setup. Keep the clock and expiration policy consistent across nodes.
+
+Standalone keys retain the v3 format. Cluster keys use a SHA-256 hash of the
+client ID in a Redis hash tag, keeping both records in one slot. Custom cluster
+prefixes cannot contain braces. Changing topology creates a separate replay
+namespace. Drain requests and wait out the maximum accepted proof lifetime and
+stored replay TTL before switching. Do not split traffic between namespaces.
+
+Run `bash .github/ci/redis.sh` from the workspace root after the workspace
+tests have built the test binaries. The fixture requires TLS-enabled Redis
+server and CLI binaries, OpenSSL and available local ports 16379–16380,
+17001–17003, 18001–18003 and the corresponding cluster bus ports.
+
 ## Features
 
 - **RFC 9449 Compliance** - Full specification implementation
@@ -64,13 +99,13 @@ let jwk = public_key_to_jwk(&key_pair.public_key)?;
 
 ```toml
 [dependencies]
-turbomcp-dpop = "3.7.3"
+turbomcp-dpop = "3.8.0-rc.1"
 
 # With Redis storage
-turbomcp-dpop = { version = "3.7.3", features = ["redis-storage"] }
+turbomcp-dpop = { version = "3.8.0-rc.1", features = ["redis-storage"] }
 
 # With HSM support
-turbomcp-dpop = { version = "3.7.3", features = ["hsm"] }
+turbomcp-dpop = { version = "3.8.0-rc.1", features = ["hsm"] }
 ```
 
 ## Feature Flags

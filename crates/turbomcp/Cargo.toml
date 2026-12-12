@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 description = "Rust SDK for Model Context Protocol (MCP) with zero-boilerplate macros and WASM support"
@@ -11,7 +11,7 @@ documentation = "https://docs.rs/turbomcp"
 readme = "README.md"
 keywords = ["mcp", "protocol", "sdk", "llm", "ai"]
 categories = ["development-tools", "network-programming", "asynchronous", "web-programming"]
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -32,27 +32,27 @@ axum = { workspace = true, optional = true }
 tower = { workspace = true }
 
 # Schema generation (always required by macros)
-schemars = { version = "1.2", features = ["chrono04", "uuid1"] }
+schemars = { version = "1.2", features = ["uuid1"] }
 uuid = { version = "1.29", features = ["v4", "v7", "serde"] }
 
 # Internal dependencies
 turbomcp-core = { workspace = true }
 turbomcp-types = { workspace = true }
-turbomcp-protocol = { version = "3.7.3", path = "../turbomcp-protocol", default-features = false }
-turbomcp-transport = { version = "3.7.3", path = "../turbomcp-transport", default-features = false }
-turbomcp-server = { version = "3.7.3", path = "../turbomcp-server", default-features = false }
-turbomcp-macros = { version = "3.7.3", path = "../turbomcp-macros", default-features = false }
-turbomcp-telemetry = { version = "3.7.3", path = "../turbomcp-telemetry", optional = true, default-features = false }
+turbomcp-protocol = { version = "3.8.0-rc.1", path = "../turbomcp-protocol", default-features = false }
+turbomcp-transport = { version = "3.8.0-rc.1", path = "../turbomcp-transport", default-features = false }
+turbomcp-server = { version = "3.8.0-rc.1", path = "../turbomcp-server", default-features = false }
+turbomcp-macros = { version = "3.8.0-rc.1", path = "../turbomcp-macros", default-features = false }
+turbomcp-telemetry = { version = "3.8.0-rc.1", path = "../turbomcp-telemetry", optional = true, default-features = false }
 
 # Optional dependencies
-turbomcp-client = { version = "3.7.3", path = "../turbomcp-client", optional = true, default-features = false }
+turbomcp-client = { version = "3.8.0-rc.1", path = "../turbomcp-client", optional = true, default-features = false }
 turbomcp-auth = { workspace = true, optional = true }
 turbomcp-dpop = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-chrono = "0.4"
+jiff = { workspace = true }
 
 # ============================================================================
 # Examples

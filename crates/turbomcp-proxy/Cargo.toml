@@ -1,7 +1,7 @@
 [package]
 name = "turbomcp-proxy"
 
-version = "3.7.3"
+version = "3.8.0-rc.1"
 
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -13,7 +13,7 @@ documentation = "https://docs.rs/turbomcp-proxy"
 keywords = ["mcp", "proxy", "adapter", "code-generation", "introspection"]
 categories = ["command-line-utilities", "web-programming", "development-tools"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -55,7 +55,7 @@ futures-util = { version = "0.3", optional = true }
 # Code generation (optional)
 handlebars = { version = "6.4", optional = true }
 convert_case = { version = "0.12", optional = true }
-chrono = { version = "0.4", optional = true }
+jiff = { workspace = true, optional = true }
 syn = { version = "3", features = ["parsing", "full"], optional = true }
 
 # Concurrency
@@ -89,7 +89,7 @@ default = ["cli", "runtime", "introspection"]
 introspection = []
 runtime = ["introspection", "dep:turbomcp-server", "axum", "dep:tower", "tower-service", "tower-http", "futures-util", "auth"]
 tower = ["runtime"]  # Alias for runtime Tower integration (for consistency with other turbomcp crates)
-codegen = ["introspection", "handlebars", "convert_case", "chrono", "syn", "proc-macro2"]
+codegen = ["introspection", "handlebars", "convert_case", "dep:jiff", "syn", "proc-macro2"]
 schema = ["schemars"]
 auth = ["dep:turbomcp-auth", "dep:jsonwebtoken", "turbomcp-auth/jwt"]
 

@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-transport"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 description = "Multi-protocol transport layer supporting HTTP, WebSocket, STDIO, and TCP for MCP communications"
@@ -10,7 +10,7 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "transport", "http", "websocket", "networking"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [dependencies]
 # Core dependencies
@@ -49,7 +49,7 @@ zeroize = "1.9"
 
 # Utilities
 uuid = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 url = { workspace = true }
 parking_lot = { workspace = true }
 dashmap = { workspace = true }

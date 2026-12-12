@@ -738,9 +738,19 @@ impl ProtocolValidator {
                 return Err(format!("Invalid URI format: {value}"));
             }
             "date" => {
-                // Use chrono for full month/day-range validation rather than
-                // just ASCII-digit shape checks (rejects 9999-13-99, 2025-1-7).
-                chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                // strptime accepts variable-width components, JSON Schema requires fixed widths.
+                if value.len() != 10
+                    || !value.bytes().enumerate().all(|(i, b)| {
+                        if matches!(i, 4 | 7) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+                {
+                    return Err("Date must be in ISO 8601 format (YYYY-MM-DD)".into());
+                }
+                jiff::civil::Date::strptime("%Y-%m-%d", value)
                     .map_err(|e| format!("Date must be in ISO 8601 format (YYYY-MM-DD): {e}"))?;
             }
             "date-time" => {
@@ -1226,5 +1236,13 @@ pub mod utils {
 // - Better organization (tests don't clutter the implementation)
 // - Access to private items (tests are still part of the module)
 // - Easy to find (tests.rs is in the same directory as validation.rs)
+#[test]
+fn dates_require_fixed_width_and_valid_calendar_days() {
+    for value in ["2025-1-07", "2025-01-7", "2025-02-29", "2024-13-01"] {
+        assert!(ProtocolValidator::validate_string_format(value, "date").is_err());
+    }
+    ProtocolValidator::validate_string_format("2024-02-29", "date").unwrap();
+}
+
 #[cfg(test)]
 mod tests;

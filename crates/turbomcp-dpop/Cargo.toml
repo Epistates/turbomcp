@@ -1,7 +1,7 @@
 [package]
 name = "turbomcp-dpop"
 
-version = "3.7.3"
+version = "3.8.0-rc.1"
 
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -13,7 +13,7 @@ documentation = "https://docs.rs/turbomcp-dpop"
 readme = "README.md"
 keywords = ["dpop", "oauth", "security", "hsm", "rfc9449"]
 categories = ["authentication", "cryptography", "web-programming"]
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -22,7 +22,7 @@ workspace = true
 # Core dependencies
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -33,14 +33,14 @@ jsonwebtoken = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 p256 = { version = "0.14", features = ["ecdsa"] }
-hex = "0.4"
+hex = { version = "0.4", optional = true }
 zeroize = "1.9"
 subtle = "2.6"
 
 url = "2.5.9"
 
 # Time handling
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, optional = true }
 
 # UUID for nonce generation
 uuid = { workspace = true, features = ["v4", "v7", "serde"] }
@@ -49,19 +49,17 @@ uuid = { workspace = true, features = ["v4", "v7", "serde"] }
 bon = "3.10"
 
 # Redis storage (optional)
-redis = { version = "1.8.2", features = ["aio", "tokio-comp"], optional = true }
+fred = { version = "10.1.0", optional = true, default-features = false, features = ["i-keys", "i-server", "i-scripts", "enable-rustls"] }
 
 # HSM support - PKCS#11 (optional)
 cryptoki = { version = "0.12", optional = true }
 r2d2 = { version = "0.8", optional = true }
 secrecy = { version = "0.10", optional = true }
 parking_lot = { workspace = true, optional = true }
-asn1 = { version = "0.24.2", optional = true }
+asn1 = { version = "0.25.1", optional = true }
 
 # HSM support - YubiHSM (optional)
-yubihsm = { version = "0.42", optional = true, features = ["usb", "http"] }
-
-# Internal dependencies
+yubihsm = { package = "yubihsm2", version = "0.45.3", optional = true, features = ["usb", "http"] }
 
 [dev-dependencies]
 tokio-test = { workspace = true }
@@ -71,15 +69,15 @@ tempfile = { workspace = true }
 default = []
 
 # Storage backends
-redis-storage = ["dep:redis"]
+redis-storage = ["dep:fred", "dep:futures", "dep:hex"]
 
 # HSM backends
-hsm-pkcs11 = ["dep:cryptoki", "dep:r2d2", "dep:secrecy", "dep:parking_lot", "dep:asn1"]
+hsm-pkcs11 = ["dep:cryptoki", "dep:r2d2", "dep:secrecy", "dep:parking_lot", "dep:asn1", "dep:jiff"]
 hsm-yubico = ["dep:yubihsm", "dep:secrecy", "dep:parking_lot"]
 hsm = ["hsm-pkcs11", "hsm-yubico"]
 
 # Test utilities
-test-utils = []
+test-utils = ["dep:hex"]
 
 [package.metadata.docs.rs]
 all-features = true

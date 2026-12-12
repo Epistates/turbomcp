@@ -15,13 +15,13 @@
 //!
 //! ```rust
 //! use turbomcp_protocol::{SessionManager, SessionConfig};
-//! use chrono::Duration;
+//! use jiff::SignedDuration as Duration;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // Configure session management with custom settings
 //! let config = SessionConfig {
 //!     max_sessions: 1000,                    // Maximum concurrent sessions
-//!     session_timeout: Duration::hours(24), // Session lifetime
+//!     session_timeout: Duration::from_hours(24), // Session lifetime
 //!     max_request_history: 10000,           // Request analytics depth
 //!     max_requests_per_session: Some(10000), // Rate limiting per session
 //!     cleanup_interval: std::time::Duration::from_secs(300),
@@ -68,8 +68,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
+use jiff::SignedDuration as Duration;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Interval, interval};
@@ -78,12 +78,39 @@ use crate::context::{
     ClientIdExtractor, ClientSession, CompletionContext, ElicitationContext, RequestInfo,
 };
 
+// v3 encodes signed durations as floor seconds and a nonnegative nanosecond remainder.
+mod duration_wire {
+    use jiff::SignedDuration;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &SignedDuration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let nanos = value.as_nanos();
+        let seconds =
+            i64::try_from(nanos.div_euclid(1_000_000_000)).map_err(serde::ser::Error::custom)?;
+        (seconds, nanos.rem_euclid(1_000_000_000) as i32).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SignedDuration, D::Error> {
+        let (seconds, nanos) = <(i64, i32)>::deserialize(deserializer)?;
+        if !(0..1_000_000_000).contains(&nanos) {
+            return Err(serde::de::Error::custom("invalid duration nanoseconds"));
+        }
+        Ok(SignedDuration::new(seconds, nanos))
+    }
+}
+
 /// Configuration for session management
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionConfig {
     /// Maximum number of sessions to track
     pub max_sessions: usize,
     /// Session timeout (inactive sessions will be removed)
+    #[serde(with = "duration_wire")]
     pub session_timeout: Duration,
     /// Maximum request history to keep per session
     pub max_request_history: usize,
@@ -99,7 +126,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             max_sessions: 1000,
-            session_timeout: Duration::hours(24),
+            session_timeout: Duration::from_hours(24),
             max_request_history: 1000,
             max_requests_per_session: None,
             cleanup_interval: StdDuration::from_secs(300), // 5 minutes
@@ -122,6 +149,7 @@ pub struct SessionAnalytics {
     /// Total failed requests
     pub failed_requests: usize,
     /// Average session duration
+    #[serde(with = "duration_wire")]
     pub avg_session_duration: Duration,
     /// Most active clients (top 10)
     pub top_clients: Vec<(String, usize)>,
@@ -168,7 +196,7 @@ struct SessionStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEvent {
     /// Event timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: jiff::Timestamp,
     /// Client ID
     pub client_id: String,
     /// Event type
@@ -368,12 +396,12 @@ impl SessionManager {
             .iter()
             .map(|entry| entry.session_duration())
             .reduce(|acc, dur| acc + dur)
-            .unwrap_or_else(Duration::zero);
+            .unwrap_or_default();
 
         let avg_session_duration = if active_sessions > 0 {
             total_duration / active_sessions as i32
         } else {
-            Duration::zero()
+            Duration::ZERO
         };
 
         // Calculate top clients by request count
@@ -400,7 +428,7 @@ impl SessionManager {
             top_methods.truncate(10);
 
             // Calculate request rate (requests per minute over last hour)
-            let one_hour_ago = Utc::now() - Duration::hours(1);
+            let one_hour_ago = jiff::Timestamp::now() - Duration::from_hours(1);
             let recent_requests = history
                 .iter()
                 .filter(|req| req.timestamp > one_hour_ago)
@@ -607,11 +635,11 @@ impl SessionManager {
         pending_elicitations: &Arc<DashMap<String, Vec<ElicitationContext>>>,
         active_completions: &Arc<DashMap<String, Vec<CompletionContext>>>,
     ) {
-        let cutoff_time = Utc::now() - config.session_timeout;
+        let now = jiff::Timestamp::now();
         let mut expired_sessions = Vec::new();
 
         for entry in sessions.iter() {
-            if entry.last_activity < cutoff_time {
+            if now - entry.last_activity > config.session_timeout {
                 expired_sessions.push(entry.client_id.clone());
             }
         }
@@ -629,7 +657,7 @@ impl SessionManager {
 
                 // Record event
                 let event = SessionEvent {
-                    timestamp: Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     client_id,
                     event_type: SessionEventType::Expired,
                     metadata: HashMap::new(),
@@ -651,7 +679,7 @@ impl SessionManager {
         metadata: HashMap<String, serde_json::Value>,
     ) {
         let event = SessionEvent {
-            timestamp: Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             client_id,
             event_type,
             metadata,
@@ -694,7 +722,7 @@ impl SessionManager {
 
                 // Record eviction as termination event
                 let event = SessionEvent {
-                    timestamp: Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     client_id: client_id.clone(),
                     event_type: SessionEventType::Terminated,
                     metadata: {
@@ -737,6 +765,18 @@ impl Default for SessionManager {
     fn default() -> Self {
         Self::new(SessionConfig::default())
     }
+}
+
+#[test]
+fn session_duration_preserves_v3_wire_format() {
+    let mut json = serde_json::to_value(SessionConfig::default()).unwrap();
+    assert_eq!(json["session_timeout"], serde_json::json!([86400, 0]));
+    json["session_timeout"] = serde_json::json!([-1, 750000000]);
+    let config: SessionConfig = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(config.session_timeout, Duration::from_millis(-250));
+    assert_eq!(serde_json::to_value(config).unwrap(), json);
+    json["session_timeout"] = serde_json::json!([0, 1000000000]);
+    assert!(serde_json::from_value::<SessionConfig>(json).is_err());
 }
 
 #[cfg(test)]

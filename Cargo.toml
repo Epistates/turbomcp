@@ -30,8 +30,11 @@ members = [
     "demo",
 ]
 # "3" is "2" plus preferring dependency versions that build on the
-# workspace rust-version (1.89), so `cargo update` keeps the MSRV job green.
+# workspace rust-version (1.95), so `cargo update` keeps the MSRV job green.
 resolver = "3"
+
+[workspace.package]
+rust-version = "1.95.0"
 
 [workspace.lints.rust]
 # Declare expected cfgs from feature-gated code in the #[server] macro
@@ -106,7 +109,7 @@ msgpacker = { version = "0.7", features = ["derive"] }  # MessagePack for binary
 sonic-rs = "0.5.12"   # High-performance JSON
 
 # Schema generation
-schemars = { version = "1.2.3", features = ["chrono04", "uuid1"] }
+schemars = { version = "1.2.3", features = ["uuid1"] }
 
 # HTTP/WebSocket/Network
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "form", "query"] }
@@ -125,10 +128,10 @@ anyhow = "1.0.104"
 # per-feature gating that a workspace entry can't express.
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "tracing-log"] }
-metrics = "0.24.6"
+metrics = "0.25.1"
 
 # Concurrency and synchronization
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 dashmap = "6.2.1"
 crossbeam = "0.8.5"
 
@@ -148,7 +151,7 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 jsonwebtoken = { version = "12.0", features = ["aws_lc_rs", "use_pem"] }
 
 # Time and date handling
-chrono = { version = "0.4.45", features = ["serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde", "js"] }
 
 # Memory and performance optimizations
 bytes = "1.12.2"
@@ -188,26 +191,26 @@ sha2 = "0.11"
 # All other crates either have empty defaults (removed vestigial `default-features = false`)
 # or useful defaults that should be enabled by default.
 # v3: turbomcp-types is THE source of truth for all MCP types
-turbomcp-types = { version = "3.7.3", path = "crates/turbomcp-types" }
+turbomcp-types = { version = "3.8.0-rc.1", path = "crates/turbomcp-types" }
 # v3: turbomcp-core is the no_std foundation layer
-turbomcp-core = { version = "3.7.3", path = "crates/turbomcp-core", default-features = false }
+turbomcp-core = { version = "3.8.0-rc.1", path = "crates/turbomcp-core", default-features = false }
 # v3: turbomcp-transport-traits is the lean transport traits crate
-turbomcp-transport-traits = { version = "3.7.3", path = "crates/turbomcp-transport-traits" }
+turbomcp-transport-traits = { version = "3.8.0-rc.1", path = "crates/turbomcp-transport-traits" }
 # v3: Individual transport crates extracted from monolithic turbomcp-transport
-turbomcp-stdio = { version = "3.7.3", path = "crates/turbomcp-stdio" }
-turbomcp-http = { version = "3.7.3", path = "crates/turbomcp-http" }
-turbomcp-websocket = { version = "3.7.3", path = "crates/turbomcp-websocket" }
-turbomcp-tcp = { version = "3.7.3", path = "crates/turbomcp-tcp" }
-turbomcp-unix = { version = "3.7.3", path = "crates/turbomcp-unix" }
-turbomcp-protocol = { version = "3.7.3", path = "crates/turbomcp-protocol" }
-turbomcp-transport = { version = "3.7.3", path = "crates/turbomcp-transport", default-features = false }
-turbomcp-client = { version = "3.7.3", path = "crates/turbomcp-client" }
-turbomcp-server = { version = "3.7.3", path = "crates/turbomcp-server" }
-turbomcp-auth = { version = "3.7.3", path = "crates/turbomcp-auth" }
-turbomcp-dpop = { version = "3.7.3", path = "crates/turbomcp-dpop" }
-turbomcp-wire = { version = "3.7.3", path = "crates/turbomcp-wire", default-features = false }
-turbomcp-wasm-macros = { version = "3.7.3", path = "crates/turbomcp-wasm-macros" }
-turbomcp-transport-streamable = { version = "3.7.3", path = "crates/turbomcp-transport-streamable", default-features = false }
+turbomcp-stdio = { version = "3.8.0-rc.1", path = "crates/turbomcp-stdio" }
+turbomcp-http = { version = "3.8.0-rc.1", path = "crates/turbomcp-http" }
+turbomcp-websocket = { version = "3.8.0-rc.1", path = "crates/turbomcp-websocket" }
+turbomcp-tcp = { version = "3.8.0-rc.1", path = "crates/turbomcp-tcp" }
+turbomcp-unix = { version = "3.8.0-rc.1", path = "crates/turbomcp-unix" }
+turbomcp-protocol = { version = "3.8.0-rc.1", path = "crates/turbomcp-protocol" }
+turbomcp-transport = { version = "3.8.0-rc.1", path = "crates/turbomcp-transport", default-features = false }
+turbomcp-client = { version = "3.8.0-rc.1", path = "crates/turbomcp-client" }
+turbomcp-server = { version = "3.8.0-rc.1", path = "crates/turbomcp-server" }
+turbomcp-auth = { version = "3.8.0-rc.1", path = "crates/turbomcp-auth" }
+turbomcp-dpop = { version = "3.8.0-rc.1", path = "crates/turbomcp-dpop" }
+turbomcp-wire = { version = "3.8.0-rc.1", path = "crates/turbomcp-wire", default-features = false }
+turbomcp-wasm-macros = { version = "3.8.0-rc.1", path = "crates/turbomcp-wasm-macros" }
+turbomcp-transport-streamable = { version = "3.8.0-rc.1", path = "crates/turbomcp-transport-streamable", default-features = false }
 
 [profile.dev]
 opt-level = 1
@@ -248,14 +251,3 @@ strip = false
 [profile.test]
 opt-level = 1
 debug = "line-tables-only"
-
-# Examples are in the individual crates
-# Note: Workspace-level benchmarks are in benches/ directory
-# Run with: ./scripts/run_benchmarks.sh
-
-# Dependency advisory notes:
-#
-# paste v1.0.15 (RUSTSEC-2024-0436):
-#   - unmaintained but compile-time only (zero runtime risk)
-#   - Cannot patch to pastey due to package name mismatch in Cargo's patch mechanism
-#   - Tracked upstream: https://github.com/parallaxsecond/rust-cryptoki/issues/279

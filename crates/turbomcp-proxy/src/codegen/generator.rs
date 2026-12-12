@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
 use convert_case::{Case, Casing};
 
 use crate::error::ProxyResult;
@@ -178,7 +177,7 @@ impl RustCodeGenerator {
         MainContext {
             server_name: doc_line(&self.spec.server_info.name),
             server_version: doc_line(&self.spec.server_info.version),
-            generation_date: Utc::now().to_rfc3339(),
+            generation_date: jiff::Timestamp::now().to_string(),
             frontend_type: config.frontend_type.to_string(),
             backend_type: config.backend_type.to_string(),
             has_http: config.frontend_type == FrontendType::Http,

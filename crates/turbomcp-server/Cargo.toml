@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-server"
-version = "3.7.3"
+version = "3.8.0-rc.1"
 edition = "2024"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
 description = "Production-ready MCP server with zero-boilerplate macros and transport-agnostic design"
@@ -10,7 +10,7 @@ homepage = "https://turbomcp.org"
 keywords = ["mcp", "server", "protocol", "llm", "ai"]
 categories = ["development-tools", "web-programming", "asynchronous"]
 readme = "README.md"
-rust-version = "1.89.0"
+rust-version.workspace = true
 
 [dependencies]
 # Core v3 dependencies
@@ -52,7 +52,7 @@ hyper = { version = "1", optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 
 # Schema generation
-schemars = { version = "1.2", features = ["chrono04", "uuid1"] }
+schemars = { version = "1.2", features = ["uuid1"] }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["async_tokio"] }
