@@ -137,7 +137,7 @@ use turbomcp_protocol::{SessionConfig, SessionManager};
 
 let manager = SessionManager::new(SessionConfig {
     max_sessions: 1_000,
-    session_timeout: chrono::Duration::hours(1),
+    session_timeout: jiff::SignedDuration::from_hours(1),
     cleanup_interval: Duration::from_secs(60),
     ..Default::default()
 });

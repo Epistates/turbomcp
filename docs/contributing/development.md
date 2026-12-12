@@ -19,7 +19,7 @@ Complete guide to setting up your development environment and contributing to Tu
 ### Prerequisites
 
 **Required:**
-- Rust 1.89.0 or later
+- Rust 1.95.0 or later
 - Git 2.x or later
 - Just command runner (install: `cargo install just`)
 

@@ -10,7 +10,7 @@ dispatch — from an ordinary `impl` block. They run at compile time. Import the
 with `use turbomcp::prelude::*;`.
 
 Every example on this page compiles on its own (some need the `schemars` or
-`chrono` crate as a dependency, as noted).
+`jiff` crate as a dependency, as noted).
 
 ## Core Macros
 
@@ -386,10 +386,10 @@ impl MyServer {
         Ok(ResourceResult::binary(&uri, base64_data, "image/png"))
     }
 
-    /// Current server time (needs `chrono` as a dependency)
+    /// Current server time (needs `jiff` as a dependency)
     #[resource("time://now")]
     async fn current_time(&self, uri: String, ctx: &RequestContext) -> McpResult<ResourceResult> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         Ok(ResourceResult::text(&uri, now))
     }
 }

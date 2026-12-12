@@ -44,7 +44,7 @@ use turbomcp::prelude::*;
 #[derive(Clone)]
 struct DemoServer;
 
-#[server(name = "turbomcp-demo", version = "3.7.3")]
+#[server(name = "turbomcp-demo", version = "3.8.0-rc.1")]
 impl DemoServer {
     #[tool]
     async fn hello(&self, name: Option<String>) -> String {
@@ -59,7 +59,7 @@ impl DemoServer {
 
     #[tool]
     async fn current_time(&self) -> String {
-        chrono::Utc::now().to_rfc3339()
+        jiff::Timestamp::now().to_string()
     }
 }
 

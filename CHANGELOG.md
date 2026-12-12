@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 3.8.0-rc.1 candidate
+
+This candidate requires Rust 1.95.0. It changes public Rust time types.
+See the [migration guide](MIGRATION.md) before upgrading from 3.7.3.
+
+#### Added
+
+- The DPoP Redis backend supports TLS and Redis Cluster, independently or
+  together. Use `rediss://`, `redis-cluster://` or `rediss-cluster://`.
+  Cluster deployments use per-client hash tags and database zero.
+- Added live replay-protection tests for all four Redis configurations,
+  a stdio smoke and load harness, and a WASI build check.
+
+#### Changed
+
+- Replaced direct Chrono usage with Jiff. Public UTC timestamps and signed
+  durations now use Jiff types. Session durations retain their existing
+  seconds and nanoseconds representation. OAuth2 and Worker still depend on Chrono.
+- Replaced the Redis client with Fred. Existing standalone keys and JSON
+  remain compatible. The new script requires EVAL, EXISTS and PSETEX.
+  See the [deployment notes](crates/turbomcp-dpop/README.md) before changing topology.
+- The reference Docker image runs the stdio demo as an unprivileged user.
+  Connect with `docker compose run --rm -T server`.
+- Updated workspace dependencies and lockfiles. CI shares fuzz builds,
+  runs workspace tests once and caches compiled dependencies.
+
+#### Fixed
+
+- Initialization rejects missing or malformed protocol versions and
+  capabilities with invalid params. Unknown string versions still negotiate.
+- Removed request ID and initialization payload clones from the shared router.
+- The demo reports integer overflow as an error.
+
+#### Security
+
+- Switched the optional YubiHSM backend to yubihsm2 and removed the
+  RUSTSEC-2026-0387 exception. New device labels fit the 40-byte limit.
+- Redis claims a nonce and token ID in a single Lua script so concurrent
+  claims cannot interleave. Secure Redis URLs require TLS.
+
 ## [3.7.3] - 2026-12-07
 
 A security patch: one crafted message could abort a TurboMCP server.

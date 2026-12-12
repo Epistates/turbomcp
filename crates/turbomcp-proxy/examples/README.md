@@ -86,7 +86,7 @@ turbomcp-proxy schema protobuf \
 
 ## Requirements
 
-- Rust 1.89.0 or newer
+- Rust 1.95.0 or newer
 - A live MCP backend for `tcp_backend.rs` and `unix_socket_backend.rs`
 - No external backend for `runtime_proxy.rs` or mock-mode `schema_export.rs`
 

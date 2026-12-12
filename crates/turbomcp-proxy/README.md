@@ -3,7 +3,7 @@
 > **Universal MCP Adapter/Generator** - Introspection, proxying, and code generation for any MCP server
 
 [![MCP Version](https://img.shields.io/badge/MCP-2025--11--25-blue)](https://modelcontextprotocol.io)
-[![Rust Version](https://img.shields.io/badge/rustc-1.89+-blue.svg)](https://www.rust-lang.org)
+[![Rust Version](https://img.shields.io/badge/rustc-1.95+-blue.svg)](https://www.rust-lang.org)
 
 **turbomcp-proxy** is a universal tool that works with **ANY** MCP server implementation (TurboMCP, Python SDK, TypeScript SDK, custom implementations). It discovers server capabilities via the MCP protocol and dynamically generates adapters for different transports and protocols.
 
@@ -518,7 +518,7 @@ Examples:
 
 ## Development Status
 
-**Current Version:** 3.7.3 (tracks the TurboMCP workspace)
+**Current Version:** 3.8.0-rc.1 (tracks the TurboMCP workspace)
 **Transport Coverage:**
 - [x] **Backends:** STDIO, Streamable HTTP, TCP, Unix domain sockets, WebSocket
 - [x] **Frontends:** Streamable HTTP, STDIO, WebSocket (`RuntimeProxy`)

@@ -9,6 +9,26 @@ Current v3 policy:
   v3.5.0 offers it to a client asking for another version rather than refusing.
 - Older version notes below are historical migration reference, not active compatibility guidance.
 
+## 3.8.0-rc.1 migration
+
+The updated workspace requires Rust 1.95.0. Public Rust time types have changed.
+Recompile downstream crates and update explicit type annotations and imports.
+
+| Previous API | Replacement |
+| --- | --- |
+| `chrono::DateTime<chrono::Utc>` | `jiff::Timestamp` |
+| `chrono::Utc::now()` | `jiff::Timestamp::now()` |
+| `chrono::Duration::hours(n)` | `jiff::SignedDuration::from_hours(n)` |
+| `timestamp.timestamp()` | `timestamp.as_second()` |
+| `timestamp.to_rfc3339()` | `timestamp.to_string()` |
+
+The protocol timestamp wrapper still accepts RFC 3339 offsets and returns UTC.
+Session timeout and average duration retain the two-element seconds and
+nanoseconds representation. If your own schema derives use Chrono, enable
+the `chrono04` feature on your direct Schemars dependency.
+
+The `redis-storage` and `hsm-yubico` feature names are unchanged. Existing standalone Redis keys and stored JSON remain readable. Redis now needs scripting permissions. Cluster mode uses a separate key namespace and requires a drained cutover. See the [DPoP deployment notes](crates/turbomcp-dpop/README.md).
+
 ## Table of Contents
 
 - [v3.5.0 Migration (v3.4.x → v3.5.0)](#v350-migration-v34x--v350)
@@ -525,7 +545,7 @@ All v3 types are re-exported from the `turbomcp` crate and available via `use tu
 
 | TurboMCP Version | Rust Version | MCP Spec | Status |
 |-----------------|--------------|----------|--------|
-| 3.0.x           | 1.89.0+      | 2025-11-25 | Current |
+| 3.7.x (updated) | 1.95.0+      | 2025-11-25 | Current |
 | 2.3.x           | 1.89.0+      | 2025-06-18 | Maintenance |
 | 1.1.x           | 1.89.0+      | 2025-06-18 | EOL |
 

@@ -8,7 +8,7 @@ Reference for TurboMCP's error type and the small utility helpers in
 `McpError` / `McpResult` are the error types used across the stack and are
 re-exported by `turbomcp`. The retry, circuit-breaker, and timeout helpers
 live in `turbomcp_protocol::utils`, which the `turbomcp` crate does not
-re-export: add `turbomcp-protocol = "3.7.3"` to use them.
+re-export: add `turbomcp-protocol = "3.8.0-rc.1"` to use them.
 
 These helpers are for your own code. The client's transport-level resilience
 (`ClientBuilder::build_resilient`) uses the separate types in
@@ -29,7 +29,7 @@ pub struct McpError {
     pub message: String,
     pub source_location: Option<String>,
     pub context: Option<Box<ErrorContext>>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 ```
 
@@ -470,7 +470,7 @@ async fn timeout_with_retry() -> McpResult<String> {
 
 ### Timestamp
 
-UTC timestamp wrapper for consistent time handling (`chrono` is needed for
+UTC timestamp wrapper for consistent time handling (`jiff` is needed for
 `from_datetime` and the `elapsed` value):
 
 ```rust
@@ -478,14 +478,14 @@ use turbomcp_protocol::types::Timestamp;
 
 // Create timestamp
 let now = Timestamp::now();
-let from_dt = Timestamp::from_datetime(chrono::Utc::now());
+let from_dt = Timestamp::from_datetime(jiff::Timestamp::now());
 
 // Access datetime
 let dt = now.datetime();
 
-// Calculate elapsed time (a chrono::Duration)
+// Calculate elapsed time (a jiff::SignedDuration)
 let elapsed = now.elapsed();
-println!("Elapsed: {}ms", elapsed.num_milliseconds());
+println!("Elapsed: {}ms", elapsed.as_millis());
 
 // Formatting
 println!("Time: {}", now);  // RFC3339 format

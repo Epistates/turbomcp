@@ -4,7 +4,7 @@ Get TurboMCP v3 up and running in minutes.
 
 ## Prerequisites
 
-- **Rust 1.89.0 or later** - [Install Rust](https://rustup.rs/)
+- **Rust 1.95.0 or later** - [Install Rust](https://rustup.rs/)
 - **Cargo** - Comes with Rust
 - **Basic Rust knowledge** - Familiarity with async/await and traits
 
@@ -26,7 +26,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-turbomcp = "3.7.3"
+turbomcp = "3.8.0-rc.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -49,7 +49,7 @@ TurboMCP v3 has a modular architecture with optional features for different use 
 ### Minimal (STDIO only)
 
 ```toml
-turbomcp = "3.7.3"
+turbomcp = "3.8.0-rc.1"
 ```
 
 - Just STDIO transport
@@ -59,7 +59,7 @@ turbomcp = "3.7.3"
 ### Full Stack (All Transports + Auth)
 
 ```toml
-turbomcp = { version = "3.7.3", features = ["full", "auth"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["full", "auth"] }
 ```
 
 - All facade transports (STDIO, Streamable HTTP, WebSocket, TCP, Unix)
@@ -72,23 +72,23 @@ turbomcp = { version = "3.7.3", features = ["full", "auth"] }
 **For HTTP servers:**
 
 ```toml
-turbomcp = { version = "3.7.3", features = ["http", "websocket"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["http", "websocket"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
 **For gRPC transport:**
 
 ```toml
-turbomcp-grpc = "3.7.3"
+turbomcp-grpc = "3.8.0-rc.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
 **For OAuth authentication and HTTP authorization:**
 
 ```toml
-turbomcp = { version = "3.7.3", features = ["http", "auth"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["http", "auth"] }
 # HttpAuthorization is exported by turbomcp-server
-turbomcp-server = { version = "3.7.3", features = ["http"] }
+turbomcp-server = { version = "3.8.0-rc.1", features = ["http"] }
 ```
 
 `http` and `auth` together enable `turbomcp::auth::server::JwtBearerValidator`, which validates the bearer tokens an `HttpAuthorization`-protected server receives.
@@ -96,13 +96,13 @@ turbomcp-server = { version = "3.7.3", features = ["http"] }
 **For DPoP token binding:**
 
 ```toml
-turbomcp = { version = "3.7.3", features = ["http", "auth", "dpop"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["http", "auth", "dpop"] }
 ```
 
 **For performance-critical applications:**
 
 ```toml
-turbomcp = { version = "3.7.3", features = ["full"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["full"] }
 ```
 
 SIMD JSON support is provided by lower-level protocol codecs; there is no `simd` feature on the `turbomcp` facade crate.
@@ -110,14 +110,14 @@ SIMD JSON support is provided by lower-level protocol codecs; there is no `simd`
 **For OpenTelemetry observability (v3):**
 
 ```toml
-turbomcp = { version = "3.7.3", features = ["http", "telemetry"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["http", "telemetry"] }
 ```
 
 **For WASM/browser clients (v3):**
 
 ```toml
 # In a separate crate targeting wasm32
-turbomcp-wasm = "3.7.3"
+turbomcp-wasm = "3.8.0-rc.1"
 ```
 
 ## Feature Reference
@@ -175,7 +175,7 @@ Only experimental features require feature flags:
 
 ```toml
 # Experimental tasks API
-turbomcp = { version = "3.7.3", features = ["experimental-tasks"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["experimental-tasks"] }
 ```
 
 ## Using Individual Crates
@@ -185,25 +185,25 @@ For fine-grained control, you can depend on individual crates:
 ```toml
 [dependencies]
 # Core types (no_std compatible)
-turbomcp-core = "3.7.3"
+turbomcp-core = "3.8.0-rc.1"
 
 # Protocol implementation
-turbomcp-protocol = "3.7.3"
+turbomcp-protocol = "3.8.0-rc.1"
 
 # Just HTTP transport
-turbomcp-http = "3.7.3"
+turbomcp-http = "3.8.0-rc.1"
 
 # Just gRPC transport
-turbomcp-grpc = "3.7.3"
+turbomcp-grpc = "3.8.0-rc.1"
 
 # Wire codec abstraction
-turbomcp-wire = "3.7.3"
+turbomcp-wire = "3.8.0-rc.1"
 
 # OpenTelemetry integration
-turbomcp-telemetry = "3.7.3"
+turbomcp-telemetry = "3.8.0-rc.1"
 
 # WASM bindings (for browser targets)
-turbomcp-wasm = "3.7.3"
+turbomcp-wasm = "3.8.0-rc.1"
 ```
 
 ## Verify Installation
@@ -217,7 +217,7 @@ cargo build
 You should see output like:
 
 ```
-   Compiling turbomcp v3.7.3
+   Compiling turbomcp v3.8.0-rc.1
     Finished `dev` [unoptimized + debuginfo] target(s) in 12.34s
 ```
 
@@ -237,7 +237,7 @@ Make sure you have tokio in your dependencies:
 ```toml
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-turbomcp = "3.7.3"
+turbomcp = "3.8.0-rc.1"
 ```
 
 ### `error: extern crate 'turbomcp' is unused`
@@ -250,10 +250,10 @@ TurboMCP has many optional features. If you only need STDIO, don't enable unnece
 
 ```toml
 # Fast compilation, minimal features
-turbomcp = "3.7.3"  # Just STDIO
+turbomcp = "3.8.0-rc.1"  # Just STDIO
 
 # Slow compilation, all features
-turbomcp = { version = "3.7.3", features = ["full"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["full"] }
 ```
 
 ### `error: failed to resolve: use of undeclared crate or module 'McpResult'`

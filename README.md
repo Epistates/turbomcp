@@ -5,9 +5,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Tests](https://github.com/Epistates/turbomcp/actions/workflows/test.yml/badge.svg)](https://github.com/Epistates/turbomcp/actions/workflows/test.yml)
 
-**Production-ready Rust SDK for the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) with zero-boilerplate macros, modular transport architecture, and WASM support.**
+**Rust SDK for the [Model Context Protocol](https://modelcontextprotocol.io/) with server macros, modular transports and WASM support.**
 
-> **TurboMCP 3.0** is a major architectural release featuring a modular 25-crate workspace, unified error handling, `no_std` core for edge/WASM deployment, individual transport crates, and full MCP 2025-11-25 specification compliance. See the [Migration Guide](./MIGRATION.md) for upgrading from v1 or v2.
+> **3.8.0-rc.1** targets MCP 2025-11-25 and requires Rust 1.95.0.
+> This is a prerelease candidate. Review the [public API changes](MIGRATION.md)
+> and [release notes](CHANGELOG.md) before adopting it.
 
 ---
 
@@ -15,7 +17,7 @@
 
 ```toml
 [dependencies]
-turbomcp = "3.7.3"
+turbomcp = "3.8.0-rc.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -64,7 +66,7 @@ Save, `cargo run`, and connect from Claude Desktop:
 
 ## Requirements
 
-- **Rust 1.89.0+** (Edition 2024)
+- **Rust 1.95.0+** (Edition 2024)
 - Tokio async runtime
 
 ## Feature Flags
@@ -99,13 +101,13 @@ TurboMCP uses feature flags for progressive enhancement. The default is `stdio` 
 
 ```toml
 # Production server with all transports and telemetry
-turbomcp = { version = "3.7.3", features = ["full"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["full"] }
 
 # Add authentication
-turbomcp = { version = "3.7.3", features = ["full", "auth"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["full", "auth"] }
 
 # Server + client for full-stack development
-turbomcp = { version = "3.7.3", features = ["full-stack"] }
+turbomcp = { version = "3.8.0-rc.1", features = ["full-stack"] }
 ```
 
 ---
@@ -467,7 +469,7 @@ cargo bench --workspace
 ### Docker
 
 ```dockerfile
-FROM rust:1.89 as builder
+FROM rust:1.95 as builder
 WORKDIR /app
 COPY . .
 RUN cargo build --release

@@ -43,7 +43,7 @@
 cargo install turbomcp-cli
 
 # Install specific version
-cargo install turbomcp-cli --version 3.7.3
+cargo install turbomcp-cli --version 3.8.0-rc.1
 ```
 
 ### From Source

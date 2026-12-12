@@ -30,7 +30,7 @@ Buffers compiler on `PATH` (or named by the `PROTOC` environment variable):
 
 ```toml
 [dependencies]
-turbomcp-grpc = "3.7.3"
+turbomcp-grpc = "3.8.0-rc.1"
 ```
 
 ## Quick Start

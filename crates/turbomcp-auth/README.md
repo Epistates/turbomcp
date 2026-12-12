@@ -166,10 +166,10 @@ fn extract_token(auth_header: &str) -> Result<String, Box<dyn std::error::Error>
 
 ```toml
 [dependencies]
-turbomcp-auth = "3.7.3"
+turbomcp-auth = "3.8.0-rc.1"
 
 # With DPoP support for enhanced security
-turbomcp-auth = { version = "3.7.3", features = ["dpop"] }
+turbomcp-auth = { version = "3.8.0-rc.1", features = ["dpop"] }
 
 # With tokio runtime
 tokio = { version = "1", features = ["full"] }

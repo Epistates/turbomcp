@@ -18,14 +18,14 @@ This crate provides Unix domain socket transport with:
 
 ```toml
 [dependencies]
-turbomcp-unix = "3.7.3"
+turbomcp-unix = "3.8.0-rc.1"
 ```
 
 Or use through the main transport crate:
 
 ```toml
 [dependencies]
-turbomcp-transport = { version = "3.7.3", features = ["unix"] }
+turbomcp-transport = { version = "3.8.0-rc.1", features = ["unix"] }
 ```
 
 ## Quick Start

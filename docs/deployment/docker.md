@@ -10,7 +10,7 @@ Minimal production-ready Dockerfile for TurboMCP servers:
 
 ```dockerfile
 # Multi-stage build for minimal image size
-FROM rust:1.89-slim as builder
+FROM rust:1.95-slim as builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -75,7 +75,7 @@ Enhanced Dockerfile with caching, security, and size optimizations:
 # syntax=docker/dockerfile:1.4
 
 # Stage 1: Cache dependencies
-FROM rust:1.89-slim as dependencies
+FROM rust:1.95-slim as dependencies
 
 # Install build tools
 RUN apt-get update && apt-get install -y \
@@ -370,7 +370,7 @@ Build images for multiple platforms (AMD64, ARM64):
 
 ```dockerfile
 # Use buildx for multi-arch
-FROM --platform=$BUILDPLATFORM rust:1.89-slim as builder
+FROM --platform=$BUILDPLATFORM rust:1.95-slim as builder
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
@@ -484,7 +484,7 @@ ENABLE_PROFILING=false
 Ultra-small image using Alpine Linux:
 
 ```dockerfile
-FROM rust:1.89-alpine as builder
+FROM rust:1.95-alpine as builder
 
 # Install build dependencies
 RUN apk add --no-cache \
@@ -520,7 +520,7 @@ CMD ["/server"]
 Google's distroless images for minimal attack surface:
 
 ```dockerfile
-FROM rust:1.89-slim as builder
+FROM rust:1.95-slim as builder
 # ... build steps ...
 
 FROM gcr.io/distroless/cc-debian12
@@ -609,10 +609,10 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 ### Secure Dockerfile
 
 ```dockerfile
-FROM rust:1.89-slim as builder
+FROM rust:1.95-slim as builder
 
 # Scan base image
-# docker scan rust:1.89-slim
+# docker scan rust:1.95-slim
 
 # Use specific versions
 RUN apt-get update && apt-get install -y \
@@ -808,7 +808,7 @@ services:
 
 ```dockerfile
 # Use cargo-chef for better caching
-FROM lukemathwalker/cargo-chef:latest-rust-1.89 AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1.95 AS chef
 WORKDIR /app
 
 FROM chef AS planner
