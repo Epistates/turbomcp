@@ -12,7 +12,8 @@ zero-boilerplate surface and strict spec compliance as a feature.
 > `2026-07-28`, with the official SDKs: tool calls with the Rust (rmcp 3.x,
 > in-process), TypeScript, Python and Go SDKs (over Streamable HTTP),
 > resources and prompts with the Rust SDK, and elicitation, progress and
-> cancellation with the TypeScript SDK, verified in-repo. All three
+> cancellation with the TypeScript SDK, verified in-repo. The Rust suite
+> also covers negotiation and tool calls in both directions on `2025-06-18`. All three
 > advertised revisions (`2025-06-18`, `2025-11-25`, `2026-07-28`) are dated and
 > frozen; `2026-07-28` is generated from the released `schema/2026-07-28/`,
 > not the RC.
@@ -85,7 +86,7 @@ both directions, a TurboMCP client against an rmcp server and the reverse, on
 every change, alongside the same matrix over HTTP against the official
 TypeScript (v2), Python and Go SDKs.
 
-TurboMCP's interoperability tests pin `rmcp` 3.11. TurboMCP serves three
+TurboMCP's interoperability tests pin `rmcp` 3.13. TurboMCP serves three
 revisions (`2025-06-18`, `2025-11-25`, `2026-07-28`) using separate generated
 wire types and exhaustive conversions to a neutral handler API. It does not
 serve `2024-11-05` or `2025-03-26`.

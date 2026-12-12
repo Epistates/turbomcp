@@ -61,7 +61,7 @@ both directions, a TurboMCP client against an rmcp server and the reverse, on
 every change, alongside the same matrix over HTTP against the official
 TypeScript (v2), Python and Go SDKs.
 
-TurboMCP's interoperability tests pin `rmcp` 3.11. TurboMCP serves three
+TurboMCP's interoperability tests pin `rmcp` 3.13. TurboMCP serves three
 revisions (`2025-06-18`, `2025-11-25`, `2026-07-28`) using separate generated
 wire types and exhaustive conversions to a neutral handler API. It does not
 serve `2024-11-05` or `2025-03-26`.
@@ -158,10 +158,11 @@ Compliance is tested, not asserted:
   remains available with its original fixture limitations. Neither side has
   failure waivers (`crates/turbomcp-conformance`).
 - **Cross-SDK interop** — a TurboMCP client drives an official-Rust-SDK
-  (rmcp 3.11) server and vice-versa, in-process, on `2025-11-25` *and* the
-  stateless `2026-07-28`, calling tools, reading resources and getting prompts;
-  and over Streamable HTTP the same, both ways and both eras, against the
-  official TypeScript (2.4), Python (2.3) and Go (1.8) SDKs, calling a tool.
+  (rmcp 3.13) server and vice versa, in-process. Both directions negotiate
+  `2025-06-18` and call a tool. The `2025-11-25` and stateless `2026-07-28`
+  suites also cover resources and prompts. Over Streamable HTTP, both
+  revisions exercise tool calls in both directions with the official
+  TypeScript (2.4), Python (2.3) and Go (1.8) SDKs.
   Against the TypeScript SDK, both ways and both eras, the server-to-client
   paths run too: an elicitation answered mid-call, progress reported and
   received, and a running call cancelled (`crates/turbomcp-interop`, `sdks/`).

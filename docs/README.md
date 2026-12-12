@@ -11,11 +11,13 @@ Apps, Skills, and Events are implemented behind `ext-apps`, `ext-skills`, and
 until their release gates pass. See the [roadmap](../ROADMAP.md).
 
 - [Quickstart and package map](../README.md)
+- [Standalone consumers and dependency counts](CRATES.md)
 - [Deployment, limits, auth, and prerelease migration](DEPLOYMENT.md)
 - [v3 migration](../crates/turbomcp/MIGRATION.md)
 - [Contributor commands](../CONTRIBUTING.md)
 - [Versioning and public API policy](../VERSIONING.md)
 - [Security reporting](../SECURITY.md)
+- [Beta release review and per-crate recommendations](RELEASE_REVIEW.md)
 - [Critical test coverage and limits](TESTING.md)
 - [Measured performance, and how to reproduce it](PERFORMANCE.md)
 - [Actual benchmark targets and methodology](../benches/README.md)
