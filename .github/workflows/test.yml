@@ -182,11 +182,9 @@ jobs:
   # `cfg` that only lines up at the extremes is the classic way a Rust library
   # breaks for everyone who didn't turn everything on.
   #
-  # Scoped to the facade because that is where users choose features; depth 2
-  # because it catches every pairwise interaction at a fraction of the full
-  # powerset's cost. `--no-dev-deps` skips building the test harness for each
-  # combination — this job is asking whether the *library* configures, and dev
-  # dependencies would otherwise be rebuilt dozens of times.
+  # Check each supporting crate in isolation and every pair of facade
+  # features. Exclude dev dependencies so test-only features cannot mask
+  # dependencies missing from an ordinary consumer build.
   features:
     name: Feature combinations
     runs-on: ubuntu-latest
@@ -222,11 +220,18 @@ jobs:
       with:
         tool: just
 
-    - name: Check every feature pair on the facade
-      run: cargo hack check -p turbomcp --feature-powerset --depth 2 --no-dev-deps
-
+    # --no-dev-deps can rewrite Cargo.lock. Check the locked graph first.
     - name: Check each feature links what it promises
       run: just feature-contract
+
+    - name: Compile standalone consumers
+      run: just consumers
+
+    - name: Check each supporting crate independently
+      run: cargo hack check --workspace --exclude turbomcp --each-feature --no-dev-deps
+
+    - name: Check every feature pair on the facade
+      run: cargo hack check -p turbomcp --feature-powerset --depth 2 --no-dev-deps
 
   msrv:
     name: MSRV (1.95)
@@ -281,6 +286,13 @@ jobs:
       uses: EmbarkStudios/cargo-deny-action@094a77a254a15132dbeb0fb0744a2307f086e063 # v2.1.3
       with:
         command: check advisories bans licenses sources
+
+    - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      with:
+        tool: just,cargo-audit
+
+    - name: Audit workspace, fixture, fuzz and SDK test lockfiles
+      run: just audit
 
   drift:
     name: Generated artifacts
@@ -562,7 +574,7 @@ jobs:
 
     - name: Clippy
       working-directory: crates/turbomcp-conformance
-      run: cargo clippy --all-targets -- -D warnings
+      run: cargo clippy --locked --all-targets -- -D warnings
 
     # STRICT turns the "no bunx on PATH" skip into a failure. Without it a
     # runner that lost its Node toolchain would report this job green having
@@ -573,17 +585,28 @@ jobs:
     # one says nothing about the other: the client's missing standalone SSE
     # stream survived every release precisely because only the server had ever
     # been measured.
+    - name: Test conformance report parsing
+      working-directory: crates/turbomcp-conformance
+      run: cargo test --locked --lib
+
     - name: Run the conformance suite (server)
       working-directory: crates/turbomcp-conformance
       env:
         TURBOMCP_CONFORMANCE_STRICT: '1'
-      run: cargo test --test conformance_server -- --nocapture
+      run: cargo test --locked --test conformance_server -- --nocapture
 
     - name: Run the conformance suite (client)
       working-directory: crates/turbomcp-conformance
       env:
         TURBOMCP_CONFORMANCE_STRICT: '1'
-      run: cargo test --test conformance_client -- --nocapture
+      run: cargo test --locked --test conformance_client -- --nocapture
+
+    - name: Run the unmodified upstream client suite
+      working-directory: crates/turbomcp-conformance
+      env:
+        TURBOMCP_CONFORMANCE_STRICT: '1'
+        TURBOMCP_CONFORMANCE_UPSTREAM: '1'
+      run: cargo test --locked --test conformance_client -- --nocapture
 
   interop:
     name: Cross-SDK interop (rmcp, TypeScript, Python, Go)
@@ -625,7 +648,7 @@ jobs:
 
     - name: Clippy
       working-directory: crates/turbomcp-interop
-      run: cargo clippy --all-targets -- -D warnings
+      run: cargo clippy --locked --all-targets -- -D warnings
 
     # The peer SDKs of the HTTP matrix (`tests/sdk_matrix.rs`): the official
     # TypeScript, Python and Go SDKs, each from its own lockfile.
@@ -662,7 +685,7 @@ jobs:
       timeout-minutes: 15
       env:
         TURBOMCP_INTEROP_REQUIRE: '1'
-      run: timeout -k 20s 12m cargo test -- --nocapture
+      run: timeout -k 20s 12m cargo test --locked -- --nocapture
 
     # turbomcp's client and server against rmcp's, same process, interleaved,
     # medians compared. Shared runners are noisy, hence a looser factor than
@@ -670,9 +693,8 @@ jobs:
     - name: Performance parity with rmcp
       working-directory: crates/turbomcp-interop
       env:
-        TURBOMCP_PERF: '1'
         TURBOMCP_PERF_FACTOR: '1.5'
-      run: cargo test --release --test perf_parity -- --nocapture
+      run: cargo test --locked --release --test perf_parity -- --ignored --nocapture
 
   instructions:
     name: Instruction counts (dispatch)

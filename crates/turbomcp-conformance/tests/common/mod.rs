@@ -370,7 +370,7 @@ impl Everything {
     //
     // On the `2026-07-28` stateless wire these handlers do NOT block: the first
     // `ctx.client.*` call for a key the client hasn't answered records the
-    // input request and aborts with `McpError::InputRequired`, and the
+    // input request and aborts with `McpErrorKind::InputRequired`, and the
     // dispatcher renders the collected requests as an `InputRequiredResult`.
     // The client retries the same call with `inputResponses`, the handler
     // re-executes, and the call now returns the cached answer. So the elicit

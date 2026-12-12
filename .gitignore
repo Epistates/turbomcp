@@ -119,6 +119,7 @@ bun.lockb
 # Scripts (local development only)
 scripts/*
 !scripts/check_docs.py
+!scripts/check_consumers.py
 !scripts/publish_all.sh
 !scripts/RELEASE_CHECKLIST.md
 
@@ -156,9 +157,6 @@ fuzz/corpus/
 fuzz/artifacts/
 fuzz/coverage/
 fuzz/target/
-
-# Maintained release guidance must ship with the documentation checker.
-!scripts/RELEASE_CHECKLIST.md
 
 # Extra git checkouts of this repo (git worktree add .worktrees/<name>).
 .worktrees/

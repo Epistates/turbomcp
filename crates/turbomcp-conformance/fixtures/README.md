@@ -35,7 +35,7 @@ and rejection of retry delays over the recovery limit rather than reconnecting e
 
 Both corrected client and unmodified server gates require a successful harness
 exit, exact inventories, and a completion summary. Corrected client results:
-701 passed checks, 534 distinct scenario/check pairs, zero failures/skips/warnings.
+702 passed checks, 534 distinct scenario/check pairs, zero failures/skips/warnings.
 Server results: 232 passed checks, 216 distinct pairs, zero failures/skips/warnings.
 After a harness update, `TURBOMCP_CONFORMANCE_BLESS=1` rewrites the inventories
 from a passing run; review that diff like any other.

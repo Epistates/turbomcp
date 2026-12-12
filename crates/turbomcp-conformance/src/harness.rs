@@ -174,6 +174,9 @@ pub fn tempdir(tag: &str) -> PathBuf {
 /// `<scenario>-<timestamp>/` and nests namespaced scenarios a level deeper
 /// (`auth/<scenario>-<timestamp>/`) — so this recurses and derives the scenario
 /// from whichever directory actually held the file.
+///
+/// # Panics
+/// If a results directory cannot be read or a check file is malformed.
 #[must_use]
 pub fn parse_checks_from_dir(dir: &Path, spec_version: &str) -> Vec<CheckResult> {
     let mut out = Vec::new();
@@ -182,18 +185,37 @@ pub fn parse_checks_from_dir(dir: &Path, spec_version: &str) -> Vec<CheckResult>
 }
 
 fn collect_dir(dir: &Path, spec_version: &str, prefix: &str, out: &mut Vec<CheckResult>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("cannot enumerate {}: {e}", dir.display()));
+    for entry in entries {
+        let entry = entry.expect("cannot read conformance directory entry");
+        let kind = entry
+            .file_type()
+            .expect("cannot inspect conformance directory entry");
+        assert!(
+            !kind.is_symlink(),
+            "unexpected symlink in conformance results"
+        );
+        if !kind.is_dir() {
             continue;
         }
-        let dir_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-
+        let path = entry.path();
+        let dir_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("invalid scenario name");
         let checks_json = path.join("checks.json");
-        if checks_json.is_file() {
+        if checks_json
+            .try_exists()
+            .expect("cannot inspect checks.json")
+        {
+            assert!(
+                checks_json
+                    .symlink_metadata()
+                    .expect("missing checks.json")
+                    .is_file(),
+                "expected a regular checks.json file"
+            );
             let scenario = format!("{prefix}{}", strip_run_suffix(dir_name));
             let text = std::fs::read_to_string(&checks_json)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", checks_json.display()));
@@ -257,7 +279,7 @@ fn collect_checks(
     } else if let Some(arr) = value.get("checks").and_then(|c| c.as_array()) {
         arr
     } else {
-        return;
+        panic!("invalid checks.json structure for {spec_version} {scenario}");
     };
 
     for (i, check) in array.iter().enumerate() {
@@ -542,7 +564,44 @@ fn bless_inventory(suite: &str, version: &str, checks: &[CheckResult]) {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_run_suffix;
+    use super::{collect_checks, strip_run_suffix};
+
+    #[test]
+    #[should_panic(expected = "invalid checks.json structure")]
+    fn invalid_report_is_not_an_empty_success() {
+        collect_checks(
+            "test",
+            "scenario",
+            &serde_json::json!({"checks": {}}),
+            &mut Vec::new(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown harness check status")]
+    fn missing_status_is_not_a_success() {
+        collect_checks(
+            "test",
+            "scenario",
+            &serde_json::json!([{"id":"missing"}]),
+            &mut Vec::new(),
+        );
+    }
+
+    #[test]
+    fn repeated_ids_preserve_failures() {
+        let mut results = Vec::new();
+        collect_checks(
+            "test",
+            "scenario",
+            &serde_json::json!({"checks":[
+                {"id":"same","status":"PASS"}, {"id":"same","status":"FAIL"}
+            ]}),
+            &mut results,
+        );
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_pass() && results[1].is_fail());
+    }
 
     #[test]
     fn strips_the_run_timestamp() {

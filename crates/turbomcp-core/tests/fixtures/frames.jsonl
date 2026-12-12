@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","id":0,"method":"ping"}
+{"jsonrpc":"2.0","id":"001","method":"tools/call","params":{"name":"echo","arguments":{"word":"🍐","escaped":"line\nnext","value":null}}}
+{"jsonrpc":"2.0","id":-42,"result":null}
+{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
+{"jsonrpc":"2.0","id":9007199254740991,"result":{"content":[],"resultType":"complete"}}
+{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"1","progress":0.25}}

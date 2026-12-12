@@ -5,9 +5,12 @@
    lockfiles (root, conformance, interop, fuzz, renamed-dependency fixture,
    arbitrary-precision fixture).
 3. Update CHANGELOG.md, README status, migration guidance, and ROADMAP.md.
-4. Run `just test`, excluded conformance/interop tests and Clippy, and
+4. Run `just test`, `just consumers`, `just feature-contract`, `just audit`,
+   `just conformance`, `just interop` and
    `cargo deny --all-features check advisories bans licenses sources`.
-   Review warnings/skips as well as failures.
+   Review warnings and skips. Record the candidate's four-hour mixed HTTP
+   soak with the Release soak workflow or `just soak 14400`. Repeat the
+   [load comparison](../docs/PERFORMANCE.md) without simultaneous builds.
 5. Run `just publish-check` for metadata, package lists, and dependency order.
    This is not a registry tarball build: unpublished sibling versions cannot
    yet resolve on crates.io. Review package contents and final CI status.

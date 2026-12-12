@@ -173,13 +173,7 @@ codegen-check:
   fi
   echo "Wire types match the schema."
 
-# Dependabot doesn't track these (see .github/dependabot.yml): they belong to
-# `publish = false` test crates, and because both depend on the workspace by
-# path, Dependabot cannot bump them without also rewriting the root manifest.
-# This is the deliberate alternative. Run it when a suite starts looking stale;
-# review the diff, then commit both lockfiles.
-
-# Refresh the excluded crates' lockfiles within their existing semver ranges.
+# Reconcile the five independent lockfiles with local manifest changes.
 [group: 'quality']
 refresh-locks:
   #!/usr/bin/env bash
@@ -187,31 +181,11 @@ refresh-locks:
   for dir in crates/turbomcp-conformance crates/turbomcp-interop fuzz \
              crates/turbomcp/tests/renamed_dependency crates/turbomcp-protocol/tests/arbitrary_precision; do
     echo "Refreshing ${dir}/Cargo.lock"
-    (cd "${dir}" && cargo update)
+    (cd "${dir}" && cargo update --workspace)
   done
   echo "Done. Review the diff, then run the suites before committing:"
   echo "  just conformance"
   echo "  just interop"
-
-# What CI builds `--locked` is a hard gate here; everything else warns.
-#
-# The workspace lockfile is a source artifact: it pins what we publish and what
-# every job builds, and leaving it stale behind a manifest bump is the exact
-# failure this was written for (see .github/dependabot.yml).
-#
-# The renamed-dependency fixture is the other one, because `Lint & Test` runs
-# `cargo check --locked` against it. Nothing bumps that lockfile: it is not in
-# the workspace, so Dependabot never sees it, and it resolves the facade by
-# path, so *any* shared dependency bump invalidates it. Left out of this recipe
-# it failed silently in the opposite direction from the usual one — green
-# locally, and every Dependabot PR red on a step that names none of this.
-#
-# The three excluded crates' lockfiles are *derived*. Each depends on the
-# workspace by path, so any root dependency bump invalidates them by
-# construction, and Dependabot cannot fix them from the root ecosystem. Cargo
-# also re-resolves them on the next build, which is how their suites already
-# run. Gating them would turn every shared-dependency bump into a two-commit
-# chore for no safety, so they warn and point at `just refresh-locks`.
 
 # Fail on a JSON-RPC error code written as a number instead of a
 # `turbomcp_core::codes` constant. The spec has reallocated these once already;
@@ -247,68 +221,39 @@ plan-refs-check:
   fi
   echo "No internal plan references in source."
 
-# Fail if a `--locked` lockfile has drifted; warn for the excluded crates.
+# Validate the same six dependency graphs we audit, without modifying them.
 [group: 'quality']
 lock-check:
   #!/usr/bin/env bash
   set -euo pipefail
-  if ! cargo metadata --locked --format-version 1 >/dev/null; then
-    echo >&2
-    echo "Cargo.lock is out of date with the workspace manifests." >&2
-    echo "Run 'cargo update --workspace' and commit the lockfile." >&2
-    exit 1
-  fi
-  echo "Cargo.lock is in sync."
-  for fixture in crates/turbomcp/tests/renamed_dependency crates/turbomcp-protocol/tests/arbitrary_precision; do
-    if ! (cd "${fixture}" && cargo metadata --locked --format-version 1 >/dev/null 2>&1); then
-      echo >&2
-      echo "${fixture}/Cargo.lock is out of date, and CI checks it with --locked." >&2
-      echo "Run 'just refresh-locks' and commit the lockfile." >&2
+  for dir in . crates/turbomcp/tests/renamed_dependency crates/turbomcp-protocol/tests/arbitrary_precision \
+             crates/turbomcp-conformance crates/turbomcp-interop fuzz; do
+    if ! cargo metadata --locked --manifest-path "$dir/Cargo.toml" --format-version 1 >/dev/null; then
+      echo "Cannot resolve $dir/Cargo.lock. For manifest drift refresh the workspace with cargo update --workspace and fixtures with just refresh-locks." >&2
       exit 1
     fi
-  done
-  echo "${fixture}/Cargo.lock is in sync."
-  for dir in crates/turbomcp-conformance crates/turbomcp-interop fuzz; do
-    if (cd "${dir}" && cargo metadata --locked --format-version 1 >/dev/null 2>&1); then
-      echo "${dir}/Cargo.lock is in sync."
-    else
-      echo "note: ${dir}/Cargo.lock trails its manifest. Refresh with 'just refresh-locks'."
-    fi
+    echo "$dir/Cargo.lock is in sync."
   done
 
-# Compile the excluded crates the way their CI jobs do. They resolve the
-# workspace by path, so a public-type change here breaks them, and nothing in
-# the workspace build notices: a renamed field once reached `main` and failed
-# only the conformance job. Unlocked on purpose, like CI: cargo adds the
-# minimal edges a new dependency needs, and this recipe fails until that
-# lockfile change is staged with the code that caused it.
+# Build the excluded crates against this tree without changing their lockfiles.
 [group: 'quality']
 excluded-check:
   #!/usr/bin/env bash
   set -euo pipefail
   for dir in crates/turbomcp-conformance crates/turbomcp-interop; do
     echo "clippy: ${dir}"
-    (cd "${dir}" && cargo clippy --all-targets --quiet -- -D warnings)
+    (cd "${dir}" && cargo clippy --locked --all-targets --quiet -- -D warnings)
   done
   echo "check: fuzz"
   # `cargo fuzz` sets `--cfg fuzzing`, which the crates' fuzz entry points need.
-  (cd fuzz && RUSTFLAGS="--cfg fuzzing" cargo check --all-targets --quiet)
+  (cd fuzz && RUSTFLAGS="--cfg fuzzing" cargo check --locked --all-targets --quiet)
   echo "check: crates/turbomcp/tests/renamed_dependency"
   cargo check --locked --quiet --manifest-path crates/turbomcp/tests/renamed_dependency/Cargo.toml
   # Its own workspace, so `arbitrary_precision` stays out of every other build.
   echo "test: crates/turbomcp-protocol/tests/arbitrary_precision"
   cargo clippy --locked --quiet --all-targets --manifest-path crates/turbomcp-protocol/tests/arbitrary_precision/Cargo.toml -- -D warnings
   cargo test --locked --quiet --manifest-path crates/turbomcp-protocol/tests/arbitrary_precision/Cargo.toml
-  stale=$(git diff --name-only -- crates/turbomcp-conformance/Cargo.lock \
-    crates/turbomcp-interop/Cargo.lock fuzz/Cargo.lock)
-  if [ -n "$stale" ]; then
-    echo >&2
-    echo "Building the excluded crates changed their lockfiles:" >&2
-    echo "$stale" >&2
-    echo "Review them and stage them with the change that needed them." >&2
-    exit 1
-  fi
-  echo "Excluded crates build, and their lockfiles are staged."
+  echo "Excluded crates build with locked dependencies."
 
 # =============================================================================
 # Setup
@@ -440,6 +385,11 @@ test:
   just excluded-check
   echo "All tests, linting, and formatting checks passed!"
 
+# Compile standalone consumers and report their normal dependency counts.
+[group: 'test']
+consumers:
+  python3 scripts/check_consumers.py
+
 # Check that the facade's features link what they promise and nothing heavier:
 # each knob that exists to leave a dependency out does leave it out. `cargo
 # hack` proves the combinations compile; this proves they mean something.
@@ -447,15 +397,24 @@ test:
 feature-contract:
   #!/usr/bin/env bash
   set -euo pipefail
-  linked() { cargo tree -q -p turbomcp -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
-  has() { linked "$@" || { echo "error: turbomcp ${*:2} should link $1" >&2; exit 1; }; }
-  lacks() { ! linked "$@" || { echo "error: turbomcp ${*:2} links $1" >&2; exit 1; }; }
-  transport_linked() { cargo tree -q -p turbomcp-transport-http -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
-  transport_has() { transport_linked "$@" || { echo "error: turbomcp-transport-http ${*:2} should link $1" >&2; exit 1; }; }
-  transport_lacks() { ! transport_linked "$@" || { echo "error: turbomcp-transport-http ${*:2} links $1" >&2; exit 1; }; }
-  proxy_linked() { cargo tree -q -p turbomcp-proxy -e normal --prefix none "${@:2}" | sed 's/ .*//' | grep -qx "$1"; }
-  proxy_has() { proxy_linked "$@" || { echo "error: turbomcp-proxy ${*:2} should link $1" >&2; exit 1; }; }
-  proxy_lacks() { ! proxy_linked "$@" || { echo "error: turbomcp-proxy ${*:2} links $1" >&2; exit 1; }; }
+  check_link() {
+    local package=$1 expectation=$2 dependency=$3 names
+    shift 3
+    # Resolve first so an unavailable graph always fails, even for "lacks".
+    names=$(cargo tree --locked -q -p "$package" -e normal --prefix none --format '{p}' "$@" | sed 's/ .*//')
+    local actual=lacks
+    if grep -Fxq "$dependency" <<<"$names"; then actual=has; fi
+    if [[ "$actual" != "$expectation" ]]; then
+      echo "error: $package $* $actual $dependency (expected $expectation)" >&2
+      exit 1
+    fi
+  }
+  has() { check_link turbomcp has "$@"; }
+  lacks() { check_link turbomcp lacks "$@"; }
+  transport_has() { check_link turbomcp-transport-http has "$@"; }
+  transport_lacks() { check_link turbomcp-transport-http lacks "$@"; }
+  proxy_has() { check_link turbomcp-proxy has "$@"; }
+  proxy_lacks() { check_link turbomcp-proxy lacks "$@"; }
 
   lacks jsonschema --no-default-features --features client
   has jsonschema --no-default-features --features client,schema-validation
@@ -510,6 +469,12 @@ feature-contract:
     else
       cargo check -q -p turbomcp-proxy --no-default-features
     fi
+  done
+  # Compile integration tests with the same roles available to consumers.
+  extensions=(-p turbomcp-ext-apps -p turbomcp-ext-skills -p turbomcp-ext-events)
+  cargo test --locked -q "${extensions[@]}" --no-default-features
+  for role in client server; do
+    cargo test --locked -q "${extensions[@]}" --no-default-features --features "$role"
   done
   echo "Feature contract holds."
 
@@ -571,13 +536,15 @@ conformance:
   # and clippy passes, which is how it accumulated drift unnoticed. Same bar as
   # everything else, enforced here since nowhere else covers it.
   cargo fmt -- --check
-  cargo clippy --all-targets -- -D warnings
+  cargo clippy --locked --all-targets -- -D warnings
   # Both directions. The server suite scores the server the harness connects
   # to; the client suite scores the client it spawns. Passing one says nothing
   # about the other — the client's missing standalone SSE stream survived
   # precisely because only the server had ever been measured.
-  TURBOMCP_CONFORMANCE_STRICT=1 cargo test --test conformance_server -- --nocapture
-  TURBOMCP_CONFORMANCE_STRICT=1 cargo test --test conformance_client -- --nocapture
+  cargo test --locked --lib
+  TURBOMCP_CONFORMANCE_STRICT=1 cargo test --locked --test conformance_server -- --nocapture
+  TURBOMCP_CONFORMANCE_STRICT=1 cargo test --locked --test conformance_client -- --nocapture
+  TURBOMCP_CONFORMANCE_STRICT=1 TURBOMCP_CONFORMANCE_UPSTREAM=1 cargo test --locked --test conformance_client -- --nocapture
 
 # Run the cross-SDK interop suite against the official Rust SDK (rmcp)
 [group: 'test']
@@ -590,8 +557,8 @@ interop:
   # Being outside the workspace puts this crate outside `just test`'s fmt and
   # clippy too. Same bar, enforced here since nowhere else covers it.
   cargo fmt -- --check
-  cargo clippy --all-targets -- -D warnings
-  cargo test -- --nocapture
+  cargo clippy --locked --all-targets -- -D warnings
+  TURBOMCP_INTEROP_REQUIRE=1 cargo test --locked -- --nocapture
 
 # Run tests matching a pattern
 [group: 'test']
@@ -735,13 +702,16 @@ semver-check *crates:
 [group: 'security']
 audit:
   #!/usr/bin/env bash
-  echo "Running security audit..."
-  if command -v cargo-audit >/dev/null 2>&1; then
-    cargo audit
-    echo "Security audit completed"
-  else
-    echo "cargo-audit not installed. Install with: cargo install cargo-audit"
-  fi
+  set -euo pipefail
+  # Each lockfile can reference unique sparse-index entries. --no-fetch
+  # would skip yank checks for those packages on a clean CI runner.
+  args=(audit --deny warnings)
+  if [[ -n "${TURBOMCP_AUDIT_DB:-}" ]]; then args+=(--db "$TURBOMCP_AUDIT_DB"); fi
+  for file in Cargo.lock crates/turbomcp-{conformance,interop}/Cargo.lock fuzz/Cargo.lock \
+              crates/turbomcp/tests/renamed_dependency/Cargo.lock \
+              crates/turbomcp-protocol/tests/arbitrary_precision/Cargo.lock; do
+    cargo "${args[@]}" --file "$file"
+  done
 
 # Fuzz every untrusted-input decoder briefly (needs nightly + cargo-fuzz)
 [group: 'security']
@@ -948,8 +918,8 @@ perf-sweep:
   } > "$out/machine.txt"
   cargo bench -p turbomcp --bench dispatch --locked 2>&1 | tee "$out/dispatch.txt"
   (cd crates/turbomcp-interop && cargo bench --bench sdk_comparison --locked) 2>&1 | tee "$out/sdk_comparison.txt"
-  (cd crates/turbomcp-interop && TURBOMCP_LOAD=1 TURBOMCP_LOAD_OUT="../../$out/load.csv" \
-    cargo test --release --locked --test load -- --nocapture) 2>&1 | tee "$out/load.txt"
+  (cd crates/turbomcp-interop && TURBOMCP_LOAD_OUT="../../$out/load.csv" \
+    cargo test --release --locked --test load -- --ignored --nocapture) 2>&1 | tee "$out/load.txt"
   echo "Results in $out"
 
 # A soak run: one HTTP server under mixed traffic for `secs` (default four
@@ -957,7 +927,7 @@ perf-sweep:
 # target/soak/<unix time>.csv. See crates/turbomcp/tests/soak.rs.
 [group: 'bench']
 soak secs='14400':
-  TURBOMCP_SOAK_SECS={{secs}} cargo test --release --locked -p turbomcp --all-features --test soak -- --nocapture
+  TURBOMCP_SOAK_SECS={{quote(secs)}} cargo test --release --locked -p turbomcp --all-features --test soak -- --ignored --nocapture
 
 # Run basic performance test
 [group: 'bench']
@@ -1088,21 +1058,23 @@ pre-release: test audit docs-check
 publish-order:
   #!/usr/bin/env bash
   set -euo pipefail
-  # Derived from the real dependency graph rather than a hand-kept list.
-  # crates.io resolves a dependency the moment it is published, so a crate
-  # published before something it depends on is rejected — and a release cannot
-  # be undone, only yanked, which leaves a partial release on the index forever.
-  #
-  # Only edges between publishable crates count. An unpublished dependency
-  # (`turbomcp-wire-check` is a dev-dependency of the server and client) would
-  # otherwise appear as a node, and `just publish` would stop on it partway
-  # through, after publishing whatever sorted before it.
-  cargo metadata --no-deps --format-version 1 | jq -r '
-    [.packages[] | select(.publish != []) | .name] as $publishable
-    | .packages[] | select(.publish != []) | .name as $n
-    | ([.dependencies[].name | select(. as $d | any($publishable[]; . == $d))] | unique) as $deps
-    | if ($deps | length) == 0 then "\($n) \($n)" else ($deps[] | "\(.) \($n)") end
-  ' | tsort
+  # Only runtime and build dependencies constrain publication. Local dev
+  # fixtures can depend on the facade that consumes them. Resolve the entire
+  # graph before printing anything so a cycle never produces a partial order.
+  cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+  import graphlib, json, sys
+  packages = {p["name"]: p for p in json.load(sys.stdin)["packages"] if p["publish"] != []}
+  if not packages:
+      sys.exit("No publishable crates")
+  graph = {}
+  for name, package in sorted(packages.items()):
+      graph[name] = sorted({
+          dep["name"] for dep in package["dependencies"]
+          if dep["kind"] != "dev" and dep["name"] in packages
+      })
+  order = tuple(graphlib.TopologicalSorter(graph).static_order())
+  print(*order, sep="\n")
+  '
 
 # Check version consistency, crates.io metadata, and packaged file lists
 [group: 'release']
@@ -1148,14 +1120,15 @@ publish-check:
 
   echo
   echo "== packaged file counts =="
-  for crate in $(just publish-order); do
-    n=$(cargo package --list -p "$crate" --allow-dirty 2>/dev/null | wc -l | tr -d ' ')
+  order=$(just publish-order)
+  for crate in $order; do
+    n=$(cargo package --list -p "$crate" --allow-dirty | wc -l | tr -d ' ')
     printf '  %-26s %s files\n' "$crate" "$n"
   done
 
   echo
   echo "Publish order:"
-  just publish-order | sed 's/^/  /'
+  echo "$order" | sed 's/^/  /'
 
 # Publish every crate to crates.io in dependency order (needs CONFIRM=yes)
 [group: 'release']

@@ -82,17 +82,8 @@ async fn run_harness(spec_version: &str) -> Vec<CheckResult> {
             && stdout.lines().any(|line| line.starts_with("Total:")),
         "harness did not complete: {stdout}"
     );
-    // The harness exits 1 on WARNING as well as FAILURE. Permit that exit only
-    // for an otherwise complete run with warnings; the exact warning inventory
-    // below is independently pinned and reviewed.
     assert!(
-        output.status.success()
-            || (harness::raw_upstream()
-                && output.status.code() == Some(1)
-                && !checks.iter().any(CheckResult::is_fail)
-                && checks
-                    .iter()
-                    .any(|c| c.disposition == harness::Disposition::Warning)),
+        output.status.success(),
         "harness exited {}: {stdout}",
         output.status
     );

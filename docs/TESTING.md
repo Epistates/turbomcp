@@ -2,9 +2,8 @@
 
 Use behavioral regressions and independent peers together. Passing TurboMCP
 client/server tests alone does not establish MCP compliance. Supported revisions
-are 2025-06-18, 2025-11-25, and 2026-07-28; conformance and rmcp interoperability
-currently score the latter two. The first has generated conversion and protocol
-coverage, not an equivalent external conformance score.
+are 2025-06-18, 2025-11-25, and 2026-07-28. The rmcp suite exercises all
+three in both directions. The external conformance harness scores the latter two.
 
 | Critical area | Executable evidence |
 | --- | --- |
@@ -19,6 +18,8 @@ coverage, not an equivalent external conformance score.
 | Stateful and stateless task ownership/cancellation | server `legacy_tasks`, ext-tasks `augmentation`, facade `ext_tasks` |
 | MRTR argument/principal binding, elicitation and subscriptions | server `mrtr`, facade `client_elicitation*`, `client_subscriptions` |
 | Renamed macro dependencies and metadata isolation | `renamed_dependency` fixture, facade `macro_server` |
+| Extension payloads | [Pinned schemas](../crates/turbomcp-wire-check/schema/README.md), checked transports in the facade extension suite and invalid frames in `wire-check` |
+| Standalone feature isolation | `just consumers` compiles the [documented expressions](CRATES.md) and `just feature-contract` verifies dependency exclusions |
 | Independent peers | strict conformance inventories; excluded interop suite: rmcp (tools, resources, prompts), TypeScript/Python/Go (tools), TypeScript (elicitation, progress, cancellation) |
 
 Run `just test` for the local aggregate gate, then excluded conformance and
@@ -29,7 +30,7 @@ provide the compile checks.
 
 Conformance failure baselines are empty. The corrected client fixture gate and
 unmodified server gate have zero skips or warnings. The unmodified upstream
-client mode retains two modern-header skips and two legacy SSE warnings; see
+client mode retains two modern-header skips and has zero warnings. See
 [fixture corrections](../crates/turbomcp-conformance/fixtures/README.md). The
 `client_sse_resume` regressions additionally cover concurrent replay cursors,
 retry timing, auth/session headers, no repeated POST, and cancellation during

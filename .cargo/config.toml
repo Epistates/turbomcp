@@ -1,9 +1,5 @@
 # TurboMCP Cargo Configuration
 
-[build]
-# Enable optimizations for tests in dev mode
-rustflags = ["-C", "opt-level=1"]
-
 [target.'cfg(target_os = "linux")']
 # Linux-specific settings
 rustflags = ["-C", "link-arg=-Wl,--gc-sections"]
@@ -21,13 +17,13 @@ rustflags = ["-C", "link-args=/OPT:REF"]
 
 # Testing aliases
 test-unit = "test --lib --all-features"
-test-integration = "test --test '*' --all-features"
+test-integration = ["test", "--test", "*", "--all-features"]
 test-doc = "test --doc --all-features"
 test-all = "test --all-features"
 test-quick = "test --lib --bins"
 test-verbose = "test --all-features -- --nocapture"
 
-# Build aliases  
+# Build aliases
 build-all = "build --all-features"
 build-release = "build --release --all-features"
 build-examples = "build --examples --all-features"
@@ -41,23 +37,9 @@ check-clippy = "clippy --all-targets --all-features -- -D warnings"
 doc-open = "doc --open --all-features --no-deps"
 doc-private = "doc --all-features --document-private-items"
 
-# TurboMCP specific aliases
-turbomcp-demo = "run --example turbomcp_demo --features turbomcp"
-simple-server = "run --example simple_server"
-
-# Development workflow aliases
-dev-check = ["check-format", "check-clippy", "test-unit"]
-dev-test = ["test-unit", "test-integration"]
-dev-full = ["check-all", "test-all", "build-examples"]
-
-# Release workflow aliases
-release-check = ["build-release", "test-all", "doc-private"]
+# Multi-step checks live in the justfile. Each Cargo alias runs one command.
+turbomcp-demo = "run -p turbomcp --example calculator"
+simple-server = "run -p turbomcp --example hello_world"
 
 [env]
-# Environment variables for tests and development
 RUST_BACKTRACE = "1"
-RUST_LOG = "debug"
-
-# TurboMCP specific environment
-TURBOMCP_TEST_MODE = "true"
-TURBOMCP_LOG_LEVEL = "info"
