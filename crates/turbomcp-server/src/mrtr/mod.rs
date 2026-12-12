@@ -2,7 +2,7 @@
 //!
 //! On the draft, server→client interaction (elicitation, sampling, roots) is
 //! *not* a separate request: the handler records what it needs, aborts with
-//! the [`McpError::InputRequired`] sentinel, and the dispatcher answers an
+//! the [`McpErrorKind::InputRequired`](turbomcp_core::McpErrorKind::InputRequired) sentinel, and the dispatcher answers an
 //! `InputRequiredResult`. The client gathers responses and **re-issues the
 //! original request from the top** with `inputResponses` (+ the echoed
 //! `requestState`); on re-execution the handle finds the cached response and

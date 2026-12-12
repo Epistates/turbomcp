@@ -39,16 +39,16 @@ pub trait WireType: Sized {
     /// a caller holding a reference clones only when it must.
     ///
     /// # Errors
-    /// [`McpError::UnsupportedProtocolVersion`] for a version outside
-    /// [`ProtocolVersion::SUPPORTED`], or [`McpError::Internal`] if
+    /// [`McpErrorKind::UnsupportedProtocolVersion`](turbomcp_core::McpErrorKind::UnsupportedProtocolVersion) for a version outside
+    /// [`ProtocolVersion::SUPPORTED`], or [`McpErrorKind::Internal`](turbomcp_core::McpErrorKind::Internal) if
     /// serialization fails.
     fn into_wire_value(self, version: &ProtocolVersion) -> Result<Value, McpError>;
 
     /// Parse a neutral value from its JSON wire form for `version`.
     ///
     /// # Errors
-    /// [`McpError::UnsupportedProtocolVersion`] for a version outside
-    /// [`ProtocolVersion::SUPPORTED`], or [`McpError::InvalidParams`] if
+    /// [`McpErrorKind::UnsupportedProtocolVersion`](turbomcp_core::McpErrorKind::UnsupportedProtocolVersion) for a version outside
+    /// [`ProtocolVersion::SUPPORTED`], or [`McpErrorKind::InvalidParams`](turbomcp_core::McpErrorKind::InvalidParams) if
     /// `value` does not match `version`'s schema.
     fn from_wire_value(version: &ProtocolVersion, value: Value) -> Result<Self, McpError>;
 }
@@ -528,7 +528,7 @@ impl ListParams {
     /// `listing` names the method for the error message.
     ///
     /// # Errors
-    /// [`McpError::InvalidParams`] when a cursor is present.
+    /// [`McpErrorKind::InvalidParams`](turbomcp_core::McpErrorKind::InvalidParams) when a cursor is present.
     pub fn reject_unknown_cursor(&self, listing: &str) -> Result<(), McpError> {
         match &self.cursor {
             None => Ok(()),

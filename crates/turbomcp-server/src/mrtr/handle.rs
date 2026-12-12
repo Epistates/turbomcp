@@ -233,7 +233,9 @@ impl ClientHandle {
     /// parse the answer into it: what [`elicit`](Self::elicit) does with a
     /// hand-written schema and a JSON read-back.
     ///
-    /// ```ignore
+    /// ```
+    /// # use turbomcp_server::{CallToolContext, Elicited, McpResult};
+    /// # async fn book(ctx: &CallToolContext) -> McpResult<()> {
     /// #[derive(serde::Deserialize, schemars::JsonSchema)]
     /// struct Booking {
     ///     /// Check-in date.
@@ -246,6 +248,8 @@ impl ClientHandle {
     ///     Elicited::Declined | Elicited::Cancelled => { /* … */ }
     ///     _ => {}
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// `T` must be a flat struct of the form subset's fields: strings (with

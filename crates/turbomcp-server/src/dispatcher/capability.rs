@@ -1282,7 +1282,7 @@ pub(super) struct MrtrTurn<'a> {
 }
 
 /// [`finish`], plus MRTR-abort interception: when the handler bailed with the
-/// [`McpError::InputRequired`] sentinel on an MRTR-capable wire, answer an
+/// [`McpErrorKind::InputRequired`](turbomcp_core::McpErrorKind::InputRequired) sentinel on an MRTR-capable wire, answer an
 /// `InputRequiredResult` carrying the recorded input requests and the signed
 /// outbound `requestState` (the spec's MUST: at least one of the two).
 async fn finish_mrtr<N, WIRE>(

@@ -1,5 +1,5 @@
 //! A `#[tool]` can answer with a protocol error, not only a tool error: an
-//! explicit `McpError::Rpc` (`url_elicitation_required`, say) reaches the
+//! explicit `McpErrorKind::Rpc` (`url_elicitation_required`, say) reaches the
 //! client as a JSON-RPC error with its code and data.
 
 use serde_json::{Map, json};

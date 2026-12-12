@@ -15,6 +15,8 @@ categories = ["command-line-utilities", "development-tools"]
 [[bin]]
 name = "turbomcp"
 path = "src/main.rs"
+# The facade owns doc/turbomcp. The CLI documents commands through --help.
+doc = false
 
 [dependencies]
 turbomcp = { workspace = true, features = ["client", "http-server", "http-client", "websocket-server", "websocket-client", "proxy", "client-oauth", "schema-validation"] }

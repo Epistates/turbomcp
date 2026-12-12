@@ -460,7 +460,7 @@ impl McpError {
     /// kinds, so a gateway relaying a `2026-07-28` server's
     /// resource-not-found to a `2025-11-25` client sends `-32002`, not the
     /// `-32602` it received. Everything else comes back as
-    /// [`McpError::Rpc`], exactly as sent, so relaying it changes nothing.
+    /// [`McpErrorKind::Rpc`], exactly as sent, so relaying it changes nothing.
     #[must_use]
     pub fn from_jsonrpc(error: &crate::JsonRpcError, version: &crate::ProtocolVersion) -> Self {
         if let Some(named) = Self::named_from_jsonrpc(error, version) {
@@ -539,7 +539,7 @@ impl McpError {
     ///   revisions capabilities are fixed at `initialize`, so its "re-declare
     ///   and retry" affordance cannot be used either: there it is `-32602`.
     ///
-    /// [`McpError::ToolExecutionFailed`] has no protocol-level code: a tool
+    /// [`McpErrorKind::ToolExecutionFailed`] has no protocol-level code: a tool
     /// failure is a `CallToolResult { isError: true }`. It answers `-32603`
     /// only as a fallback.
     #[must_use]
@@ -851,7 +851,7 @@ fn error_chain_text(error: &(dyn core::error::Error + 'static)) -> String {
 }
 
 impl McpError {
-    /// An [`McpError::Internal`] carrying `error` and every cause behind it
+    /// An [`McpErrorKind::Internal`] carrying `error` and every cause behind it
     /// (`outer: cause: root`), so `?` on a library error keeps the chain the
     /// operator needs. The client doesn't see the text by default: a server
     /// masks it with a reference and logs it
@@ -871,7 +871,7 @@ impl McpError {
 }
 
 /// An I/O failure in a handler (`std::fs::read(path)?`): a timeout is
-/// [`McpError::Timeout`], anything else [`McpError::Internal`] with its
+/// [`McpErrorKind::Timeout`], anything else [`McpErrorKind::Internal`] with its
 /// causes.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]

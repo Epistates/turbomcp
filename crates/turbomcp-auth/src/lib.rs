@@ -16,7 +16,9 @@
 //! implements; wire it into the HTTP transport with
 //! `HttpConfig::with_authenticator`.
 //!
-//! ```ignore
+//! ```no_run
+//! # #[cfg(all(feature = "jwt", feature = "resource-server"))]
+//! # {
 //! use std::sync::Arc;
 //! use turbomcp_auth::{JwtValidator, ResourceMetadata, ResourceServer, StaticJwks};
 //!
@@ -33,6 +35,7 @@
 //!     "https://mcp.example.com/.well-known/oauth-protected-resource",
 //! ));
 //! // HttpConfig::new().with_authenticator(resource_server)
+//! # }
 //! ```
 #![forbid(unsafe_code)]
 // docs.rs builds with `--cfg docsrs` on nightly so every feature-gated item

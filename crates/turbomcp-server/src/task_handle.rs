@@ -127,8 +127,10 @@ pub(crate) type TaskSlot = Arc<OnceLock<TaskLink>>;
 ///
 /// Inert outside a task, so a handler can report unconditionally:
 ///
-/// ```ignore
+/// ```
+/// # async fn report(ctx: &turbomcp_server::CallToolContext) {
 /// ctx.task.set_status_message("indexing shard 3 of 8").await;
+/// # }
 /// ```
 ///
 /// Inside a task, [`ctx.progress`](crate::ProgressReporter) reports land in

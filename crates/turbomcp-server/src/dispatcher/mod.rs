@@ -192,11 +192,15 @@ struct HeaderParam {
 /// For the common one-knob case a bare [`CachePolicy`] converts into a
 /// uniform `CachePolicies`; chain the per-surface setters for granularity:
 ///
-/// ```ignore
-/// builder.with_cache_policy(CachePolicy::public(Duration::from_secs(60)));
-/// builder.with_cache_policy(
-///     CachePolicies::default().with_tools_list(CachePolicy::private(Duration::from_secs(30))),
-/// );
+/// ```
+/// use std::time::Duration;
+/// use turbomcp_protocol::neutral::CachePolicy;
+/// use turbomcp_server::CachePolicies;
+///
+/// let uniform = CachePolicy::public(Duration::from_secs(60));
+/// let per_method = CachePolicies::default()
+///     .with_tools_list(CachePolicy::private(Duration::from_secs(30)));
+/// # let _: CachePolicies = uniform.into();
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CachePolicies {
@@ -1922,7 +1926,7 @@ fn task_required_refusal(
 /// extension's behavior without declaring its capability. The `data` names the
 /// required extension so the client can re-declare and retry. `-32021` exists
 /// only on the stateless wire; the stateful revisions spell it Invalid Params,
-/// as [`McpError::MissingRequiredCapability`] does.
+/// as [`McpErrorKind::MissingRequiredCapability`](turbomcp_core::McpErrorKind::MissingRequiredCapability) does.
 fn missing_capability_response(
     id: RequestId,
     version: &ProtocolVersion,

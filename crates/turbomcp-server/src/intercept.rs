@@ -32,22 +32,26 @@
 //! the common one-hook case there are closures: [`on_call_tool`],
 //! [`on_get_prompt`], [`on_read_resource`], [`on_list_tools`].
 //!
-//! ```ignore
-//! use turbomcp::intercept::on_call_tool;
+//! ```
+//! # use turbomcp_server::{IntoServerBuilder, McpServerCore};
+//! # fn install(server: impl McpServerCore) {
+//! # fn redact(result: &mut turbomcp_protocol::neutral::CallToolResult) { result.content.clear(); }
+//! use turbomcp_server::intercept::on_call_tool;
 //!
 //! // Redact every tool result, whichever tool and revision produced it.
-//! MyServer.into_server().with_interceptor(on_call_tool(|ctx, params, next| async move {
+//! let builder = server.into_server().with_interceptor(on_call_tool(|ctx, params, next| async move {
 //!     let mut result = next.run(ctx, params).await?;
 //!     redact(&mut result);
 //!     Ok(result)
-//! }))
+//! }));
+//! # }
 //! ```
 //!
 //! Interceptors run in the order registered, the first outermost. An error
 //! returned from a hook is answered as a handler's would be (a
 //! `tool_execution_failed` becomes a tool error result the model reads). A
 //! hook that holds client input in flight must pass
-//! [`McpError::InputRequired`](turbomcp_core::McpError) through untouched:
+//! [`McpErrorKind::InputRequired`](turbomcp_core::McpErrorKind::InputRequired) through untouched:
 //! it is how a multi-round-trip handler asks the client for input.
 //!
 //! Interceptors shape requests and results; they don't add components. To

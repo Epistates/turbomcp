@@ -1,6 +1,6 @@
 //! `#[tool(scopes(…))]` denies a call unless the caller's
 //! identity holds every required OAuth scope. The handler raises
-//! `McpError::InsufficientScope` naming them; through the dispatcher a client
+//! `McpErrorKind::InsufficientScope` naming them; through the dispatcher a client
 //! sees a tool error (and over HTTP, a step-up challenge: `tool_step_up.rs`).
 
 use serde_json::{Map, Value, json};

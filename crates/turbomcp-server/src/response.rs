@@ -55,12 +55,15 @@ pub trait IntoCallToolResult {
 /// When the `#[server]` macro sees a `-> Json<T>` return it also emits the
 /// tool's `outputSchema` from `T` (requires `T: schemars::JsonSchema`).
 ///
-/// ```ignore
+/// ```
+/// use turbomcp_server::Json;
 /// #[derive(serde::Serialize, schemars::JsonSchema)]
 /// struct Stats { count: u64, mean: f64 }
 ///
-/// #[tool(description = "Compute stats")]
+/// # struct Handler;
+/// # impl Handler {
 /// async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
+/// # }
 /// ```
 ///
 /// Note: on the `2025-11-25` wire, `structuredContent` must be a JSON object, so
@@ -76,12 +79,15 @@ pub struct Json<T>(pub T);
 /// shared by several tools, or one that needs `#[serde(default)]`,
 /// `deny_unknown_fields` or field-level `#[schemars(…)]`.
 ///
-/// ```ignore
+/// ```
+/// use turbomcp_server::Params;
 /// #[derive(serde::Deserialize, schemars::JsonSchema)]
 /// struct Search { query: String, #[serde(default)] limit: Option<u32> }
 ///
-/// #[tool]
+/// # struct Handler;
+/// # impl Handler {
 /// async fn search(&self, Params(search): Params<Search>) -> String { search.query }
+/// # }
 /// ```
 ///
 /// A `Params` is the handler's only input besides its context. A prompt's
@@ -138,11 +144,14 @@ scalar_tool_result!(
 /// `mime_type` (e.g. `image/png`) become a single image content block, with
 /// any annotations and `_meta` you attach.
 ///
-/// ```ignore
-/// #[tool(description = "Render a chart")]
-/// async fn chart(&self) -> Image {
-///     Image::new(png_base64, "image/png").with_meta_entry("com.example/dpi", json!(144))
+/// ```
+/// use turbomcp_server::Image;
+/// # struct Handler;
+/// # impl Handler {
+/// async fn chart(&self, png_base64: String) -> Image {
+///     Image::new(png_base64, "image/png").with_meta_entry("com.example/dpi", serde_json::json!(144))
 /// }
+/// # }
 /// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
