@@ -35,8 +35,9 @@ Weighed roughly in this order:
 
 - Internal crate dependencies use `default-features = false`, so enabling a
   feature in one crate never silently enables it in another.
-- Optional functionality is feature-gated and off by default. The facade's
-  `default = []`; only stdio is always linked.
+- The facade defaults to `server` and `schema-validation`, including stdio,
+  macros and URI templates. For a client-only build, disable defaults and
+  enable `client`. HTTP and WebSocket roles are opt-in.
 - Feature combinations are tested by `cargo hack` in CI, so a feature that only
   compiles alongside another gets caught.
 
@@ -45,9 +46,11 @@ Weighed roughly in this order:
 `cargo-deny` runs on every push and checks four things: advisories, licenses,
 banned crates, and sources. It is a hard gate.
 
-- **Advisories.** A RUSTSEC advisory fails the build. Fixing it means updating,
-  not adding an ignore. An ignore is a last resort, needs a comment saying why
-  and what would remove it, and is reviewed rather than assumed permanent.
+- **Advisories.** Known vulnerabilities and yanked packages fail the workspace
+  check. Run `just audit` to check all six Rust lockfiles against RustSec
+  and the crates.io index. Set `TURBOMCP_AUDIT_DB` to a checkout path with a writable parent
+  if the default advisory database lock is read-only. Prefer an update to an
+  exception. Document why each exception is necessary and when to remove it.
 - **Sources.** crates.io only. No git or path dependencies in a published crate.
 - **Duplicates.** `deny.toml` sets `multiple-versions = "deny"` so new duplicate
   major versions fail CI. Unavoidable upstream ecosystem splits are listed as

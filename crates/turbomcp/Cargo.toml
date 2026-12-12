@@ -139,6 +139,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+turbomcp-wire-check = { path = "../turbomcp-wire-check" }
+# In-process RSS sampling for the opt-in soak, including sandboxed runners.
+memory-stats = "1.2"
 tower = { workspace = true, features = ["limit"] }
 tokio = { workspace = true, features = [
     "macros",

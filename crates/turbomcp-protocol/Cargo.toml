@@ -17,7 +17,7 @@ exclude = ["tests/fixtures/"]
 
 [dependencies]
 turbomcp-core = { workspace = true, default-features = false }
-serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]

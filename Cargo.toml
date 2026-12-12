@@ -80,7 +80,7 @@ percent-encoding = "2.3"
 # Serialization with performance focus. `float_roundtrip` makes serde_json's
 # float *parsing* correctly rounded (without it, extreme-exponent values like
 # 2.5e-308 gain 1 ulp on decode — wire fidelity is worth the small parse cost).
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
 sonic-rs = "0.5.12"   # High-performance JSON (core `simd` codec)
 # YAML, for tests that read the OpenTelemetry semantic-convention models.
@@ -88,7 +88,7 @@ serde-saphyr = { version = "3.0", default-features = false, features = ["deseria
 
 # Schema validation and generation
 schemars = { version = "1.2.3" }
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.65", default-features = false }
 
 # HTTP/WebSocket/Network
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "brotli", "gzip", "form", "query"] }

@@ -13,7 +13,7 @@ keywords = ["mcp", "protocol", "no_std", "wasm"]
 categories = ["no-std", "encoding"]
 
 [dependencies]
-serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
 # `float_roundtrip`: correctly rounded float parsing, so the codec does not
 # gain an ulp on values like 2.5e-308 (the workspace build enables it anyway).
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "float_roundtrip"] }
