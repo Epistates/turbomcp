@@ -1,0 +1,5 @@
+transport,revision,sdk,concurrency,calls_per_sec,p50_us,p99_us
+pipe,2025-11-25,turbomcp,64,167361,387,637
+pipe,2025-11-25,rmcp,64,154487,407,554
+pipe,2026-07-28,turbomcp,64,144651,442,650
+pipe,2026-07-28,rmcp,64,133846,470,638

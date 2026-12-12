@@ -2,7 +2,7 @@
 //! client and server must complete a `tools/call` round trip within a factor
 //! of rmcp's, on both revisions, measured in the same process.
 //!
-//! Opt-in (`TURBOMCP_PERF=1`), since timing on a shared machine is never
+//! Opt-in (`-- --ignored`), since timing on a shared machine is never
 //! exact. The two SDKs run interleaved, batch by batch, so drift in the
 //! machine's speed lands on both, and the comparison is of medians. The
 //! factor defaults to 1.25 (`TURBOMCP_PERF_FACTOR` overrides it). The
@@ -26,15 +26,16 @@ fn median(mut samples: Vec<Duration>) -> Duration {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "timing comparison requires a release build"]
 async fn turbomcp_keeps_pace_with_rmcp() {
-    if std::env::var_os("TURBOMCP_PERF").is_none() {
-        eprintln!("skipping: set TURBOMCP_PERF=1 to measure");
-        return;
-    }
     let factor: f64 = std::env::var("TURBOMCP_PERF_FACTOR")
-        .ok()
-        .and_then(|f| f.parse().ok())
-        .unwrap_or(1.25);
+        .unwrap_or_else(|_| "1.25".into())
+        .parse()
+        .expect("invalid TURBOMCP_PERF_FACTOR");
+    assert!(
+        factor.is_finite() && factor > 0.0,
+        "expected a finite positive factor"
+    );
     for era in [Era::Legacy, Era::Modern] {
         let turbo = adders::turbomcp(era).await;
         let rmcp = adders::rmcp(era).await;

@@ -1,10 +1,10 @@
 //! Cross-SDK interop between turbomcp and the official Rust MCP SDK (`rmcp`),
-//! both directions, on both revisions, in-process over a duplex pipe.
+//! both directions, on all three revisions, in-process over a duplex pipe.
 //!
 //! Both SDKs frame newline-delimited JSON over an `AsyncRead + AsyncWrite`
 //! stream, so a `tokio::io::duplex` connects them directly with no subprocess.
 //!
-//! ## Why both revisions
+//! ## Why test each revision
 //!
 //! This suite used to run only on `2025-11-25`, because that was rmcp's latest.
 //! rmcp 3.x added `2026-07-28`, and the two revisions do not share a lifecycle:
@@ -39,7 +39,7 @@ struct RmcpAdder {
     // Read by the `#[tool_handler]`-generated code, not visible to dead-code analysis.
     #[allow(dead_code)]
     tool_router: ToolRouter<RmcpAdder>,
-    /// What this server advertises, so one type covers both revisions.
+    /// What this server advertises, so one type covers all three revisions.
     protocol_version: ProtocolVersion,
 }
 
@@ -78,6 +78,10 @@ impl RmcpAdder {
 
 #[tool_handler]
 impl ServerHandler for RmcpAdder {
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Owned(vec![self.protocol_version.clone()])
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::from_build_env())
@@ -144,14 +148,22 @@ fn rmcp_text(result: &CallToolResult) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turbomcp_client_drives_rmcp_server() {
+    drive_stateful_rmcp(ProtocolVersion::V_2025_11_25).await;
+}
+
+#[tokio::test]
+async fn turbomcp_negotiates_june_2025_with_rmcp() {
+    drive_stateful_rmcp(ProtocolVersion::V_2025_06_18).await;
+}
+
+async fn drive_stateful_rmcp(version: ProtocolVersion) {
+    let expected = version.to_string();
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
 
     // rmcp server on one end.
     let (s_rd, s_wr) = split(server_io);
     let server = tokio::spawn(async move {
-        let running = RmcpAdder::new(ProtocolVersion::V_2025_11_25)
-            .serve((s_rd, s_wr))
-            .await?;
+        let running = RmcpAdder::new(version).serve((s_rd, s_wr)).await?;
         running.waiting().await?;
         anyhow::Ok(())
     });
@@ -165,6 +177,7 @@ async fn turbomcp_client_drives_rmcp_server() {
         .await
         .expect("turbomcp handshakes with rmcp server");
 
+    assert_eq!(client.protocol_version().as_str(), expected);
     // The handshake negotiated against the real SDK and surfaced its identity.
     assert!(
         client.server_info().is_some(),
@@ -177,10 +190,16 @@ async fn turbomcp_client_drives_rmcp_server() {
     let mut args = serde_json::Map::new();
     args.insert("a".into(), serde_json::json!(2));
     args.insert("b".into(), serde_json::json!(3));
-    let result = client.call_tool("add").arguments(args).await.expect("call_tool");
+    let result = client
+        .call_tool("add")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "5"));
 
-    let err_result = client.call_tool("fail").arguments(serde_json::Map::new())
+    let err_result = client
+        .call_tool("fail")
+        .arguments(serde_json::Map::new())
         .await
         .expect("tool error decodes as isError CallToolResult");
     assert!(err_result.is_error, "rmcp tool error sets isError");
@@ -190,7 +209,7 @@ async fn turbomcp_client_drives_rmcp_server() {
     );
 
     drop(client); // closes the pipe; the rmcp server's `waiting()` returns.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    drain(server).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -201,10 +220,14 @@ async fn rmcp_client_drives_turbomcp_server() {
     let (s_rd, s_wr) = split(server_io);
     let transport = LineTransport::new(BufReader::new(s_rd), s_wr, SerdeJsonCodec);
     let service = LegacySessionAdapter::new(TurboAdder.into_server().build());
-    tokio::spawn(serve(transport, service));
+    let server = tokio::spawn(serve(transport, service));
 
     // rmcp client on the other end (`()` is the no-op client handler).
     let client = ().serve(client_io).await.expect("rmcp handshakes with turbomcp server");
+    assert_eq!(
+        client.peer_info().unwrap().protocol_version,
+        ProtocolVersion::V_2025_11_25
+    );
 
     let tools = client.list_all_tools().await.expect("list_all_tools");
     assert!(tools.iter().any(|t| t.name == "add"));
@@ -268,7 +291,8 @@ async fn rmcp_client_drives_turbomcp_server() {
         Some("Welcome, Rust!")
     );
 
-    let _ = client.cancel().await;
+    client.cancel().await.expect("rmcp shutdown");
+    drain(server).await;
 }
 
 // ---- the same two directions on the frozen 2026-07-28 revision -------------
@@ -311,11 +335,15 @@ async fn turbomcp_client_drives_rmcp_server_on_2026_07_28() {
     let mut args = serde_json::Map::new();
     args.insert("a".into(), serde_json::json!(2));
     args.insert("b".into(), serde_json::json!(3));
-    let result = client.call_tool("add").arguments(args).await.expect("call_tool");
+    let result = client
+        .call_tool("add")
+        .arguments(args)
+        .await
+        .expect("call_tool");
     assert!(matches!(&result.content[0], neutral::Content::Text { text, .. } if text == "5"));
 
     drop(client);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    drain(server).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -325,7 +353,7 @@ async fn rmcp_client_drives_turbomcp_server_on_2026_07_28() {
     let (s_rd, s_wr) = split(server_io);
     let transport = LineTransport::new(BufReader::new(s_rd), s_wr, SerdeJsonCodec);
     let service = LegacySessionAdapter::new(TurboAdder.into_server().build());
-    tokio::spawn(serve(transport, service));
+    let server = tokio::spawn(serve(transport, service));
 
     // `Discover` rather than `Auto`, so a regression that made our server refuse
     // `server/discover` fails here instead of silently passing on the legacy path.
@@ -381,7 +409,8 @@ async fn rmcp_client_drives_turbomcp_server_on_2026_07_28() {
         Some("Welcome, 2026!")
     );
 
-    let _ = client.cancel().await;
+    client.cancel().await.expect("rmcp shutdown");
+    drain(server).await;
 }
 
 // ---- Streamable HTTP interop, both directions ------------------------------
@@ -423,15 +452,26 @@ async fn turbomcp_http_client_drives_rmcp_http_server() {
         )
         .await
         .expect("turbomcp HTTP connects to rmcp HTTP server");
+        assert_eq!(client.protocol_version().as_str(), version.to_string());
 
         let mut args = serde_json::Map::new();
         args.insert("a".into(), serde_json::json!(7));
         args.insert("b".into(), serde_json::json!(8));
-        let result = client.call_tool("add").arguments(args).await.expect("HTTP call_tool");
+        let result = client
+            .call_tool("add")
+            .arguments(args)
+            .await
+            .expect("HTTP call_tool");
         assert_eq!(result.text_content().as_deref(), Some("15"));
 
         client.close().await;
         server.abort();
+        assert!(
+            server
+                .await
+                .expect_err("server stopped before teardown")
+                .is_cancelled()
+        );
     }
 }
 
@@ -464,7 +504,7 @@ async fn rmcp_http_client_drives_turbomcp_http_server() {
         .await
         .expect("rmcp HTTP add (2025-11-25)");
     assert_eq!(rmcp_text(&r), "30");
-    let _ = legacy.cancel().await;
+    legacy.cancel().await.expect("rmcp HTTP shutdown");
 
     // 2026-07-28 stateless over HTTP.
     let modern = ()
@@ -481,8 +521,52 @@ async fn rmcp_http_client_drives_turbomcp_http_server() {
         .await
         .expect("rmcp HTTP add (2026-07-28)");
     assert_eq!(rmcp_text(&r), "33");
-    let _ = modern.cancel().await;
+    modern.cancel().await.expect("rmcp HTTP shutdown");
 
     shutdown.cancel();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    drain(server).await;
+}
+
+#[derive(Clone)]
+struct JuneServer;
+
+#[server(name = "june-only", version = "1", protocols("2025-06-18"))]
+impl JuneServer {
+    /// Echo the input.
+    #[tool]
+    async fn echo(&self, value: String) -> String {
+        value
+    }
+}
+
+#[tokio::test]
+async fn rmcp_negotiates_june_2025_with_turbomcp() {
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (read, write) = split(server_io);
+    let server = tokio::spawn(serve(
+        LineTransport::new(BufReader::new(read), write, SerdeJsonCodec),
+        LegacySessionAdapter::new(JuneServer.into_server().build()),
+    ));
+    let client = ().serve(client_io).await.unwrap();
+    assert_eq!(
+        client.peer_info().unwrap().protocol_version,
+        ProtocolVersion::V_2025_06_18
+    );
+    let tools = client.list_all_tools().await.unwrap();
+    assert_eq!(tools[0].name, "echo");
+    let response = client
+        .call_tool(CallToolRequestParams::new("echo").with_arguments(object!({ "value": "June" })))
+        .await
+        .unwrap();
+    assert_eq!(rmcp_text(&response), "June");
+    client.cancel().await.unwrap();
+    drain(server).await;
+}
+
+async fn drain<E: std::fmt::Debug>(server: tokio::task::JoinHandle<Result<(), E>>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("server drain timeout")
+        .expect("server task failed")
+        .expect("server shutdown failed");
 }

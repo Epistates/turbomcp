@@ -2,11 +2,11 @@
 //! side: each SDK's own client and server, the same one-tool server, over an
 //! in-process pipe and over Streamable HTTP on loopback, on both revisions.
 //!
-//! Off by default; it returns at once unless `TURBOMCP_LOAD` is set:
+//! Run explicitly:
 //!
 //! ```sh
 //! cd crates/turbomcp-interop
-//! TURBOMCP_LOAD=1 cargo test --release --test load -- --nocapture
+//! cargo test --release --test load -- --ignored --nocapture
 //! ```
 //!
 //! For each cell, `C` tasks share one client and call `add` in a loop for
@@ -73,7 +73,8 @@ async fn cell(sdk: Arc<Sdk>, concurrency: usize, secs: u64) -> (f64, u32, u32) {
     while Instant::now() < warm {
         sdk.call().await;
     }
-    let deadline = Instant::now() + Duration::from_secs(secs);
+    let begin = Instant::now();
+    let deadline = begin + Duration::from_secs(secs);
     let mut tasks = Vec::with_capacity(concurrency);
     for _ in 0..concurrency {
         let sdk = sdk.clone();
@@ -89,29 +90,28 @@ async fn cell(sdk: Arc<Sdk>, concurrency: usize, secs: u64) -> (f64, u32, u32) {
     }
     let mut all = Vec::new();
     for task in tasks {
-        all.extend(task.await.expect("load task"));
+        let samples = task.await.expect("load task");
+        assert!(!samples.is_empty(), "load worker never completed a call");
+        all.extend(samples);
     }
+    let rate = all.len() as f64 / begin.elapsed().as_secs_f64();
     all.sort_unstable();
-    let rate = all.len() as f64 / secs as f64;
     (rate, percentile(&all, 0.50), percentile(&all, 0.99))
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "explicit release load comparison"]
 async fn load() {
-    if std::env::var_os("TURBOMCP_LOAD").is_none() {
-        eprintln!("load: skipped (set TURBOMCP_LOAD=1 to run it)");
-        return;
-    }
-    let secs: u64 = std::env::var("TURBOMCP_LOAD_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10);
+    let secs = std::env::var("TURBOMCP_LOAD_SECS")
+        .unwrap_or_else(|_| "10".into())
+        .parse::<u64>()
+        .expect("invalid TURBOMCP_LOAD_SECS");
     assert!(secs >= 1, "TURBOMCP_LOAD_SECS must be >= 1");
-    let levels: Vec<usize> = std::env::var("TURBOMCP_LOAD_CONCURRENCY")
-        .unwrap_or_else(|_| "1,16,64".into())
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
+    let levels = concurrency_levels(
+        &std::env::var("TURBOMCP_LOAD_CONCURRENCY").unwrap_or_else(|_| "1,16,64".into()),
+    )
+    .expect("expected positive concurrency levels");
+    let mut measured = 0;
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -159,6 +159,7 @@ async fn load() {
             for &concurrency in &levels {
                 for (name, sdk) in &clients {
                     let (rate, p50, p99) = cell(sdk.clone(), concurrency, secs).await;
+                    measured += 1;
                     println!(
                         "| {transport} | {revision} | {name} | {concurrency} | {rate:.0} | {p50} | {p99} |"
                     );
@@ -171,5 +172,23 @@ async fn load() {
             }
         }
     }
+    assert!(
+        measured > 0,
+        "load selection exercised no SDK/transport pair"
+    );
     eprintln!("load: rows in {out_path}");
+}
+
+fn concurrency_levels(raw: &str) -> Option<Vec<usize>> {
+    raw.split(',')
+        .map(|s| s.trim().parse().ok().filter(|n| *n > 0))
+        .collect()
+}
+
+#[test]
+fn malformed_load_levels_do_not_silently_reduce_coverage() {
+    for invalid in ["", "0", "1,,16", "16,wrong", "2,-1"] {
+        assert!(concurrency_levels(invalid).is_none(), "{invalid}");
+    }
+    assert_eq!(concurrency_levels("1, 16"), Some(vec![1, 16]));
 }

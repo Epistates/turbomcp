@@ -11,6 +11,32 @@ Nothing here is a general claim. The numbers hold for this machine, this
 toolchain, a one-tool server and small messages. Compare results only within one
 run on one machine.
 
+## December 11 validation run
+
+The [18 load measurements](measurements/2026-12-11-load.csv) compare the two
+pipe implementations and measure TurboMCP HTTP alone on macOS arm64. Each
+cell used a one-second warmup and ten seconds of calls with response checks.
+The separate release parity gate passed for both revisions against rmcp 3.13.
+This machine was also compiling feature combinations. Treat the measurements
+as diagnostics. In particular, at 64 callers on the 2026 pipe, TurboMCP p99
+was 12,060 µs and rmcp p99 was 4,203 µs.
+
+A [repeat without concurrent builds](measurements/2026-12-11-pipe64.csv)
+did not reproduce that large gap. At 64 callers the 2026 pipe measured
+144,651 calls/s and 650 µs p99 for TurboMCP versus 133,846 calls/s and
+638 µs for rmcp. The 2025 pipe measured 167,361 calls/s and 637 µs versus
+154,487 calls/s and 554 µs. Both comparisons favor TurboMCP for throughput
+and rmcp for p99 in this run. Reproduce from `crates/turbomcp-interop` with
+`TURBOMCP_LOAD_CONCURRENCY=64 TURBOMCP_LOAD_TRANSPORTS=pipe cargo test --release --locked --test load -- --ignored --nocapture`.
+
+The [120-second mixed HTTP run](measurements/2026-12-11-soak.csv) recorded
+9,610,599 steady calls, 2,402 sessions, 2,400 cancellations, 596 listens and
+zero errors. Peak sampled RSS was 40,576 KiB. After drain, RSS was 38,512 KiB
+and 11 descriptors were open. Reproduce with
+`TURBOMCP_SOAK_SAMPLE_SECS=5 just soak 120`. For release qualification, use
+the manual Release soak workflow or `just soak 14400` on the candidate.
+The longer historical measurements below use their original dependencies.
+
 ## Machine and revision
 
 | | |
@@ -21,7 +47,7 @@ run on one machine.
 | Memory | 128 GB |
 | OS | macOS (Darwin 27.2.0, arm64) |
 | Toolchain | rustc 1.100.1, release profile |
-| rmcp | 3.11.0, pinned in `crates/turbomcp-interop/Cargo.lock` |
+| rmcp | 3.11.0 at measurement time. The interop suite now uses 3.13.0. |
 | tokio | 1.54.1 |
 
 The sweep shared the machine with other work. Each SDK drives both ends of the
@@ -44,7 +70,7 @@ just soak         # four hours; one CSV row every 10 s in target/soak/
 
 - `cargo bench -p turbomcp --bench dispatch` (Criterion);
 - `cargo bench --bench sdk_comparison` in `crates/turbomcp-interop` (Criterion);
-- the load test, `TURBOMCP_LOAD=1 cargo test --release --test load` in
+- the load test, `cargo test --release --test load -- --ignored` in
   `crates/turbomcp-interop`.
 
 Criterion runs with its default warm-up and sample settings. The intervals below

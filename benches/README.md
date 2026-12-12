@@ -29,7 +29,7 @@ paths.
 
 There is no automated 5% performance gate, hardware normalization, allocation
 threshold, or throughput certification. The one gate is
-`crates/turbomcp-interop/tests/perf_parity.rs` (`TURBOMCP_PERF=1`): a
+`crates/turbomcp-interop/tests/perf_parity.rs` (run with `-- --ignored`): a
 TurboMCP round trip on the pipe must stay within a factor of rmcp's, 1.25 by
 default and 1.5 on CI's shared runners. Criterion
 results live in the relevant target/criterion directory. The results in

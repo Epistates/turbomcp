@@ -460,7 +460,9 @@ async fn turbomcp_client_flows(sdk: Sdk) {
         .unwrap_or_else(|e| panic!("{sdk:?} server, {era}: connect: {e}"));
         assert_eq!(client.protocol_version(), &era, "{sdk:?} server");
 
-        let confirmed = client.call_tool("confirm").arguments(json!({ "what": "the deploy" }))
+        let confirmed = client
+            .call_tool("confirm")
+            .arguments(json!({ "what": "the deploy" }))
             .await
             .expect("confirm");
         assert_eq!(
@@ -478,7 +480,10 @@ async fn turbomcp_client_flows(sdk: Sdk) {
         let sink = Arc::clone(&reports);
         let options = CallOptions::new()
             .on_progress(move |p| sink.lock().unwrap().push((p.progress, p.total)));
-        let counted = client.call_tool("count").arguments(json!({ "to": 3 })).options(&options)
+        let counted = client
+            .call_tool("count")
+            .arguments(json!({ "to": 3 }))
+            .options(&options)
             .await
             .expect("count");
         assert_eq!(
@@ -505,12 +510,17 @@ async fn turbomcp_client_flows(sdk: Sdk) {
         let options = CallOptions::new()
             .with_cancellation(token)
             .on_progress(move |_| on_report.cancel());
-        let ended = client.call_tool("wait").arguments(json!({ "id": id })).options(&options)
+        let ended = client
+            .call_tool("wait")
+            .arguments(json!({ "id": id }))
+            .options(&options)
             .await;
         assert!(ended.is_err(), "{sdk:?} server, {era}: {ended:?}");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let seen = client.call_tool("was_cancelled").arguments(json!({ "id": id }))
+            let seen = client
+                .call_tool("was_cancelled")
+                .arguments(json!({ "id": id }))
                 .await
                 .expect("was_cancelled");
             if seen.text_content().as_deref() == Some("true") {
