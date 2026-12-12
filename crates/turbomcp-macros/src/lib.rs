@@ -79,7 +79,10 @@ mod server;
 
 /// Generate an MCP server from an `impl` block. See the crate docs.
 ///
-/// ```ignore
+/// ```
+/// # use turbomcp::prelude::*;
+/// # #[derive(Clone)]
+/// # struct MyServer;
 /// #[server(name = "my-server", version = "1.0.0")]
 /// impl MyServer {
 ///     #[tool]
@@ -100,7 +103,10 @@ mod server;
 ///   `"2025-11-25"` and `"2026-07-28"`). All three are frozen revisions;
 ///   narrow this set when an application intentionally supports fewer peers:
 ///
-///   ```ignore
+///   ```
+///   # use turbomcp::prelude::*;
+///   # #[derive(Clone)]
+///   # struct Prod;
 ///   #[server(name = "prod", version = "1.0.0", protocols("2025-11-25"))]
 ///   impl Prod {}
 ///   ```
@@ -162,9 +168,15 @@ pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// coupled — renaming a Rust method is otherwise a breaking change for every
 /// client — or when the wire name isn't a valid Rust identifier:
 ///
-/// ```ignore
+/// ```
+/// # use turbomcp::prelude::*;
+/// # #[derive(Clone)]
+/// # struct Search;
+/// # #[server]
+/// # impl Search {
 /// #[tool(name = "search.web", description = "Search the web")]
-/// async fn search_web(&self, q: String) -> String { todo!() }
+/// async fn search_web(&self, q: String) -> String { format!("Results for {q}") }
+/// # }
 /// ```
 ///
 /// Either way the resulting name is checked against the spec's rules for tool
@@ -185,14 +197,20 @@ pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `meta("key" = …)`, `audience(…)`, `priority = …`, and (on a fixed URI)
 /// `size = N`:
 ///
-/// ```ignore
+/// ```
+/// # use turbomcp::prelude::*;
+/// # #[derive(Clone)]
+/// # struct Config;
+/// # #[server]
+/// # impl Config {
 /// #[resource(
 ///     "config://app",
 ///     name = "app-config",
 ///     title = "Application configuration",
 ///     mime_type = "application/json",
 /// )]
-/// async fn config(&self) -> McpResult<String> { todo!() }
+/// async fn config(&self) -> McpResult<String> { Ok("{}".into()) }
+/// # }
 /// ```
 ///
 /// `name` is the resource's programmatic identifier (a client falls back to it
@@ -201,7 +219,7 @@ pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// be unique within the server.
 ///
 /// `scopes("…", …)` refuses a read unless the caller holds every scope, as on
-/// `#[tool]`: the client gets `McpError::InsufficientScope` as a protocol
+/// `#[tool]`: the client gets `McpErrorKind::InsufficientScope` as a protocol
 /// error, and over HTTP with an authenticator, the `403` step-up challenge
 /// naming them.
 #[proc_macro_attribute]
@@ -287,7 +305,13 @@ fn unconsumed(name: &str, item: TokenStream) -> TokenStream {
 /// isn't driven by Cargo (no manifest to read) gets `::turbomcp`, which the
 /// build system is then expected to provide.
 pub(crate) fn default_facade() -> Result<(proc_macro2::TokenStream, String), String> {
-    let name = match proc_macro_crate::crate_name("turbomcp") {
+    resolve_facade(proc_macro_crate::crate_name("turbomcp"))
+}
+
+fn resolve_facade(
+    lookup: Result<proc_macro_crate::FoundCrate, proc_macro_crate::Error>,
+) -> Result<(proc_macro2::TokenStream, String), String> {
+    let name = match lookup {
         Ok(proc_macro_crate::FoundCrate::Name(name)) => name,
         Ok(proc_macro_crate::FoundCrate::Itself) => "turbomcp".to_owned(),
         Err(proc_macro_crate::Error::CrateNotFound { path, .. }) => {
@@ -306,12 +330,12 @@ pub(crate) fn default_facade() -> Result<(proc_macro2::TokenStream, String), Str
 
 #[cfg(test)]
 mod tests {
-    /// This crate's own manifest lists no `turbomcp`, as a crate that uses
-    /// the macros without the facade wouldn't: it is refused with what to
-    /// do, not resolved to a crate the generated code can't compile against.
+    // The doctests need the facade, so exercise the lookup failure with
+    // a missing package independently of the doctest dependencies.
     #[test]
     fn a_crate_without_the_facade_is_told_to_add_it() {
-        let err = super::default_facade().expect_err("turbomcp-macros has no turbomcp dependency");
+        let lookup = proc_macro_crate::crate_name("missing-facade-fixture");
+        let err = super::resolve_facade(lookup).expect_err("missing facade must be diagnosed");
         assert!(err.contains("add `turbomcp`"), "{err}");
         assert!(err.contains("#[server(crate = "), "{err}");
     }

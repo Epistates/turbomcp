@@ -24,6 +24,10 @@ quote = "1"
 serde_json = { workspace = true }
 syn = { version = "3", features = ["full"] }
 
+[dev-dependencies]
+# Macro expansions reference the facade. Keep the downstream fixture local.
+turbomcp = { path = "../turbomcp", default-features = false, features = ["server"] }
+
 [package.metadata.docs.rs]
 all-features = true
 # Lights the `doc(cfg)` labels that name the feature behind each gated item.

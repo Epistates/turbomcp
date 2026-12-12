@@ -7,4 +7,4 @@ publish = false
 [workspace]
 
 [dependencies]
-sdk = { package = "turbomcp", path = "../.." }
+sdk = { package = "turbomcp", path = "../..", default-features = false, features = ["server"] }
