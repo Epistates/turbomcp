@@ -262,12 +262,12 @@ pub async fn route_request<H: McpHandler>(
     // Releases the request's progress state however this function returns.
     let _progress = ProgressScope(ctx);
 
-    let id = request.id.clone();
+    let id = request.id;
 
     match request.method.as_str() {
         // Initialize handshake
         "initialize" => {
-            let params = request.params.clone().unwrap_or_default();
+            let params = request.params.unwrap_or_default();
 
             // Validate clientInfo is present (MCP spec requirement)
             let Some(client_info) = params.get("clientInfo") else {
@@ -287,6 +287,19 @@ pub async fn route_request<H: McpHandler>(
                 );
             }
 
+            let Some(requested) = params.get("protocolVersion").and_then(|v| v.as_str()) else {
+                return JsonRpcOutgoing::error(
+                    id,
+                    McpError::invalid_params("protocolVersion must be a string"),
+                );
+            };
+            if !params.get("capabilities").is_some_and(|v| v.is_object()) {
+                return JsonRpcOutgoing::error(
+                    id,
+                    McpError::invalid_params("capabilities must be an object"),
+                );
+            }
+
             // Echo the client's version when it is one we support, rather than
             // always answering with the newest. The lifecycle spec: "If the
             // server supports the requested protocol version, it MUST respond
@@ -299,15 +312,10 @@ pub async fn route_request<H: McpHandler>(
             // points, which previously told every client "2025-11-25" no matter
             // what it asked for, and then sent it 11-25-only fields.
             let protocol_version = config.protocol_version.unwrap_or_else(|| {
-                params
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .and_then(|requested| {
-                        crate::SUPPORTED_VERSIONS
-                            .iter()
-                            .copied()
-                            .find(|supported| *supported == requested)
-                    })
+                crate::SUPPORTED_VERSIONS
+                    .iter()
+                    .copied()
+                    .find(|supported| *supported == requested)
                     // Unknown version: answer with one we do support, which is
                     // the spec's second branch. The client decides whether to
                     // proceed or disconnect.
@@ -918,6 +926,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_requires_version_and_capabilities_even_with_override() {
+        for extra in [
+            serde_json::json!({"capabilities": {}}),
+            serde_json::json!({"protocolVersion": 1, "capabilities": {}}),
+            serde_json::json!({"protocolVersion": "2025-11-25"}),
+            serde_json::json!({"protocolVersion": "2025-11-25", "capabilities": []}),
+        ] {
+            let mut params = extra;
+            params["clientInfo"] = serde_json::json!({"name": "test", "version": "1"});
+            let request = JsonRpcIncoming {
+                jsonrpc: "2.0".into(),
+                id: Some(serde_json::json!(1)),
+                method: "initialize".into(),
+                params: Some(params),
+            };
+            let config = RouteConfig {
+                protocol_version: Some("2025-11-25"),
+            };
+            let response =
+                route_request(&TestHandler, request, &RequestContext::stdio(), &config).await;
+            assert_eq!(response.error.unwrap().code, -32602);
+        }
+    }
+
+    #[tokio::test]
     async fn test_route_initialize() {
         let handler = TestHandler;
         let ctx = RequestContext::stdio();
@@ -1456,7 +1489,8 @@ mod tests {
             id: Some(serde_json::json!(1)),
             method: "initialize".to_string(),
             params: Some(serde_json::json!({
-                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "protocolVersion": "2025-06-18",
                 "clientInfo": {
                     "name": "test-client",
                     "version": "1.0.0"
