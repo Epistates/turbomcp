@@ -6,7 +6,11 @@
 //! entry carries verbatim frontmatter and a complete digest manifest, so a
 //! host can verify every file it later reads.
 //!
-//! ```ignore
+//! ```no_run
+//! # #[cfg(feature = "server")]
+//! # use turbomcp_server::{IntoServerBuilder, McpServerCore};
+//! # #[cfg(feature = "server")]
+//! # fn install(my_server: impl McpServerCore) -> Result<(), Box<dyn std::error::Error>> {
 //! use turbomcp_ext_skills::{SkillCatalog, SkillsExtension};
 //!
 //! let catalog = SkillCatalog::from_dir("./skills")?;
@@ -15,6 +19,8 @@
 //!     .into_server()
 //!     .with_extension(std::sync::Arc::new(extension))
 //!     .build();
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The `client` feature adds typed discovery and verification helpers. Skill
@@ -55,7 +61,7 @@ pub use server::SkillsExtension;
 
 impl Skill {
     /// Build an entry from a `SKILL.md`'s bytes. The manifest starts empty;
-    /// [`SkillCatalogBuilder`](catalog::SkillCatalogBuilder) fills it from the
+    /// [`SkillCatalogBuilder`] fills it from the
     /// files registered under the skill's URI.
     ///
     /// # Errors

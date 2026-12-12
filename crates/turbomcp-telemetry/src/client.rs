@@ -8,15 +8,13 @@
 //! log messages, progress, list changes), as the conventions describe "the
 //! processing of the MCP request or notification initiated by the peer".
 //!
-//! ```ignore
+//! ```
 //! use std::sync::Arc;
 //! use turbomcp_client::ClientBuilder;
 //! use turbomcp_telemetry::ClientTelemetry;
 //!
 //! let client = ClientBuilder::new("agent", "1.0")
-//!     .with_observer(Arc::new(ClientTelemetry::new()))
-//!     .connect(transport)
-//!     .await?;
+//!     .with_observer(Arc::new(ClientTelemetry::new()));
 //! ```
 //!
 //! Spans and measurements follow the same MCP semantic conventions as the

@@ -15,24 +15,27 @@ categories = ["network-programming", "asynchronous"]
 [features]
 default = ["server"]
 # Server half: `AppsExtension` for `ServerBuilder::with_extension`.
-server = ["dep:turbomcp-server"]
+server = ["dep:turbomcp-server", "dep:turbomcp-core", "dep:turbomcp-protocol", "dep:async-trait"]
 # Client half: capability declaration and typed `_meta.ui` readers.
-client = ["dep:turbomcp-client"]
+client = ["dep:turbomcp-client", "dep:turbomcp-protocol"]
 
 [dependencies]
-turbomcp-core = { workspace = true, features = ["std"] }
-turbomcp-protocol = { workspace = true }
+turbomcp-core = { workspace = true, optional = true, features = ["std"] }
+turbomcp-protocol = { workspace = true, optional = true }
 turbomcp-server = { workspace = true, optional = true }
 turbomcp-client = { workspace = true, optional = true }
-async-trait = { workspace = true }
+async-trait = { workspace = true, optional = true }
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[[test]]
+name = "server"
+required-features = ["server"]
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
-tower = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true

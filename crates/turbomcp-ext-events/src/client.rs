@@ -41,6 +41,7 @@ use crate::wire::{
     StreamParams, SubscribeParams, SubscribeResult, UnsubscribeParams,
 };
 
+const STREAM_BUFFER: usize = 128;
 const MAX_LIST_PAGES: usize = 10_000;
 const DEFAULT_DEDUPE_CAPACITY: usize = 4096;
 const MAX_PENDING_SECRETS: usize = 64;
@@ -70,12 +71,12 @@ struct Catalog {
     complete: bool,
 }
 
-#[derive(Clone)]
 struct StreamRoute {
-    tx: mpsc::UnboundedSender<EventStreamItem>,
-    dedupe: Arc<Deduplicator>,
+    tx: mpsc::Sender<EventStreamItem>,
+    // Removing the route also cancels a request whose consumer stopped reading.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+    dedupe: Deduplicator,
     scope: String,
-    cursor: Arc<Mutex<Option<String>>>,
     heartbeat_ms: Arc<AtomicU64>,
 }
 
@@ -244,7 +245,8 @@ impl EventsClient {
     ///
     /// The returned [`EventStream`] owns the logical stream: dropping it
     /// cancels the request, and its cursor tracks the latest position the
-    /// server reported.
+    /// consumer has read. A slow consumer receives a terminal failure after
+    /// 128 buffered items and can resume from that cursor.
     ///
     /// # Errors
     /// Propagates request setup failures. The request itself continues in
@@ -259,31 +261,13 @@ impl EventsClient {
             .with_facts(facts)
             .without_timeout();
         let id = request.id().clone();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let cursor = Arc::new(Mutex::new(params.cursor.clone()));
-        let heartbeat_ms = Arc::new(AtomicU64::new(0));
-        let dedupe = Arc::new(Deduplicator::new(DEFAULT_DEDUPE_CAPACITY));
-        self.inner.streams.lock().insert(
-            id.clone(),
-            StreamRoute {
-                tx,
-                dedupe: Arc::clone(&dedupe),
-                scope: scope.clone(),
-                cursor: Arc::clone(&cursor),
-                heartbeat_ms: Arc::clone(&heartbeat_ms),
-            },
-        );
+        let (mut stream, cancelled) = self.register_stream(id, scope, params.cursor);
         let extension = self.clone();
-        let task_id = id.clone();
+        let task_id = stream.id.clone();
         let task = tokio::spawn(async move {
-            let outcome = request.send().await;
-            // Keep the route until the stream is dropped (or a terminal
-            // notification removes it). A final response can race a
-            // notification that preceded it on the wire; removing the route
-            // here would silently drop that notification.
-            let route = extension.inner.streams.lock().get(&task_id).cloned();
-            let Some(route) = route else {
-                return;
+            let outcome = tokio::select! {
+                result = request.send() => result,
+                _ = cancelled => return,
             };
             let item = match outcome {
                 Ok(value) => match serde_json::from_value::<StreamEventsResult>(value) {
@@ -294,18 +278,41 @@ impl EventsClient {
                 },
                 Err(error) => EventStreamItem::Failed(error.to_string()),
             };
-            let _ = route.tx.send(item);
+            extension.deliver(&task_id, item);
         });
-        Ok(EventStream {
+        stream.task = Some(task);
+        Ok(stream)
+    }
+
+    fn register_stream(
+        &self,
+        id: RequestId,
+        scope: String,
+        cursor: Option<String>,
+    ) -> (EventStream, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = mpsc::channel(STREAM_BUFFER + 1);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let heartbeat_ms = Arc::new(AtomicU64::new(0));
+        self.inner.streams.lock().insert(
+            id.clone(),
+            StreamRoute {
+                tx,
+                _cancel: cancel,
+                dedupe: Deduplicator::new(DEFAULT_DEDUPE_CAPACITY),
+                scope: scope.clone(),
+                heartbeat_ms: Arc::clone(&heartbeat_ms),
+            },
+        );
+        let stream = EventStream {
             id,
             scope,
             cursor,
             heartbeat_ms,
             rx,
-            task: Some(task),
-            _dedupe: dedupe,
+            task: None,
             extension: self.clone(),
-        })
+        };
+        (stream, cancelled)
     }
 
     /// Subscribe a webhook with a freshly generated secret.
@@ -517,58 +524,65 @@ impl ClientExtension for EventsClient {
         else {
             return;
         };
-        let Some(route) = self.inner.streams.lock().get(&id).cloned() else {
-            return;
+        let item = match method {
+            NOTIFICATIONS_EVENTS_ACTIVE => serde_json::from_value(params)
+                .ok()
+                .map(EventStreamItem::Active),
+            NOTIFICATIONS_EVENTS_EVENT => serde_json::from_value(params)
+                .ok()
+                .map(EventStreamItem::Event),
+            NOTIFICATIONS_EVENTS_HEARTBEAT => serde_json::from_value(params)
+                .ok()
+                .map(EventStreamItem::Heartbeat),
+            NOTIFICATIONS_EVENTS_ERROR => serde_json::from_value::<StreamErrorParams>(params)
+                .ok()
+                .map(|error| EventStreamItem::Error(error.error)),
+            NOTIFICATIONS_EVENTS_TERMINATED => {
+                Some(match serde_json::from_value::<StreamErrorParams>(params) {
+                    Ok(error) => EventStreamItem::Terminated(error.error),
+                    Err(_) => EventStreamItem::Failed("malformed termination notification".into()),
+                })
+            }
+            _ => None,
         };
-        let item =
-            match method {
-                NOTIFICATIONS_EVENTS_ACTIVE => serde_json::from_value::<ActiveParams>(params)
-                    .ok()
-                    .map(|active| {
-                        set_cursor(&route.cursor, active.cursor.as_ref());
-                        route
-                            .heartbeat_ms
-                            .store(active.heartbeat_ms, Ordering::Release);
-                        EventStreamItem::Active(active)
-                    }),
-                NOTIFICATIONS_EVENTS_EVENT => serde_json::from_value::<EventOccurrence>(params)
-                    .ok()
-                    .and_then(|event| {
-                        if !event.event_id.is_empty()
-                            && route.dedupe.is_duplicate(&route.scope, &event.event_id)
-                        {
-                            return None;
-                        }
-                        set_cursor(&route.cursor, event.cursor.as_ref());
-                        Some(EventStreamItem::Event(event))
-                    }),
-                NOTIFICATIONS_EVENTS_HEARTBEAT => serde_json::from_value::<HeartbeatParams>(params)
-                    .ok()
-                    .map(|heartbeat| {
-                        set_cursor(&route.cursor, heartbeat.cursor.as_ref());
-                        EventStreamItem::Heartbeat(heartbeat)
-                    }),
-                NOTIFICATIONS_EVENTS_ERROR => serde_json::from_value::<StreamErrorParams>(params)
-                    .ok()
-                    .map(|error| EventStreamItem::Error(error.error)),
-                NOTIFICATIONS_EVENTS_TERMINATED => {
-                    let parsed = serde_json::from_value::<StreamErrorParams>(params)
-                        .ok()
-                        .map(|error| EventStreamItem::Terminated(error.error));
-                    self.inner.streams.lock().remove(&id);
-                    parsed
-                }
-                _ => None,
-            };
         if let Some(item) = item {
-            let _ = route.tx.send(item);
+            self.deliver(&id, item);
         }
     }
 }
 
-fn set_cursor(slot: &Mutex<Option<String>>, cursor: Option<&String>) {
-    // Absence is an explicit `null` on the wire, so clear any older value.
-    *slot.lock() = cursor.cloned();
+impl EventsClient {
+    fn deliver(&self, id: &RequestId, item: EventStreamItem) {
+        // Serialize producers so the last slot is always available for a
+        // terminal outcome. Never block unrelated streams on a slow reader.
+        let mut routes = self.inner.streams.lock();
+        let Some(route) = routes.get(id) else { return };
+        match &item {
+            EventStreamItem::Event(event)
+                if !event.event_id.is_empty()
+                    && route.dedupe.is_duplicate(&route.scope, &event.event_id) =>
+            {
+                return;
+            }
+            EventStreamItem::Active(active) => route
+                .heartbeat_ms
+                .store(active.heartbeat_ms, Ordering::Release),
+            _ => {}
+        }
+        // The final RPC response can race a notification already queued
+        // by the connection. Keep the route for that notification until
+        // explicit termination, overflow or drop.
+        if matches!(item, EventStreamItem::Terminated(_)) {
+            let _ = route.tx.try_send(item);
+        } else if route.tx.capacity() == 1 {
+            let _ = route.tx.try_send(EventStreamItem::Failed(
+                "event stream buffer full; resume from the last delivered cursor".into(),
+            ));
+        } else if route.tx.try_send(item).is_ok() {
+            return;
+        }
+        routes.remove(id);
+    }
 }
 
 fn to_params(value: &impl Serialize) -> ClientResult<Map<String, Value>> {
@@ -632,11 +646,10 @@ pub enum EventStreamItem {
 pub struct EventStream {
     id: RequestId,
     scope: String,
-    cursor: Arc<Mutex<Option<String>>>,
+    cursor: Option<String>,
     heartbeat_ms: Arc<AtomicU64>,
-    rx: mpsc::UnboundedReceiver<EventStreamItem>,
+    rx: mpsc::Receiver<EventStreamItem>,
     task: Option<JoinHandle<()>>,
-    _dedupe: Arc<Deduplicator>,
     extension: EventsClient,
 }
 
@@ -658,10 +671,10 @@ impl EventStream {
         &self.id
     }
 
-    /// The latest safe-to-persist cursor reported by the server.
+    /// The cursor of the last position delivered to this consumer.
     #[must_use]
     pub fn cursor(&self) -> Option<String> {
-        self.cursor.lock().clone()
+        self.cursor.clone()
     }
 
     /// The heartbeat interval the server granted, once known.
@@ -672,7 +685,7 @@ impl EventStream {
 
     /// Receive the next stream item.
     pub async fn next(&mut self) -> Option<EventStreamItem> {
-        self.rx.recv().await
+        futures::StreamExt::next(self).await
     }
 }
 
@@ -680,7 +693,18 @@ impl Stream for EventStream {
     type Item = EventStreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().rx.poll_recv(cx)
+        let stream = self.get_mut();
+        let item = std::task::ready!(stream.rx.poll_recv(cx));
+        // A missing cursor explicitly clears an earlier position.
+        match &item {
+            Some(EventStreamItem::Active(active)) => stream.cursor.clone_from(&active.cursor),
+            Some(EventStreamItem::Event(event)) => stream.cursor.clone_from(&event.cursor),
+            Some(EventStreamItem::Heartbeat(heartbeat)) => {
+                stream.cursor.clone_from(&heartbeat.cursor)
+            }
+            _ => {}
+        }
+        Poll::Ready(item)
     }
 }
 
@@ -689,9 +713,7 @@ impl Drop for EventStream {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        // The task removes its own route on completion; dropping early must
-        // not leave a route (and its channel) behind. Terminal notifications
-        // also remove their route in `on_notification`.
+        // A final response alone leaves the route open for queued notifications.
         self.extension.inner.streams.lock().remove(&self.id);
     }
 }
@@ -1347,44 +1369,86 @@ mod tests {
         assert_eq!(response.event.unwrap().cursor, None);
         assert_eq!(receiver.cursor("sub-a"), None);
         assert_eq!(receiver.cursor_state("sub-a"), Some(None));
+    }
 
-        let slot = Mutex::new(Some("cursor-1".to_owned()));
-        set_cursor(&slot, None);
-        assert_eq!(slot.lock().as_deref(), None);
+    fn test_stream() -> (EventStream, tokio::sync::oneshot::Receiver<()>) {
+        EventsClient::new().register_stream(
+            RequestId::String("req-1".to_owned()),
+            "x:{}".to_owned(),
+            Some("cursor-1".to_owned()),
+        )
     }
 
     #[test]
     fn dropping_an_event_stream_removes_its_notification_route() {
-        let events = EventsClient::new();
-        let id = RequestId::String("req-1".to_owned());
-        let (tx, rx) = mpsc::unbounded_channel();
-        let cursor = Arc::new(Mutex::new(Some("cursor-1".to_owned())));
-        let heartbeat_ms = Arc::new(AtomicU64::new(0));
-        let dedupe = Arc::new(Deduplicator::new(DEFAULT_DEDUPE_CAPACITY));
-        let scope = "x:{}".to_owned();
-        events.inner.streams.lock().insert(
-            id.clone(),
-            StreamRoute {
-                tx,
-                dedupe: Arc::clone(&dedupe),
-                scope: scope.clone(),
-                cursor: Arc::clone(&cursor),
-                heartbeat_ms: Arc::clone(&heartbeat_ms),
-            },
-        );
-
-        let stream = EventStream {
-            id: id.clone(),
-            scope,
-            cursor,
-            heartbeat_ms,
-            rx,
-            task: None,
-            _dedupe: dedupe,
-            extension: events.clone(),
-        };
+        let (stream, _cancelled) = test_stream();
+        let events = stream.extension.clone();
+        let id = stream.id.clone();
         drop(stream);
-
         assert!(!events.inner.streams.lock().contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn final_response_does_not_discard_a_queued_notification() {
+        let (mut stream, _cancelled) = test_stream();
+        stream
+            .extension
+            .deliver(stream.id(), EventStreamItem::Closed(None));
+        stream.extension.deliver(
+            stream.id(),
+            EventStreamItem::Heartbeat(HeartbeatParams {
+                cursor: None,
+                meta: Map::new(),
+            }),
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(EventStreamItem::Closed(_))
+        ));
+        assert!(matches!(
+            stream.next().await,
+            Some(EventStreamItem::Heartbeat(_))
+        ));
+        assert_eq!(stream.cursor(), None);
+    }
+
+    #[tokio::test]
+    async fn slow_reader_gets_a_resumable_failure_after_buffered_items() {
+        let (mut stream, mut cancelled) = test_stream();
+        for i in 0..=STREAM_BUFFER {
+            stream.extension.deliver(
+                stream.id(),
+                EventStreamItem::Heartbeat(HeartbeatParams {
+                    cursor: (i != 0).then(|| i.to_string()),
+                    meta: Map::new(),
+                }),
+            );
+        }
+        assert!(
+            !stream
+                .extension
+                .inner
+                .streams
+                .lock()
+                .contains_key(stream.id())
+        );
+        assert_eq!(
+            cancelled.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(stream.cursor().as_deref(), Some("cursor-1"));
+        for i in 0..STREAM_BUFFER {
+            assert!(matches!(
+                stream.next().await,
+                Some(EventStreamItem::Heartbeat(_))
+            ));
+            assert_eq!(stream.cursor(), (i != 0).then(|| i.to_string()));
+        }
+        assert!(matches!(
+            futures::StreamExt::next(&mut stream).await,
+            Some(EventStreamItem::Failed(_))
+        ));
+        assert!(stream.next().await.is_none());
+        assert_eq!(stream.cursor(), Some((STREAM_BUFFER - 1).to_string()));
     }
 }

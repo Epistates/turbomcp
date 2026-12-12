@@ -44,7 +44,7 @@ fn catalog() -> SkillCatalog {
 
 async fn connect() -> Client {
     let extension = SkillsExtension::new(catalog()).with_directory_read(true);
-    turbomcp::testing::connect(
+    super::checked_connect(
         Empty.into_server().with_extension(Arc::new(extension)),
         skills::declare(
             ClientBuilder::new("skills-client", "1.0.0").with_connect_mode(ConnectMode::Stateless),

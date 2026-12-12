@@ -41,56 +41,14 @@ use cursor::{Ring, now_rfc3339};
 use hooks::EmitOnly;
 use webhook::{PreparedSubscribe, WebhookService, parse_callback_url};
 
-/// Why an Events extension configuration is invalid.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum EventsConfigError {
-    /// Two event types share a name.
-    #[error("event type `{0}` is registered twice")]
-    DuplicateEvent(String),
-    /// A source was attached to an event type that was never registered.
-    #[error("a source names unknown event type `{0}`")]
-    UnknownSource(String),
-    /// No delivery mode remains after intersecting the descriptor with the
-    /// configured transports/features.
-    #[error("event type `{0}` has no usable delivery modes")]
-    NoDeliveryModes(String),
-    /// A JSON Schema could not be compiled.
-    #[error("event type `{name}` has an invalid {feature} schema: {reason}")]
-    InvalidSchema {
-        /// Event type name.
-        name: String,
-        /// `input` or `payload`.
-        feature: &'static str,
-        /// Compiler diagnostic.
-        reason: String,
-    },
-    /// An `x-mcp-header` annotation cannot be honored by the transport.
-    #[error("event type `{name}` has an invalid x-mcp-header annotation: {reason}")]
-    InvalidHeaderParam {
-        /// Event type name.
-        name: String,
-        /// Annotation diagnostic.
-        reason: String,
-    },
-    /// The configured heartbeat minimum exceeds the maximum.
-    #[error("heartbeat minimum {min:?} exceeds maximum {max:?}")]
-    InvalidHeartbeatBounds {
-        /// Requested minimum.
-        min: Duration,
-        /// Requested maximum.
-        max: Duration,
-    },
-}
+pub use crate::EventsConfigError;
 
 pub(crate) struct RegisteredEvent {
     descriptor: EventType,
     source: Arc<dyn EventSource>,
     header_params: Vec<spi::mcp_headers::HeaderParam>,
     #[cfg(feature = "schema-validation")]
-    input_validator: Arc<jsonschema::Validator>,
-    #[cfg(feature = "schema-validation")]
-    payload_validator: Arc<jsonschema::Validator>,
+    schemas: crate::EventSchemas,
     ring: Mutex<Ring>,
 }
 
@@ -526,9 +484,7 @@ impl EventsExtension {
         Ok(Arc::new(RegisteredEvent {
             header_params,
             #[cfg(feature = "schema-validation")]
-            input_validator: compile_schema(&event.name, "input", &event.input_schema)?,
-            #[cfg(feature = "schema-validation")]
-            payload_validator: compile_schema(&event.name, "payload", &event.payload_schema)?,
+            schemas: event.compile_schemas()?,
             ring: Mutex::new(Ring::new(
                 self.inner.epoch,
                 event.name.clone(),
@@ -1615,7 +1571,7 @@ fn validate_arguments(event: &Arc<RegisteredEvent>, arguments: &Arguments) -> Re
     #[cfg(feature = "schema-validation")]
     {
         let value = Value::Object(arguments.clone());
-        if let Err(error) = event.input_validator.validate(&value) {
+        if let Err(error) = event.schemas.input.validate(&value) {
             return Err(McpError::invalid_params(format!(
                 "invalid arguments for `{}`: {error}",
                 event.descriptor.name
@@ -1635,7 +1591,7 @@ fn validate_payload(
 ) -> Result<(), McpError> {
     #[cfg(feature = "schema-validation")]
     {
-        if let Err(error) = event.payload_validator.validate(&occurrence.data) {
+        if let Err(error) = event.schemas.payload.validate(&occurrence.data) {
             return Err(McpError::invalid_params(format!(
                 "event payload does not match `{}` payloadSchema: {error}",
                 event.descriptor.name
@@ -1676,22 +1632,6 @@ async fn shape_ring_replay(
         }
     }
     shaped
-}
-
-#[cfg(feature = "schema-validation")]
-fn compile_schema(
-    name: &str,
-    feature: &'static str,
-    schema: &Value,
-) -> Result<Arc<jsonschema::Validator>, EventsConfigError> {
-    jsonschema::options()
-        .build(schema)
-        .map(Arc::new)
-        .map_err(|error| EventsConfigError::InvalidSchema {
-            name: name.to_owned(),
-            feature,
-            reason: error.to_string(),
-        })
 }
 
 fn lease_key(subscription: &SubscriptionContext) -> String {

@@ -8,7 +8,9 @@
 //! This crate owns those wire types (the core draft schema defines none of
 //! them) and plugs into the dispatcher through the [`Extension`] seam:
 //!
-//! ```ignore
+//! ```no_run
+//! # use turbomcp_server::{IntoServerBuilder, McpServerCore};
+//! # fn install(my_server: impl McpServerCore + turbomcp_server::WithTools) -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
 //! use turbomcp_ext_tasks::TasksExtension;
 //!
@@ -17,6 +19,8 @@
 //!     .with_tools()
 //!     .with_extension(Arc::new(TasksExtension::new().with_task_tools(["slow_tool"])))
 //!     .build();
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Core Tasks for the legacy `2025-11-25` path (the different `tasks/list`/

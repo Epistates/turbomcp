@@ -220,8 +220,11 @@ fn grpc_tls(
 /// instead of hanging. Shut down from a blocking task while the runtime still
 /// runs, before `main` returns:
 ///
-/// ```ignore
+/// ```
+/// # async fn stop(guard: turbomcp_telemetry::TelemetryGuard) -> Result<(), tokio::task::JoinError> {
 /// tokio::task::spawn_blocking(move || guard.shutdown()).await?;
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// OTLP over HTTP flushes on drop on either runtime flavor.

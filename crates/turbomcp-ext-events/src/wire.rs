@@ -183,7 +183,7 @@ pub struct PollParams {
     pub max_age_ms: Option<u64>,
     /// Maximum events in this response.
     #[serde(rename = "maxEvents", default, skip_serializing_if = "Option::is_none")]
-    pub max_events: Option<usize>,
+    pub max_events: Option<std::num::NonZeroUsize>,
 }
 
 /// One event occurrence.
@@ -570,4 +570,13 @@ mod tests {
         .unwrap();
         assert_eq!(finite.ttl_ms, Some(Some(1000)));
     }
+}
+
+#[test]
+fn poll_limit_is_positive_when_present() {
+    let params = |n| {
+        serde_json::from_value::<PollParams>(serde_json::json!({"name":"deploys","maxEvents":n}))
+    };
+    assert!(params(0).is_err());
+    assert_eq!(params(1).unwrap().max_events.unwrap().get(), 1);
 }

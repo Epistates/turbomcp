@@ -15,7 +15,7 @@ categories = ["network-programming", "asynchronous"]
 [features]
 default = ["server"]
 # Server half: `SkillsExtension` for `ServerBuilder::with_extension`.
-server = ["dep:turbomcp-server"]
+server = ["dep:turbomcp-server", "dep:async-trait", "dep:base64"]
 # Client half: typed discovery and verification helpers.
 client = ["dep:turbomcp-client"]
 
@@ -24,18 +24,17 @@ turbomcp-core = { workspace = true, features = ["std"] }
 turbomcp-protocol = { workspace = true }
 turbomcp-server = { workspace = true, optional = true }
 turbomcp-client = { workspace = true, optional = true }
-async-trait = { workspace = true }
+async-trait = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { workspace = true }
 sha2 = { workspace = true }
-base64 = { workspace = true }
+base64 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
-tower = { workspace = true }
 tempfile = "3"
 
 [package.metadata.docs.rs]

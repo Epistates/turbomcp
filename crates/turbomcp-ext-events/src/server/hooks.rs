@@ -47,7 +47,7 @@ pub struct PollContext {
     /// Replay floor relative to now.
     pub max_age_ms: Option<u64>,
     /// Maximum events the source should return.
-    pub max_events: Option<usize>,
+    pub max_events: Option<std::num::NonZeroUsize>,
     /// The request context (identity, headers, cancellation, …).
     pub request: RequestContext,
 }
@@ -150,7 +150,7 @@ pub trait EventSource: EventHooks + Send + Sync {
     /// every cursor `null` and every `truncated` flag `false` on the wire.
     ///
     /// The emit-only ring is replay-capable within the current process, so
-    /// [`EmitOnly`] and [`HooksOnly`] keep the default `true`. Their cursors
+    /// Emit-only sources and [`HooksOnly`] keep the default `true`. Their cursors
     /// and buffered events do not survive a server restart.
     fn supports_replay(&self) -> bool {
         true

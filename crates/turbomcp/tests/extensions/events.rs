@@ -60,7 +60,7 @@ async fn connect(extension: EventsExtension) -> (Client, EventsClient) {
     let builder = events.install(
         ClientBuilder::new("events-client", "1.0.0").with_connect_mode(ConnectMode::Stateless),
     );
-    let client = turbomcp::testing::connect(
+    let client = super::checked_connect(
         Empty.into_server().with_extension(Arc::new(extension)),
         builder,
     )
@@ -202,28 +202,13 @@ async fn poll_bootstraps_then_resumes_from_the_cursor() {
         .await
         .unwrap();
 
-    let empty_page = events
-        .poll(
-            &client,
-            PollParams {
-                name: "deploys".into(),
-                cursor: second.cursor,
-                max_events: Some(0),
-                ..PollParams::default()
-            },
-        )
-        .await
-        .expect("zero-sized page");
-    assert!(empty_page.events.is_empty());
-    assert!(empty_page.has_more);
-
     let one = events
         .poll(
             &client,
             PollParams {
                 name: "deploys".into(),
-                cursor: empty_page.cursor,
-                max_events: Some(1),
+                cursor: second.cursor,
+                max_events: std::num::NonZeroUsize::new(1),
                 ..PollParams::default()
             },
         )
@@ -232,6 +217,21 @@ async fn poll_bootstraps_then_resumes_from_the_cursor() {
     assert_eq!(one.events.len(), 1);
     assert_eq!(one.events[0].event_id, "evt-2");
     assert!(one.has_more);
+    let last = events
+        .poll(
+            &client,
+            PollParams {
+                name: "deploys".into(),
+                cursor: one.cursor,
+                max_events: std::num::NonZeroUsize::new(1),
+                ..PollParams::default()
+            },
+        )
+        .await
+        .expect("resume after a full page");
+    assert_eq!(last.events.len(), 1);
+    assert_eq!(last.events[0].event_id, "evt-3");
+    assert!(!last.has_more);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

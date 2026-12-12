@@ -5,7 +5,11 @@
 //! their sandbox requirements; hosts enforce the iframe/CSP boundary and
 //! speak the `ui/*` dialect with the sandboxed app.
 //!
-//! ```ignore
+//! ```no_run
+//! # #[cfg(feature = "server")]
+//! # use turbomcp_server::{IntoServerBuilder, McpServerCore};
+//! # #[cfg(feature = "server")]
+//! # fn install(my_server: impl McpServerCore) -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
 //! use turbomcp_ext_apps::{AppsExtension, UiResource, UiToolMeta};
 //!
@@ -21,6 +25,8 @@
 //!     .into_server()
 //!     .with_extension(Arc::new(extension))
 //!     .build();
+//! # Ok(())
+//! # }
 //! ```
 
 #![forbid(unsafe_code)]

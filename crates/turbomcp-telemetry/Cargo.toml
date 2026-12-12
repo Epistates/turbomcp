@@ -77,7 +77,6 @@ otlp-http = [
 otlp = ["otlp-grpc", "otlp-http"]
 
 [dev-dependencies]
-futures = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "io-util"] }
 # A real client and server, for the end-to-end trace test.
 turbomcp-server = { workspace = true }

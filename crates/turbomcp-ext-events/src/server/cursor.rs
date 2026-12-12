@@ -142,7 +142,7 @@ impl Ring {
         &mut self,
         cursor: Option<&str>,
         max_age_ms: Option<u64>,
-        max_events: Option<usize>,
+        max_events: Option<std::num::NonZeroUsize>,
     ) -> Result<RingRead, CursorError> {
         self.purge();
         let Some(raw) = cursor else {
@@ -177,6 +177,8 @@ impl Ring {
             OffsetDateTime::now_utc().checked_sub(time::Duration::milliseconds(ms))
         });
 
+        let cap = max_events.map_or(usize::MAX, std::num::NonZeroUsize::get);
+        let mut has_more = false;
         let mut selected = Vec::new();
         for entry in &self.entries {
             if entry.seq <= seq {
@@ -191,19 +193,19 @@ impl Ring {
                     continue;
                 }
             }
+            if selected.len() == cap {
+                has_more = true;
+                break;
+            }
             selected.push((entry.seq, entry.event.clone()));
         }
 
-        let cap = max_events.unwrap_or(usize::MAX);
-        let has_more = selected.len() > cap;
-        if has_more {
-            selected.truncate(cap);
-        }
-        // A zero-sized page must not skip the events it did not return.
-        let cursor = match (selected.last(), has_more) {
-            (Some((seq, _)), true) => Cursor::encode(self.epoch, &self.name, *seq),
-            (None, true) => raw.to_owned(),
-            _ => self.current_cursor(),
+        let cursor = if has_more {
+            // A positive page limit guarantees a last delivered entry.
+            let seq = selected.last().expect("a full page").0;
+            Cursor::encode(self.epoch, &self.name, seq)
+        } else {
+            self.current_cursor()
         };
         Ok(RingRead {
             events: selected,
@@ -290,29 +292,16 @@ mod tests {
             ring.append(event(id));
         }
         let start = Cursor::encode(7, "x", 0);
-        let page = ring.read(Some(&start), None, Some(2)).unwrap();
+        let page = ring
+            .read(Some(&start), None, std::num::NonZeroUsize::new(2))
+            .unwrap();
         assert_eq!(page.events.len(), 2);
         assert!(page.has_more);
-        let rest = ring.read(page.cursor.as_deref(), None, Some(2)).unwrap();
+        let rest = ring
+            .read(page.cursor.as_deref(), None, std::num::NonZeroUsize::new(2))
+            .unwrap();
         assert_eq!(rest.events.len(), 1);
         assert!(!rest.has_more);
-    }
-
-    #[test]
-    fn a_zero_sized_page_does_not_skip_events() {
-        let mut ring = Ring::new(7, "x", 10, None);
-        for id in ["a", "b"] {
-            ring.append(event(id));
-        }
-        let start = Cursor::encode(7, "x", 0);
-        let page = ring.read(Some(&start), None, Some(0)).unwrap();
-        assert!(page.events.is_empty());
-        assert!(page.has_more);
-        assert_eq!(page.cursor.as_deref(), Some(start.as_str()));
-
-        let next = ring.read(page.cursor.as_deref(), None, Some(1)).unwrap();
-        assert_eq!(next.events.len(), 1);
-        assert!(next.has_more);
     }
 
     #[test]

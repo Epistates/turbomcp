@@ -98,7 +98,7 @@ impl ElicitationHandler for Confirm {
 /// A client (declaring both the tasks extension and elicitation) connected to a
 /// Workshop server that runs `generate_report` as a task.
 async fn connect() -> Client {
-    turbomcp::testing::connect(
+    super::checked_connect(
         Workshop.into_server().with_extension(Arc::new(
             TasksExtension::new()
                 .with_task_tools(["generate_report", "guarded_report"])

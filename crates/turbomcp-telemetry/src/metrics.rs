@@ -148,11 +148,17 @@ impl Default for MetricsLayer {
 /// connection failed under it: register the layer with
 /// `ServerBuilder::with_session_observer` as well as composing it.
 ///
-/// ```ignore
+/// ```
+/// use std::sync::Arc;
+/// use turbomcp_server::{IntoServerBuilder, McpServerCore};
+/// use turbomcp_telemetry::MetricsLayer;
+///
+/// # fn observe(server: impl McpServerCore) {
 /// let metrics = MetricsLayer::new();
-/// MyServer.into_server()
+/// let observed = server.into_server()
 ///     .with_session_observer(Arc::new(metrics.clone()))
-///     .layer(metrics)
+///     .layer(metrics);
+/// # }
 /// ```
 impl turbomcp_service::SessionObserver for MetricsLayer {
     fn session_ended(&self, session: &turbomcp_service::EndedSession<'_>) {

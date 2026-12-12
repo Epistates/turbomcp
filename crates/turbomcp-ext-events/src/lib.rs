@@ -5,9 +5,13 @@
 //! and owns the resulting cursor and deduplication state. The extension is
 //! defined for protocol revision `2026-07-28` and later.
 //!
-//! ```ignore
+//! ```no_run
+//! # #[cfg(feature = "server")]
+//! # use turbomcp_server::{IntoServerBuilder, McpServerCore};
+//! # #[cfg(feature = "server")]
+//! # fn install(my_server: impl McpServerCore) -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
-//! use turbomcp_ext_events::{EventOccurrence, EventType, EventsExtension};
+//! use turbomcp_ext_events::{EventType, EventsExtension};
 //!
 //! let events = EventsExtension::builder()
 //!     .event(EventType::new(
@@ -21,7 +25,8 @@
 //!     .into_server()
 //!     .with_extension(Arc::new(events))
 //!     .build();
-//! # Ok::<(), turbomcp_ext_events::EventsConfigError>(())
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The extension is outside the `4.0` GA promise until its release gates
@@ -30,6 +35,11 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+#[cfg(feature = "schema-validation")]
+mod schema;
+#[cfg(feature = "schema-validation")]
+pub use schema::EventSchemas;
 
 pub mod errors;
 pub mod signature;
@@ -64,6 +74,49 @@ pub use client::{
 };
 #[cfg(feature = "server")]
 pub use server::{
-    EventHooks, EventSource, EventsConfigError, EventsExtension, EventsExtensionBuilder, HooksOnly,
-    PollBatch, PollContext, SourceRequest, SubscriptionContext, WebhookConfig, WebhookRetry,
+    EventHooks, EventSource, EventsExtension, EventsExtensionBuilder, HooksOnly, PollBatch,
+    PollContext, SourceRequest, SubscriptionContext, WebhookConfig, WebhookRetry,
 };
+
+#[cfg(any(feature = "server", feature = "schema-validation"))]
+/// Why an Events extension configuration is invalid.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EventsConfigError {
+    /// Two event types share a name.
+    #[error("event type `{0}` is registered twice")]
+    DuplicateEvent(String),
+    /// A source was attached to an event type that was never registered.
+    #[error("a source names unknown event type `{0}`")]
+    UnknownSource(String),
+    /// No delivery mode remains after intersecting the descriptor with the
+    /// configured transports/features.
+    #[error("event type `{0}` has no usable delivery modes")]
+    NoDeliveryModes(String),
+    /// A JSON Schema could not be compiled.
+    #[error("event type `{name}` has an invalid {feature} schema: {reason}")]
+    InvalidSchema {
+        /// Event type name.
+        name: String,
+        /// `input` or `payload`.
+        feature: &'static str,
+        /// Compiler diagnostic.
+        reason: String,
+    },
+    /// An `x-mcp-header` annotation cannot be honored by the transport.
+    #[error("event type `{name}` has an invalid x-mcp-header annotation: {reason}")]
+    InvalidHeaderParam {
+        /// Event type name.
+        name: String,
+        /// Annotation diagnostic.
+        reason: String,
+    },
+    /// The configured heartbeat minimum exceeds the maximum.
+    #[error("heartbeat minimum {min:?} exceeds maximum {max:?}")]
+    InvalidHeartbeatBounds {
+        /// Requested minimum.
+        min: std::time::Duration,
+        /// Requested maximum.
+        max: std::time::Duration,
+    },
+}

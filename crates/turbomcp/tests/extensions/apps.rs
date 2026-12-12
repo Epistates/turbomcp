@@ -48,7 +48,7 @@ async fn connect(mode: ConnectMode, apps_client: bool) -> Client {
     } else {
         builder
     };
-    turbomcp::testing::connect(
+    super::checked_connect(
         Weather.into_server().with_extension(Arc::new(extension())),
         builder,
     )

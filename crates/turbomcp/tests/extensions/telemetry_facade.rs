@@ -53,7 +53,7 @@ async fn telemetry_layers_compose_on_server_and_client_via_facade() {
         .layer(TraceContextLayer::new())
         .layer(metrics);
 
-    let client = turbomcp::testing::connect(
+    let client = super::checked_connect(
         server,
         turbomcp::client::ClientBuilder::new("telemetry-client", "1.0.0")
             .with_observer(Arc::new(turbomcp::telemetry::ClientTelemetry::new())),

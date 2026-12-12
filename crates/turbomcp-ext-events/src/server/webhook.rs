@@ -212,6 +212,7 @@ struct DeliveryState {
     suspended: AtomicBool,
     consecutive_failures: AtomicU32,
     pending: AtomicUsize,
+    gap_queued: AtomicBool,
     last_delivery_at: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
     failed_since: Mutex<Option<String>>,
@@ -226,12 +227,29 @@ impl DeliveryState {
             suspended: AtomicBool::new(false),
             consecutive_failures: AtomicU32::new(0),
             pending: AtomicUsize::new(0),
+            gap_queued: AtomicBool::new(false),
             last_delivery_at: Mutex::new(None),
             last_error: Mutex::new(None),
             failed_since: Mutex::new(None),
             watermark: Mutex::new(Watermark::default()),
             resume: Notify::new(),
         }
+    }
+
+    // An overloaded source can produce gaps faster than the delivery worker
+    // can post them. Keep the first missing position until the worker takes it.
+    fn enqueue_gap(
+        &self,
+        tx: &mpsc::UnboundedSender<DeliveryJob>,
+        cursor: impl FnOnce() -> String,
+    ) {
+        if self.gap_queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = tx.send(DeliveryJob::Control {
+            envelope: ControlEnvelope::Gap { cursor: cursor() },
+            id: format!("msg_gap_{}", random_id()),
+        });
     }
 
     fn reactivate(&self) {
@@ -341,27 +359,27 @@ impl WebhookSubscription {
     /// earlier event is acknowledged or abandoned.
     pub(crate) fn enqueue(&self, mut event: EventOccurrence, max_pending: usize) {
         let replay = self.source.supports_replay();
-        if self.state.pending.load(Ordering::Acquire) >= max_pending {
-            // Signal a gap instead of growing without bound. The worker
-            // drains queued control messages ahead of new events.
-            let _ = self.tx.send(DeliveryJob::Control {
-                envelope: ControlEnvelope::Gap {
-                    cursor: self
-                        .state
-                        .watermark
-                        .lock()
-                        .current
-                        .clone()
-                        .unwrap_or_default(),
-                },
-                id: format!("msg_gap_{}", random_id()),
+        if self
+            .state
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < max_pending).then(|| count + 1)
+            })
+            .is_err()
+        {
+            self.state.enqueue_gap(&self.tx, || {
+                self.state
+                    .watermark
+                    .lock()
+                    .current
+                    .clone()
+                    .unwrap_or_default()
             });
             return;
         }
         let position = replay.then(|| event.cursor.clone()).flatten();
         let (seq, safe_cursor) = self.state.watermark.lock().enqueue(position);
         event.cursor = if replay { safe_cursor } else { None };
-        self.state.pending.fetch_add(1, Ordering::AcqRel);
         if self
             .tx
             .send(DeliveryJob::Event(PendingDelivery {
@@ -379,7 +397,7 @@ impl WebhookSubscription {
     fn send_control(&self, envelope: ControlEnvelope) {
         let kind = match envelope {
             ControlEnvelope::Verification { .. } => "verification",
-            ControlEnvelope::Gap { .. } => "gap",
+            ControlEnvelope::Gap { cursor } => return self.state.enqueue_gap(&self.tx, || cursor),
             ControlEnvelope::Terminated { .. } => "terminated",
         };
         let _ = self.tx.send(DeliveryJob::Control {
@@ -1049,6 +1067,9 @@ async fn run_worker(
                         });
                     }
                     DeliveryJob::Control { envelope, id } => {
+                        if matches!(envelope, ControlEnvelope::Gap { .. }) {
+                            subscription.state.gap_queued.store(false, Ordering::Release);
+                        }
                         if matches!(envelope, ControlEnvelope::Terminated { .. }) {
                             // No event may follow a termination envelope. Stop
                             // accepting work, cancel in-flight deliveries, and
@@ -1833,6 +1854,19 @@ mod tests {
         assert_eq!(watermark.current, None, "a hole still blocks the watermark");
         watermark.complete(first);
         assert_eq!(watermark.current.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn overload_queues_only_the_first_missing_position() {
+        let state = DeliveryState::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for position in 0..1000 {
+            state.enqueue_gap(&tx, || position.to_string());
+        }
+        assert!(matches!(rx.try_recv(), Ok(DeliveryJob::Control {
+            envelope: ControlEnvelope::Gap { cursor }, ..
+        }) if cursor == "0"));
+        assert!(rx.is_empty());
     }
 
     #[test]

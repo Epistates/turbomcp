@@ -9,12 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use turbomcp_core::{JsonRpcMessage, JsonRpcRequest, RequestContext};
-use turbomcp_ext_skills::{
-    CacheScope, EXTENSION_ID, RESOURCES_DIRECTORY_READ, SKILLS_GET, SKILLS_LIST, Skill,
-    SkillCatalog, SkillsExtension,
-};
-use turbomcp_server::{Extension, ExtensionRequest};
+use turbomcp_ext_skills::{EXTENSION_ID, RESOURCES_DIRECTORY_READ, SKILLS_GET, SKILLS_LIST, Skill};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -117,16 +112,23 @@ fn directory_fixtures_enforce_the_cache_envelope() {
     assert!(!validator("ReadResourceDirectoryResult").is_valid(&invalid));
 }
 
-fn catalog() -> SkillCatalog {
-    let frontmatter = json!({
-        "name": "refunds",
-        "description": "Process refunds",
-        "license": "Apache-2.0"
-    })
-    .as_object()
-    .unwrap()
-    .clone();
-    SkillCatalog::builder()
+#[cfg(feature = "server")]
+mod server {
+    use super::*;
+    use turbomcp_core::{JsonRpcMessage, JsonRpcRequest, RequestContext};
+    use turbomcp_ext_skills::{CacheScope, SkillCatalog, SkillsExtension};
+    use turbomcp_server::{Extension, ExtensionRequest};
+
+    fn catalog() -> SkillCatalog {
+        let frontmatter = json!({
+            "name": "refunds",
+            "description": "Process refunds",
+            "license": "Apache-2.0"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        SkillCatalog::builder()
         .skill(Skill::new("skill://refunds/SKILL.md", frontmatter))
         .file(
             "skill://refunds/SKILL.md",
@@ -139,49 +141,50 @@ fn catalog() -> SkillCatalog {
         )
         .build()
         .unwrap()
-}
+    }
 
-async fn dispatch(extension: &SkillsExtension, method: &str, params: Value) -> Value {
-    let request = ExtensionRequest::new(
-        JsonRpcRequest::new(1, method, Some(params)),
-        RequestContext::default(),
-    );
-    match extension.dispatch(request).await {
-        JsonRpcMessage::Response(response) => {
-            assert!(response.error.is_none(), "unexpected error: {response:?}");
-            response.result.unwrap()
+    async fn dispatch(extension: &SkillsExtension, method: &str, params: Value) -> Value {
+        let request = ExtensionRequest::new(
+            JsonRpcRequest::new(1, method, Some(params)),
+            RequestContext::default(),
+        );
+        match extension.dispatch(request).await {
+            JsonRpcMessage::Response(response) => {
+                assert!(response.error.is_none(), "unexpected error: {response:?}");
+                response.result.unwrap()
+            }
+            other => panic!("expected response, got {other:?}"),
         }
-        other => panic!("expected response, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn our_list_get_and_directory_results_validate() {
-    let extension = SkillsExtension::new(catalog())
-        .with_directory_read(true)
-        .with_cache(60_000, CacheScope::Private);
-
-    let listed = dispatch(&extension, SKILLS_LIST, json!({})).await;
-    assert_valid("ListSkillsResult", &listed);
-    for skill in listed["skills"].as_array().unwrap() {
-        assert_valid("Skill", skill);
     }
 
-    let got = dispatch(
-        &extension,
-        SKILLS_GET,
-        json!({ "uri": "skill://refunds/SKILL.md" }),
-    )
-    .await;
-    assert_valid("GetSkillResult", &got);
+    #[tokio::test]
+    async fn our_list_get_and_directory_results_validate() {
+        let extension = SkillsExtension::new(catalog())
+            .with_directory_read(true)
+            .with_cache(60_000, CacheScope::Private);
 
-    let directory = dispatch(
-        &extension,
-        RESOURCES_DIRECTORY_READ,
-        json!({ "uri": "skill://refunds" }),
-    )
-    .await;
-    assert_valid("ReadResourceDirectoryResult", &directory);
+        let listed = dispatch(&extension, SKILLS_LIST, json!({})).await;
+        assert_valid("ListSkillsResult", &listed);
+        for skill in listed["skills"].as_array().unwrap() {
+            assert_valid("Skill", skill);
+        }
+
+        let got = dispatch(
+            &extension,
+            SKILLS_GET,
+            json!({ "uri": "skill://refunds/SKILL.md" }),
+        )
+        .await;
+        assert_valid("GetSkillResult", &got);
+
+        let directory = dispatch(
+            &extension,
+            RESOURCES_DIRECTORY_READ,
+            json!({ "uri": "skill://refunds" }),
+        )
+        .await;
+        assert_valid("ReadResourceDirectoryResult", &directory);
+    }
 }
 
 #[test]

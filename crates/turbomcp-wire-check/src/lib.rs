@@ -10,13 +10,15 @@
 //!
 //! Only this side's output is checked. A test feeds in malformed input on
 //! purpose, and what the peer sends is the peer's business; what this side
-//! answers with is ours. A message the core schema does not define (an
-//! extension's method) is checked only for its envelope.
+//! answers with is ours. Known extension messages use pinned extension schemas.
+//! Unknown methods get envelope validation.
 //!
 //! The schemas are the ones `turbomcp-protocol`'s types are generated from,
 //! vendored and drift-checked by `just codegen`.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+mod extensions;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -82,13 +84,24 @@ impl Revision {
         let mut requests = HashMap::new();
         let mut notifications = HashMap::new();
         for (name, def) in root[defs_key].as_object().expect("definitions") {
-            let props = &def["properties"];
+            let props = def
+                .get("properties")
+                .or_else(|| {
+                    def["allOf"]
+                        .as_array()?
+                        .iter()
+                        .find_map(|part| part.get("properties"))
+                })
+                .unwrap_or(&Value::Null);
             let Some(method) = props["method"]["const"].as_str() else {
                 continue;
             };
             // A request has an `id`; an MRTR input request (no `id`) is not
             // something either side sends as a frame.
-            if name.ends_with("Request") && props.get("id").is_some() {
+            if name.ends_with("Request")
+                && (props.get("id").is_some()
+                    || def["allOf"][0]["$ref"] == "#/$defs/JSONRPCRequest")
+            {
                 requests.insert(method.to_owned(), name.clone());
             } else if name.ends_with("Notification") {
                 notifications.insert(method.to_owned(), name.clone());
@@ -208,7 +221,7 @@ pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Opt
             err.code
         );
     }
-    let problems = match message {
+    let mut problems = match message {
         JsonRpcMessage::Request(r) => rev
             .requests
             .get(&r.method)
@@ -240,14 +253,22 @@ pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Opt
                 .first_of(&["JSONRPCResultResponse", "JSONRPCResponse"])
                 .map(|def| rev.violations(def, &json))
                 .unwrap_or_default();
-            if let (Some(method), Some(result)) = (answering, json.get("result"))
-                && let Some(def) = rev.result_def(method, result)
-            {
-                problems.extend(rev.violations(&def, result));
+            if let (Some(method), Some(result)) = (answering, json.get("result")) {
+                if *version == ProtocolVersion::V2026_07_28
+                    && method == "tools/call"
+                    && result["resultType"] == "task"
+                {
+                    problems.extend(extensions::task_result(result));
+                } else if let Some(def) = rev.result_def(method, result) {
+                    problems.extend(rev.violations(&def, result));
+                }
             }
             problems
         }
     };
+    if *version == ProtocolVersion::V2026_07_28 {
+        problems.extend(extensions::violations(&json, answering));
+    }
     assert!(
         problems.is_empty(),
         "{version} message violates the schema{}:\n  {}\nmessage: {json:#}",
@@ -619,7 +640,31 @@ mod tests {
     }
 
     #[test]
-    fn an_extension_method_is_checked_for_its_envelope_only() {
+    #[should_panic(expected = "CreateTaskResult")]
+    fn a_task_handle_requires_more_than_a_discriminator() {
+        check(
+            &V0728,
+            &result(json!({"resultType":"task"})),
+            Some("tools/call"),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "PollEventsRequest")]
+    fn zero_event_limit_is_rejected_by_the_pinned_schema() {
+        let call = JsonRpcRequest::new(
+            1,
+            "events/poll",
+            Some(json!({
+                "name":"deploys", "arguments":{}, "maxEvents":0,
+                "_meta":{(super::VERSION_KEY):"2026-07-28"}
+            })),
+        );
+        check(&V0728, &call.into(), None);
+    }
+
+    #[test]
+    fn an_unknown_extension_method_is_checked_for_its_envelope_only() {
         let call = JsonRpcRequest::new(1, "io.example/whatever", Some(json!({ "any": 1 })));
         check(&V0728, &call.into(), None);
     }

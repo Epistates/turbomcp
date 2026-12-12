@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading from 4.0.0-beta.4
 
+- **Events polling requires a positive page size.** Both
+  `PollParams::max_events` and `PollContext::max_events` now use
+  `Option<NonZeroUsize>`. Use `None` for the default. Validate user-supplied
+  limits before setting them. Zero is invalid on the wire.
+- **Events push streams bound pending delivery to 128 items.** Drain buffered
+  items and handle `EventStreamItem::Failed` on overflow. Save the cursor
+  after processing each item to resume safely. The standalone
+  `schema-validation` feature now exposes `EventType::compile_schemas`.
+
 - **Internal errors are masked by default.** A client now gets
   `internal error (ref: <id>; details in the server log)`, and the text goes
   to `tracing`. Install a subscriber (on stderr for a stdio server) to read
