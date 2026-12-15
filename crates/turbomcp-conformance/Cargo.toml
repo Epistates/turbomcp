@@ -31,9 +31,16 @@ publish = false
 name = "conformance-client"
 path = "src/bin/conformance_client.rs"
 
+# The same `Everything` server the server suite runs in-process, as a
+# standalone process on a fixed port, for tools that need a URL to an
+# already-running server (the harness's `tier-check`).
+[[bin]]
+name = "conformance-server"
+path = "src/bin/conformance_server.rs"
+
 [dependencies]
-turbomcp = { path = "../turbomcp", features = ["http", "client", "client-oauth"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+turbomcp = { path = "../turbomcp", features = ["http", "client", "client-oauth", "ext-tasks"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The auth scenarios need the authorization redirect *without* following it:
@@ -44,10 +51,10 @@ serde_json = "1"
 # the `OAuthClient` this hands its client to is built against that one.
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 
+schemars = "1"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "time", "io-util"] }
-schemars = "1"
-base64 = "0.23"
 
 [lints.clippy]
 missing_errors_doc = "warn"

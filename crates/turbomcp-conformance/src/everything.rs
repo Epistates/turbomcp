@@ -7,16 +7,20 @@
 //! prompt named `test_simple_prompt`. By default TurboMCP derives the wire name
 //! of a `#[tool]` / `#[prompt]` from the method identifier (with optional
 //! `name = "..."` overrides), so these methods are named to match what the
-//! scenarios expect. Capabilities are derived from the markers present; `logging` is
-//! opted in explicitly by the harness driver via `ServerBuilder::with_logging`.
+//! scenarios expect. Capabilities are derived from the markers present; [`serve`]
+//! opts in to `logging` with `ServerBuilder::with_logging`.
 #![allow(clippy::unused_async, non_snake_case)]
 
-use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+use turbomcp::ext_tasks::TasksExtension;
+use turbomcp::http::{Http, HttpConfig};
 use turbomcp::prelude::*;
-use turbomcp::{Audio, Image, Json};
+use turbomcp::{Audio, CancellationToken, Image, Json};
 
 /// A one-turn sampling conversation: the shape every sampling scenario here
 /// asks for.
@@ -621,6 +625,135 @@ impl Everything {
         Ok(format!("region={region}"))
     }
 
+    // ---- SEP-2663 Tasks extension (scored on 2026-07-28) ---------------------
+    //
+    // The fixtures the harness's `tasks-*` scenarios name. [`serve`] installs
+    // the `TasksExtension`; a tool becomes a task when it says it can.
+
+    /// Sync-only: never runs as a task.
+    #[tool(description = "Greet someone (sync only)")]
+    async fn greet(&self, name: String) -> McpResult<String> {
+        Ok(format!("Hello, {name}!"))
+    }
+
+    /// Sleeps `seconds` (0 for the immediate path), then answers.
+    #[tool(task, description = "Sleep for `seconds`, then return")]
+    async fn slow_compute(&self, seconds: u64, label: Option<String>) -> McpResult<String> {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        Ok(format!(
+            "computed after {seconds}s{}",
+            label.map(|l| format!(" ({l})")).unwrap_or_default()
+        ))
+    }
+
+    /// Runs only as a task; reports a tool execution error after about 1 s.
+    #[tool(task = "required", description = "Always fails with a tool error")]
+    async fn failing_job(&self) -> McpResult<String> {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Err(McpError::tool_execution_failed(
+            "failing_job",
+            "intentional tool failure",
+        ))
+    }
+
+    /// Panics, so the task ends `failed` with an error rather than
+    /// `completed` with `isError` (an error a tool returns is a tool error).
+    #[tool(task, description = "Fails with a protocol-level error")]
+    async fn protocol_error_job(&self) -> McpResult<String> {
+        panic!("intentional protocol failure")
+    }
+
+    /// Asks for one confirmation, then completes.
+    #[tool(task, description = "Ask for confirmation, then delete")]
+    async fn confirm_delete(
+        &self,
+        ctx: &CallToolContext,
+        filename: Option<String>,
+    ) -> McpResult<String> {
+        let outcome = ctx
+            .client
+            .elicit(
+                "confirm",
+                neutral::ElicitParams::new(
+                    "Delete the item?",
+                    json!({
+                        "type": "object",
+                        "properties": { "confirm": { "type": "boolean" } },
+                        "required": ["confirm"],
+                    }),
+                ),
+            )
+            .await?;
+        let confirmed = outcome
+            .content
+            .get("confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let filename = filename.as_deref().unwrap_or("the item");
+        Ok(if confirmed {
+            format!("deleted {filename}")
+        } else {
+            format!("kept {filename}")
+        })
+    }
+
+    /// Asks two questions at once, so two input requests are pending together.
+    #[tool(task, description = "Ask two questions in parallel")]
+    async fn multi_input(&self, ctx: &CallToolContext) -> McpResult<String> {
+        let ask = |key: &'static str, message: &'static str| {
+            ctx.client.elicit(
+                key,
+                neutral::ElicitParams::new(
+                    message,
+                    json!({
+                        "type": "object",
+                        "properties": { "value": { "type": "string" } },
+                        "required": ["value"],
+                    }),
+                ),
+            )
+        };
+        let (first, second) =
+            tokio::join!(ask("first", "First value?"), ask("second", "Second value?"));
+        let value = |outcome: neutral::ElicitOutcome| {
+            outcome
+                .content
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok(format!("{} and {}", value(first?), value(second?)))
+    }
+
+    /// Asks for a name, then finishes as a task whose result contains it.
+    #[tool(
+        task = "required",
+        description = "Ask for a name, then finish as a task"
+    )]
+    async fn test_tool_with_task(&self, ctx: &CallToolContext) -> McpResult<String> {
+        let outcome = ctx
+            .client
+            .elicit(
+                "user_name",
+                neutral::ElicitParams::new(
+                    "What is your name?",
+                    json!({
+                        "type": "object",
+                        "properties": { "name": { "type": "string" } },
+                        "required": ["name"],
+                    }),
+                ),
+            )
+            .await?;
+        let name = outcome
+            .content
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("world");
+        Ok(format!("Hello, {name}!"))
+    }
+
     // ---- resources (URIs are load-bearing) ----------------------------------
 
     /// A static text resource.
@@ -744,10 +877,48 @@ impl Everything {
     }
 }
 
-/// Decode a base64 fixture (used in tests to sanity-check the constants).
-#[allow(dead_code)]
-pub fn decode_b64(s: &str) -> Vec<u8> {
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .expect("valid base64 fixture")
+/// Serve [`Everything`] over Streamable HTTP on `listener` until `shutdown`
+/// fires, the way the conformance harness expects to find it.
+///
+/// The `Origin` and `Host` allowlists are pinned to the listener's real
+/// `host:port`, so the DNS-rebinding scenario's spoofed `evil.example.com` is
+/// refused (4xx) while the harness's own `127.0.0.1:<port>` requests pass. The
+/// SDK client sends no `Origin`, and an absent one is allowed, so ordinary
+/// scenarios are unaffected. `with_logging` advertises the `logging`
+/// capability and answers `logging/setLevel`. Every 200 ms the server
+/// publishes tools and prompts `list_changed`, which the subscription
+/// scenarios wait for.
+///
+/// # Errors
+///
+/// The listener's address can't be read, or the server stops with an error.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    shutdown: CancellationToken,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let authority = listener.local_addr()?.to_string();
+    let config = HttpConfig::new()
+        .with_shutdown(shutdown)
+        .with_allowed_origin(format!("http://{authority}"))
+        .with_allowed_host(authority);
+    let server = turbomcp::Server::new(
+        Everything
+            .into_server()
+            .with_logging()
+            .with_extension(Arc::new(TasksExtension::new()))
+            .build(),
+    );
+    let notifier = server.notifier();
+    let serving = server.serve(Http::listener(listener).with_config(config));
+    tokio::pin!(serving);
+    let mut changes = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            result = &mut serving => return result.map_err(Into::into),
+            _ = changes.tick() => {
+                notifier.tools_list_changed();
+                notifier.prompts_list_changed();
+            }
+        }
+    }
 }

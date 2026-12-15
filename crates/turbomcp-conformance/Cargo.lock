@@ -2693,6 +2693,7 @@ dependencies = [
  "turbomcp-client",
  "turbomcp-core",
  "turbomcp-ext-events",
+ "turbomcp-ext-tasks",
  "turbomcp-macros",
  "turbomcp-protocol",
  "turbomcp-proxy",
@@ -2755,7 +2756,6 @@ dependencies = [
 name = "turbomcp-conformance"
 version = "4.0.0-beta.4"
 dependencies = [
- "base64",
  "reqwest",
  "schemars",
  "serde",
@@ -2789,6 +2789,22 @@ dependencies = [
  "thiserror",
  "time",
  "turbomcp-core",
+]
+
+[[package]]
+name = "turbomcp-ext-tasks"
+version = "4.0.0-beta.4"
+dependencies = [
+ "async-trait",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "turbomcp-core",
+ "turbomcp-protocol",
+ "turbomcp-server",
+ "turbomcp-service",
 ]
 
 [[package]]

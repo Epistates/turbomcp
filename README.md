@@ -14,8 +14,9 @@ zero-boilerplate surface and strict spec compliance as a feature.
 > `2026-07-28`, with the official SDKs: tool calls with the Rust, TypeScript,
 > Python and Go SDKs, resources and prompts with the Rust SDK, and elicitation,
 > progress and cancellation with the TypeScript SDK. Both halves are scored against the official MCP conformance
-> suite: 232 successful server assertions and 534 distinct successful client
-> scenario/check pairs using pinned client fixture corrections, with zero failures, skips, or warnings. All three advertised revisions (`2025-06-18`, `2025-11-25`,
+> suite: 274 successful server assertions, Tasks extension included, and 534
+> distinct successful client scenario/check pairs using pinned client fixture
+> corrections, with zero failures, skips, or warnings. All three advertised revisions (`2025-06-18`, `2025-11-25`,
 > `2026-07-28`) are dated and frozen; `2026-07-28` is generated from the
 > released `schema/2026-07-28/`, not the RC.
 > **Found something broken or unergonomic? Please open an issue.**
@@ -149,7 +150,8 @@ Compliance is tested, not asserted:
 - **Official conformance suite, both halves** — the
   `@modelcontextprotocol/conformance` harness runs in both directions on both
   scored revisions. As the *server*, it drives a full-featured TurboMCP server
-  over Streamable HTTP: **237 checks, 232 pass, 0 fail, 5 informational**. As the
+  over Streamable HTTP: **279 checks, 274 pass, 0 fail, 5 informational**,
+  including eight of the Tasks extension's scenarios on `2026-07-28`. As the
   *client*, it stands up a deliberately awkward mock server per scenario and
   referees what our client did on the wire: **534 distinct successful scenario/check pairs, 0 failures**, including the
   OAuth scenarios through the public `OAuthSession` coordinator. The client gate

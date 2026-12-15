@@ -9,7 +9,8 @@
 //!   `conformance-client` binary against a mock server per scenario.
 //!
 //! [`harness`] is what they share: the pinned package, the results parser, and
-//! the baseline scoring. It is `exclude`d from the parent workspace so the Node
+//! the baseline scoring. [`everything`] is the server the server suite scores,
+//! which the `conformance-server` binary also runs on a fixed port. It is `exclude`d from the parent workspace so the Node
 //! dependency never touches the main lockfile/gate; run it on its own:
 //!
 //! ```text
@@ -17,4 +18,5 @@
 //! cd crates/turbomcp-conformance && cargo test        # skips without bunx
 //! ```
 
+pub mod everything;
 pub mod harness;
