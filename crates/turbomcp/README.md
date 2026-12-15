@@ -11,7 +11,7 @@ parts you'd otherwise build yourself are already here: OAuth, OpenTelemetry,
 `tower` middleware, composition, per-caller visibility and a gateway. The
 client half ships too.
 
-> **`4.0.0-rc.1` is the release candidate for 4.0.0.** Until 4.0.0, the API
+> **`4.0.0-rc.2` is the release candidate for 4.0.0.** Until 4.0.0, the API
 > changes only to fix a defect. It's a ground-up rewrite; the stable line is
 > `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP
 > conformance suite with zero failures, and interoperate in both directions
@@ -100,7 +100,7 @@ latest stable 3.x.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.0-rc.1"
+turbomcp = "4.0.0-rc.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

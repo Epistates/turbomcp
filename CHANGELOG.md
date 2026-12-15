@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0-rc.2] - 2026-12-15
+
+The second release candidate for 4.0.0. A tool's errors now always reach the
+model as an `isError` result, the client connects to servers on `2025-03-26`
+and `2024-11-05`, and handlers can read their request's `id`, check what the
+client declared, and amend every tool of a server or composite in one place.
+Read **Changed** and the first two **Fixed** entries before upgrading from
+4.0.0-rc.1.
+
 ### Changed
 
 - **A tool error with data is still a tool error.** A `#[tool]` that

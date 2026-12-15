@@ -166,7 +166,7 @@ picks the stable 3.x line):
 
 ```toml
 [dependencies]
-turbomcp = "4.0.0-rc.1"
+turbomcp = "4.0.0-rc.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -183,7 +183,7 @@ Then:
 
 ## Status
 
-`4.0.0-rc.1` is the release candidate for 4.0.0. Until 4.0.0, the API changes
+`4.0.0-rc.2` is the release candidate for 4.0.0. Until 4.0.0, the API changes
 only to fix a defect. It's a ground-up rewrite; the stable line is `3.x`, and
 [`MIGRATION.md`](crates/turbomcp/MIGRATION.md) covers moving from v3, where
 the common macro surface stays source-compatible. Edition 2024, MSRV 1.95.

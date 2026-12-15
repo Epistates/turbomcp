@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-auth"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "base64",
  "futures",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-client"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-core"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "bytes",
  "serde",
@@ -2827,7 +2827,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-server"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -2870,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-service"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "base64",
  "futures",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-telemetry"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "getrandom 0.4.3",
  "hmac",
@@ -2910,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-transport-http"
-version = "4.0.0-rc.1"
+version = "4.0.0-rc.2"
 dependencies = [
  "async-trait",
  "axum",
