@@ -202,6 +202,136 @@ async fn a_refreshed_token_applies_without_reconnecting() {
     server.abort();
 }
 
+/// Serve the recording mock on an ephemeral port.
+async fn serve_mock() -> (SocketAddr, Seen, tokio::task::JoinHandle<()>) {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mcp", post(mock_post).get(mock_get).delete(mock_delete))
+        .with_state(Arc::clone(&seen));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, seen, server)
+}
+
+fn authorization(value: &str) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(value).unwrap(),
+    );
+    headers
+}
+
+/// A server that doesn't take bearer tokens gets its own scheme, given as an
+/// `Authorization` header, on every request kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authorization_header_of_any_scheme_reaches_every_request_kind() {
+    let (addr, seen, server) = serve_mock().await;
+    let transport = turbomcp::client::HttpClientTransport::new(format!("http://{addr}/mcp"))
+        .expect("build transport")
+        .with_headers(authorization("Token key-123"))
+        .expect("an Authorization header is accepted");
+    let client = ClientBuilder::new("header-auth-test", "1.0.0")
+        .with_elicitation(Silent)
+        .with_connect_mode(ConnectMode::Stateful)
+        .connect(transport)
+        .await
+        .expect("handshake");
+    let _ = client.list_tools().await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let seen = seen.lock().unwrap().clone();
+    for method in ["POST", "GET", "DELETE"] {
+        let observed: Vec<&Option<String>> = seen
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, v)| v)
+            .collect();
+        assert!(
+            !observed.is_empty(),
+            "no {method} reached the server; saw {seen:?}"
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|v| v.as_deref() == Some("Token key-123")),
+            "a {method} went out without the header: {observed:?}",
+        );
+    }
+    server.abort();
+}
+
+/// A bearer source replaces the header on the requests it authorizes, so
+/// the two never both go out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bearer_source_replaces_an_authorization_header() {
+    let (addr, seen, server) = serve_mock().await;
+    let transport = turbomcp::client::HttpClientTransport::new(format!("http://{addr}/mcp"))
+        .expect("build transport")
+        .with_headers(authorization("Basic dXNlcjpwYXNz"))
+        .expect("an Authorization header is accepted")
+        .with_bearer("token-abc");
+    let client = ClientBuilder::new("header-auth-test", "1.0.0")
+        .with_elicitation(Silent)
+        .with_connect_mode(ConnectMode::Stateful)
+        .connect(transport)
+        .await
+        .expect("handshake");
+    let _ = client.list_tools().await;
+    let posts: Vec<Option<String>> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "POST")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert!(!posts.is_empty());
+    assert!(
+        posts
+            .iter()
+            .all(|v| v.as_deref() == Some("Bearer token-abc")),
+        "{posts:?}"
+    );
+    drop(client);
+    server.abort();
+}
+
+/// An `Authorization` header is a credential: like a bearer token it isn't
+/// sent over cleartext `http` to another machine unless that's allowed.
+#[tokio::test]
+async fn an_authorization_header_is_refused_over_cleartext_to_another_host() {
+    let transport = turbomcp::client::HttpClientTransport::new("http://mcp.example.invalid/mcp")
+        .expect("build transport")
+        .with_headers(authorization("Basic dXNlcjpwYXNz"))
+        .expect("an Authorization header is accepted");
+    let error = ClientBuilder::new("header-auth-test", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .connect(transport)
+        .await
+        .expect_err("the credential must not go out in cleartext");
+    assert!(
+        matches!(error, turbomcp::client::ClientError::Transport(_)),
+        "refused for the wrong reason: {error}"
+    );
+    assert!(error.to_string().contains("cleartext"), "{error}");
+}
+
+/// `Mcp-*` headers stay the transport's own.
+#[test]
+fn a_protocol_header_is_still_refused() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("mcp-session-id", "forged".parse().unwrap());
+    let refused = turbomcp::client::HttpClientTransport::new("http://127.0.0.1:1/mcp")
+        .expect("build transport")
+        .with_headers(headers);
+    assert!(refused.is_err());
+}
 /// A bearer token isn't sent over cleartext `http` to another machine, and
 /// the caller is told why rather than only that the connection closed.
 #[tokio::test]
