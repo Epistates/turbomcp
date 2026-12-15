@@ -605,7 +605,7 @@ impl Composite {
         CompositeServer {
             inner: Arc::new(self),
             watches: Arc::default(),
-            renamed: moka::sync::Cache::new(RENAMED_TOOLS),
+            renamed: crate::catalog::DerivedTools::new(),
         }
     }
 
@@ -661,19 +661,10 @@ pub struct CompositeServer {
     /// The mount (its index) each subscriber's watch of a URI went to, so
     /// its unwatch goes there too, whatever the mounts list by then.
     watches: Arc<parking_lot::Mutex<std::collections::HashMap<(Subscriber, String), usize>>>,
-    /// Each prefixed tool as last renamed, by its composed name, with the
-    /// mount's own definition it was renamed from. See [`Self::renamed`].
-    renamed: moka::sync::Cache<String, Arc<RenamedTool>>,
+    /// Each prefixed tool as last renamed, by its composed name. See
+    /// [`Self::renamed`].
+    renamed: crate::catalog::DerivedTools,
 }
-
-/// A prefixed mount's tool under its composed name, and the mount's own
-/// definition it was copied from, held weakly: while that is alive its
-/// address can't be reused, so a pointer match means the same definition.
-type RenamedTool = (std::sync::Weak<neutral::Tool>, Arc<neutral::Tool>);
-
-/// How many renamed tools a composite keeps: as many as the dispatcher's
-/// validator cache keeps compiled schemas, which they exist to hit.
-const RENAMED_TOOLS: u64 = crate::catalog::DEFAULT_SCHEMA_CACHE;
 
 impl std::fmt::Debug for CompositeServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1273,22 +1264,14 @@ impl CompositeServer {
 impl CompositeServer {
     /// `tool`, a prefixed mount's own definition, under its composed `name`:
     /// the copy made the last time, while the mount still hands out the same
-    /// definition. Each call through a prefixed mount used to make a fresh
-    /// copy, which missed the dispatcher's validator cache (keyed by the
-    /// tool's `Arc`) and had it find the compiled schema by hashing the
-    /// whole schema instead.
+    /// definition, so a call through a prefixed mount keeps hitting the
+    /// dispatcher's validator cache.
     fn renamed(&self, tool: &Arc<neutral::Tool>, name: String) -> Arc<neutral::Tool> {
-        if let Some(kept) = self.renamed.get(&name)
-            && kept.0.upgrade().is_some_and(|own| Arc::ptr_eq(&own, tool))
-        {
-            return Arc::clone(&kept.1);
-        }
-        let mut copy = neutral::Tool::clone(tool);
-        copy.name.clone_from(&name);
-        let copy = Arc::new(copy);
-        self.renamed
-            .insert(name, Arc::new((Arc::downgrade(tool), Arc::clone(&copy))));
-        copy
+        self.renamed.get_or_derive(name.clone(), tool, |own| {
+            let mut copy = own.clone();
+            copy.name = name;
+            copy
+        })
     }
 }
 
