@@ -39,7 +39,7 @@ them out.
 
 | Line | Branch | Status |
 |---|---|---|
-| `4.x` | `main` | Prerelease (`4.0.0-beta.x`). API frozen except for defects. |
+| `4.x` | `main` | Release candidate (`4.0.0-rc.x`). API frozen except for defects. |
 | `3.x` | `v3.x` | Stable. Fixes and backward-compatible additions. |
 
 `3.x` is maintained for bug fixes and low-risk additions. It will get security

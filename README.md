@@ -8,7 +8,8 @@ A ground-up Rust SDK for the [Model Context Protocol](https://modelcontextprotoc
 both halves of the protocol, server **and** client — with a macro-driven,
 zero-boilerplate surface and strict spec compliance as a feature.
 
-> **Status: `4.0.0-beta.4` — the API we intend to ship as `4.0.0`.** v4 is a
+> **Status: `4.0.0-rc.1` — the release candidate for `4.0.0`.** Until
+> `4.0.0`, only defect fixes change the API. v4 is a
 > from-scratch rewrite of TurboMCP; the stable line is `3.x`. Edition 2024,
 > MSRV 1.95. It interoperates in both directions, on `2025-11-25` and
 > `2026-07-28`, with the official SDKs: tool calls with the Rust, TypeScript,
@@ -84,7 +85,7 @@ latest stable 3.x.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.0-beta.4"
+turbomcp = "4.0.0-rc.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

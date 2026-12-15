@@ -4,7 +4,8 @@ A ground-up Rust SDK for the [Model Context Protocol](https://modelcontextprotoc
 both halves of the protocol — server **and** client — with a macro-driven,
 zero-boilerplate surface and strict spec compliance as a feature.
 
-> **Status: `4.0.0-beta.4` — the API we intend to ship as `4.0.0`.** A
+> **Status: `4.0.0-rc.1` — the release candidate for `4.0.0`.** Until
+> `4.0.0`, only defect fixes change the API. A
 > ground-up rewrite of `turbomcp` for the v4 major version; the stable line is
 > `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP conformance
 > suite with zero failures, skips, or warnings using pinned client fixture
@@ -106,7 +107,7 @@ latest stable 3.x.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.0-beta.4"
+turbomcp = "4.0.0-rc.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0-rc.1] - 2026-12-15
+
+The release candidate for 4.0.0. It consolidates the public API: facade
+features each name one role, client calls return awaitable request builders,
+fallible configuration and credential stores return `Result`, and MCP Apps,
+Agent Skills and Events arrive as optional extensions outside the 4.0
+compatibility promise. Between this release and 4.0.0 the API changes only
+to fix a defect, and each such change is called out here.
+
 ### Upgrading from 4.0.0-beta.4
 
 - **Events polling requires a positive page size.** Both
