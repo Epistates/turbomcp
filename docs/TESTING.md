@@ -5,6 +5,11 @@ client/server tests alone does not establish MCP compliance. Supported revisions
 are 2025-06-18, 2025-11-25, and 2026-07-28. The rmcp suite exercises all
 three in both directions. The external conformance harness scores the latter two.
 
+The client also connects to `2025-03-26` and `2024-11-05` servers. `turbomcp-client`'s
+`older_servers` tests drive it against scripted servers on both, with every frame it
+sends checked against that revision's schema, and `schema_instances` round-trips every
+definition of both schemas through the generated types.
+
 | Critical area | Executable evidence |
 | --- | --- |
 | JSON-RPC malformed envelopes and null response fidelity | core `jsonrpc` unit tests, codec tests, codec/differential fuzz targets |

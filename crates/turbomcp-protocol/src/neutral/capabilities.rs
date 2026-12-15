@@ -219,7 +219,7 @@ impl ClientCapabilities {
         // their schema cannot express.
         let sub_capabilities = version.supports_url_elicitation();
         let mut out = Map::new();
-        if let Some(e) = self.elicitation {
+        if let Some(e) = self.elicitation.filter(|_| version.supports_elicitation()) {
             let mut o = Map::new();
             if sub_capabilities {
                 if e.form {

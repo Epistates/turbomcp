@@ -454,9 +454,10 @@ pub(super) async fn pump(
                 Ok(())
             };
         }
-        let mut frame: JsonRpcMessage =
-            serde_json::from_str(&text).map_err(|e| format!("json decode failed: {e}"))?;
-        learn_negotiated_version(shared, &msg, &frame);
+        let mut frames = frames(&text).map_err(|e| format!("json decode failed: {e}"))?;
+        for frame in &frames {
+            learn_negotiated_version(shared, &msg, frame);
+        }
         if stateful && is_initialize {
             ensure_listening(shared).await;
         }
@@ -466,16 +467,25 @@ pub(super) async fn pump(
         // for an answer this POST will never carry.
         let mut unanswered = false;
         if let JsonRpcMessage::Request(q) = &msg {
-            match &mut frame {
-                JsonRpcMessage::Response(r) if r.id.as_ref() == Some(&q.id) => {}
-                JsonRpcMessage::Response(r) if r.id.is_none() && r.error.is_some() => {
-                    r.id = Some(q.id.clone());
+            let answer = frames.iter_mut().find_map(|frame| match frame {
+                JsonRpcMessage::Response(r)
+                    if r.id.as_ref() == Some(&q.id) || (r.id.is_none() && r.error.is_some()) =>
+                {
+                    Some(r)
                 }
-                _ => unanswered = true,
+                _ => None,
+            });
+            match answer {
+                Some(r) => {
+                    r.id.get_or_insert_with(|| q.id.clone());
+                }
+                None => unanswered = true,
             }
         }
         slot.take();
-        shared.deliver(frame, None).await;
+        for frame in frames {
+            shared.deliver(frame, None).await;
+        }
         if unanswered {
             return Err(PumpFailure::Failed(
                 "the server's JSON answer was not this request's response".into(),
@@ -483,6 +493,17 @@ pub(super) async fn pump(
         }
     }
     Ok(())
+}
+
+/// The messages in one body or event: one message, or the members of a
+/// JSON-RPC batch. Only a `2025-03-26` server sends a batch, and its clients
+/// "MUST support receiving" them; a later one never does.
+fn frames(text: &str) -> Result<Vec<JsonRpcMessage>, serde_json::Error> {
+    if text.trim_start().starts_with('[') {
+        serde_json::from_str(text)
+    } else {
+        serde_json::from_str(text).map(|frame| vec![frame])
+    }
 }
 
 /// Record the version an `initialize` answer negotiated. It is the one frame
@@ -582,23 +603,30 @@ pub(super) async fn pump_sse(
             // A message got through: the stream works again. (The priming
             // event every resumed stream opens with, empty, proves nothing.)
             resume_failures = 0;
-            let frame: JsonRpcMessage = serde_json::from_str(&event.data)
-                .map_err(|e| format!("sse frame decode failed: {e}"))?;
-            let finished = matches!(&frame, JsonRpcMessage::Response(r)
-                if matches!(request, JsonRpcMessage::Request(q) if r.id.as_ref() == Some(&q.id)));
-            if finished {
-                learn_negotiated_version(shared, request, &frame);
-                if open_stream_on_answer {
-                    ensure_listening(shared).await;
+            let frames =
+                frames(&event.data).map_err(|e| format!("sse frame decode failed: {e}"))?;
+            let mut finished = false;
+            for frame in frames {
+                let answers = matches!(&frame, JsonRpcMessage::Response(r)
+                    if matches!(request, JsonRpcMessage::Request(q) if r.id.as_ref() == Some(&q.id)));
+                if answers {
+                    finished = true;
+                    learn_negotiated_version(shared, request, &frame);
+                    if open_stream_on_answer {
+                        ensure_listening(shared).await;
+                    }
+                    slot.take();
                 }
-                slot.take();
+                // SEP-2260: what arrives on a request's stream belongs to it.
+                let related = match request {
+                    JsonRpcMessage::Request(q) => Some(q.id.clone()),
+                    _ => None,
+                };
+                if !shared.deliver(frame, related).await {
+                    return Ok(());
+                }
             }
-            // SEP-2260: what arrives on a request's stream belongs to it.
-            let related = match request {
-                JsonRpcMessage::Request(q) => Some(q.id.clone()),
-                _ => None,
-            };
-            if !shared.deliver(frame, related).await || finished {
+            if finished {
                 return Ok(());
             }
         }

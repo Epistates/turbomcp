@@ -149,9 +149,10 @@ servers or a remote one behind one endpoint, different callers seeing
 different tools, or the Events extension. It's also the shortest path from a
 plain async function to a served tool.
 
-**Reach for rmcp** when you need the older `2024-11-05` or `2025-03-26`
-revisions, which TurboMCP doesn't serve, or you'd rather build on the SDK
-maintained in the `modelcontextprotocol` organization.
+**Reach for rmcp** when your server has to serve the older `2024-11-05` or
+`2025-03-26` revisions (TurboMCP's client connects to servers on them, but its
+server doesn't speak them), or you'd rather build on the SDK maintained in the
+`modelcontextprotocol` organization.
 
 On speed the two are close. In our latest run at 64 concurrent callers,
 TurboMCP had higher throughput and rmcp a lower p99.

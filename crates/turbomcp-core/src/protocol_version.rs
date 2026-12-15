@@ -86,6 +86,19 @@ impl ProtocolVersion {
     /// `2025-03-26`). Ask this one when deciding what to negotiate.
     pub const SUPPORTED_STATEFUL: &'static [Self] = &[Self::V2025_06_18, Self::V2025_11_25];
 
+    /// The stateful revisions a client negotiates: [`SUPPORTED_STATEFUL`]
+    /// and the two before it, so a client can still reach a server that
+    /// predates `2025-06-18`. Servers serve only [`SUPPORTED_STATEFUL`]; a
+    /// newer client asks for one of those, so nothing is lost there.
+    ///
+    /// [`SUPPORTED_STATEFUL`]: Self::SUPPORTED_STATEFUL
+    pub const CLIENT_STATEFUL: &'static [Self] = &[
+        Self::V2024_11_05,
+        Self::V2025_03_26,
+        Self::V2025_06_18,
+        Self::V2025_11_25,
+    ];
+
     /// Whether this revision's model is the stateful one: an `initialize`
     /// handshake and per-session state. True of every published revision
     /// before `2026-07-28`, supported or not; see
@@ -116,6 +129,16 @@ impl ProtocolVersion {
     #[must_use]
     pub const fn has_core_tasks(&self) -> bool {
         matches!(self, Self::V2025_11_25)
+    }
+
+    /// Whether this revision includes elicitation at all (`2025-06-18`
+    /// onwards).
+    #[must_use]
+    pub const fn supports_elicitation(&self) -> bool {
+        matches!(
+            self,
+            Self::V2025_06_18 | Self::V2025_11_25 | Self::V2026_07_28
+        )
     }
 
     /// Whether this revision includes URL-mode elicitation (`2025-11-25` onwards).

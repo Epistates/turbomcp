@@ -528,6 +528,11 @@ async fn dispatch_server_request_inner(
 ) -> Result<Value, JsonRpcError> {
     let version = &ctx.protocol_version;
     match method {
+        // A revision before `2025-06-18` has no elicitation, so this client
+        // declared none there.
+        request::ELICITATION_CREATE if !version.supports_elicitation() => {
+            Err(not_supported(method))
+        }
         request::ELICITATION_CREATE => {
             let handler = handlers
                 .elicitation

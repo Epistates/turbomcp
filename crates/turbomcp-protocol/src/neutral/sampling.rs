@@ -976,11 +976,31 @@ fn sampling_block_wire(
 /// every other content position uses so a sampling block and a tool-result
 /// block cannot drift apart.
 fn content_block_wire(content: Content, version: &ProtocolVersion) -> Result<Value, SamplingError> {
+    use crate::v2024_11_05::convert::SamplingBlock as Block1105;
+    use crate::v2025_03_26::convert::SamplingBlock as Block0326;
+    let unsupported = || SamplingError::Unsupported {
+        feature: match &content {
+            Content::Audio { .. } => "audio content in a sampling message".into(),
+            _ => "an embedded resource or resource link in a sampling message".into(),
+        },
+        version: version.clone(),
+    };
+    let stepped = |content: Content| {
+        Block0326::from_block(v06::ContentBlock::from(legacy::ContentBlock::from(content)))
+    };
     let json = match version {
         ProtocolVersion::V2026_07_28 => serde_json::to_value(v0728::ContentBlock::from(content)),
         ProtocolVersion::V2025_06_18 => {
             serde_json::to_value(v06::ContentBlock::from(legacy::ContentBlock::from(content)))
         }
+        ProtocolVersion::V2025_03_26 => {
+            serde_json::to_value(stepped(content.clone()).ok_or_else(unsupported)?)
+        }
+        ProtocolVersion::V2024_11_05 => serde_json::to_value(
+            stepped(content.clone())
+                .and_then(Block1105::from_block)
+                .ok_or_else(unsupported)?,
+        ),
         _ => serde_json::to_value(legacy::ContentBlock::from(content)),
     };
     json.map_err(|e| SamplingError::Invalid(alloc::format!("content block is not JSON: {e}")))
