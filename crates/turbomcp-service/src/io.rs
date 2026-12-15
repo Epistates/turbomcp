@@ -82,6 +82,11 @@ pub struct LineTransport<R, W, C = DefaultCodec> {
     /// Set after an overlong line: skip to its newline before reading on. A
     /// field, not a local, so a `recv` dropped mid-skip resumes it.
     discarding: bool,
+    /// Whether a line holding a JSON-RPC batch is taken apart
+    /// ([`with_batches`](LineTransport::with_batches)).
+    batches: bool,
+    /// The members of a batch not handed out yet.
+    batched: std::collections::VecDeque<Result<JsonRpcMessage, InvalidFrame>>,
 }
 
 impl<R, W, C> core::fmt::Debug for LineTransport<R, W, C> {
@@ -248,7 +253,20 @@ impl<R, W, C: Codec> LineTransport<R, W, C> {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             write_timeout: None,
             discarding: false,
+            batches: false,
+            batched: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Take a line holding a JSON-RPC batch apart and receive its members one
+    /// at a time, for a client talking to a `2025-03-26` server: that
+    /// revision's clients "MUST support receiving JSON-RPC batches". Off by
+    /// default, so a server refuses a batch as every later revision says to.
+    /// Replies to a batch's requests go back one by one.
+    #[must_use]
+    pub fn with_batches(mut self) -> Self {
+        self.batches = true;
+        self
     }
 
     /// Cap a single inbound line at `max` bytes; a longer line is refused with
@@ -389,6 +407,9 @@ where
     /// `discarding` is a field so a dropped skip picks up where it left off.
     async fn recv(&mut self) -> Result<Option<JsonRpcMessage>, Self::Error> {
         loop {
+            if let Some(member) = self.batched.pop_front() {
+                return member.map(Some).map_err(StdioError::InvalidFrame);
+            }
             if self.discarding {
                 if !skip_line(&mut self.reader).await? {
                     return Ok(None);
@@ -413,6 +434,15 @@ where
                     // so one large frame doesn't pin multi-MiB capacity forever.
                     let decoded = match self.buf.trim_ascii() {
                         [] => None, // tolerate blank keep-alive lines
+                        trimmed if self.batches => {
+                            match turbomcp_core::codec::decode_batch(&self.codec, trimmed) {
+                                Some(members) => {
+                                    self.batched.extend(members);
+                                    None
+                                }
+                                None => Some(decode_message(&self.codec, trimmed)),
+                            }
+                        }
                         trimmed => Some(decode_message(&self.codec, trimmed)),
                     };
                     self.buf.clear();
@@ -653,6 +683,32 @@ mod tests {
             t.recv().await.unwrap(),
             Some(JsonRpcMessage::Request(_))
         ));
+    }
+
+    /// A batch is refused unless the transport opted in, and then each member
+    /// arrives as if it came alone, a bad one as its own error.
+    #[tokio::test]
+    async fn a_batch_is_taken_apart_only_when_asked() {
+        let line: &[u8] = b"[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"},7,{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n";
+        let mut refused = transport(line);
+        assert!(matches!(
+            refused.recv().await,
+            Err(StdioError::InvalidFrame(_))
+        ));
+        let mut taken = transport(line).with_batches();
+        assert!(matches!(
+            taken.recv().await.unwrap(),
+            Some(JsonRpcMessage::Notification(_))
+        ));
+        assert!(matches!(
+            taken.recv().await,
+            Err(StdioError::InvalidFrame(_))
+        ));
+        assert!(matches!(
+            taken.recv().await.unwrap(),
+            Some(JsonRpcMessage::Request(_))
+        ));
+        assert!(taken.recv().await.unwrap().is_none());
     }
 
     #[tokio::test]
