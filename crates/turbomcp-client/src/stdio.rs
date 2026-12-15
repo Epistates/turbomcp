@@ -56,7 +56,9 @@ pub async fn connect_child(
     // Owned from here, so a failed handshake (or a panic) kills it.
     let mut process = ServerProcess::new(child);
 
-    let transport = LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec);
+    // Batches only ever come from a `2025-03-26` server, whose clients must
+    // accept them; a later server never sends one.
+    let transport = LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec).with_batches();
     match builder.connect(transport).await {
         Ok(client) => Ok((client, process)),
         // The connection closed under the handshake: a server that died

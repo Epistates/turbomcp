@@ -110,6 +110,46 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
     }
 }
 
+/// Decode `bytes` as a JSON-RPC batch, one result per member, or `None` when
+/// `bytes` isn't a JSON array (decode it with [`decode_message`]).
+///
+/// Only `2025-03-26` has batches, and a client speaking it "MUST support
+/// receiving" them, so client transports opt in to this; servers refuse a
+/// batch as [`decode_message`] does. Each member is decoded as a message of
+/// its own, so one bad member is owed its own error and the rest still count.
+/// An empty batch is one Invalid Request.
+#[must_use]
+pub fn decode_batch<C: Codec>(
+    codec: &C,
+    bytes: &[u8],
+) -> Option<alloc::vec::Vec<Result<JsonRpcMessage, InvalidFrame>>> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.trim_ascii_start().first() != Some(&b'[') {
+        return None;
+    }
+    let members = match codec.decode::<alloc::vec::Vec<serde_json::Value>>(bytes) {
+        Ok(members) => members,
+        Err(error) => return Some(alloc::vec![Err(InvalidFrame::unparseable(error))]),
+    };
+    if members.is_empty() {
+        return Some(alloc::vec![Err(InvalidFrame {
+            id: None,
+            is_response: false,
+            code: crate::codes::INVALID_REQUEST,
+            message: "Invalid Request: an empty batch".into(),
+        })]);
+    }
+    Some(
+        members
+            .iter()
+            .map(|member| match codec.encode(member) {
+                Ok(encoded) => decode_message(codec, &encoded),
+                Err(error) => Err(InvalidFrame::unparseable(error)),
+            })
+            .collect(),
+    )
+}
+
 /// Lightweight single-pass classifier for a frame that failed
 /// [`JsonRpcMessage`] decoding. Skips all nested values with `ValidatedIgnored` so
 /// malformed frames never allocate a `serde_json::Value` DOM.
@@ -622,6 +662,32 @@ mod tests {
                 String::from_utf8_lossy(frame)
             );
         }
+    }
+
+    #[test]
+    fn a_batch_decodes_member_by_member() {
+        assert!(decode_batch(&SerdeJsonCodec, br#"{"jsonrpc":"2.0","method":"x"}"#).is_none());
+        let members = decode_batch(
+            &SerdeJsonCodec,
+            br#" [{"jsonrpc":"2.0","id":1,"method":"ping"},{"id":2},{"jsonrpc":"2.0","method":"n"}]"#,
+        )
+        .expect("an array is a batch");
+        assert_eq!(members.len(), 3);
+        assert!(matches!(members[0], Ok(JsonRpcMessage::Request(_))));
+        let bad = members[1].as_ref().unwrap_err();
+        assert_eq!(bad.code, crate::codes::INVALID_REQUEST);
+        assert_eq!(bad.id, Some(RequestId::Number(2)));
+        assert!(matches!(members[2], Ok(JsonRpcMessage::Notification(_))));
+        let empty = decode_batch(&SerdeJsonCodec, b"[]").unwrap();
+        assert_eq!(
+            empty[0].as_ref().unwrap_err().code,
+            crate::codes::INVALID_REQUEST
+        );
+        let broken = decode_batch(&SerdeJsonCodec, b"[{").unwrap();
+        assert_eq!(
+            broken[0].as_ref().unwrap_err().code,
+            crate::codes::PARSE_ERROR
+        );
     }
 
     #[test]

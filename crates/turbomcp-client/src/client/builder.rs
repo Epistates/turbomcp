@@ -532,7 +532,7 @@ impl ClientBuilder {
         // (one this client speaks, which `is_stateful` alone doesn't say).
         if listed
             .iter()
-            .any(|v| ProtocolVersion::SUPPORTED_STATEFUL.contains(v))
+            .any(|v| ProtocolVersion::CLIENT_STATEFUL.contains(v))
         {
             return Ok(None);
         }
@@ -606,7 +606,7 @@ impl ClientBuilder {
             .get("protocolVersion")
             .and_then(Value::as_str)
             .map_or_else(|| requested.clone(), ProtocolVersion::from_wire);
-        if !ProtocolVersion::SUPPORTED_STATEFUL.contains(&negotiated) {
+        if !ProtocolVersion::CLIENT_STATEFUL.contains(&negotiated) {
             return Err(ClientError::VersionNegotiation {
                 method: request::INITIALIZE.to_owned(),
                 requested,
@@ -661,7 +661,7 @@ pub(super) fn probe_error(error: ClientError) -> ClientResult<Option<Handshake>>
                 .unwrap_or_default();
             if supported
                 .iter()
-                .any(|v| ProtocolVersion::SUPPORTED_STATEFUL.contains(v))
+                .any(|v| ProtocolVersion::CLIENT_STATEFUL.contains(v))
             {
                 return Ok(None);
             }

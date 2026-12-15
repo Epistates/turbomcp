@@ -48,6 +48,14 @@ macro_rules! schema {
 static REVISIONS: LazyLock<Vec<(ProtocolVersion, Revision)>> = LazyLock::new(|| {
     vec![
         (
+            ProtocolVersion::V2024_11_05,
+            Revision::load(schema!("2024-11-05")),
+        ),
+        (
+            ProtocolVersion::V2025_03_26,
+            Revision::load(schema!("2025-03-26")),
+        ),
+        (
             ProtocolVersion::V2025_06_18,
             Revision::load(schema!("2025-06-18")),
         ),

@@ -10,6 +10,16 @@
 //!   [`ConnectMode`], modern `_meta` stamping, and the typed MCP API.
 //! - [`connect_child`] spawns a server subprocess and connects over its stdio.
 //!
+//! # Revisions
+//!
+//! The client negotiates every published revision. It asks a server for
+//! `2026-07-28` first and falls back to `initialize`, where it settles on
+//! whichever of `2025-11-25`, `2025-06-18`, `2025-03-26` or `2024-11-05` the
+//! server answers ([`ProtocolVersion::CLIENT_STATEFUL`]). On the two oldest
+//! it declares no elicitation, refuses an `elicitation/create`, renders what
+//! it sends in that revision's shapes (a `2024-11-05` server gets no audio),
+//! and takes a `2025-03-26` server's JSON-RPC batches apart.
+//!
 //! The client speaks to any [`Transport`]. The
 //! Streamable HTTP one is `turbomcp-transport-http`'s `HttpClientTransport`
 //! (feature `http-client`), next to the server half of the same protocol.

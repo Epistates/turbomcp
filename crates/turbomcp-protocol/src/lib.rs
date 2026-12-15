@@ -5,14 +5,17 @@
 //! revision per request.
 //! `neutral` is the stable contract.
 //!
-//! Under it sit three per-revision wire modules, `v2025_06_18`, `v2025_11_25`
-//! and `v2026_07_28`. Each one's `types` is **@generated** by
+//! Under it sit five per-revision wire modules, `v2024_11_05`, `v2025_03_26`,
+//! `v2025_06_18`, `v2025_11_25` and `v2026_07_28`. Each one's `types` is **@generated** by
 //! `turbomcp-codegen` from that revision's official schema. They are public
 //! because the other TurboMCP crates convert through them, but they are
 //! hidden from the docs and are not covered by semver: an upstream erratum or
 //! a codegen fix can change them in any release. Convert to and from them
 //! through the `From` impls on the `neutral` types.
 //!
+//! - `v2024_11_05` and `v2025_03_26`: the client's alone, for servers that
+//!   predate `2025-06-18`. Their conversions step down from `2025-06-18` for
+//!   what a client sends; a server never answers on them.
 //! - `v2025_06_18`: stateful; `2025-11-25` without Tasks, `icons` or URL
 //!   elicitation. Its conversions step down from the `2025-11-25` wire.
 //! - `v2025_11_25`: stateful: `initialize`, `ping`, `resources/subscribe`, and
@@ -62,6 +65,10 @@ pub mod neutral;
 pub mod server_card;
 // The generated wire modules: public for the other TurboMCP crates, hidden
 // and outside semver (see the crate docs).
+#[doc(hidden)]
+pub mod v2024_11_05;
+#[doc(hidden)]
+pub mod v2025_03_26;
 #[doc(hidden)]
 pub mod v2025_06_18;
 #[doc(hidden)]
