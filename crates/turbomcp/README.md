@@ -1,104 +1,96 @@
 # turbomcp
 
-A ground-up Rust SDK for the [Model Context Protocol](https://modelcontextprotocol.io),
-both halves of the protocol — server **and** client — with a macro-driven,
-zero-boilerplate surface and strict spec compliance as a feature.
+**The Rust toolkit for MCP servers you'd actually put in production.**
 
-> **Status: `4.0.0-rc.1` — the release candidate for `4.0.0`.** Until
-> `4.0.0`, only defect fixes change the API. A
-> ground-up rewrite of `turbomcp` for the v4 major version; the stable line is
-> `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP conformance
-> suite with zero failures, skips, or warnings using pinned client fixture
-> corrections. They interoperate in both directions, on `2025-11-25` and
-> `2026-07-28`, with the official SDKs: tool calls with the Rust (rmcp 3.x,
-> in-process), TypeScript, Python and Go SDKs (over Streamable HTTP),
-> resources and prompts with the Rust SDK, and elicitation, progress and
-> cancellation with the TypeScript SDK, verified in-repo. The Rust suite
-> also covers negotiation and tool calls in both directions on `2025-06-18`. All three
-> advertised revisions (`2025-06-18`, `2025-11-25`, `2026-07-28`) are dated and
-> frozen; `2026-07-28` is generated from the released `schema/2026-07-28/`,
-> not the RC.
+Write your tools as ordinary async functions. TurboMCP generates their
+schemas, works out what your server can do, and serves it on every current
+revision of the [Model Context Protocol](https://modelcontextprotocol.io)
+(`2025-06-18`, `2025-11-25` and the stateless `2026-07-28`) from the same
+code, over stdio, HTTP or WebSocket. When the server outgrows a laptop, the
+parts you'd otherwise build yourself are already here: OAuth, OpenTelemetry,
+`tower` middleware, composition, per-caller visibility and a gateway. The
+client half ships too.
 
-## What you get
+> **`4.0.0-rc.1` is the release candidate for 4.0.0.** Until 4.0.0, the API
+> changes only to fix a defect. It's a ground-up rewrite; the stable line is
+> `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP
+> conformance suite with zero failures, and interoperate in both directions
+> with the official Rust, TypeScript, Python and Go SDKs.
 
-- **One macro defines a server.** `#[server]` over an `impl` block turns
-  `#[tool]` / `#[resource]` / `#[prompt]` methods into a fully-wired MCP server.
-  The macro generates schema derivation code; schema values are initialized once at runtime and cloned for callers, and
-  the advertised capabilities are *derived* from which markers are present — they
-  can't drift from the implementation.
-- **Three protocol revisions, one handler.** The same server answers
-  `2025-06-18`, `2025-11-25`, and `2026-07-28`. Your handlers speak
-  version-neutral types; the version-specific wire shapes are conversions, not
-  signature changes — including dropping, per session, the fields a revision
-  predates. Pin the set with `#[server(protocols("2025-11-25", …))]`.
-- **Transports behind one builder.** stdio (default), Streamable HTTP (axum),
-  and WebSocket. `MyServer.run_stdio()`, or
+## Why TurboMCP
+
+- **You write the logic, the macro writes the protocol.** `#[server]` over an
+  `impl` block turns `#[tool]`, `#[resource]` and `#[prompt]` methods into a
+  full server. Schemas come from the signatures, and the advertised
+  capabilities are derived from the methods you actually wrote, so they can't
+  drift. Tool names are checked against the spec at compile time.
+- **One server, three protocol revisions.** Handlers see version-neutral
+  types; every wire shape is a generated, exhaustively checked conversion.
+  Clients upgrade on their own schedule and your code doesn't change. Pin the
+  set with `#[server(protocols("2025-11-25", …))]` if you need to.
+- **Transports behind one builder.** `MyServer.run_stdio()`, or
   `MyServer.into_server().layer(…).serve(Http::bind(addr))`: the runtime wires
   sessions, `DELETE` and graceful shutdown the same with or without
   middleware. WebSocket is a route on the HTTP endpoint, behind its guards:
   `HttpConfig::new().with_websocket(WebSocketConfig::new("/ws"))`.
-- **The client too.** A typed `Client` runs the handshake, negotiates the
-  version, and speaks the same neutral API, tested against the official SDKs'
-  servers. `call_tool` transparently drives task-shaped
-  results (including mid-task `input_required`) to completion. Giving up on a
-  call — `with_timeout(…)` elapsing, or your own `select!` dropping the future —
-  cancels it on the server rather than only locally, in whichever way the
-  transport defines: `notifications/cancelled` on stdio and WebSocket, closing
-  the request's stream on HTTP.
-- **Progressive disclosure.** `with_visibility(…)` decides per caller which
-  components exist — by tag, by the scopes a tool declares, or by any closure
-  you write. Hidden means *unreachable*, not merely unlisted, and refused
-  exactly as something that doesn't exist.
-- **Servers compose.** `Composite` serves several servers as one, and a mounted
-  server is an ordinary `#[server]` impl that knows nothing about being mounted.
-  `mount_flat` keeps a server's names exactly as they are — so a large server can
-  be split into focused ones without breaking any client — while `mount` puts one
-  under a prefix (`weather__forecast`) where namespacing is what you want. Mix
-  both; resource URIs are untouched either way, and capabilities are still
-  derived from what the mounts actually have.
-- **Middleware is `tower`.** The dispatcher *is* a `tower::Service<McpRequest>`,
-  so cross-cutting concerns are ordinary `Layer`s — one `call` for every method
-  under every transport; `ServiceBuilder` and layers that keep the seam's
-  types (`ConcurrencyLimit`) compose onto an MCP server unchanged, and
-  `TimeoutLayer` bounds requests with a proper JSON-RPC timeout answer
-  (`tower`'s own `Timeout` changes the error type). No hook list to keep in
-  sync with the protocol. When a rule is about *content* rather than frames, typed
-  interceptors (`ServerBuilder::with_interceptor`, `intercept::on_call_tool(…)`) see
-  the neutral params and result a handler sees, identical on every revision
-  and on every path a call takes (plain, task, multi-round-trip), so a
-  redaction written once can't be bypassed per tool.
-- **Production seams.** OAuth 2.1 on both halves (resource-server bearer
-  validation and the client auth-code + PKCE flow), identity-keyed rate
-  limiting, OpenTelemetry tracing + metrics, progress/logging, subscriptions,
-  response caching (SEP-2549), and bidirectional elicitation (MRTR) — each
+- **Auth and observability built in.** Bearer validation (JWKS or RFC 7662
+  introspection), RFC 9728 metadata and per-tool scopes on the server; OAuth
+  2.1 with PKCE on the client. OpenTelemetry traces and metrics with W3C
+  propagation and PII-safe spans. Identity-keyed rate limiting. Each one is
   opt-in behind a feature flag.
-- **Optional extensions.** Tasks is in the `4.0` scope. Apps and Skills have
-  implemented server/client surfaces behind `ext-apps` and `ext-skills`; they
-  remain outside the GA promise until their release gates are complete. Events
-  is implemented behind `ext-events` / `ext-events-client` with all three
-  delivery modes and the same release-gate boundary.
+- **Middleware is `tower`.** The dispatcher *is* a `tower::Service<McpRequest>`,
+  so cross-cutting concerns are ordinary `Layer`s, one `call` for every method
+  under every transport. `TimeoutLayer` answers with a proper JSON-RPC timeout.
+  When a rule is about *content*, typed interceptors
+  (`ServerBuilder::with_interceptor`, `intercept::on_call_tool(…)`) see the
+  neutral params and result a handler sees, identical on every revision and
+  on every path a call takes (plain, task, multi-round-trip), so a redaction
+  written once can't be bypassed per tool.
+- **Servers compose.** `Composite` serves several servers as one, and a
+  mounted server is an ordinary `#[server]` impl that knows nothing about
+  being mounted. `mount_flat` keeps a server's names exactly as they are, so a
+  large server can be split into focused ones without breaking any client.
+  `mount` puts one under a prefix (`weather__forecast`). The gateway's
+  `RemoteServer` mounts another MCP server, a local command or a remote URL,
+  beside your own tools.
+- **Each caller sees their own catalogue.** `with_visibility(…)` decides per
+  caller which components exist, by tag, by the scopes a tool declares, or by
+  any closure you write. Hidden means *unreachable*, not merely unlisted, and
+  refused exactly as something that doesn't exist.
+- **The client too.** A typed `Client` runs the handshake, negotiates the
+  version, and speaks the same neutral API. `call_tool` drives task-shaped
+  results (including mid-task `input_required`) to completion. Giving up on a
+  call, by `with_timeout(…)` elapsing or your own `select!` dropping the
+  future, cancels it on the server too: `notifications/cancelled` on stdio
+  and WebSocket, closing the request's stream on HTTP.
+- **The newest parts of the protocol.** Tasks runs long work in the
+  background, including tools that ask a few questions first and then become
+  a task (`#[tool(task, defer_task)]`). MCP Apps, Agent Skills and Events have
+  server and client halves behind `ext-*` features; they stay outside the 4.0
+  compatibility promise until their release gates are complete.
 
-## How this relates to `rmcp`, the official Rust SDK
+## TurboMCP or rmcp?
 
-[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) is the official SDK,
-maintained in the `modelcontextprotocol` organization. It is the reasonable
-default, and this project is tested against it — cross-SDK interop tests run in
-both directions, a TurboMCP client against an rmcp server and the reverse, on
-every change, alongside the same matrix over HTTP against the official
-TypeScript (v2), Python and Go SDKs.
+[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) is the official
+Rust SDK, and it's a good one. We test against it on every change, in both
+directions, so you can mix them freely.
 
-TurboMCP's interoperability tests pin `rmcp` 3.13. TurboMCP serves three
-revisions (`2025-06-18`, `2025-11-25`, `2026-07-28`) using separate generated
-wire types and exhaustive conversions to a neutral handler API. It does not
-serve `2024-11-05` or `2025-03-26`.
+**Reach for TurboMCP** when your server is heading for real users: you want
+auth, telemetry and middleware without assembling them yourself, several
+servers or a remote one behind one endpoint, different callers seeing
+different tools, or the Events extension. It's also the shortest path from a
+plain async function to a served tool.
 
-The distinguishing APIs are macro-derived capabilities, typed per-RPC contexts,
-composition, caller-specific visibility, and Tower middleware. Conformance and
-interoperability are compatibility evidence; they do not establish performance
-superiority over another SDK. [Measured performance](https://github.com/Epistates/turbomcp/blob/main/docs/PERFORMANCE.md), including
-where rmcp is faster, is published with its method and machine. See
-[deployment and migration](https://github.com/Epistates/turbomcp/blob/main/docs/DEPLOYMENT.md)
-for the limits and security contracts.
+**Reach for rmcp** when you need the older `2024-11-05` or `2025-03-26`
+revisions, which TurboMCP doesn't serve, or you'd rather build on the SDK
+maintained in the `modelcontextprotocol` organization.
+
+On speed the two are close. In our latest run at 64 concurrent callers,
+TurboMCP had higher throughput and rmcp a lower p99.
+[PERFORMANCE.md](https://github.com/Epistates/turbomcp/blob/main/docs/PERFORMANCE.md)
+has the numbers, the machine and the commands to rerun them.
+[DEPLOYMENT.md](https://github.com/Epistates/turbomcp/blob/main/docs/DEPLOYMENT.md)
+covers limits and security contracts.
 
 ## Quickstart
 
@@ -177,7 +169,7 @@ A tool's, prompt's, or resource's wire name defaults to the Rust method name;
 set `name = "…"` when the two should not be coupled (renaming a Rust method is
 otherwise a breaking change for clients) or when the wire name isn't a valid
 Rust identifier. Tool names are checked at compile time against the spec's
-rules — 1–128 characters of ASCII letters, digits, `_`, `-`, and `.` — and
+rules (1-128 characters of ASCII letters, digits, `_`, `-`, and `.`) and
 against each other, so a name real clients would reject or a silently shadowed
 duplicate never reaches a release.
 
@@ -187,7 +179,7 @@ async fn search_web(&self, q: String) -> String { … }
 ```
 
 All three markers also take `title = "…"` (the human-facing display name), and
-`#[resource]` takes `mime_type = "…"` — what a client needs to decide how to
+`#[resource]` takes `mime_type = "…"`, what a client needs to decide how to
 render the bytes:
 
 ```rust,ignore
@@ -201,7 +193,7 @@ async fn config(&self) -> McpResult<String> { … }
 ```
 
 All three also take `tags("…", …)`, which categorizes a component for catalog
-policy — which tools a deployment or a caller should be offered. Tags ride in
+policy: which tools a deployment or a caller should be offered. Tags ride in
 the component's `_meta` (`io.turbomcp/tags`), so they survive every protocol
 revision and components a sub-server contributes carry their own; read them
 back with `turbomcp::tags`. They describe, they don't enforce:
@@ -222,10 +214,10 @@ versions that *are* served:
 ```
 
 Tools return `String`/`&str`, any numeric or `bool` scalar, `()` (empty
-success), `Json<T>` (structured output — see below), or a
-`neutral::CallToolResult` — each optionally wrapped in `McpResult<_>`. A
+success), `Json<T>` (structured output, see below), or a
+`neutral::CallToolResult`, each optionally wrapped in `McpResult<_>`. A
 returned `McpError` becomes a tool-level error (`CallToolResult { isError }`) the
-model can see — not a transport error.
+model can see, not a transport error.
 
 ### Structured output
 
@@ -277,7 +269,7 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 
 ## Examples
 
-In [`examples/`](examples/) — run with `cargo run -p turbomcp --example <name>`:
+In [`examples/`](examples/), run with `cargo run -p turbomcp --example <name>`:
 
 | Example | Shows |
 |---|---|
