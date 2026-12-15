@@ -201,3 +201,22 @@ async fn a_refreshed_token_applies_without_reconnecting() {
     drop(client);
     server.abort();
 }
+
+/// A bearer token isn't sent over cleartext `http` to another machine, and
+/// the caller is told why rather than only that the connection closed.
+#[tokio::test]
+async fn a_bearer_token_is_refused_over_cleartext_with_the_reason() {
+    let transport = turbomcp::client::HttpClientTransport::new("http://mcp.example.invalid/mcp")
+        .expect("build transport")
+        .with_bearer("token-abc");
+    let error = ClientBuilder::new("bearer-test", "1.0.0")
+        .with_connect_mode(ConnectMode::Stateful)
+        .connect(transport)
+        .await
+        .expect_err("the token must not go out in cleartext");
+    assert!(
+        matches!(error, turbomcp::client::ClientError::Transport(_)),
+        "refused for the wrong reason: {error}"
+    );
+    assert!(error.to_string().contains("cleartext"), "{error}");
+}

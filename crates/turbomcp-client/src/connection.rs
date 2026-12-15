@@ -916,6 +916,9 @@ async fn actor<T>(
         transport.capabilities().streamable_http,
         turbomcp_core::CancellationToken::new(),
     );
+    // Why the transport refused a write, when that is what ended the
+    // connection: the waiting callers are told this rather than `Closed`.
+    let mut refused: Option<String> = None;
     loop {
         // Parked task requests whose task was announced, or whose wait ran
         // out: routed now, and never parked again.
@@ -1023,6 +1026,7 @@ async fn actor<T>(
                                     }
                                     Ok(Err(e)) => {
                                         tracing::debug!(error = %e, "client transport send_with failed; closing");
+                                        refused = Some(e.to_string());
                                         break;
                                     }
                                     Err(_) => {
@@ -1091,7 +1095,12 @@ async fn actor<T>(
     // this receiver open during transport.close allowed a late registration
     // to enqueue successfully after the only pending cleanup had already run.
     outbound.close();
-    state.pending.lock().clear();
+    let waiting = std::mem::take(&mut *state.pending.lock());
+    if let Some(reason) = refused {
+        for waiter in waiting.into_values() {
+            let _ = waiter.send(Err(ClientError::Transport(reason.clone())));
+        }
+    }
 
     // Shut the transport down deliberately rather than by drop. Each transport
     // owes the peer something on the way out that dropping a socket does not

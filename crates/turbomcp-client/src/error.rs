@@ -44,6 +44,11 @@ pub enum ClientError {
     /// stopped — so the request can never complete.
     #[error("client connection closed")]
     Closed,
+    /// The transport refused to send a message, which closed the
+    /// connection: a credential it won't send over cleartext `http`, say.
+    /// Every request waiting when that happened fails with this.
+    #[error("transport error: {0}")]
+    Transport(String),
 
     /// A typed method is not available on the negotiated protocol revision.
     #[error("`{method}` is not available in {revision}; {instead}")]
@@ -234,7 +239,9 @@ impl ClientError {
                 _ => McpError::transport(failure.to_string()),
             },
             Self::Timeout => McpError::timeout(self.to_string()),
-            Self::Closed | Self::StreamLost => McpError::transport(self.to_string()),
+            Self::Closed | Self::StreamLost | Self::Transport(_) => {
+                McpError::transport(self.to_string())
+            }
             Self::InvalidArguments(why) => McpError::invalid_params(why.clone()),
             Self::Unsupported { method, .. } => McpError::method_not_found(method.clone()),
             Self::CapabilityMissing { method, .. } => McpError::method_not_found(method.clone()),
