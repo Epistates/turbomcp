@@ -30,6 +30,7 @@ pub mod everything {
     pub use turbomcp::server_card::*;
     pub use turbomcp::tags::*;
     pub use turbomcp::testing::*;
+    pub use turbomcp::tool_transform::*;
     pub use turbomcp::visibility::*;
 
     #[cfg(feature = "auth")]

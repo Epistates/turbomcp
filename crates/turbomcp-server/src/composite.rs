@@ -75,6 +75,15 @@
 //! composite's. Setting any of them on a mounted builder is rejected rather than
 //! ignored.
 //!
+//! # Amending every mount's tools
+//!
+//! A [`ToolTransform`](crate::ToolTransform) on the composite's own builder
+//! (`composite.into_server().with_tool_transform(…)`) changes every mount's
+//! tools as the composite serves them: an argument added to each, a trimmed
+//! schema. The definition it makes is the one a call is validated against,
+//! and it takes back out of each call what it added before the mount sees
+//! it. On a mount's own builder, it changes that mount's tools only.
+//!
 //! # Pagination
 //!
 //! A cursor only means something to the server that minted it, so the composite

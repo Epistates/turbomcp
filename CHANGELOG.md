@@ -31,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so `McpError::resource_not_found(uri).with_message("no note …")` still
   answers with the resource-not-found code and `data: { uri }` on every
   revision. A TurboMCP gateway relaying it keeps the message.
+- `ServerBuilder::with_tool_transform` takes a `ToolTransform`, which
+  amends tool definitions and the calls made to them in one place. Its
+  `define` changes a tool as clients see it, in listings and in the lookup
+  that `tools/call` validates arguments against, so the two always agree.
+  Its `call` changes each call before the handler runs, for example to
+  take out an argument that `define` added. On a `Composite`'s builder it
+  applies to every mount's tools. On a mount's own builder it applies to
+  that mount only. Until now there was no way to add an argument to every
+  tool of a composite: `#[tool]` schemas are closed, and a list
+  interceptor does not change what calls are checked against.
 - `ClientHandle::can_elicit()`, `can_elicit_url()`, `can_create_message()`
   and `can_list_roots()` tell a handler whether the client declared what
   each request needs, by the same rule the request applies. That includes

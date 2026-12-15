@@ -33,6 +33,7 @@ use crate::context::{
 };
 use crate::intercept::{Interceptor, hooks};
 use crate::subscriptions::WatchEvent;
+use crate::tool_transform::ToolTransform;
 use crate::traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 
 /// The answer to a call whose caller lacks `scopes`: a tool error the model
@@ -216,6 +217,19 @@ pub struct MethodRouter<S> {
     watch: Option<WatchHandler<S>>,
     /// Typed interceptors, outermost first ([`crate::intercept`]).
     interceptors: Arc<[Arc<dyn Interceptor>]>,
+    /// Tool transforms, in the order added, and the definitions they made
+    /// ([`crate::tool_transform`]). `None` until the first is added.
+    tool_transforms: Option<ToolTransforms>,
+}
+
+/// The transforms a router applies to its tools, with the lookups they
+/// derived, so each call's lookup returns the same `Arc` while its tool's
+/// definition doesn't change (the dispatcher's validator cache is keyed by
+/// it).
+#[derive(Clone)]
+struct ToolTransforms {
+    transforms: Arc<[Arc<dyn ToolTransform>]>,
+    derived: crate::catalog::DerivedTools,
 }
 
 /// Starts or stops watching a resource URI for a subscriber.
@@ -274,6 +288,7 @@ impl<S> Default for MethodRouter<S> {
             flags: Flags::default(),
             watch: None,
             interceptors: Arc::from([]),
+            tool_transforms: None,
         }
     }
 }
@@ -316,6 +331,25 @@ impl<S: McpServerCore> MethodRouter<S> {
         let mut chain = self.interceptors.to_vec();
         chain.push(interceptor);
         self.interceptors = chain.into();
+        self
+    }
+
+    /// Add `transform` after those already added: it sees each definition
+    /// as they left it, and each call before they do (see
+    /// [`crate::tool_transform`]).
+    #[must_use]
+    pub fn with_tool_transform(mut self, transform: Arc<dyn ToolTransform>) -> Self {
+        let state = self.tool_transforms.take();
+        let mut chain = state
+            .as_ref()
+            .map(|t| t.transforms.to_vec())
+            .unwrap_or_default();
+        chain.push(transform);
+        self.tool_transforms = Some(ToolTransforms {
+            transforms: chain.into(),
+            // What was derived under the old chain is stale under this one.
+            derived: crate::catalog::DerivedTools::new(),
+        });
         self
     }
 
@@ -369,13 +403,29 @@ impl<S: McpServerCore> MethodRouter<S> {
         Option<neutral::Prompt>
     );
 
-    dispatch_fn!(
-        dispatch_lookup_tool,
-        lookup_tool,
-        ListToolsContext,
-        String,
-        Option<Arc<neutral::Tool>>
-    );
+    /// Look a tool up by name, as the transforms define it.
+    pub(crate) fn dispatch_lookup_tool(
+        &self,
+        server: S,
+        ctx: ListToolsContext,
+        name: String,
+    ) -> Option<BoxFuture<'static, McpResult<Option<Arc<neutral::Tool>>>>> {
+        let lookup = self.lookup_tool.as_ref()?(server, ctx, name);
+        let Some(state) = self.tool_transforms.clone() else {
+            return Some(lookup);
+        };
+        Some(Box::pin(async move {
+            Ok(lookup.await?.map(|tool| {
+                state
+                    .derived
+                    .get_or_derive(tool.name.clone(), &tool, |own| {
+                        let mut copy = own.clone();
+                        crate::tool_transform::define_all(&state.transforms, &mut copy);
+                        copy
+                    })
+            }))
+        }))
+    }
 
     /// An empty router — no capabilities registered.
     #[must_use]
@@ -534,14 +584,34 @@ impl<S: McpServerCore> MethodRouter<S> {
         self.logging
     }
 
-    intercepted_fn!(
-        dispatch_list_tools,
-        list_tools,
-        list_tools,
-        ListToolsContext,
-        neutral::ListParams,
-        neutral::ListToolsResult
-    );
+    /// Run a `tools/list` through the interceptors to the handler, whose
+    /// page the transforms define before any interceptor sees it.
+    pub(crate) fn dispatch_list_tools(
+        &self,
+        server: S,
+        ctx: ListToolsContext,
+        params: neutral::ListParams,
+    ) -> Option<BoxFuture<'static, McpResult<neutral::ListToolsResult>>> {
+        let handler = Arc::clone(self.list_tools.as_ref()?);
+        let handler: ListToolsHandler<S> = match &self.tool_transforms {
+            None => handler,
+            Some(state) => {
+                let transforms = Arc::clone(&state.transforms);
+                Arc::new(move |server, ctx, params| {
+                    let page = handler(server, ctx, params);
+                    let transforms = Arc::clone(&transforms);
+                    Box::pin(async move {
+                        let mut page = page.await?;
+                        for tool in &mut page.tools {
+                            crate::tool_transform::define_all(&transforms, tool);
+                        }
+                        Ok(page)
+                    })
+                })
+            }
+        };
+        self.intercept(&Some(handler), hooks::list_tools, server, ctx, params)
+    }
     /// Run a `tools/call` through the interceptors to the handler.
     ///
     /// A tool that ran and failed is a result the model reads, not a protocol
@@ -559,7 +629,28 @@ impl<S: McpServerCore> MethodRouter<S> {
             .extensions
             .get::<turbomcp_service::ScopeChallenge>()
             .cloned();
-        let call = self.intercept(&self.call_tool, hooks::call_tool, server, ctx, params)?;
+        let handler = Arc::clone(self.call_tool.as_ref()?);
+        let handler: CallToolHandler<S> = match &self.tool_transforms {
+            None => handler,
+            // Last added first: each transform undoes its own definition from
+            // a call shaped by the ones added after it.
+            Some(state) => {
+                let transforms = Arc::clone(&state.transforms);
+                Arc::new(move |server, mut ctx, mut params| {
+                    for transform in transforms.iter().rev() {
+                        if let Err(e) = transform.call(&mut ctx, &mut params) {
+                            let answer = crate::IntoCallToolResult::into_call_tool_result_for(
+                                McpResult::<neutral::CallToolResult>::Err(e),
+                                &ctx,
+                            );
+                            return Box::pin(std::future::ready(answer));
+                        }
+                    }
+                    handler(server, ctx, params)
+                })
+            }
+        };
+        let call = self.intercept(&Some(handler), hooks::call_tool, server, ctx, params)?;
         Some(Box::pin(async move {
             match call.await {
                 Err(e) => match e.kind() {

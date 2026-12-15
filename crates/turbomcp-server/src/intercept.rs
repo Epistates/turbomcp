@@ -23,6 +23,8 @@
 //! caller everywhere at once, which is what an authorization rule usually
 //! means, use a [`VisibilityPolicy`](crate::VisibilityPolicy): it governs
 //! the listings and every path that addresses the component by name or URI.
+//! To change a tool's definition (add an argument, trim a schema) so that
+//! listing and calling agree, use a [`ToolTransform`](crate::ToolTransform).
 //!
 //! Each hook receives the request and a [`Next`]; call
 //! [`next.run(ctx, params)`](Next::run) to continue (with the context and
