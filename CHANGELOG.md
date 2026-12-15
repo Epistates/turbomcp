@@ -233,6 +233,16 @@ to fix a defect, and each such change is called out here.
 
 ### Added
 
+- **Deferred tasks: ask for input first, then become a task**
+  (`turbomcp-server`, `turbomcp-macros`, `turbomcp-ext-tasks`). A tool marked
+  `#[tool(task, defer_task)]` (or `Tool::with_deferred_task`) runs
+  synchronously on `2026-07-28`, so `ctx.client.elicit(…)` works over
+  ordinary MRTR rounds, and becomes a task when its handler calls
+  `ctx.task.start()`. That round answers `CreateTaskResult`, the rest of the
+  handler runs as the task, and any later input goes through the task. This is
+  the order SEP-2663 asks for when a server needs input before it creates a
+  task. `start()` returns `false`, and the call finishes synchronously, when
+  the client didn't declare the Tasks extension or the extension declines it.
 - **Awaitable client request builders** (`turbomcp-client`). `list_tools()`,
   `call_tool(name)`, `call_tool_as::<T>(name)`, `list_resources()`,
   `read_resource(uri)`, `list_prompts()`, `get_prompt(name)`, and `complete()`

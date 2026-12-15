@@ -367,6 +367,7 @@ pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
             quote!(.with_task_support(#facade::neutral::TaskSupport::Forbidden))
         }
     });
+    let defer_task = t.defer_task.then(|| quote!(.with_deferred_task()));
     let title = t.title.as_ref().map(|s| quote!(.with_title(#s)));
     // Behavior hints (`read_only`, `destructive`, …) → `ToolAnnotations`.
     let annotations = t.hints.any().then(|| {
@@ -411,7 +412,7 @@ pub(super) fn gen_tool_list_entry(target: &Target, t: &Handler) -> TokenStream {
         __schema = #facade::__macros::close_object_schema(__schema);
         #(#header_marks)*
         ::std::sync::Arc::new(#facade::neutral::Tool::new(#name, __schema)
-            #desc #title #annotations #output_schema #task_support #tags #scopes #extras #ui)
+            #desc #title #annotations #output_schema #task_support #defer_task #tags #scopes #extras #ui)
     };
     built_once(target, &quote!(#facade::neutral::Tool), &tool_fn(t), &build)
 }

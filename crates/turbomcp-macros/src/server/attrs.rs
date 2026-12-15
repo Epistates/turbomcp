@@ -410,6 +410,7 @@ impl MarkerKind {
                     | "name"
                     | "title"
                     | "task"
+                    | "defer_task"
                     | "scopes"
                     | "tags"
                     | "schema_extend"
@@ -448,7 +449,7 @@ impl MarkerKind {
     pub(super) fn expected(self) -> &'static str {
         match self {
             Self::Tool => {
-                "`description = \"…\"`, `name = \"…\"`, `title = \"…\"`, `task`, \
+                "`description = \"…\"`, `name = \"…\"`, `title = \"…\"`, `task`, `defer_task`, \
                  `scopes(\"…\", …)`, `tags(\"…\", …)`, `schema_extend = \"{…}\"`, \
                  `icon(…)`, `meta(\"key\" = …)`, `output_schema = Type`, \
                  `ui = \"ui://…\"`, `visibility(app|model)`, or a behavior hint \
@@ -491,6 +492,8 @@ pub(super) enum ArgKind {
     MimeType(Expr),
     /// `task` / `task = "optional"` / `task = "required"` / `task = "forbidden"`.
     Task(TaskSupportKind),
+    /// `defer_task`: the handler starts the task itself (`ctx.task.start()`).
+    DeferTask,
     Scopes(Vec<String>),
     Tags(Vec<String>),
     Hint(HintKind, bool),
@@ -518,6 +521,7 @@ impl ArgKind {
             Self::Title(_) => "title",
             Self::MimeType(_) => "mime_type",
             Self::Task(_) => "task",
+            Self::DeferTask => "defer_task",
             Self::Scopes(_) => "scopes",
             Self::Tags(_) => "tags",
             Self::Hint(k, _) => k.key(),
@@ -600,6 +604,15 @@ impl Parse for MarkerArg {
         // and the marker gate (which key belongs on which marker) runs later.
         let kind = match key.as_str() {
             "task" => ArgKind::Task(task_support(&meta)?),
+            "defer_task" => match &meta {
+                Meta::Path(_) => ArgKind::DeferTask,
+                _ => {
+                    return Err(syn::Error::new(
+                        meta.span(),
+                        "`defer_task` is a flag: write it bare",
+                    ));
+                }
+            },
             "description" => ArgKind::Desc(name_value_expr(&meta, &key)?),
             "name" => ArgKind::Name(name_value_lit(&meta, &key)?),
             "title" => ArgKind::Title(name_value_expr(&meta, &key)?),
@@ -1026,6 +1039,8 @@ pub(super) struct MarkerArgs {
     pub(super) title: Option<Expr>,
     pub(super) mime_type: Option<Expr>,
     pub(super) task_support: Option<TaskSupportKind>,
+    /// `defer_task`, with where it was written.
+    pub(super) defer_task: Option<Span>,
     pub(super) scopes: Vec<String>,
     pub(super) tags: Vec<String>,
     pub(super) hints: ToolHints,
@@ -1089,6 +1104,9 @@ impl MarkerArgs {
                 ArgKind::MimeType(s) => set_once(&mut parsed.mime_type, s, a.span, "mime_type")?,
                 ArgKind::Task(support) => {
                     set_once(&mut parsed.task_support, support, a.span, "task")?;
+                }
+                ArgKind::DeferTask => {
+                    set_once(&mut parsed.defer_task, a.span, a.span, "defer_task")?;
                 }
                 ArgKind::Scopes(s) => {
                     if seen_scopes {
@@ -1156,6 +1174,19 @@ impl MarkerArgs {
                 // Unreachable: the gate above rejects unknown keys.
                 ArgKind::Unknown(_) => {}
             }
+        }
+        // A deferred start needs a task to start: the tool has to be one that
+        // can run as a task.
+        if let Some(span) = parsed.defer_task
+            && !matches!(
+                parsed.task_support,
+                Some(TaskSupportKind::Optional | TaskSupportKind::Required)
+            )
+        {
+            return Err(syn::Error::new(
+                span,
+                "`defer_task` requires `task` or `task = \"required\"` on the same #[tool]",
+            ));
         }
         if let Some((visibility, span)) = parsed.visibility.take() {
             let Some(ui) = &mut parsed.ui else {

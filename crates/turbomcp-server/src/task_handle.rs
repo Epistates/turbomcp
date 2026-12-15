@@ -7,12 +7,20 @@
 //! between the context and the [`CallRunner`](crate::CallRunner), and the
 //! front-end that creates the task fills it before the work starts. A call
 //! that never becomes a task keeps an empty slot, and its handle stays inert.
+//!
+//! A tool declared `#[tool(task, defer_task)]` decides for itself instead: it
+//! runs synchronously, gathering input over MRTR rounds, until its handler
+//! calls [`TaskHandle::start`], and the dispatcher turns the call into a task
+//! at that point (SEP-2663: "resolve all MRTR exchanges synchronously before
+//! creating the task").
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::sync::oneshot;
 use turbomcp_core::{CancellationToken, McpError, McpResult};
 
 use crate::tasks::{TaskBackend, TaskUpdate};
@@ -123,6 +131,33 @@ impl TaskLink {
 /// if the call becomes a task.
 pub(crate) type TaskSlot = Arc<OnceLock<TaskLink>>;
 
+/// A deferred call's request to become a task: the dispatcher answers on the
+/// enclosed sender once it has decided, whichever way.
+pub(crate) type StartRequest = oneshot::Sender<()>;
+
+/// The handler's end of a deferred start: one request, taken by the first
+/// [`TaskHandle::start`].
+#[derive(Clone, Default)]
+pub(crate) struct TaskStarter(Arc<Mutex<Option<oneshot::Sender<StartRequest>>>>);
+
+impl TaskStarter {
+    /// A starter, and the receiver the dispatcher watches for its request.
+    pub(crate) fn new() -> (Self, oneshot::Receiver<StartRequest>) {
+        let (tx, rx) = oneshot::channel();
+        (Self(Arc::new(Mutex::new(Some(tx)))), rx)
+    }
+
+    fn take(&self) -> Option<oneshot::Sender<StartRequest>> {
+        self.0.lock().take()
+    }
+}
+
+impl core::fmt::Debug for TaskStarter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TaskStarter").finish_non_exhaustive()
+    }
+}
+
 /// The task a handler runs as, if it runs as one: `ctx.task`.
 ///
 /// Inert outside a task, so a handler can report unconditionally:
@@ -140,6 +175,9 @@ pub(crate) type TaskSlot = Arc<OnceLock<TaskLink>>;
 #[derive(Clone, Debug, Default)]
 pub struct TaskHandle {
     slot: Option<TaskSlot>,
+    /// Set only on a deferred call (`#[tool(task, defer_task)]`) that could
+    /// become a task: how [`start`](Self::start) asks.
+    starter: Option<TaskStarter>,
 }
 
 impl TaskHandle {
@@ -152,7 +190,21 @@ impl TaskHandle {
     /// A handle that becomes live once `slot` is filled.
     #[must_use]
     pub(crate) fn bound(slot: TaskSlot) -> Self {
-        Self { slot: Some(slot) }
+        Self {
+            slot: Some(slot),
+            starter: None,
+        }
+    }
+
+    /// A handle for a deferred call: live once `slot` is filled, which
+    /// happens when the handler asks through `starter` and a Tasks extension
+    /// takes the call.
+    #[must_use]
+    pub(crate) fn deferred(slot: TaskSlot, starter: TaskStarter) -> Self {
+        Self {
+            slot: Some(slot),
+            starter: Some(starter),
+        }
     }
 
     pub(crate) fn link(&self) -> Option<&TaskLink> {
@@ -169,6 +221,44 @@ impl TaskHandle {
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         self.link().map(TaskLink::task_id)
+    }
+
+    /// Become a task now, and answer whether the call runs as one.
+    ///
+    /// For a tool declared `#[tool(task, defer_task)]`: the call runs
+    /// synchronously until here, so its handler can ask the client for input
+    /// over `2026-07-28` MRTR rounds first. Calling `start` returns
+    /// `CreateTaskResult` to the client, and the rest of the handler runs as
+    /// the task; input it asks for after this goes through the task
+    /// (`input_required`, answered by `tasks/update`).
+    ///
+    /// ```
+    /// # use turbomcp_server::CallToolContext;
+    /// # async fn book(ctx: &CallToolContext, name: String) {
+    /// // …MRTR rounds that gathered `name`…
+    /// ctx.task.start().await;
+    /// // …long work, now running as a task…
+    /// # }
+    /// ```
+    ///
+    /// `false` means the call keeps running synchronously, and that's fine:
+    /// the client didn't declare the Tasks extension, or the call came over
+    /// a revision without it, or the extension declined. Already a task:
+    /// `true` with no effect. Repeat calls return the first one's answer.
+    pub async fn start(&self) -> bool {
+        if self.is_task() {
+            return true;
+        }
+        let Some(request) = self.starter.as_ref().and_then(TaskStarter::take) else {
+            return false;
+        };
+        let (decided, answer) = oneshot::channel();
+        if request.send(decided).is_ok() {
+            // Either answer means the dispatcher has decided: the slot is
+            // filled now if the call became a task.
+            let _ = answer.await;
+        }
+        self.is_task()
     }
 
     /// Say what the work is doing, as the task's `statusMessage`. A no-op

@@ -1,0 +1,5 @@
+error: `defer_task` requires `task` or `task = "required"` on the same #[tool]
+ --> tests/ui/defer_task_without_task.rs:9:12
+  |
+9 |     #[tool(defer_task)]
+  |            ^^^^^^^^^^

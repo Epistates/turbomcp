@@ -59,6 +59,11 @@ struct Inner {
     /// When set, reusing an elicit `key` with a different request shape in one
     /// execution is a hard error instead of a warning (opt-in idempotency lint).
     strict_keys: bool,
+    /// A deferred call's task (`#[tool(task, defer_task)]`): once filled,
+    /// input requests go through the task, as on a task-mediated handle,
+    /// since the request that could carry an `InputRequiredResult` has
+    /// already been answered with `CreateTaskResult`.
+    until_task: OnceLock<crate::task_handle::TaskSlot>,
 }
 
 /// A handler's channel to the client, present only on the MRTR-capable
@@ -98,6 +103,7 @@ impl ClientHandle {
                 state_in: None,
                 state_out: Mutex::new(None),
                 strict_keys: false,
+                until_task: OnceLock::new(),
             }),
         }
     }
@@ -141,8 +147,21 @@ impl ClientHandle {
                 state_out: Mutex::new(handler_state.clone()),
                 state_in: handler_state,
                 strict_keys,
+                until_task: OnceLock::new(),
             }),
         }
+    }
+
+    /// This MRTR handle, switching to `slot`'s task once a deferred call
+    /// becomes one (`ctx.task.start()`).
+    pub(crate) fn until_task(self, slot: crate::task_handle::TaskSlot) -> Self {
+        let _ = self.inner.until_task.set(slot);
+        self
+    }
+
+    /// The task this deferred call became, once it has.
+    fn started_task(&self) -> Option<&crate::TaskLink> {
+        self.inner.until_task.get().and_then(|slot| slot.get())
     }
 
     /// A task-mediated handle for a call that runs, or may run, as a task:
@@ -171,6 +190,7 @@ impl ClientHandle {
                 state_in: None,
                 state_out: Mutex::new(None),
                 strict_keys: false,
+                until_task: OnceLock::new(),
             }),
         }
     }
@@ -198,6 +218,7 @@ impl ClientHandle {
                 state_in: None,
                 state_out: Mutex::new(None),
                 strict_keys: false,
+                until_task: OnceLock::new(),
             }),
         }
     }
@@ -435,7 +456,8 @@ impl ClientHandle {
         if matches!(
             self.inner.mode,
             HandleMode::Bidi { .. } | HandleMode::TaskMediated { .. }
-        ) {
+        ) || self.started_task().is_some()
+        {
             // Both delivery modes resolve each request individually (no
             // batched abort), so run them in order.
             let mut outcomes = Vec::with_capacity(requests.len());
@@ -649,6 +671,9 @@ impl ClientHandle {
         self.require_capability(capability)?;
         match &self.inner.mode {
             HandleMode::Mrtr => {
+                if let Some(link) = self.started_task() {
+                    return link.request_input(key, request).await;
+                }
                 if let Some(raw) = self.inner.responses.get(key) {
                     self.inner.used.lock().insert(key.to_owned());
                     return Ok(raw.clone());

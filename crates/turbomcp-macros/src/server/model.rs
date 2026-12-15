@@ -44,6 +44,8 @@ pub(super) struct Handler {
     pub(super) ret_ty: Option<Type>,
     /// `#[tool(task)]` / `#[tool(task = "optional" | "required" | "forbidden")]`.
     pub(super) task_support: Option<TaskSupportKind>,
+    /// `#[tool(task, defer_task)]`: the handler starts the task itself.
+    pub(super) defer_task: bool,
     /// `scopes(…)`: OAuth scopes the caller must hold (tools, resources, prompts).
     pub(super) scopes: Vec<String>,
     /// `tags(…)`: categorization for catalog policy, carried in the
@@ -93,6 +95,7 @@ impl Handler {
         self.title = args.title;
         self.mime_type = args.mime_type;
         self.task_support = args.task_support;
+        self.defer_task = args.defer_task.is_some();
         self.scopes = args.scopes;
         self.tags = args.tags;
         self.hints = args.hints;
@@ -387,6 +390,7 @@ impl Handler {
             slots,
             ret_ty,
             task_support: None,
+            defer_task: false,
             scopes: Vec::new(),
             tags: Vec::new(),
             title: None,

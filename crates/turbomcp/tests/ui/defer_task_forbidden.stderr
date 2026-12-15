@@ -1,0 +1,5 @@
+error: `defer_task` requires `task` or `task = "required"` on the same #[tool]
+ --> tests/ui/defer_task_forbidden.rs:9:32
+  |
+9 |     #[tool(task = "forbidden", defer_task)]
+  |                                ^^^^^^^^^^

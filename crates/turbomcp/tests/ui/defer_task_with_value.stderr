@@ -1,0 +1,5 @@
+error: `defer_task` is a flag: write it bare
+ --> tests/ui/defer_task_with_value.rs:9:18
+  |
+9 |     #[tool(task, defer_task = true)]
+  |                  ^^^^^^^^^^

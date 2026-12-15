@@ -51,6 +51,29 @@
 //! the tools with [`TasksExtension::with_task_tools`] or supply a predicate with
 //! [`TasksExtension::with_task_policy`]; either replaces the default for every tool
 //! but a required one, which has no synchronous path to fall back to.
+//!
+//! ## Asking for input before the task exists
+//!
+//! A tool that needs the client's answers before it can start its long work
+//! adds `defer_task` (`Tool::with_deferred_task`). Its call runs
+//! synchronously, so `ctx.client.elicit(…)` works over ordinary MRTR rounds,
+//! and becomes a task when the handler calls `ctx.task.start()`: that round
+//! is answered with `CreateTaskResult`, and the rest of the handler runs as
+//! the task. SEP-2663 asks for exactly this order ("resolve all MRTR
+//! exchanges synchronously before creating the task").
+//!
+//! ```ignore
+//! #[tool(task = "required", defer_task)]
+//! async fn book(&self, ctx: &CallToolContext) -> McpResult<String> {
+//!     let name = ask_for_name(ctx).await?; // MRTR rounds: no task yet
+//!     ctx.task.start().await;              // `CreateTaskResult` goes out here
+//!     reserve(&name).await                 // runs as the task
+//! }
+//! ```
+//!
+//! The start is offered to the extension like a fresh call, so the policy
+//! above still applies. `start` returns `false`, and the call carries on
+//! synchronously, when no task was made.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

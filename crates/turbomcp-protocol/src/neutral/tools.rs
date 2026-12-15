@@ -25,6 +25,13 @@ pub struct Tool {
     /// Per-tool `2025-11-25` task support (`#[tool(task)]`). `None` leaves it to
     /// the server's global Tasks policy; the draft wire ignores it.
     pub task_support: Option<TaskSupport>,
+    /// The handler starts the task itself (`#[tool(task, defer_task)]`): the
+    /// call first runs synchronously, so it can gather input over
+    /// `2026-07-28` MRTR rounds, and becomes a task only when the handler
+    /// calls `ctx.task.start()` (SEP-2663's MRTR-then-task composition).
+    /// Server-side only: no wire carries it, and a tool read off a wire has
+    /// it unset.
+    pub deferred_task: bool,
     /// Behavior hints for clients (`readOnlyHint`, `destructiveHint`, …).
     /// Hints, not guarantees — clients MUST NOT treat them as security
     /// boundaries. Carried losslessly on both wire versions.
@@ -119,6 +126,7 @@ impl Tool {
             input_schema,
             output_schema: None,
             task_support: None,
+            deferred_task: false,
             annotations: None,
             icons: Vec::new(),
             meta: Map::new(),
@@ -166,6 +174,14 @@ impl Tool {
     #[must_use]
     pub fn with_task_support(mut self, task_support: TaskSupport) -> Self {
         self.task_support = Some(task_support);
+        self
+    }
+
+    /// Let the handler start the task itself (builder style) —
+    /// `#[tool(task, defer_task)]`. See [`deferred_task`](Self::deferred_task).
+    #[must_use]
+    pub fn with_deferred_task(mut self) -> Self {
+        self.deferred_task = true;
         self
     }
 

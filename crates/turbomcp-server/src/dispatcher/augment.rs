@@ -5,21 +5,23 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::sync::oneshot;
 
 use turbomcp_core::{
-    CancellationToken, JsonRpcError, JsonRpcMessage, JsonRpcRequest, McpError, ProtocolVersion,
-    RequestContext, RequestId,
+    CancellationToken, JsonRpcError, JsonRpcMessage, JsonRpcRequest, McpError, McpResult,
+    ProtocolVersion, RequestContext, RequestId,
 };
-use turbomcp_protocol::methods;
 use turbomcp_protocol::v2026_07_28::types as v0728;
+use turbomcp_protocol::{methods, neutral};
 
 use crate::context::CallToolContext;
 use crate::extension::{CallAugmentRequest, CallRunner, Extension};
 use crate::mrtr::ClientHandle;
 use crate::progress::ProgressReporter;
 use crate::router::MethodRouter;
-use crate::task_handle::{TaskHandle, TaskSlot};
+use crate::task_handle::{StartRequest, TaskHandle, TaskSlot};
 use crate::traits::McpServerCore;
 
 // ---- draft Tasks extension augmentation (SEP-2663) -----------------------------
@@ -91,6 +93,11 @@ pub(super) async fn try_augment_call<S: McpServerCore>(
                 cloned
             }
         };
+        // A deferred tool runs synchronously until its handler starts the
+        // task (`call_prepared_tool` offers it again then).
+        if tool.deferred_task {
+            break;
+        }
         let run = build_call_runner(
             server,
             router,
@@ -148,28 +155,149 @@ fn build_call_runner<S: McpServerCore>(
             .with_task(task),
         params,
     );
+    let call = async move {
+        let Some(f) = fut else {
+            return Err(McpError::method_not_found(methods::request::TOOLS_CALL));
+        };
+        contract.0.output(contract.1.as_ref(), f.await?)
+    };
+    CallRunner::new(render(call, ctx), cancel).with_task_slot(slot)
+}
+
+/// A task's work: `call`, rendered to draft `CallToolResult` JSON or the
+/// JSON-RPC error, masked as the request's would be.
+fn render(
+    call: impl Future<Output = McpResult<neutral::CallToolResult>> + Send + 'static,
+    ctx: &RequestContext,
+) -> BoxFuture<'static, Result<Value, JsonRpcError>> {
     let mask = crate::masking::enabled(&ctx.extensions);
-    let future: BoxFuture<'static, Result<Value, JsonRpcError>> = Box::pin(async move {
-        match fut {
-            None => Err(wire_error(&McpError::method_not_found(
-                methods::request::TOOLS_CALL,
-            ))),
-            Some(f) => match f.await {
-                Ok(result) => serde_json::to_value(v0728::CallToolResult::from(
-                    contract
-                        .0
-                        .output(contract.1.as_ref(), result)
-                        .map_err(|e| crate::masking::mask_jsonrpc_error(wire_error(&e), mask))?,
-                ))
-                .map_err(|e| {
-                    crate::masking::mask_jsonrpc_error(
-                        wire_error(&McpError::internal(e.to_string())),
-                        mask,
-                    )
-                }),
-                Err(e) => Err(crate::masking::mask_jsonrpc_error(wire_error(&e), mask)),
-            },
+    let masked = move |e: &McpError| crate::masking::mask_jsonrpc_error(wire_error(e), mask);
+    Box::pin(async move {
+        let result = call.await.map_err(|e| masked(&e))?;
+        serde_json::to_value(v0728::CallToolResult::from(result))
+            .map_err(|e| masked(&McpError::internal(e.to_string())))
+    })
+}
+
+// ---- deferred tasks (`#[tool(task, defer_task)]`) ------------------------------
+
+/// A tool call, validated, as it runs.
+pub(super) type CallFuture = BoxFuture<'static, McpResult<neutral::CallToolResult>>;
+
+/// The call-augmenting extensions `ctx`'s client declared: the ones that may
+/// take a deferred call when its handler starts the task.
+pub(super) fn declared_augmenters(
+    extensions: &[Arc<dyn Extension>],
+    ctx: &RequestContext,
+) -> Vec<Arc<dyn Extension>> {
+    extensions
+        .iter()
+        .filter(|ext| ext.augments_calls() && ctx.supports_extension(ext.id()))
+        .cloned()
+        .collect()
+}
+
+/// What a deferred call needs to become a task part-way through.
+pub(super) struct Deferral {
+    /// Filled by the extension that takes the call; shared with the
+    /// handler's `ctx.task`, client handle and progress reporter.
+    pub(super) slot: TaskSlot,
+    /// The handler's `ctx.task.start()`.
+    pub(super) start: oneshot::Receiver<StartRequest>,
+    /// The call's own cancellation: the request's until the task starts,
+    /// the task's from then on.
+    pub(super) cancel: CancellationToken,
+    /// Who may take it ([`declared_augmenters`]).
+    pub(super) extensions: Vec<Arc<dyn Extension>>,
+}
+
+/// How a deferred call's synchronous part ended.
+pub(super) enum Deferred {
+    /// An extension took the call: its answer (`CreateTaskResult`).
+    Started(JsonRpcMessage),
+    /// The handler finished without becoming a task.
+    Finished(McpResult<neutral::CallToolResult>),
+}
+
+/// Run a deferred call until it finishes or its handler starts the task.
+///
+/// On `start`, the handler is suspended inside it. The running call moves
+/// into a [`CallRunner`] and is offered to the extensions as a fresh call
+/// would be; the one that takes it answers the request and runs the rest as
+/// the task. If none does, the call carries on here, synchronously.
+pub(super) async fn run_deferred(
+    mut call: CallFuture,
+    deferral: Deferral,
+    req: &JsonRpcRequest,
+    ctx: &RequestContext,
+    shared: &super::Shared,
+    tool: &Arc<neutral::Tool>,
+) -> Deferred {
+    let Deferral {
+        slot,
+        mut start,
+        cancel,
+        extensions,
+    } = deferral;
+    let mut asked = false;
+    loop {
+        tokio::select! {
+            result = &mut call => return Deferred::Finished(result),
+            // Until the task starts, cancelling the request cancels the call.
+            () = ctx.cancellation.cancelled(), if !cancel.is_cancelled() => cancel.cancel(),
+            request = &mut start, if !asked => {
+                asked = true;
+                // Dropping `decided` answers too: `start` returns `false`.
+                let Ok(decided) = request else { continue };
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                let cell = Arc::new(Mutex::new(Some(call)));
+                for ext in &extensions {
+                    let run = deferred_runner(&cell, cancel.clone(), slot.clone(), ctx)
+                        .with_cancellation_grace(shared.handler_grace());
+                    if let Some(response) = ext
+                        .augment_call(CallAugmentRequest {
+                            request: req.clone(),
+                            context: ctx.clone(),
+                            run,
+                            tool: Arc::clone(tool),
+                        })
+                        .await
+                    {
+                        let _ = decided.send(());
+                        return Deferred::Started(response);
+                    }
+                }
+                // No extension took it, so the runners it was offered in were
+                // dropped unrun and the call is still in the cell.
+                let Some(taken) = cell.lock().take() else {
+                    return Deferred::Finished(Err(McpError::internal(
+                        "a deferred call was lost while being offered as a task",
+                    )));
+                };
+                call = taken;
+                let _ = decided.send(());
+            }
         }
-    });
-    CallRunner::new(future, cancel).with_task_slot(slot)
+    }
+}
+
+/// A [`CallRunner`] for a deferred call that is already running: it carries
+/// the call on from where `start` suspended it.
+fn deferred_runner(
+    cell: &Arc<Mutex<Option<CallFuture>>>,
+    cancel: CancellationToken,
+    slot: TaskSlot,
+    ctx: &RequestContext,
+) -> CallRunner {
+    let cell = Arc::clone(cell);
+    let call = async move {
+        let taken = cell.lock().take();
+        match taken {
+            Some(call) => call.await,
+            None => Err(McpError::internal("a deferred call ran twice")),
+        }
+    };
+    CallRunner::new(render(call, ctx), cancel).with_task_slot(slot)
 }

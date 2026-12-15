@@ -53,8 +53,20 @@ struct Inner {
     /// The task the call runs as, if it becomes one: reports become its
     /// status message.
     task: TaskHandle,
+    /// Stop notifying once the call is a task (a `2026-07-28` deferred
+    /// call, whose request stream ends with its `CreateTaskResult`).
+    quiet_as_task: bool,
     /// Last reported value (spec: MUST increase with each notification).
     last: Mutex<Option<f64>>,
+}
+
+impl Inner {
+    /// Where notifications go now, if anywhere.
+    fn notify(&self) -> Option<&Notify> {
+        self.notify
+            .as_ref()
+            .filter(|_| !(self.quiet_as_task && self.task.is_task()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,11 +108,25 @@ impl ProgressReporter {
         Self::build(notify, task)
     }
 
+    /// This reporter, reporting into `task` instead once a deferred call
+    /// becomes one (`2026-07-28`: "`notifications/progress` ... are not
+    /// supported on tasks").
+    #[must_use]
+    pub(crate) fn until_task(self, task: TaskHandle) -> Self {
+        let notify = self.inner.and_then(|inner| inner.notify.clone());
+        let mut reporter = Self::build(notify, task);
+        if let Some(inner) = reporter.inner.as_mut().and_then(Arc::get_mut) {
+            inner.quiet_as_task = true;
+        }
+        reporter
+    }
+
     fn build(notify: Option<Notify>, task: TaskHandle) -> Self {
         Self {
             inner: Some(Arc::new(Inner {
                 notify,
                 task,
+                quiet_as_task: false,
                 last: Mutex::new(None),
             })),
         }
@@ -113,7 +139,7 @@ impl ProgressReporter {
     pub fn is_requested(&self) -> bool {
         self.inner
             .as_ref()
-            .is_some_and(|inner| inner.notify.is_some() || inner.task.is_task())
+            .is_some_and(|inner| inner.notify().is_some() || inner.task.is_task())
     }
 
     /// Send one `notifications/progress` for this request, and, when the call
@@ -126,7 +152,7 @@ impl ProgressReporter {
     /// best-effort by design, so the call is infallible.
     pub async fn report(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
         let Some(inner) = &self.inner else { return };
-        if inner.notify.is_none() && !inner.task.is_task() {
+        if inner.notify().is_none() && !inner.task.is_task() {
             return;
         }
         // JSON has no NaN or infinity: serde writes `null`, which the schema
@@ -167,7 +193,7 @@ impl ProgressReporter {
             inner.task.set_status_message(status).await;
         }
 
-        let Some(notify) = &inner.notify else { return };
+        let Some(notify) = inner.notify() else { return };
         let Some(writer) = notify.route.peer() else {
             tracing::debug!("no stream for progress notification; dropped");
             return;

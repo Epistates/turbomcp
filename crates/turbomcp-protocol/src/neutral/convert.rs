@@ -989,6 +989,7 @@ impl From<v0728::Tool> for Tool {
             // The draft models Tasks as a server-directed extension, not a
             // per-tool wire field.
             task_support: None,
+            deferred_task: false,
             annotations: t.annotations.map(Into::into),
             icons: t.icons.into_iter().map(Into::into).collect(),
             meta: t.meta.map(|m| m.0).unwrap_or_default(),
@@ -1336,6 +1337,7 @@ impl From<legacy::Tool> for Tool {
                 .unwrap_or_else(|_| Value::Object(Map::new())),
             output_schema: t.output_schema.and_then(|s| serde_json::to_value(s).ok()),
             task_support: t.execution.and_then(|e| e.task_support).map(Into::into),
+            deferred_task: false,
             annotations: t.annotations.map(Into::into),
             icons: t.icons.into_iter().map(Into::into).collect(),
             meta: t.meta,

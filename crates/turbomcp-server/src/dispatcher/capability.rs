@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use turbomcp_core::{
-    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpError, McpErrorKind, McpResult,
-    ObservedHeaders, ProtocolVersion, RequestContext, RequestId, SessionId, meta,
+    CancellationToken, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpError, McpErrorKind,
+    McpResult, ObservedHeaders, ProtocolVersion, RequestContext, RequestId, SessionId, meta,
 };
 use turbomcp_protocol::v2025_06_18::types as v0618;
 use turbomcp_protocol::v2025_11_25::types as legacy;
@@ -32,6 +32,7 @@ use crate::logging::LogSender;
 use crate::mrtr::{ClientHandle, StateSealer, rejected_state};
 use crate::progress::ProgressReporter;
 use crate::router::MethodRouter;
+use crate::task_handle::{TaskHandle, TaskSlot, TaskStarter};
 use crate::traits::McpServerCore;
 use crate::visibility::{self, ComponentKind, VisibleComponent};
 
@@ -937,27 +938,60 @@ pub(super) async fn call_prepared_tool<S: McpServerCore, W: WireFamily>(
     call: PreparedToolCall,
 ) -> JsonRpcMessage {
     let PreparedToolCall { id, params, tool } = call;
+    // A deferred tool (`#[tool(task, defer_task)]`) runs here first, and
+    // becomes a task when its handler says so, if the client declared an
+    // extension that can take it then.
+    let augmenters = if W::VERSION.is_stateless() && tool.deferred_task {
+        super::augment::declared_augmenters(&shared.extensions, ctx)
+    } else {
+        Vec::new()
+    };
     // On 2026-07-28 a call reaches inline execution only once every
     // call-augmenting extension has passed on it, so a tool that can only run
     // as a task has nowhere to go.
-    if W::VERSION.is_stateless() && tool.task_support == Some(neutral::TaskSupport::Required) {
+    if W::VERSION.is_stateless()
+        && tool.task_support == Some(neutral::TaskSupport::Required)
+        && augmenters.is_empty()
+    {
         return super::task_required_refusal(shared, ctx, id, &tool.name);
     }
     let sealer = &shared.sealer;
     let ctx = ctx.clone();
-    let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
+    let mut handle = match mrtr_handle::<W>(req, &ctx, shared).await {
         Ok(h) => h,
         Err(e) => return error_response_for(id, &W::VERSION, &e),
     };
+    let mut call_ctx = ctx.clone();
+    let mut progress = progress_reporter::<W>(req, &ctx);
+    let mut task = TaskHandle::disabled();
+    let mut deferral = None;
+    if !augmenters.is_empty() {
+        let slot = TaskSlot::default();
+        let (starter, start) = TaskStarter::new();
+        // Its own token: once the call is a task, cancelling the request that
+        // started it must not stop it.
+        call_ctx.cancellation = CancellationToken::new();
+        task = TaskHandle::deferred(slot.clone(), starter);
+        handle = handle.until_task(slot.clone());
+        progress = progress.until_task(task.clone());
+        deferral = Some(super::augment::Deferral {
+            slot,
+            start,
+            cancel: call_ctx.cancellation.clone(),
+            extensions: augmenters,
+        });
+    }
     let fut = router.dispatch_call_tool(
         server,
-        CallToolContext::new(ctx.clone())
+        CallToolContext::new(call_ctx)
             .with_client(handle.clone())
-            .with_progress(progress_reporter::<W>(req, &ctx))
-            .with_log(log_sender::<W>(&ctx, router.has_logging())),
+            .with_progress(progress)
+            .with_log(log_sender::<W>(&ctx, router.has_logging()))
+            .with_task(task),
         params,
     );
     let validators = shared.validators.clone();
+    let deferred_tool = Arc::clone(&tool);
     let fut = fut.map(
         |fut| -> BoxFuture<'static, McpResult<neutral::CallToolResult>> {
             Box::pin(async move {
@@ -981,6 +1015,19 @@ pub(super) async fn call_prepared_tool<S: McpServerCore, W: WireFamily>(
             })
         },
     );
+    let fut = match (deferral, fut) {
+        (Some(deferral), Some(call)) => {
+            match super::augment::run_deferred(call, deferral, req, &ctx, shared, &deferred_tool)
+                .await
+            {
+                super::augment::Deferred::Started(response) => return response,
+                super::augment::Deferred::Finished(result) => {
+                    Some(Box::pin(std::future::ready(result)) as super::augment::CallFuture)
+                }
+            }
+        }
+        (_, fut) => fut,
+    };
     finish_mrtr::<_, W::CallTool>(
         id,
         MrtrTurn {

@@ -132,11 +132,16 @@ pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Accepts `#[tool]`, `#[tool("description")]`, or a list of:
 /// `description = …`, `name = "…"`, `title = …`, `task` (or
 /// `task = "optional"` / `task = "required"` / `task = "forbidden"`),
-/// `scopes("…", …)`, `tags("…", …)`, `icon(…)`, `meta("key" = …)`,
+/// `defer_task`, `scopes("…", …)`, `tags("…", …)`, `icon(…)`, `meta("key" = …)`,
 /// `output_schema = T`, `ui = "ui://…"`, `visibility(app|model)`, and the
 /// behavior hints `read_only` /
 /// `destructive` / `idempotent` / `open_world` (bare = true, or `= false` to
 /// declare the opposite — distinct from leaving a hint unset).
+///
+/// `defer_task` (beside `task` or `task = "required"`) lets the handler start
+/// the task itself with `ctx.task.start()`: the call runs synchronously until
+/// then, so it can ask the client for input over MRTR rounds before the task
+/// exists.
 ///
 /// `ui` adds neutral MCP Apps metadata (`_meta.ui.resourceUri`) without
 /// requiring a dependency on `turbomcp-ext-apps`. `visibility` restricts the
