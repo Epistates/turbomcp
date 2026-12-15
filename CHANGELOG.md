@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Handlers can read their request's JSON-RPC `id`.** `RequestContext`
+  gains `request_id: Option<RequestId>` and `with_request_id`, set on every
+  request on all three protocol versions, so an audit log or trace can name
+  the request a tool call came from. The client chooses the `id`, so it is
+  unique only among that client's in-flight requests. Additive:
+  `RequestContext` is `#[non_exhaustive]`.
 - `CallToolResult::from_error(&McpError)` builds the tool error result
   described above. `McpErrorKind::name()` gives each kind's stable name,
   and `McpError::jsonrpc_data()` gives the `data` a JSON-RPC error would

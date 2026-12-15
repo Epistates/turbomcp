@@ -9,7 +9,7 @@
 //! `turbomcp-protocol` (a version-specific `ClientCapabilities` type here
 //! would invert the layering).
 
-use crate::{CancellationToken, Icon, Identity, ProtocolVersion};
+use crate::{CancellationToken, Icon, Identity, ProtocolVersion, RequestId};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -312,6 +312,15 @@ impl fmt::Debug for Extensions {
 pub struct RequestContext {
     /// Negotiated/declared protocol version for this request.
     pub protocol_version: ProtocolVersion,
+    /// The JSON-RPC `id` of the request this context serves, for audit logs
+    /// and correlation. `None` for a context built outside a request (a
+    /// notification, a preflight, a test).
+    ///
+    /// The client picks it, so it's unique only among that client's
+    /// in-flight requests, not across clients or over time. On `2026-07-28`
+    /// each input round is a new request with its own `id`, and a tool that
+    /// becomes a task keeps the `id` of the request that created it.
+    pub request_id: Option<RequestId>,
     /// Client implementation identity, if known. Shared, not copied, by
     /// every clone of the context.
     pub client_info: Option<Arc<Implementation>>,
@@ -359,6 +368,7 @@ impl RequestContext {
     pub fn new(protocol_version: ProtocolVersion) -> Self {
         Self {
             protocol_version,
+            request_id: None,
             client_info: None,
             client_capabilities: None,
             log_level: None,
@@ -368,6 +378,13 @@ impl RequestContext {
             propagated_meta: Map::new(),
             extensions: Extensions::new(),
         }
+    }
+
+    /// Builder: set the JSON-RPC `id` of the request this context serves.
+    #[must_use]
+    pub fn with_request_id(mut self, id: RequestId) -> Self {
+        self.request_id = Some(id);
+        self
     }
 
     /// Builder: set the identity.
