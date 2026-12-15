@@ -1004,10 +1004,13 @@ pub(super) async fn call_prepared_tool<S: McpServerCore, W: WireFamily>(
                         let McpErrorKind::MissingRequiredCapability(capability) = e.kind() else {
                             return Err(e);
                         };
-                        return Ok(neutral::CallToolResult::error(format!(
-                            "this tool needs the client capability `{capability}`, which \
-                             the client did not declare"
-                        )));
+                        return Ok(crate::response::tool_error(
+                            &e,
+                            format!(
+                                "this tool needs the client capability `{capability}`, \
+                                 which the client did not declare"
+                            ),
+                        ));
                     }
                     result => result?,
                 };
@@ -1149,7 +1152,7 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
             // model can read and correct (tools.mdx: "Input validation errors").
             McpErrorKind::InvalidParams => ok_value(
                 id.clone(),
-                &W::CallTool::from(neutral::CallToolResult::error(e.to_string())),
+                &W::CallTool::from(crate::response::tool_error(&e, e.to_string())),
             ),
             // A schema that does not compile is the server's bug. Reported as a
             // tool result, the model would retry different arguments forever

@@ -1676,3 +1676,95 @@ async fn non_strict_keys_only_warn_on_conflict() {
         .expect_err("still aborts");
     assert!(err.is_input_required());
 }
+
+/// `can_elicit` and its siblings answer exactly what the request methods
+/// enforce: `true` whenever the call would not be refused for want of the
+/// capability, on every handle kind and revision, including the version
+/// rule for what bare `elicitation` means.
+#[tokio::test]
+async fn capability_checks_agree_with_the_requests_they_gate() {
+    let declarations = [
+        json!({}),
+        json!({ "elicitation": {} }),
+        json!({ "elicitation": { "form": {} } }),
+        json!({ "elicitation": { "url": {} } }),
+        json!({ "elicitation": { "form": {}, "url": {} } }),
+        json!({ "sampling": {}, "roots": {} }),
+        json!({ "sampling": { "tools": {} } }),
+    ];
+    fn refused<T>(result: &McpResult<T>) -> bool {
+        matches!(result, Err(e) if matches!(e.kind(), McpErrorKind::MissingRequiredCapability(_)))
+    }
+    for caps in declarations {
+        let mut handles = vec![ClientHandle::mrtr(
+            Route::default(),
+            Some(Arc::new(caps.clone())),
+            BTreeMap::new(),
+            None,
+            false,
+        )];
+        for version in [ProtocolVersion::V2025_11_25, ProtocolVersion::V2025_06_18] {
+            handles.push(ClientHandle::bidi(
+                Route::default(),
+                Arc::new(PendingRequests::default()),
+                Some(Arc::new(caps.clone())),
+                version,
+            ));
+        }
+        for handle in handles {
+            let form = handle
+                .elicit("f", neutral::ElicitParams::new("?", form_schema()))
+                .await;
+            assert_eq!(
+                handle.can_elicit(),
+                !refused(&form),
+                "{caps} {:?}",
+                form.err()
+            );
+            let url = handle
+                .elicit_url(
+                    "u",
+                    neutral::ElicitUrlParams::new("?", "https://example.com/consent"),
+                )
+                .await;
+            assert_eq!(
+                handle.can_elicit_url(),
+                !refused(&url),
+                "{caps} {:?}",
+                url.err()
+            );
+            let sample = handle
+                .create_message("s", neutral::CreateMessageParams::new(Vec::new(), 16))
+                .await;
+            assert_eq!(
+                handle.can_create_message(),
+                !refused(&sample),
+                "{caps} {:?}",
+                sample.err()
+            );
+            let roots = handle.list_roots("r").await;
+            assert_eq!(handle.can_list_roots(), !refused(&roots), "{caps}");
+            assert_eq!(
+                handle.declares("sampling.tools"),
+                caps.pointer("/sampling/tools").is_some(),
+                "{caps}"
+            );
+        }
+    }
+
+    // On `2025-06-18` bare `elicitation` is a form promise; a `2025-11-25`
+    // client that named only `url` made none.
+    let url_only = ClientHandle::mrtr(
+        Route::default(),
+        Some(Arc::new(json!({ "elicitation": { "url": {} } }))),
+        BTreeMap::new(),
+        None,
+        false,
+    );
+    assert!(!url_only.can_elicit());
+    assert!(url_only.can_elicit_url());
+
+    // No client behind the handle, nothing to ask.
+    let none = ClientHandle::unavailable("no client");
+    assert!(!none.can_elicit() && !none.can_elicit_url() && !none.declares("roots"));
+}

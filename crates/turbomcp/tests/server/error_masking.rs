@@ -129,35 +129,93 @@ async fn call_annotated(tool: &str) -> turbomcp::JsonRpcResponse {
     }
 }
 
-/// Data attached to a tool's error makes it a protocol error, the only
-/// answer that can carry `data`, with the named error's code. An internal
-/// error is still masked, data and all, and a scope refusal stays a refusal.
+/// Data attached to a tool's error doesn't change its channel: the tool ran
+/// and failed, so the model reads it in an `isError` result (the spec's
+/// SHOULD), and the kind and data ride in that result's `_meta` for the
+/// client, the data with the spec's own members (`uri`) beside the
+/// handler's. An internal error is still masked, data and all, and a scope
+/// refusal stays a refusal.
 #[tokio::test]
-async fn a_tools_error_with_data_answers_as_the_error_it_is() {
+async fn a_tools_error_with_data_is_a_tool_error_carrying_it() {
     let gone = call_annotated("gone")
         .await
-        .error
-        .expect("a protocol error");
-    assert_eq!(gone.code, turbomcp::codes::INVALID_PARAMS);
+        .result
+        .expect("a tool error, not a protocol error");
+    assert_eq!(gone["isError"], true, "{gone}");
     assert_eq!(
-        gone.data,
-        Some(json!({ "uri": "mem://gone", "hint": "try mem://here" }))
+        gone["content"][0]["text"], "resource not found: mem://gone",
+        "{gone}"
+    );
+    assert_eq!(gone["_meta"]["io.turbomcp/errorKind"], "resource_not_found");
+    assert_eq!(
+        gone["_meta"]["io.turbomcp/errorData"],
+        json!({ "uri": "mem://gone", "hint": "try mem://here" })
     );
 
     let broken = call_annotated("broken")
         .await
-        .error
-        .expect("a protocol error");
-    assert_eq!(broken.code, turbomcp::codes::INTERNAL_ERROR);
-    assert!(
-        broken.message.starts_with("internal error (ref: "),
-        "{broken:?}"
-    );
-    assert!(!broken.message.contains("secret-dsn"), "{broken:?}");
+        .result
+        .expect("a tool error, not a protocol error");
+    assert_eq!(broken["isError"], true, "{broken}");
+    let text = broken["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("internal error (ref: "), "{broken}");
+    assert!(!broken.to_string().contains("secret-dsn"), "{broken}");
+    assert_eq!(broken["_meta"]["io.turbomcp/errorKind"], "internal");
     // Masked, the data goes with the message: it is the operator's too.
-    assert_eq!(broken.data, None);
+    assert!(
+        broken["_meta"].get("io.turbomcp/errorData").is_none(),
+        "{broken}"
+    );
 
     let guarded = call_annotated("guarded").await;
     let result = guarded.result.expect("a refusal is a tool error");
     assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["_meta"]["io.turbomcp/errorKind"],
+        "insufficient_scope"
+    );
+    assert_eq!(
+        result["_meta"]["io.turbomcp/errorData"],
+        json!({ "requiredScopes": ["admin"] })
+    );
+}
+
+/// The same data with masking off: an internal error's detail and data both
+/// reach the client, because the operator said they may.
+#[tokio::test]
+async fn verbose_internal_errors_keep_their_data() {
+    let mut svc = Annotated
+        .into_server()
+        .with_verbose_internal_errors()
+        .build();
+    let request = JsonRpcRequest::new(
+        1,
+        "tools/call",
+        Some(json!({
+            "name": "broken", "arguments": {},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        })),
+    );
+    let Some(JsonRpcMessage::Response(response)) = svc
+        .ready()
+        .await
+        .unwrap()
+        .call(request.into())
+        .await
+        .unwrap()
+    else {
+        panic!("expected a response");
+    };
+    let result = response.result.expect("a tool error");
+    assert_eq!(
+        result["content"][0]["text"],
+        "internal error: dsn=secret-dsn"
+    );
+    assert_eq!(
+        result["_meta"]["io.turbomcp/errorData"],
+        json!({ "ref": "abc123" })
+    );
 }

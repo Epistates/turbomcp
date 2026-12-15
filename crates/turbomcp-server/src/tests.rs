@@ -754,3 +754,75 @@ async fn malformed_completion_ref_is_invalid_params() {
     };
     assert_eq!(r.error.unwrap().code, -32602);
 }
+
+/// A server whose tool definition is one shared `Arc`, as a `#[server]`'s is.
+#[derive(Clone)]
+struct Stable(std::sync::Arc<neutral::Tool>);
+
+impl McpServerCore for Stable {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("stable", "1")
+    }
+}
+
+impl WithTools for Stable {
+    async fn lookup_tool(
+        &self,
+        _ctx: &ListToolsContext,
+        name: String,
+    ) -> McpResult<Option<std::sync::Arc<neutral::Tool>>> {
+        Ok((name == self.0.name).then(|| std::sync::Arc::clone(&self.0)))
+    }
+
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
+        Ok(neutral::ListToolsResult::new(vec![(*self.0).clone()]))
+    }
+
+    async fn call_tool(
+        &self,
+        _ctx: &CallToolContext,
+        _params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
+        Ok(neutral::CallToolResult::text("ok"))
+    }
+}
+
+/// A transformed tool is derived once per definition: every call's lookup
+/// gets the same `Arc`, which is what the validator cache is keyed by, and
+/// a new definition gets a new derivation.
+#[tokio::test]
+async fn a_transformed_lookup_is_derived_once_per_definition() {
+    struct Describe;
+    impl ToolTransform for Describe {
+        fn define(&self, tool: &mut neutral::Tool) {
+            tool.description = Some("amended".into());
+        }
+    }
+    let tool = std::sync::Arc::new(neutral::Tool::new("t", json!({ "type": "object" })));
+    let server = Stable(std::sync::Arc::clone(&tool));
+    let router = MethodRouter::new()
+        .with_tools()
+        .with_tool_transform(std::sync::Arc::new(Describe));
+    let lookup = |server: Stable| {
+        router
+            .dispatch_lookup_tool(
+                server,
+                ListToolsContext::new(turbomcp_core::RequestContext::test_default()),
+                "t".into(),
+            )
+            .expect("tools are registered")
+    };
+    let first = lookup(server.clone()).await.unwrap().unwrap();
+    let second = lookup(server).await.unwrap().unwrap();
+    assert_eq!(first.description.as_deref(), Some("amended"));
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    let changed = std::sync::Arc::new(neutral::Tool::new("t", json!({ "type": "object" })));
+    let third = lookup(Stable(changed)).await.unwrap().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &third));
+    drop(tool);
+}

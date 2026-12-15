@@ -57,6 +57,7 @@ mod subscriptions;
 pub mod tags;
 mod task_handle;
 mod tasks;
+pub mod tool_transform;
 mod traits;
 mod uri_template;
 pub mod visibility;
@@ -98,6 +99,7 @@ pub use tasks::{
     InputWaiter, NewTask, TaskBackend, TaskError, TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus,
     TaskStore, TaskUpdate, TaskWork, quota_key,
 };
+pub use tool_transform::ToolTransform;
 pub use traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 pub use uri_template::{UriTemplate, UriTemplateError};
 pub use visibility::{ComponentKind, Visibility, VisibilityPolicy, VisibleComponent};

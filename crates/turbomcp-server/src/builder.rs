@@ -243,6 +243,22 @@ impl<S: McpServerCore> ServerBuilder<S> {
         self
     }
 
+    /// Amend every tool's definition, and each call before its handler runs,
+    /// with `transform`: add an argument the handlers don't take, trim the
+    /// schemas clients are shown. Unlike a list interceptor, the amended
+    /// definition is also the one a call's arguments are validated against,
+    /// so the two can't disagree. See [`crate::tool_transform`].
+    ///
+    /// Transforms apply in the order added. On a mounted server's builder,
+    /// one reaches that server's tools only, under their own names; on a
+    /// [`Composite`](crate::Composite)'s, every mount's, under the names the
+    /// composite serves.
+    #[must_use]
+    pub fn with_tool_transform(mut self, transform: Arc<dyn crate::ToolTransform>) -> Self {
+        self.router = self.router.with_tool_transform(transform);
+        self
+    }
+
     /// Register the `tools/*` capability (requires `S: WithTools`).
     #[must_use]
     pub fn with_tools(mut self) -> Self

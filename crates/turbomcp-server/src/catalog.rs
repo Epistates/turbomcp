@@ -72,6 +72,54 @@ where
 /// [`ServerBuilder::with_schema_cache_capacity`](crate::ServerBuilder::with_schema_cache_capacity).
 pub(crate) const DEFAULT_SCHEMA_CACHE: u64 = 256;
 
+/// Tool definitions derived from another one (renamed by a composite), each
+/// kept for as
+/// long as the definition it came from is the one its server hands out.
+///
+/// Deriving makes a new `Arc`, and the dispatcher's validator cache is keyed
+/// by the tool's `Arc` first: a fresh copy per call misses it and has the
+/// compiled schema found by hashing the whole schema instead. The source is
+/// held weakly: while it is alive its address can't be reused, so a pointer
+/// match means the same definition, and a server that rebuilds its catalogue
+/// gets a fresh derivation.
+#[derive(Clone)]
+pub(crate) struct DerivedTools(moka::sync::Cache<String, Arc<DerivedTool>>);
+
+/// A derived tool and the source it was derived from.
+type DerivedTool = (std::sync::Weak<neutral::Tool>, Arc<neutral::Tool>);
+
+impl DerivedTools {
+    /// As many as the dispatcher's validator cache keeps compiled schemas,
+    /// which they exist to hit.
+    pub(crate) fn new() -> Self {
+        Self(moka::sync::Cache::new(DEFAULT_SCHEMA_CACHE))
+    }
+
+    /// What `derive` makes of `source`, under `key`: the copy made the last
+    /// time, while `source` is still the same definition.
+    pub(crate) fn get_or_derive(
+        &self,
+        key: String,
+        source: &Arc<neutral::Tool>,
+        derive: impl FnOnce(&neutral::Tool) -> neutral::Tool,
+    ) -> Arc<neutral::Tool> {
+        if let Some(kept) = self.0.get(&key)
+            && kept
+                .0
+                .upgrade()
+                .is_some_and(|own| Arc::ptr_eq(&own, source))
+        {
+            return Arc::clone(&kept.1);
+        }
+        let derived = Arc::new(derive(source));
+        self.0.insert(
+            key,
+            Arc::new((Arc::downgrade(source), Arc::clone(&derived))),
+        );
+        derived
+    }
+}
+
 /// Cache keyed by the complete schema, not a tool name or a first caller's
 /// catalog. Changed definitions acquire a new validator; errors aren't cached.
 ///

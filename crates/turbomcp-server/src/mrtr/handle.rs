@@ -304,6 +304,75 @@ impl ClientHandle {
         })
     }
 
+    /// Whether this client can answer [`elicit`](Self::elicit) and
+    /// [`elicit_as`](Self::elicit_as): it declared form-mode elicitation.
+    ///
+    /// The same test those calls apply, so `true` means they won't be refused
+    /// for want of the capability. That test has a version rule a raw read of
+    /// the capabilities would miss: on `2025-06-18`, and from a `2025-11-25`
+    /// client that names no modes, bare `elicitation` means forms; a client
+    /// that names its modes must name `form`.
+    ///
+    /// Ask before deciding whether to ask the user at all — to fall back to a
+    /// safe default, or to refuse a destructive operation that needs a
+    /// confirmation the client can't show:
+    ///
+    /// ```
+    /// # use turbomcp_server::{CallToolContext, McpError, McpResult};
+    /// # async fn delete(ctx: &CallToolContext) -> McpResult<String> {
+    /// if !ctx.client.can_elicit() {
+    ///     return Err(McpError::invalid_params(
+    ///         "deleting needs a confirmation this client can't show; pass `confirm: true`",
+    ///     ));
+    /// }
+    /// # Ok(String::new()) }
+    /// ```
+    #[must_use]
+    pub fn can_elicit(&self) -> bool {
+        self.declares(self.form_capability())
+    }
+
+    /// Whether this client can answer [`elicit_url`](Self::elicit_url): it
+    /// declared URL-mode elicitation (`elicitation.url`).
+    #[must_use]
+    pub fn can_elicit_url(&self) -> bool {
+        self.declares("elicitation.url")
+    }
+
+    /// Whether this client can answer a plain
+    /// [`create_message`](Self::create_message): it declared `sampling`. A
+    /// request that offers the model tools also needs `sampling.tools`, and
+    /// one that asks for context `sampling.context`; test those with
+    /// [`declares`](Self::declares).
+    #[must_use]
+    pub fn can_create_message(&self) -> bool {
+        self.declares("sampling")
+    }
+
+    /// Whether this client can answer [`list_roots`](Self::list_roots): it
+    /// declared `roots`.
+    #[must_use]
+    pub fn can_list_roots(&self) -> bool {
+        self.declares("roots")
+    }
+
+    /// Whether this client declared `capability`, a dotted path into its
+    /// capabilities (`sampling.tools`, `elicitation.url`). `false` on a
+    /// handle with no client behind it.
+    ///
+    /// This is the literal test. For form elicitation, whose meaning depends
+    /// on the revision, use [`can_elicit`](Self::can_elicit).
+    #[must_use]
+    pub fn declares(&self, capability: &str) -> bool {
+        !matches!(self.inner.mode, HandleMode::Unavailable(_))
+            && self.inner.client_capabilities.as_ref().is_some_and(|caps| {
+                capability
+                    .split('.')
+                    .try_fold(&**caps, |node, segment| node.get(segment))
+                    .is_some()
+            })
+    }
+
     /// Which capability a *form*-mode elicitation needs from this client.
     ///
     /// "Clients declaring the `elicitation` capability MUST support at least
@@ -630,13 +699,7 @@ impl ClientHandle {
         if let HandleMode::Unavailable(reason) = self.inner.mode {
             return Err(McpError::internal(reason));
         }
-        let declared = self.inner.client_capabilities.as_ref().is_some_and(|caps| {
-            capability
-                .split('.')
-                .try_fold(&**caps, |node, segment| node.get(segment))
-                .is_some()
-        });
-        if declared {
+        if self.declares(capability) {
             Ok(())
         } else {
             // SEP-2322: MUST NOT send input requests the client didn't

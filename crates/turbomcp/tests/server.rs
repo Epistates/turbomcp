@@ -39,5 +39,7 @@ mod testing_serve;
 mod tool_scopes;
 #[path = "server/tool_task_marker.rs"]
 mod tool_task_marker;
+#[path = "server/tool_transform.rs"]
+mod tool_transform;
 #[path = "server/visibility.rs"]
 mod visibility;

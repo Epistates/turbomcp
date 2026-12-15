@@ -263,6 +263,12 @@ pub use turbomcp_server::bus;
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use turbomcp_server::intercept;
 
+/// Amending every tool's definition, and the calls that reach it, in one
+/// place: see [`ServerBuilder::with_tool_transform`].
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub use turbomcp_server::tool_transform;
+
 /// The server half of an extension (SEP-2133): its own methods, call
 /// augmentation and subscriptions. Register with
 /// [`ServerBuilder::with_extension`].
@@ -284,9 +290,9 @@ pub use turbomcp_server::{
     Params, ProgressReporter, ReadResourceContext, RequestStateRedeemer, RootsChangedHandler,
     Server, ServerBuilder, ServerConfig, ServerNotifier, SessionBackend, SessionError,
     SessionState, SessionStore, Subscriber, TaskBackend, TaskError, TaskHandle, TaskLink,
-    TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, UriTemplate,
-    UriTemplateError, VersionDispatcher, WatchContext, WithCompletions, WithPrompts, WithResources,
-    WithTools,
+    TaskOutcome, TaskOwner, TaskSnapshot, TaskStatus, TaskStore, TaskUpdate, ToolTransform,
+    UriTemplate, UriTemplateError, VersionDispatcher, WatchContext, WithCompletions, WithPrompts,
+    WithResources, WithTools,
 };
 
 /// Re-export of [`schemars`] for deriving `JsonSchema` on `#[tool]` argument
