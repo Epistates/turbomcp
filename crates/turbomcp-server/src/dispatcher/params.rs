@@ -74,6 +74,7 @@ pub(super) async fn legacy_context(
         return Ok(Err(JsonRpcResponse::error(req.id.clone(), err).into()));
     }
     let mut ctx = RequestContext::new(state.version.clone())
+        .with_request_id(req.id.clone())
         .with_client_info(Arc::clone(&state.client_info))
         .with_identity(identity);
     ctx.client_capabilities = Some(Arc::clone(&state.client_capabilities));
@@ -99,6 +100,7 @@ pub(super) fn build_context(req: &JsonRpcRequest, ext: &Extensions) -> RequestCo
     let version =
         version::request_protocol_version(req.params.as_ref()).unwrap_or(ProtocolVersion::LATEST);
     let mut ctx = RequestContext::new(version)
+        .with_request_id(req.id.clone())
         .with_identity(ext.get::<Identity>().cloned().unwrap_or_default());
     ctx.extensions = ext.clone();
     if let Some(meta) = req
