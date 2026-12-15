@@ -26,6 +26,7 @@
 //! The `client` feature adds typed discovery and verification helpers. Skill
 //! activation, approval, and model-context insertion are host decisions.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

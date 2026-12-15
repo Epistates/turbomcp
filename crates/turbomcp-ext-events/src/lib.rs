@@ -33,6 +33,7 @@
 //! pass. It still implements all three delivery modes: a partial Events
 //! surface must not be advertised under the official extension id.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

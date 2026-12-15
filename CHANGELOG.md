@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `elicitation` means forms. `declares("sampling.tools")` tests any
   capability path.
 
+### Fixed
+
+- `turbomcp-ext-apps`, `turbomcp-ext-events` and `turbomcp-ext-skills` now build their documentation on docs.rs. They used feature labels without enabling the nightly feature docs.rs needs for them.
+
 ## [4.0.0-rc.1] - 2026-12-15
 
 The release candidate for 4.0.0. It consolidates the public API: facade
