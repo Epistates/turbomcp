@@ -205,6 +205,39 @@ pub enum McpErrorKind {
     InputRequired,
 }
 
+impl McpErrorKind {
+    /// The kind's stable `snake_case` name: `invalid_params`,
+    /// `resource_not_found`, `tool_execution_failed`, and so on, one per
+    /// variant, never renamed.
+    ///
+    /// This is what a tool error result carries under
+    /// [`ERROR_KIND`](crate::meta::keys::ERROR_KIND) in its `_meta`, so a
+    /// client can branch on the failure without parsing its text, and it
+    /// suits log fields and metric labels for the same reason.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::InvalidParams => "invalid_params",
+            Self::MethodNotFound => "method_not_found",
+            Self::ToolNotFound(_) => "tool_not_found",
+            Self::ToolExecutionFailed { .. } => "tool_execution_failed",
+            Self::ResourceNotFound(_) => "resource_not_found",
+            Self::Authentication => "authentication",
+            Self::PermissionDenied => "permission_denied",
+            Self::InsufficientScope(_) => "insufficient_scope",
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::UnsupportedProtocolVersion { .. } => "unsupported_protocol_version",
+            Self::InvalidRequest => "invalid_request",
+            Self::Rpc { .. } => "rpc",
+            Self::MissingRequiredCapability(_) => "missing_required_capability",
+            Self::HeaderMismatch => "header_mismatch",
+            Self::InputRequired => "input_required",
+        }
+    }
+}
+
 /// The unified error type for TurboMCP v4.
 ///
 /// An error is a [`kind`](Self::kind), a human [`message`](Self::message),
@@ -259,6 +292,27 @@ impl McpError {
     #[must_use]
     pub fn with_source(mut self, source: impl core::error::Error + Send + Sync + 'static) -> Self {
         self.source = Some(alloc::sync::Arc::new(source));
+        self
+    }
+
+    /// Replace the human-readable [`message`](Self::message), keeping the
+    /// kind and everything it identifies.
+    ///
+    /// A structured kind's constructor uses its identifier as the message:
+    /// [`resource_not_found(uri)`](Self::resource_not_found) says only the
+    /// URI. This says what went wrong in words instead, without giving up the
+    /// kind a client branches on or the `data` the spec requires of it:
+    ///
+    /// ```
+    /// # use turbomcp_core::{McpError, McpErrorKind};
+    /// let e = McpError::resource_not_found("vault://main/notes/todo.md")
+    ///     .with_message("no note `notes/todo.md` in vault `main`");
+    /// assert_eq!(e.kind(), &McpErrorKind::ResourceNotFound("vault://main/notes/todo.md".into()));
+    /// assert_eq!(e.to_string(), "resource not found: no note `notes/todo.md` in vault `main`");
+    /// ```
+    #[must_use]
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
         self
     }
 }
@@ -492,10 +546,15 @@ impl McpError {
                 if code == codes::INVALID_PARAMS && obj.len() != 1 {
                     return None;
                 }
-                obj.get("uri")?
-                    .as_str()
-                    .map(String::from)
-                    .map(Self::resource_not_found)
+                let uri = obj.get("uri")?.as_str()?;
+                let named = Self::resource_not_found(uri);
+                // A message this SDK rendered with its own wording carries
+                // whatever `with_message` said; keep it across the relay. Any
+                // other peer's wording stays theirs to have chosen.
+                Some(match error.message.strip_prefix("resource not found: ") {
+                    Some(message) if message != uri => named.with_message(message),
+                    _ => named,
+                })
             }
             codes::MISSING_REQUIRED_CLIENT_CAPABILITY => {
                 capability_path(data.get("requiredCapabilities")?)
@@ -625,7 +684,7 @@ impl McpError {
         crate::JsonRpcError {
             code: self.jsonrpc_code(version),
             message,
-            data: self.wire_data(),
+            data: self.jsonrpc_data(),
         }
     }
 
@@ -641,15 +700,18 @@ impl McpError {
         crate::JsonRpcError {
             code: self.jsonrpc_code(version),
             message: self.to_string(),
-            data: self.wire_data(),
+            data: self.jsonrpc_data(),
         }
     }
 
-    /// The `data` member: what the spec mandates for the kind, with the
-    /// caller's attached [`data`](Self::data) merged beside it. The spec's
-    /// members win on a clash; non-object attached data is not sent when the
-    /// kind has a mandated object.
-    fn wire_data(&self) -> Option<serde_json::Value> {
+    /// The `data` member [`to_jsonrpc_error`](Self::to_jsonrpc_error) sends:
+    /// what the spec mandates for the kind (`uri`, `requiredScopes`,
+    /// `requiredCapabilities`, `supported`), with the caller's attached
+    /// [`data`](Self::data) merged beside it. The spec's members win on a
+    /// clash; attached data that isn't an object is not sent when the kind
+    /// has a mandated object.
+    #[must_use]
+    pub fn jsonrpc_data(&self) -> Option<serde_json::Value> {
         use serde_json::json;
         let spec = match &self.kind {
             McpErrorKind::ResourceNotFound(uri) => Some(json!({ "uri": uri })),
@@ -746,22 +808,29 @@ impl fmt::Display for McpError {
             McpErrorKind::Internal => write!(f, "internal error: {}", self.message),
             McpErrorKind::InvalidParams => write!(f, "invalid params: {}", self.message),
             McpErrorKind::MethodNotFound => write!(f, "method not found: {}", self.message),
-            McpErrorKind::ToolNotFound(name) => write!(f, "tool not found: {name}"),
+            // The structured kinds default their message to the identifier,
+            // so these read the same unless `with_message` said more.
+            McpErrorKind::ToolNotFound(_) => write!(f, "tool not found: {}", self.message),
             McpErrorKind::ToolExecutionFailed { tool } => {
                 write!(f, "tool '{tool}' failed: {}", self.message)
             }
-            McpErrorKind::ResourceNotFound(uri) => write!(f, "resource not found: {uri}"),
+            McpErrorKind::ResourceNotFound(_) => write!(f, "resource not found: {}", self.message),
             McpErrorKind::Authentication => write!(f, "authentication error: {}", self.message),
             McpErrorKind::PermissionDenied => write!(f, "permission denied: {}", self.message),
             McpErrorKind::InsufficientScope(scopes) => {
-                write!(f, "insufficient scope: requires {}", scopes.join(", "))
+                let named = scopes.join(", ");
+                if self.message == named {
+                    write!(f, "insufficient scope: requires {named}")
+                } else {
+                    write!(f, "insufficient scope: {}", self.message)
+                }
             }
             McpErrorKind::Timeout => write!(f, "timeout: {}", self.message),
             McpErrorKind::Transport => write!(f, "transport error: {}", self.message),
             McpErrorKind::UnsupportedProtocolVersion {
                 requested,
                 supported,
-            } => {
+            } if self.message == requested.as_deref().unwrap_or_default() => {
                 let requested = requested.as_deref().unwrap_or("none");
                 write!(
                     f,
@@ -769,10 +838,13 @@ impl fmt::Display for McpError {
                     supported.join(", ")
                 )
             }
+            McpErrorKind::UnsupportedProtocolVersion { .. } => {
+                write!(f, "unsupported protocol version: {}", self.message)
+            }
             McpErrorKind::InvalidRequest => write!(f, "invalid request: {}", self.message),
             McpErrorKind::Rpc { .. } => f.write_str(&self.message),
-            McpErrorKind::MissingRequiredCapability(capability) => {
-                write!(f, "missing required capability: {capability}")
+            McpErrorKind::MissingRequiredCapability(_) => {
+                write!(f, "missing required capability: {}", self.message)
             }
             McpErrorKind::HeaderMismatch => write!(f, "header mismatch: {}", self.message),
             McpErrorKind::InputRequired => {
@@ -1352,6 +1424,85 @@ mod tests {
         assert_eq!(
             McpError::input_required().with_data(json!(1)),
             McpError::input_required()
+        );
+    }
+
+    /// `with_message` puts words in place of a structured kind's identifier
+    /// without touching what a client branches on: the kind, its code on
+    /// every revision, and the spec's `data`. Unchanged, every error reads
+    /// as it did.
+    #[test]
+    fn a_custom_message_keeps_the_kind_and_its_wire_shape() {
+        use crate::ProtocolVersion as V;
+        for error in samples() {
+            let said = error.clone().with_message("in words");
+            assert_eq!(said.kind(), error.kind(), "{error:?}");
+            assert_eq!(said.message(), "in words");
+            assert!(said.to_string().ends_with("in words"), "{said}");
+            assert_eq!(said.http_status(), error.http_status(), "{error:?}");
+            for v in [V::V2025_06_18, V::V2025_11_25, V::V2026_07_28] {
+                let (bare, wire) = (error.to_jsonrpc_error(&v), said.to_jsonrpc_error(&v));
+                assert_eq!(wire.code, bare.code, "{error:?} on {v:?}");
+                assert_eq!(wire.data, bare.data, "{error:?} on {v:?}");
+            }
+        }
+
+        let gone = McpError::resource_not_found("vault://main/todo.md");
+        assert_eq!(gone.to_string(), "resource not found: vault://main/todo.md");
+        let said = gone.with_message("no note `todo.md` in vault `main`");
+        assert_eq!(
+            said.to_string(),
+            "resource not found: no note `todo.md` in vault `main`"
+        );
+        assert_eq!(
+            said.to_jsonrpc_error(&V::V2025_11_25).data,
+            Some(serde_json::json!({ "uri": "vault://main/todo.md" }))
+        );
+        assert_eq!(
+            McpError::insufficient_scope(["a", "b"]).to_string(),
+            "insufficient scope: requires a, b"
+        );
+    }
+
+    /// A gateway relaying a TurboMCP server's resource-not-found keeps the
+    /// words it was sent with, on both numberings.
+    #[test]
+    fn a_relayed_resource_not_found_keeps_its_message() {
+        use crate::ProtocolVersion as V;
+        let sent = McpError::resource_not_found("mem://x").with_message("x was archived");
+        for v in [V::V2025_11_25, V::V2026_07_28] {
+            let back = McpError::from_jsonrpc(&sent.to_jsonrpc_error(&v), &v);
+            assert_eq!(back, sent, "on {v:?}");
+        }
+        let plain = McpError::resource_not_found("mem://x");
+        for v in [V::V2025_11_25, V::V2026_07_28] {
+            let back = McpError::from_jsonrpc(&plain.to_jsonrpc_error(&v), &v);
+            assert_eq!(back, plain, "on {v:?}");
+        }
+    }
+
+    /// Every kind has its own name: a client branching on `errorKind` can't
+    /// mistake one for another.
+    #[test]
+    fn kind_names_are_distinct() {
+        let mut kinds: Vec<McpErrorKind> = samples().iter().map(|e| e.kind().clone()).collect();
+        kinds.extend([
+            McpErrorKind::ToolNotFound("t".into()),
+            McpErrorKind::ToolExecutionFailed { tool: "t".into() },
+            McpErrorKind::Authentication,
+            McpErrorKind::Timeout,
+            McpErrorKind::Transport,
+            McpErrorKind::InputRequired,
+        ]);
+        let mut names: Vec<&str> = kinds.iter().map(McpErrorKind::name).collect();
+        names.sort_unstable();
+        names.dedup();
+        // `samples` has two of each of two kinds.
+        assert_eq!(names.len(), 17, "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
         );
     }
 }

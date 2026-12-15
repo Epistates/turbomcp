@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A tool error with data is still a tool error.** A `#[tool]` that
+  returned an error with `with_data(..)` attached was answered with a
+  JSON-RPC error, which the model never sees. The spec says errors from a
+  tool SHOULD go inside the result with `isError: true`, so now they do.
+  The model reads the message, and the result's `_meta` carries
+  `io.turbomcp/errorKind` (the kind's name, such as `invalid_params`) and
+  `io.turbomcp/errorData` (the data, with any the spec defines for the
+  kind, such as `uri`). Every tool error result now carries
+  `io.turbomcp/errorKind`. If you attached data to get a protocol error,
+  return `McpError::rpc(code, message).with_data(..)` instead. A masked
+  internal error still drops its data along with its message.
+
+### Added
+
+- `CallToolResult::from_error(&McpError)` builds the tool error result
+  described above. `McpErrorKind::name()` gives each kind's stable name,
+  and `McpError::jsonrpc_data()` gives the `data` a JSON-RPC error would
+  carry. The new `_meta` keys are `meta::keys::ERROR_KIND` and `ERROR_DATA`.
+- `McpError::with_message` replaces an error's message and keeps its kind,
+  so `McpError::resource_not_found(uri).with_message("no note …")` still
+  answers with the resource-not-found code and `data: { uri }` on every
+  revision. A TurboMCP gateway relaying it keeps the message.
+- `ClientHandle::can_elicit()`, `can_elicit_url()`, `can_create_message()`
+  and `can_list_roots()` tell a handler whether the client declared what
+  each request needs, by the same rule the request applies. That includes
+  the revision rule for form elicitation: on `2025-06-18`, bare
+  `elicitation` means forms. `declares("sampling.tools")` tests any
+  capability path.
+
 ## [4.0.0-rc.1] - 2026-12-15
 
 The release candidate for 4.0.0. It consolidates the public API: facade

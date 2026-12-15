@@ -366,6 +366,56 @@ impl CallToolResult {
         }
     }
 
+    /// `error` as the result of a tool that ran and failed: what any
+    /// `tools/call` handler's error becomes unless it says the call could
+    /// not be made at all.
+    ///
+    /// The spec has two channels and wants a tool's own failures in this one
+    /// ("any errors that originate from the tool SHOULD be reported inside
+    /// the result object, with `isError` set to true … otherwise, the LLM
+    /// would not be able to see that an error occurred"). The model reads
+    /// the text: the error's [`Display`](core::fmt::Display), so its message
+    /// with the kind in front of it. The client reads `_meta`:
+    ///
+    /// | key | value |
+    /// |-----|-------|
+    /// | [`io.turbomcp/errorKind`](turbomcp_core::meta::keys::ERROR_KIND) | [`McpErrorKind::name`](turbomcp_core::McpErrorKind::name) (`invalid_params`, `resource_not_found`, …) |
+    /// | [`io.turbomcp/errorData`](turbomcp_core::meta::keys::ERROR_DATA) | [`McpError::jsonrpc_data`]: the data attached with [`McpError::with_data`] and any the spec defines for the kind; absent when there is none |
+    ///
+    /// Safe by default, as [`McpError::to_jsonrpc_error`] is: an internal
+    /// error's text is `"Internal error"`, since its detail is usually a
+    /// cause chain no model or client should see. Its data, which a handler
+    /// attached on purpose, is kept.
+    ///
+    /// ```
+    /// # use turbomcp_core::McpError;
+    /// # use turbomcp_protocol::neutral::CallToolResult;
+    /// let error = McpError::invalid_params("the date must be in the future")
+    ///     .with_data(serde_json::json!({ "field": "departure" }));
+    /// let result = CallToolResult::from_error(&error);
+    /// assert!(result.is_error);
+    /// assert_eq!(result.meta["io.turbomcp/errorKind"], "invalid_params");
+    /// assert_eq!(result.meta["io.turbomcp/errorData"]["field"], "departure");
+    /// ```
+    #[must_use]
+    pub fn from_error(error: &McpError) -> Self {
+        let text = if matches!(error.kind(), turbomcp_core::McpErrorKind::Internal) {
+            String::from("Internal error")
+        } else {
+            error.to_string()
+        };
+        let mut result = Self::error(text).with_meta_entry(
+            turbomcp_core::meta::keys::ERROR_KIND,
+            Value::from(error.kind().name()),
+        );
+        if let Some(data) = error.jsonrpc_data() {
+            result
+                .meta
+                .insert(turbomcp_core::meta::keys::ERROR_DATA.into(), data);
+        }
+        result
+    }
+
     /// The result's text blocks, joined by newlines; `None` if it has none.
     #[must_use]
     pub fn text_content(&self) -> Option<String> {

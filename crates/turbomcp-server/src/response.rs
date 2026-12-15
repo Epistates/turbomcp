@@ -244,8 +244,10 @@ impl<T: Serialize> IntoCallToolResult for Json<T> {
     }
 }
 
-/// A fallible tool: an error becomes an `is_error` result (spec convention) —
-/// its text is the tool-failure message.
+/// A fallible tool: an error becomes an `is_error` result the model reads
+/// (spec: "any errors that originate from the tool SHOULD be reported inside
+/// the result object"), built by [`neutral::CallToolResult::from_error`] — the
+/// error's text, with its kind and any `data` in `_meta` for the client.
 ///
 /// These errors keep propagating instead, because they say the call could not
 /// be made rather than that the tool ran and failed: the MRTR abort sentinel
@@ -254,10 +256,11 @@ impl<T: Serialize> IntoCallToolResult for Json<T> {
 /// which a `CallToolResult` cannot express — a client that saw `isError`
 /// would have no way to learn it needs to re-declare and retry), insufficient
 /// scope, which the router turns into a tool error *and* a step-up challenge
-/// for the HTTP transport, and [`McpErrorKind::Rpc`] or an error with data
-/// attached ([`McpError::with_data`]), the explicit ways to answer with a
-/// protocol error (`McpError::url_elicitation_required`, say): a
-/// `CallToolResult` has nowhere to carry `data`.
+/// for the HTTP transport, and [`McpErrorKind::Rpc`], the explicit way to
+/// answer with a protocol error (`McpError::url_elicitation_required`, say).
+///
+/// Attaching `data` ([`McpError::with_data`]) does not change which channel
+/// an error takes: the data rides along in the result's `_meta`.
 impl<T> IntoCallToolResult for McpResult<T>
 where
     T: IntoCallToolResult,
@@ -265,19 +268,8 @@ where
     fn into_call_tool_result(self) -> McpResult<neutral::CallToolResult> {
         match self {
             Ok(v) => v.into_call_tool_result(),
-            Err(e)
-                if e.data().is_some()
-                    || matches!(
-                        e.kind(),
-                        McpErrorKind::InputRequired
-                            | McpErrorKind::MissingRequiredCapability(_)
-                            | McpErrorKind::InsufficientScope(_)
-                            | McpErrorKind::Rpc { .. }
-                    ) =>
-            {
-                Err(e)
-            }
-            Err(e) => Ok(neutral::CallToolResult::error(e.to_string())),
+            Err(e) if is_protocol_error(&e) => Err(e),
+            Err(e) => Ok(tool_error(&e, e.to_string())),
         }
     }
 
@@ -289,16 +281,39 @@ where
             Ok(v) => v.into_call_tool_result_for(ctx),
             Err(e)
                 if matches!(e.kind(), McpErrorKind::Internal)
-                    && e.data().is_none()
                     && crate::masking::enabled(&ctx.base.extensions) =>
             {
-                Ok(neutral::CallToolResult::error(crate::masking::masked(
-                    &e.to_string(),
-                )))
+                // Masked, the data goes with the message: a handler's internal
+                // error is the operator's to read, all of it.
+                let mut result = tool_error(&e, crate::masking::masked(&e.to_string()));
+                result.meta.remove(turbomcp_core::meta::keys::ERROR_DATA);
+                Ok(result)
             }
             other => other.into_call_tool_result(),
         }
     }
+}
+
+/// Whether a tool handler's error says the call could not be made, and so is
+/// answered as a JSON-RPC error rather than a tool error. See the
+/// `IntoCallToolResult for McpResult<T>` impl for why each is here.
+fn is_protocol_error(e: &McpError) -> bool {
+    matches!(
+        e.kind(),
+        McpErrorKind::InputRequired
+            | McpErrorKind::MissingRequiredCapability(_)
+            | McpErrorKind::InsufficientScope(_)
+            | McpErrorKind::Rpc { .. }
+    )
+}
+
+/// `e` as a tool error result reading `text`: the kind and data in `_meta`
+/// as [`neutral::CallToolResult::from_error`] puts them, with the text the
+/// server chose (the full message, or a masked reference to it).
+pub(crate) fn tool_error(e: &McpError, text: String) -> neutral::CallToolResult {
+    let mut result = neutral::CallToolResult::from_error(e);
+    result.content = vec![neutral::Content::text(text)];
+    result
 }
 
 /// Convert a `#[resource]` return value into a [`neutral::ReadResourceResult`],

@@ -45,7 +45,7 @@ pub(crate) fn scope_refusal(
     if let Some(challenge) = challenge {
         challenge.demand(&scopes);
     }
-    neutral::CallToolResult::error(McpError::insufficient_scope(scopes).to_string())
+    neutral::CallToolResult::from_error(&McpError::insufficient_scope(scopes))
 }
 
 /// Where this request's step-up challenge goes, when its transport takes one.
@@ -563,8 +563,8 @@ impl<S: McpServerCore> MethodRouter<S> {
         Some(Box::pin(async move {
             match call.await {
                 Err(e) => match e.kind() {
-                    McpErrorKind::ToolExecutionFailed { .. } if e.data().is_none() => {
-                        Ok(neutral::CallToolResult::error(e.to_string()))
+                    McpErrorKind::ToolExecutionFailed { .. } => {
+                        Ok(crate::response::tool_error(&e, e.to_string()))
                     }
                     McpErrorKind::InsufficientScope(scopes) => {
                         Ok(scope_refusal(challenge.as_ref(), scopes.clone()))

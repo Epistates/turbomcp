@@ -67,6 +67,23 @@ pub mod keys {
     /// It discloses nothing new — a caller learns the same requirement by
     /// calling and reading the refusal.
     pub const SCOPES: &str = "io.turbomcp/scopes";
+
+    /// What kind of failure a tool error result reports: the
+    /// [`McpErrorKind::name`](crate::McpErrorKind::name) of the error its
+    /// handler returned (`invalid_params`, `resource_not_found`, …), in the
+    /// *result's* `_meta`.
+    ///
+    /// A tool that fails answers `isError: true` with the message as text,
+    /// because that is the channel the model reads. The text alone would
+    /// erase the classification, so it travels here, where the spec puts
+    /// data for the client rather than the model.
+    pub const ERROR_KIND: &str = "io.turbomcp/errorKind";
+
+    /// The `data` a tool error carried, in the *result's* `_meta` beside
+    /// [`ERROR_KIND`]: what the error would have sent as a JSON-RPC error's
+    /// `data` ([`McpError::jsonrpc_data`](crate::McpError::jsonrpc_data)).
+    /// Absent when there is none.
+    pub const ERROR_DATA: &str = "io.turbomcp/errorData";
 }
 
 #[doc(hidden)]
