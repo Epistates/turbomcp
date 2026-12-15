@@ -389,11 +389,12 @@ async fn requests_during_transport_teardown_fail_closed_promptly() {
 
 /// A server that answers `initialize` with a revision this client doesn't
 /// speak gets the handshake refused, as the lifecycle spec says ("SHOULD
-/// disconnect"). `2025-03-26` uses the same handshake, which is what once
-/// let it through.
+/// disconnect"): one it has never heard of, or the stateless `2026-07-28`,
+/// which isn't reached through `initialize`. (`2025-03-26` and `2024-11-05`
+/// are spoken; see `turbomcp-client`'s `older_servers` tests.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_negotiating_an_unsupported_stateful_revision_is_refused() {
-    for answered in ["2025-03-26", "2024-11-05"] {
+    for answered in ["2024-10-07", "2026-07-28"] {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             let (rd, mut wr) = split(server_io);
