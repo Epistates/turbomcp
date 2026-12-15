@@ -70,7 +70,11 @@ return Err(McpError::invalid_params("age must be positive"));
 Available constructors: `internal`, `invalid_request`, `invalid_params`,
 `method_not_found`, `tool_not_found`, `tool_execution_failed`,
 `resource_not_found`, `authentication`, `permission_denied`,
-`insufficient_scope`, `timeout`, `transport`.
+`insufficient_scope`, `timeout`, `transport`, `unavailable`.
+
+v3's `unavailable` was retryable. In v4 it means the server can't do this as
+it's set up now (a feature not compiled in or configured), so it isn't: use
+`transport` or `timeout` for a failure worth retrying.
 
 ## Contexts
 

@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `McpError::unavailable` and `McpErrorKind::Unavailable`, for an operation the server can't do as it's set up now: a feature that isn't compiled in or configured, or state it needs that isn't there. From a tool it's a tool error with `io.turbomcp/errorKind` `unavailable`; elsewhere it answers `-32000`. Unlike v3's kind of the same name, it isn't retryable.
 - `HttpClientTransport::with_headers` accepts an `Authorization` header again (4.0.0-rc.1 refused one), for servers that take `Basic`, `Token` or another scheme in place of a bearer token. Like a bearer token, it only goes over `https` or to this machine unless `with_cleartext_bearer_allowed` is set, and it's marked sensitive so it stays out of logs. A `with_bearer_source` token replaces it on the requests it authorizes. `Mcp-*` headers are still refused.
 - **Handlers can read their request's JSON-RPC `id`.** `RequestContext`
   gains `request_id: Option<RequestId>` and `with_request_id`, set on every

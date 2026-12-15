@@ -159,6 +159,11 @@ pub enum McpErrorKind {
     /// Transport-level failure (connection closed, I/O error). JSON-RPC
     /// `-32000`, HTTP 503. Retryable.
     Transport,
+    /// The server can't do this as it's set up now: a feature that isn't
+    /// compiled in or configured, or state the operation needs that isn't
+    /// there yet. JSON-RPC `-32000`, HTTP 503. Not retryable: the same call
+    /// fails the same way until the server's setup changes.
+    Unavailable,
     /// The requested protocol version is not supported. JSON-RPC `-32022`,
     /// HTTP 400, with the `data` `UnsupportedProtocolVersionError` requires:
     /// what was asked for and what is served.
@@ -228,6 +233,7 @@ impl McpErrorKind {
             Self::InsufficientScope(_) => "insufficient_scope",
             Self::Timeout => "timeout",
             Self::Transport => "transport",
+            Self::Unavailable => "unavailable",
             Self::UnsupportedProtocolVersion { .. } => "unsupported_protocol_version",
             Self::InvalidRequest => "invalid_request",
             Self::Rpc { .. } => "rpc",
@@ -403,6 +409,11 @@ impl McpError {
     /// Construct a timeout error.
     pub fn timeout(msg: impl Into<String>) -> Self {
         Self::new(McpErrorKind::Timeout, msg.into())
+    }
+    /// Construct an error for an operation the server can't do as it's set
+    /// up now ([`McpErrorKind::Unavailable`]).
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new(McpErrorKind::Unavailable, msg.into())
     }
     /// Construct a transport error.
     pub fn transport(msg: impl Into<String>) -> Self {
@@ -625,7 +636,8 @@ impl McpError {
             | McpErrorKind::PermissionDenied
             | McpErrorKind::InsufficientScope(_)
             | McpErrorKind::Timeout
-            | McpErrorKind::Transport => codes::SERVER_ERROR,
+            | McpErrorKind::Transport
+            | McpErrorKind::Unavailable => codes::SERVER_ERROR,
             McpErrorKind::HeaderMismatch => codes::HEADER_MISMATCH,
             McpErrorKind::MissingRequiredCapability(_) => codes::MISSING_REQUIRED_CLIENT_CAPABILITY,
             McpErrorKind::UnsupportedProtocolVersion { .. } => codes::UNSUPPORTED_PROTOCOL_VERSION,
@@ -791,7 +803,7 @@ impl McpError {
             McpErrorKind::Authentication => 401,
             McpErrorKind::PermissionDenied | McpErrorKind::InsufficientScope(_) => 403,
             McpErrorKind::Timeout => 504,
-            McpErrorKind::Transport => 503,
+            McpErrorKind::Transport | McpErrorKind::Unavailable => 503,
         }
     }
 
@@ -827,6 +839,7 @@ impl fmt::Display for McpError {
             }
             McpErrorKind::Timeout => write!(f, "timeout: {}", self.message),
             McpErrorKind::Transport => write!(f, "transport error: {}", self.message),
+            McpErrorKind::Unavailable => write!(f, "unavailable: {}", self.message),
             McpErrorKind::UnsupportedProtocolVersion {
                 requested,
                 supported,
@@ -1052,6 +1065,14 @@ mod tests {
         assert_eq!(McpError::authentication("x").http_status(), 401);
         assert_eq!(McpError::permission_denied("x").http_status(), 403);
         assert_eq!(McpError::timeout("x").http_status(), 504);
+        let unavailable = McpError::unavailable("no vault is open");
+        assert_eq!(unavailable.http_status(), 503);
+        assert!(!unavailable.is_retryable());
+        assert_eq!(unavailable.kind().name(), "unavailable");
+        assert_eq!(unavailable.to_string(), "unavailable: no vault is open");
+        for version in crate::ProtocolVersion::SUPPORTED {
+            assert_eq!(unavailable.jsonrpc_code(version), codes::SERVER_ERROR);
+        }
         // Tool execution failure is a tool-level error, not protocol-level.
         assert_eq!(
             McpError::tool_execution_failed("t", "boom").http_status(),
@@ -1492,13 +1513,14 @@ mod tests {
             McpErrorKind::Authentication,
             McpErrorKind::Timeout,
             McpErrorKind::Transport,
+            McpErrorKind::Unavailable,
             McpErrorKind::InputRequired,
         ]);
         let mut names: Vec<&str> = kinds.iter().map(McpErrorKind::name).collect();
         names.sort_unstable();
         names.dedup();
         // `samples` has two of each of two kinds.
-        assert_eq!(names.len(), 17, "{names:?}");
+        assert_eq!(names.len(), 18, "{names:?}");
         assert!(
             names
                 .iter()
