@@ -36,6 +36,14 @@ macro_rules! registry {
     };
 }
 
+mod v1105 {
+    use turbomcp_protocol::v2024_11_05::types::*;
+    include!("registry/2024-11-05.rs");
+}
+mod v0326 {
+    use turbomcp_protocol::v2025_03_26::types::*;
+    include!("registry/2025-03-26.rs");
+}
 mod v0618 {
     use turbomcp_protocol::v2025_06_18::types::*;
     include!("registry/2025-06-18.rs");
@@ -82,7 +90,14 @@ impl Instances<'_> {
     fn of(&self, name: &str) -> Vec<Value> {
         let def = self.oracle.def(name);
         let members: Vec<&Value> = match def.get("anyOf").and_then(Value::as_array) {
-            Some(members) => members.iter().collect(),
+            // `2025-03-26`'s batches: codegen drops them from the message
+            // union (`normalize::drop_batches`), and a client transport takes
+            // a batch apart with `turbomcp_core::codec::decode_batch` before
+            // any generated type sees a member.
+            Some(members) => members
+                .iter()
+                .filter(|member| member.get("type").and_then(Value::as_str) != Some("array"))
+                .collect(),
             None => vec![def],
         };
         let mut out = Vec::new();
@@ -260,6 +275,9 @@ fn every_definition(oracle: &Oracle, cases: Vec<Case>, expected: &[(&str, &str)]
         "PrimitiveSchemaDefinition",
         "EnumSchema",
         "MultiSelectEnumSchema",
+        // Batches, which are envelopes (see `Instances::of`).
+        "JSONRPCBatchRequest",
+        "JSONRPCBatchResponse",
     ];
     for def in oracle.defs().keys() {
         assert!(
@@ -268,6 +286,16 @@ fn every_definition(oracle: &Oracle, cases: Vec<Case>, expected: &[(&str, &str)]
             oracle.rev
         );
     }
+}
+
+#[test]
+fn every_2024_11_05_definition_round_trips() {
+    every_definition(&Oracle::load("2024-11-05"), v1105::cases(), &[]);
+}
+
+#[test]
+fn every_2025_03_26_definition_round_trips() {
+    every_definition(&Oracle::load("2025-03-26"), v0326::cases(), &[]);
 }
 
 #[test]

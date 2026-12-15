@@ -83,6 +83,14 @@ codegen:
   root="{{mcp_schema_root}}"
   echo "Generating v4 protocol types from ${root}"
   cargo run -q -p turbomcp-codegen -- \
+    "${root}/2024-11-05/schema.json" \
+    crates/turbomcp-protocol/src/v2024_11_05/types.rs "MCP 2024-11-05" \
+    crates/turbomcp-protocol/tests/registry/2024-11-05.rs
+  cargo run -q -p turbomcp-codegen -- \
+    "${root}/2025-03-26/schema.json" \
+    crates/turbomcp-protocol/src/v2025_03_26/types.rs "MCP 2025-03-26" \
+    crates/turbomcp-protocol/tests/registry/2025-03-26.rs
+  cargo run -q -p turbomcp-codegen -- \
     "${root}/2025-06-18/schema.json" \
     crates/turbomcp-protocol/src/v2025_06_18/types.rs "MCP 2025-06-18" \
     crates/turbomcp-protocol/tests/registry/2025-06-18.rs
@@ -100,7 +108,7 @@ codegen:
   # from the same revision the types came from and drift-checked with them.
   fixtures=crates/turbomcp-protocol/tests/fixtures/schema
   rm -rf "${fixtures}"
-  for rev in 2025-06-18 2025-11-25 2026-07-28; do
+  for rev in 2024-11-05 2025-03-26 2025-06-18 2025-11-25 2026-07-28; do
     mkdir -p "${fixtures}/${rev}"
     cp "${root}/${rev}/schema.json" "${fixtures}/${rev}/schema.json"
     if [ -d "${root}/${rev}/examples" ]; then
@@ -144,7 +152,9 @@ semconv-sync:
 codegen-check:
   #!/usr/bin/env bash
   set -euo pipefail
-  generated="crates/turbomcp-protocol/src/v2025_06_18/types.rs \
+  generated="crates/turbomcp-protocol/src/v2024_11_05/types.rs \
+             crates/turbomcp-protocol/src/v2025_03_26/types.rs \
+             crates/turbomcp-protocol/src/v2025_06_18/types.rs \
              crates/turbomcp-protocol/src/v2025_11_25/types.rs \
              crates/turbomcp-protocol/src/v2026_07_28/types.rs \
              crates/turbomcp-protocol/tests/registry \

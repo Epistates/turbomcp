@@ -52,6 +52,7 @@ pub struct Report {
     pub result_types_defaulted: usize,
     pub cache_hints_defaulted: usize,
     pub elicit_numbers_widened: usize,
+    pub batches_dropped: usize,
     pub unions_dropped: Vec<String>,
 }
 
@@ -71,6 +72,7 @@ pub fn run(schema: &mut Value) -> Result<Report, String> {
         result_types_defaulted: default_result_type(schema),
         cache_hints_defaulted: default_cache_hints(schema),
         elicit_numbers_widened: widen_elicit_numbers(schema),
+        batches_dropped: drop_batches(schema),
         // Last: the reference check must see every rewrite that removed a `$ref`.
         unions_dropped: drop_undiscriminated_unions(schema)?,
     })
@@ -785,6 +787,33 @@ pub fn widen_elicit_numbers(schema: &mut Value) -> usize {
     }
 }
 
+/// Remove JSON-RPC batches: the batch definitions `2025-03-26` added (and
+/// `2025-06-18` removed) and the array members of `JSONRPCMessage` that
+/// stood for them. A batch is an envelope around messages, and envelopes are
+/// `turbomcp-core`'s and the transports' to handle. Left in, the message
+/// union has members typify can't tell apart. Returns how many were removed.
+pub fn drop_batches(schema: &mut Value) -> usize {
+    let key = defs_key(schema);
+    let Some(defs) = schema.get_mut(key).and_then(Value::as_object_mut) else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for name in ["JSONRPCBatchRequest", "JSONRPCBatchResponse"] {
+        if defs.remove(name).is_some() {
+            dropped += 1;
+        }
+    }
+    if let Some(Value::Array(members)) = defs
+        .get_mut("JSONRPCMessage")
+        .and_then(|message| message.get_mut("anyOf"))
+    {
+        let before = members.len();
+        members.retain(|member| member.get("type").and_then(Value::as_str) != Some("array"));
+        dropped += before - members.len();
+    }
+    dropped
+}
+
 /// Unions no instance can be decoded into honestly.
 ///
 /// typify renders an `anyOf` whose members it cannot tell apart as a struct of
@@ -1239,6 +1268,60 @@ mod vendored {
     }
 
     #[test]
+    fn each_pass_hits_what_it_targets_in_2024_11_05() {
+        let (_, report) = normalized("2024-11-05");
+        assert_eq!(
+            report,
+            Report {
+                all_of_flattened: 0,
+                embedded_schemas_opened: 1,
+                meta_objects_opened: 0,
+                boolean_subschemas_allowed: 1,
+                string_consts_pinned: 33,
+                integer_consts_pinned: 0,
+                optional_objects_opened: 5,
+                results_opened: 18,
+                result_types_defaulted: 0,
+                cache_hints_defaulted: 0,
+                elicit_numbers_widened: 0,
+                batches_dropped: 0,
+                unions_dropped: dropped(&["ClientResult", "ServerResult"]),
+            }
+        );
+    }
+
+    #[test]
+    fn each_pass_hits_what_it_targets_in_2025_03_26() {
+        let (schema, report) = normalized("2025-03-26");
+        assert_eq!(
+            report,
+            Report {
+                all_of_flattened: 0,
+                embedded_schemas_opened: 1,
+                meta_objects_opened: 0,
+                boolean_subschemas_allowed: 1,
+                string_consts_pinned: 34,
+                integer_consts_pinned: 0,
+                optional_objects_opened: 6,
+                results_opened: 18,
+                result_types_defaulted: 0,
+                cache_hints_defaulted: 0,
+                elicit_numbers_widened: 0,
+                batches_dropped: 4,
+                unions_dropped: dropped(&["ClientResult", "ServerResult"]),
+            }
+        );
+        // Two batch definitions and the two array members standing for them.
+        assert!(
+            def(&schema, "JSONRPCMessage")["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|member| member.get("type") != Some(&json!("array")))
+        );
+    }
+
+    #[test]
     fn each_pass_hits_what_it_targets_in_2025_06_18() {
         let (schema, report) = normalized("2025-06-18");
         assert_eq!(
@@ -1255,6 +1338,7 @@ mod vendored {
                 result_types_defaulted: 0,
                 cache_hints_defaulted: 0,
                 elicit_numbers_widened: 1,
+                batches_dropped: 0,
                 unions_dropped: dropped(&[
                     "ClientResult",
                     "ServerResult",
@@ -1283,6 +1367,7 @@ mod vendored {
                 result_types_defaulted: 0,
                 cache_hints_defaulted: 0,
                 elicit_numbers_widened: 1,
+                batches_dropped: 0,
                 unions_dropped: dropped(&[
                     "ClientResult",
                     "ServerResult",
@@ -1319,6 +1404,7 @@ mod vendored {
                 result_types_defaulted: 13,
                 cache_hints_defaulted: 7,
                 elicit_numbers_widened: 1,
+                batches_dropped: 0,
                 unions_dropped: dropped(&[
                     "ServerResult",
                     "PrimitiveSchemaDefinition",
