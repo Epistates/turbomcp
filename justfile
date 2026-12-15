@@ -546,6 +546,34 @@ conformance:
   TURBOMCP_CONFORMANCE_STRICT=1 cargo test --locked --test conformance_client -- --nocapture
   TURBOMCP_CONFORMANCE_STRICT=1 TURBOMCP_CONFORMANCE_UPSTREAM=1 cargo test --locked --test conformance_client -- --nocapture
 
+# Score the repo with the conformance suite's SEP-1730 tier-check (needs bun,
+# Node and a logged-in gh). Prints the Markdown report.
+[group: 'test']
+tier-check port='3101':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  # tier-check runs the unmodified upstream fixtures against a server that is
+  # already running, at each listed revision's own wire, and reads the repo's
+  # governance (triage, releases, policy files) from GitHub. Its exit code
+  # covers the required conformance scenarios only.
+  cd crates/turbomcp-conformance
+  cargo build --locked --bins
+  pkg=$(sed -n 's/^pub const CONFORMANCE_PKG: &str = "\(.*\)";$/\1/p' src/harness.rs)
+  [ -n "$pkg" ] || { echo "could not read CONFORMANCE_PKG from src/harness.rs" >&2; exit 1; }
+  ./target/debug/conformance-server {{port}} &
+  server=$!
+  trap 'kill $server 2>/dev/null || true' EXIT
+  for _ in $(seq 1 50); do
+    curl -s -o /dev/null "http://127.0.0.1:{{port}}/mcp" && break
+    sleep 0.1
+  done
+  GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}" \
+    bunx --minimum-release-age 259200 --ignore-scripts "$pkg" tier-check \
+      --repo Epistates/turbomcp --branch main \
+      --conformance-server-url "http://127.0.0.1:{{port}}/mcp" \
+      --client-cmd "$PWD/target/debug/conformance-client" \
+      --requirements 2025-11-25,2026-07-28 --output markdown
+
 # Run the cross-SDK interop suite against the official Rust SDK (rmcp)
 [group: 'test']
 interop:

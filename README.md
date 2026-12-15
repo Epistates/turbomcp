@@ -16,7 +16,9 @@ zero-boilerplate surface and strict spec compliance as a feature.
 > progress and cancellation with the TypeScript SDK. Both halves are scored against the official MCP conformance
 > suite: 274 successful server assertions, Tasks extension included, and 534
 > distinct successful client scenario/check pairs using pinned client fixture
-> corrections, with zero failures, skips, or warnings. All three advertised revisions (`2025-06-18`, `2025-11-25`,
+> corrections, with zero failures, skips, or warnings. The suite's own
+> `tier-check`, without those corrections, scores 67 of 67 required server
+> scenarios and 50 of 50 required client scenarios. All three advertised revisions (`2025-06-18`, `2025-11-25`,
 > `2026-07-28`) are dated and frozen; `2026-07-28` is generated from the
 > released `schema/2026-07-28/`, not the RC.
 > **Found something broken or unergonomic? Please open an issue.**
