@@ -662,8 +662,9 @@ check-deps:
 # While the version is a pre-release, cargo-semver-checks would treat any bump
 # as major and pass, so each crate is checked as a minor release instead and
 # the breaks it finds are reported. Breaks are allowed in a pre-release, but
-# only announced: the run fails when there are breaks and CHANGELOG.md's
-# `[Unreleased]` section has no `### Upgrading from` section.
+# only announced: the run fails when there are breaks and neither CHANGELOG.md's
+# `[Unreleased]` section nor the current version's has a `### Upgrading from`
+# section.
 [group: 'quality']
 semver-check *crates:
   #!/usr/bin/env bash
@@ -712,11 +713,15 @@ semver-check *crates:
   if [ "${#breaking[@]}" != 0 ]; then
     echo "Breaking changes since the last published 4.x: ${breaking[*]}" | tee -a "$summary"
     if [ "$prerelease" = 1 ]; then
-      unreleased=$(awk '/^## \[Unreleased\]/ { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md)
-      if grep -q '^### Upgrading from ' <<<"$unreleased"; then
+      # The breaks are announced under [Unreleased] while they're unreleased,
+      # and under this version's own section once a release commit dates it.
+      section() { awk -v h="## [$1]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md; }
+      if grep -q '^### Upgrading from ' <<<"$(section Unreleased)"; then
         echo "CHANGELOG.md [Unreleased] has an Upgrading section; check it names each break above." | tee -a "$summary"
+      elif grep -q '^### Upgrading from ' <<<"$(section "{{version}}")"; then
+        echo "CHANGELOG.md [{{version}}] has an Upgrading section; check it names each break above." | tee -a "$summary"
       else
-        echo "::error::breaking changes, but CHANGELOG.md [Unreleased] has no '### Upgrading from' section" | tee -a "$summary"
+        echo "::error::breaking changes, but neither CHANGELOG.md [Unreleased] nor [{{version}}] has a '### Upgrading from' section" | tee -a "$summary"
         exit 1
       fi
     fi
