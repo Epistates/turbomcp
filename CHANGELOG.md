@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `McpError::unavailable` and `McpErrorKind::Unavailable`, for an operation the server can't do as it's set up now: a feature that isn't compiled in or configured, or state it needs that isn't there. From a tool it's a tool error with `io.turbomcp/errorKind` `unavailable`; elsewhere it answers `-32000`. Unlike v3's kind of the same name, it isn't retryable.
+- `HttpClientTransport::with_headers` accepts an `Authorization` header again (4.0.0-rc.1 refused one), for servers that take `Basic`, `Token` or another scheme in place of a bearer token. Like a bearer token, it only goes over `https` or to this machine unless `with_cleartext_bearer_allowed` is set, and it's marked sensitive so it stays out of logs. A `with_bearer_source` token replaces it on the requests it authorizes. `Mcp-*` headers are still refused.
 - **Handlers can read their request's JSON-RPC `id`.** `RequestContext`
   gains `request_id: Option<RequestId>` and `with_request_id`, set on every
   request on all three protocol versions, so an audit log or trace can name
@@ -56,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When a client transport refuses to send a message (a bearer token over cleartext `http` to another host, for example), the requests waiting on the connection now fail with the new `ClientError::Transport`, which says why. They used to fail with a bare `ClientError::Closed`, and the reason only reached a debug log.
+- `ServerProcess::shutdown` and dropping a `ServerProcess` now reach the server's whole process group even when the server has already exited. A server that exits when its input closes used to leave whatever it started (the real server behind an `npx` or `uv run` wrapper, say) running.
 - `turbomcp-ext-apps`, `turbomcp-ext-events` and `turbomcp-ext-skills` now build their documentation on docs.rs. They used feature labels without enabling the nightly feature docs.rs needs for them.
 
 ## [4.0.0-rc.1] - 2026-12-15

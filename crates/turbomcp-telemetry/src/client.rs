@@ -238,7 +238,9 @@ fn client_outcome(error: &ClientError) -> Outcome {
         ClientError::Http(failure) => Outcome::http_status(failure.status),
         ClientError::Timeout => Outcome::unanswered("timeout"),
         ClientError::Cancelled => Outcome::unanswered("cancelled"),
-        ClientError::Closed | ClientError::StreamLost => Outcome::unanswered("connection_lost"),
+        ClientError::Closed | ClientError::StreamLost | ClientError::Transport(_) => {
+            Outcome::unanswered("connection_lost")
+        }
         _ => Outcome::unanswered(semconv::OTHER),
     };
     // Cut as the server's are: a client error can carry an authorization

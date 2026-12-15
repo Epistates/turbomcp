@@ -69,11 +69,13 @@ pub enum HttpClientError {
     /// transport sets those itself.
     #[error("`{0}` is a protocol header; the transport sets it")]
     ReservedHeader(String),
-    /// A bearer token would go over cleartext `http://` to a host other than
-    /// this machine. See [`HttpClientTransport::with_cleartext_bearer_allowed`].
+    /// A credential (a bearer token, or an `Authorization` header given to
+    /// [`HttpClientTransport::with_headers`]) would go over cleartext
+    /// `http://` to a host other than this machine. See
+    /// [`HttpClientTransport::with_cleartext_bearer_allowed`].
     #[error(
-        "refusing to send a bearer token over cleartext http to {0}: use https, \
-         or allow_cleartext_bearer() for a network you trust"
+        "refusing to send a credential over cleartext http to {0}: use https, \
+         or with_cleartext_bearer_allowed() for a network you trust"
     )]
     CleartextBearer(String),
     /// A Server Card could not be fetched or is not a valid card.
@@ -214,6 +216,9 @@ struct Shared {
     bearer: Option<Arc<dyn BearerSource>>,
     /// Whether a bearer token may go over cleartext `http://` to a remote host.
     cleartext_bearer: bool,
+    /// Whether [`HttpClientTransport::with_headers`] set an `Authorization`
+    /// header, which is a credential like a bearer token.
+    header_credential: bool,
     /// The POST behind each in-flight request, so a cancellation can drop the
     /// one it names. Every task clears its own entry on the way out, so this
     /// holds only genuinely in-flight requests.
@@ -374,6 +379,7 @@ impl HttpClientTransport {
                 listening: AtomicBool::new(false),
                 bearer: None,
                 cleartext_bearer: false,
+                header_credential: false,
                 posts: Mutex::new(HashMap::new()),
                 failures: Mutex::new(HashMap::new()),
                 shutdown: CancellationToken::new(),
@@ -406,6 +412,14 @@ impl HttpClientTransport {
     /// API keys, tenant and routing headers gateways ask for. Replaces any
     /// client given to [`with_client`](Self::with_client).
     ///
+    /// An `Authorization` header is how a server that doesn't use bearer
+    /// tokens is given its credential (`Basic …`, `Token …`, an API-key
+    /// scheme). It's kept out of logs and, like a bearer token, only goes
+    /// over `https` or to this machine unless
+    /// [`with_cleartext_bearer_allowed`](Self::with_cleartext_bearer_allowed)
+    /// says otherwise. A [`with_bearer_source`](Self::with_bearer_source)
+    /// token replaces it on the requests it authorizes.
+    ///
     /// # Errors
     /// [`HttpClientError::ReservedHeader`] for an `Mcp-*` header, which the
     /// protocol owns, or [`HttpClientError::Build`] if the client cannot be
@@ -415,15 +429,28 @@ impl HttpClientTransport {
     /// If the transport is already connected. Call this first.
     pub fn with_headers(
         self,
-        headers: reqwest::header::HeaderMap,
+        mut headers: reqwest::header::HeaderMap,
     ) -> Result<Self, HttpClientError> {
-        if let Some(reserved) = headers.keys().find(|name| {
-            name.as_str().starts_with("mcp-") || *name == reqwest::header::AUTHORIZATION
-        }) {
+        if let Some(reserved) = headers
+            .keys()
+            .find(|name| name.as_str().starts_with("mcp-"))
+        {
             return Err(HttpClientError::ReservedHeader(reserved.to_string()));
         }
+        let header_credential = headers.contains_key(reqwest::header::AUTHORIZATION);
+        if let reqwest::header::Entry::Occupied(mut credential) =
+            headers.entry(reqwest::header::AUTHORIZATION)
+        {
+            credential
+                .iter_mut()
+                .for_each(|value| value.set_sensitive(true));
+        }
         let http = default_http_client(headers)?;
-        Ok(self.with_client(http))
+        let mut this = self.with_client(http);
+        Arc::get_mut(&mut this.shared)
+            .expect("with_headers must be called before the transport is connected")
+            .header_credential = header_credential;
+        Ok(this)
     }
 
     /// Configure budgets before handing the transport to a connection.
@@ -474,7 +501,9 @@ impl HttpClientTransport {
         self
     }
 
-    /// Send the bearer token over cleartext `http://` to a remote host too:
+    /// Send the bearer token, or an `Authorization` header given to
+    /// [`with_headers`](Self::with_headers), over cleartext `http://` to a
+    /// remote host too:
     /// for a network whose links you trust (a service mesh that encrypts
     /// beneath the application). Anyone on the path can read and replay the
     /// token otherwise.
@@ -605,7 +634,7 @@ impl Transport for HttpClientTransport {
                 return Ok(());
             }
         }
-        if self.shared.bearer.is_some()
+        if (self.shared.bearer.is_some() || self.shared.header_credential)
             && !self.shared.cleartext_bearer
             && let Some(host) = cleartext_remote(&self.shared.url)
         {
@@ -906,6 +935,7 @@ mod tests {
             listening: AtomicBool::new(false),
             bearer: None,
             cleartext_bearer: false,
+            header_credential: false,
             posts: Mutex::new(HashMap::new()),
             stream_ready: watch::channel(false).0,
             session_changed: watch::channel(0).0,

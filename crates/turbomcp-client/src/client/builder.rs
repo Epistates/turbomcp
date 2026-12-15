@@ -427,7 +427,9 @@ impl ClientBuilder {
         {
             match client.set_level(level).await {
                 Ok(()) => {}
-                Err(ClientError::Closed) => return Err(ClientError::Closed),
+                Err(error @ (ClientError::Closed | ClientError::Transport(_))) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(%error, "the server refused logging/setLevel; continuing without log messages");
                 }

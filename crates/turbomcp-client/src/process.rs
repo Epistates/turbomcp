@@ -26,6 +26,11 @@ use tokio::process::Child;
 pub struct ServerProcess {
     child: Child,
     grace: Duration,
+    /// The process group the server leads, taken at launch: once the server
+    /// has exited and been reaped, its id is no longer on `child`, and what
+    /// it started may still be running in the group.
+    #[cfg(unix)]
+    group: Option<rustix::process::Pid>,
 }
 
 impl ServerProcess {
@@ -37,9 +42,16 @@ impl ServerProcess {
     /// starts.
     #[must_use]
     pub fn new(child: Child) -> Self {
+        #[cfg(unix)]
+        let group = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw);
         Self {
             child,
             grace: Self::DEFAULT_GRACE,
+            #[cfg(unix)]
+            group,
         }
     }
 
@@ -89,22 +101,50 @@ impl ServerProcess {
     /// the [`Client`](crate::Client) closes or drops), then `SIGTERM`, then
     /// `SIGKILL`, each after the [`with_grace`](Self::with_grace). Close the client
     /// first; this waits for the exit either way.
+    ///
+    /// On Unix the sequence then runs again for anything the server left
+    /// running in its process group, so a server that exits when its input
+    /// closes doesn't leave what it started behind.
     pub async fn shutdown(mut self) {
-        if matches!(
+        if !self.exits_within_grace().await {
+            self.signal(Signal::Term);
+            if !self.exits_within_grace().await {
+                self.signal(Signal::Kill);
+                let _ = self.child.wait().await;
+            }
+        }
+        #[cfg(unix)]
+        self.shut_down_the_rest().await;
+    }
+
+    async fn exits_within_grace(&mut self) -> bool {
+        matches!(
             tokio::time::timeout(self.grace, self.child.wait()).await,
             Ok(Ok(_))
-        ) {
+        )
+    }
+
+    /// `SIGTERM` what is left of the server's process group, then `SIGKILL`
+    /// it after the grace. Runs straight after the server is reaped: the
+    /// group's id can't be reused while anything is still in the group, and
+    /// once nothing is, signalling it is refused.
+    #[cfg(unix)]
+    async fn shut_down_the_rest(&mut self) {
+        const POLL: Duration = Duration::from_millis(20);
+        let Some(group) = self.group.take() else {
+            return;
+        };
+        if rustix::process::kill_process_group(group, rustix::process::Signal::TERM).is_err() {
             return;
         }
-        self.signal(Signal::Term);
-        if matches!(
-            tokio::time::timeout(self.grace, self.child.wait()).await,
-            Ok(Ok(_))
-        ) {
-            return;
+        let deadline = tokio::time::Instant::now() + self.grace;
+        while tokio::time::Instant::now() < deadline {
+            if rustix::process::test_kill_process_group(group).is_err() {
+                return;
+            }
+            tokio::time::sleep(POLL).await;
         }
-        self.signal(Signal::Kill);
-        let _ = self.child.wait().await;
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
 
     /// If the process has exited (or does within a moment), how, with the
@@ -141,12 +181,7 @@ impl ServerProcess {
     /// is only killing the process.
     fn signal(&mut self, signal: Signal) {
         #[cfg(unix)]
-        if let Some(pid) = self
-            .child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(rustix::process::Pid::from_raw)
-        {
+        if let Some(pid) = self.group {
             let signal = match signal {
                 Signal::Term => rustix::process::Signal::TERM,
                 Signal::Kill => rustix::process::Signal::KILL,
@@ -161,9 +196,15 @@ impl ServerProcess {
 }
 
 impl Drop for ServerProcess {
+    /// Kill the server and its process group. The group is signalled before
+    /// the server is reaped, while its id is still the group's.
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.take() {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
         if matches!(self.child.try_wait(), Ok(None)) {
-            self.signal(Signal::Kill);
+            let _ = self.child.start_kill();
         }
     }
 }
@@ -300,5 +341,90 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(gone, "the grandchild outlived shutdown");
+    }
+
+    /// Launch `sh -c script` in its own group with piped stdin, and wait for
+    /// the grandchild it records in `$PID_FILE`.
+    #[cfg(unix)]
+    async fn with_grandchild(name: &str, script: &str) -> (Child, rustix::process::Pid) {
+        use std::process::Stdio;
+        let dir = std::env::temp_dir().join(format!("turbomcp-client-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join(format!("{name}.pid"));
+        let _ = std::fs::remove_file(&pid_file);
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("PID_FILE", &pid_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        for _ in 0..500 {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = std::fs::remove_file(&pid_file);
+                return (child, pid);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the grandchild never started");
+    }
+
+    #[cfg(unix)]
+    async fn is_gone(pid: rustix::process::Pid) -> bool {
+        for _ in 0..200 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// A server that exits when its input closes, as most do, still has what
+    /// it started shut down with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_reaches_the_group_after_the_server_exits_on_its_own() {
+        let (mut child, grandchild) = with_grandchild(
+            "exits",
+            "sleep 60 & echo $! > \"$PID_FILE\"; read _ || exit 0",
+        )
+        .await;
+        drop(child.stdin.take());
+        let started = std::time::Instant::now();
+        ServerProcess::new(child)
+            .with_grace(Duration::from_millis(200))
+            .shutdown()
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            is_gone(grandchild).await,
+            "the grandchild outlived shutdown"
+        );
+    }
+
+    /// Dropping the handle after the server has exited kills what it left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_reaches_the_group_after_the_server_exits_on_its_own() {
+        let (mut child, grandchild) = with_grandchild(
+            "dropped",
+            "sleep 60 & echo $! > \"$PID_FILE\"; read _ || exit 0",
+        )
+        .await;
+        drop(child.stdin.take());
+        let process = ServerProcess::new(child);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(process);
+        assert!(
+            is_gone(grandchild).await,
+            "the grandchild outlived the handle"
+        );
     }
 }
