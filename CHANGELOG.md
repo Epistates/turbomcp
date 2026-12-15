@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ServerProcess::shutdown` and dropping a `ServerProcess` now reach the server's whole process group even when the server has already exited. A server that exits when its input closes used to leave whatever it started (the real server behind an `npx` or `uv run` wrapper, say) running.
 - `turbomcp-ext-apps`, `turbomcp-ext-events` and `turbomcp-ext-skills` now build their documentation on docs.rs. They used feature labels without enabling the nightly feature docs.rs needs for them.
 
 ## [4.0.0-rc.1] - 2026-12-15
