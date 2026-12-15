@@ -405,7 +405,12 @@ impl Everything {
             .content
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("world");
+            .unwrap_or("world")
+            .to_owned();
+        // The input is in: the rest runs as a task (SEP-2663: MRTR rounds
+        // resolve before the task is created).
+        ctx.task.start().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         Ok(format!("Hello, {name}!"))
     }
 
@@ -729,6 +734,7 @@ impl Everything {
     /// Asks for a name, then finishes as a task whose result contains it.
     #[tool(
         task = "required",
+        defer_task,
         description = "Ask for a name, then finish as a task"
     )]
     async fn test_tool_with_task(&self, ctx: &CallToolContext) -> McpResult<String> {
@@ -750,7 +756,12 @@ impl Everything {
             .content
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("world");
+            .unwrap_or("world")
+            .to_owned();
+        // The input is in: the rest runs as a task (SEP-2663: MRTR rounds
+        // resolve before the task is created).
+        ctx.task.start().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         Ok(format!("Hello, {name}!"))
     }
 

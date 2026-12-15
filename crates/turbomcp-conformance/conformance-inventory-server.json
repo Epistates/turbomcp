@@ -222,6 +222,8 @@
     "2026-07-28::tasks-lifecycle::tasks-cancel-terminal-idempotent-ack",
     "2026-07-28::tasks-lifecycle::tasks-sync-tool-call",
     "2026-07-28::tasks-lifecycle::wire-schema-valid",
+    "2026-07-28::tasks-mrtr-composition::sep-2663-mrtr-synchronous-before-task-creation",
+    "2026-07-28::tasks-mrtr-composition::wire-schema-valid",
     "2026-07-28::tasks-mrtr-input::sep-2663-tasks-get-status-input-required",
     "2026-07-28::tasks-mrtr-input::tasks-mrtr-partial-fulfillment",
     "2026-07-28::tasks-mrtr-input::tasks-mrtr-tasks-update-resumes",

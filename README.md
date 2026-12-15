@@ -15,7 +15,7 @@ zero-boilerplate surface and strict spec compliance as a feature.
 > `2026-07-28`, with the official SDKs: tool calls with the Rust, TypeScript,
 > Python and Go SDKs, resources and prompts with the Rust SDK, and elicitation,
 > progress and cancellation with the TypeScript SDK. Both halves are scored against the official MCP conformance
-> suite: 274 successful server assertions, Tasks extension included, and 534
+> suite: 276 successful server assertions, Tasks extension included, and 534
 > distinct successful client scenario/check pairs using pinned client fixture
 > corrections, with zero failures, skips, or warnings. The suite's own
 > `tier-check`, without those corrections, scores 67 of 67 required server
@@ -153,8 +153,8 @@ Compliance is tested, not asserted:
 - **Official conformance suite, both halves** — the
   `@modelcontextprotocol/conformance` harness runs in both directions on both
   scored revisions. As the *server*, it drives a full-featured TurboMCP server
-  over Streamable HTTP: **279 checks, 274 pass, 0 fail, 5 informational**,
-  including eight of the Tasks extension's scenarios on `2026-07-28`. As the
+  over Streamable HTTP: **281 checks, 276 pass, 0 fail, 5 informational**,
+  including nine of the Tasks extension's ten scenarios on `2026-07-28` (the harness skips the tenth on every server). As the
   *client*, it stands up a deliberately awkward mock server per scenario and
   referees what our client did on the wire: **534 distinct successful scenario/check pairs, 0 failures**, including the
   OAuth scenarios through the public `OAuthSession` coordinator. The client gate

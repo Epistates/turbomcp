@@ -43,22 +43,14 @@ const SPEC_VERSIONS: &[&str] = &["2025-11-25", "2026-07-28"];
 /// `4.0` scope, so they are scored here even though the harness's own suites
 /// leave extensions out: each runs on its own with `--force`.
 ///
-/// Two are left out:
-///
-/// - `tasks-status-notifications`: the harness skips it on every server until
-///   it is rewritten for `subscriptions/listen`, so it would only add a skip.
-/// - `tasks-mrtr-composition`: it wants a task-required tool to gather input
-///   with `InputRequiredResult` rounds first and only then answer
-///   `CreateTaskResult`, the composition SEP-2663 says a server SHOULD use
-///   when it needs input before creating a task. A TurboMCP tool that runs as
-///   a task creates the task first and asks for input inside it
-///   (`input_required`, answered with `tasks/update`), which SEP-2663 also
-///   allows. There is no API yet for asking first and creating the task
-///   afterwards, so its one check fails; it joins this list when there is.
+/// `tasks-status-notifications` is left out: the harness skips it on every
+/// server until it is rewritten for `subscriptions/listen`, so it would only
+/// add a skip.
 const TASKS_SCENARIOS: &[&str] = &[
     "tasks-capability-negotiation",
     "tasks-dispatch-and-envelope",
     "tasks-lifecycle",
+    "tasks-mrtr-composition",
     "tasks-mrtr-input",
     "tasks-request-headers",
     "tasks-request-state-removal",
