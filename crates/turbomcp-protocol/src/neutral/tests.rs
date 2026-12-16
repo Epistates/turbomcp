@@ -1095,6 +1095,73 @@ fn a_resource_block_is_not_sampling_content_on_any_wire() {
     ));
 }
 
+/// What a client sends a `2025-03-26` or `2024-11-05` server is stepped down
+/// to that revision's schema: every block keeps its annotations' audience and
+/// priority, and loses the `lastModified` and `_meta` neither revision has.
+/// `2024-11-05` predates audio, so an audio block is refused there, not dropped.
+#[test]
+fn sampling_blocks_step_down_to_the_two_older_revisions() {
+    let annotated = |audience: &[Role]| {
+        let mut a = Annotations::new()
+            .with_priority(0.5)
+            .with_last_modified("2026-07-21T00:00:00Z");
+        for role in audience {
+            a = a.with_audience(*role);
+        }
+        a
+    };
+    let block = |content: Content, audience: &[Role]| {
+        SamplingContent::Media(
+            content
+                .with_annotations(annotated(audience))
+                .with_meta_entry("com.example/k", json!(1)),
+        )
+    };
+    let text = SamplingMessage::new(
+        Role::User,
+        alloc::vec![block(Content::text("see"), &[Role::User, Role::Assistant])],
+    );
+    let image = SamplingMessage::new(
+        Role::Assistant,
+        alloc::vec![block(
+            Content::image("aGk=", "image/png"),
+            &[Role::Assistant]
+        )],
+    );
+    let audio = SamplingMessage::new(
+        Role::User,
+        alloc::vec![block(Content::audio("aGk=", "audio/wav"), &[Role::User])],
+    );
+    let text_wire = json!({
+        "type": "text", "text": "see",
+        "annotations": { "audience": ["user", "assistant"], "priority": 0.5 }
+    });
+    let image_wire = json!({
+        "type": "image", "data": "aGk=", "mimeType": "image/png",
+        "annotations": { "audience": ["assistant"], "priority": 0.5 }
+    });
+    let audio_wire = json!({
+        "type": "audio", "data": "aGk=", "mimeType": "audio/wav",
+        "annotations": { "audience": ["user"], "priority": 0.5 }
+    });
+
+    let all = CreateMessageParams::new(alloc::vec![text.clone(), image.clone(), audio], 32);
+    let wire = all.to_wire(&ProtocolVersion::V2025_03_26).unwrap();
+    assert_eq!(wire["messages"][0]["content"], text_wire);
+    assert_eq!(wire["messages"][1]["role"], "assistant");
+    assert_eq!(wire["messages"][1]["content"], image_wire);
+    assert_eq!(wire["messages"][2]["content"], audio_wire);
+
+    assert!(matches!(
+        all.to_wire(&ProtocolVersion::V2024_11_05),
+        Err(SamplingError::Unsupported { .. })
+    ));
+    let no_audio = CreateMessageParams::new(alloc::vec![text, image], 32);
+    let wire = no_audio.to_wire(&ProtocolVersion::V2024_11_05).unwrap();
+    assert_eq!(wire["messages"][0]["content"], text_wire);
+    assert_eq!(wire["messages"][1]["content"], image_wire);
+}
+
 /// The two tool-use MUSTs, and the round trip of a balanced conversation.
 #[test]
 fn tool_conversations_are_checked_and_round_trip() {
