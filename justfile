@@ -24,7 +24,7 @@ coverage_dir := "coverage"
 # Excluded are the things line coverage cannot speak to — `@generated` wire types
 # (emitted Default/From/Display impls the conversions never call; proven instead by
 # the conformance suite and round-trip tests) and turbomcp-codegen, a build tool.
-coverage_ignore := '(tests?/|benches/|examples/|fuzz/|/(v2025_06_18|v2025_11_25|v2026_07_28)/types\.rs|turbomcp-codegen/)'
+coverage_ignore := '(tests?/|benches/|examples/|fuzz/|/(v2024_11_05|v2025_03_26|v2025_06_18|v2025_11_25|v2026_07_28)/types\.rs|turbomcp-codegen/)'
 coverage_min := "85"
 # Every target but the benches. The suite is integration-heavy, so `--lib`
 # alone counts almost none of it. Benches are left out because the
