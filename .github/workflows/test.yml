@@ -200,7 +200,7 @@ jobs:
         toolchain: stable
 
     - name: Install cargo-hack
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: cargo-hack
 
@@ -216,7 +216,7 @@ jobs:
         restore-keys: ${{ runner.os }}-cargo-features-
 
     - name: Install just
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: just
 
@@ -283,11 +283,11 @@ jobs:
     # provenance — all governed by deny.toml. Fails the build on a new
     # vulnerability or a disallowed license.
     - name: cargo-deny
-      uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+      uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
       with:
         command: check advisories bans licenses sources
 
-    - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+    - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: just,cargo-audit
 
@@ -319,7 +319,7 @@ jobs:
         components: rustfmt
 
     - name: Install just
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: just
 
@@ -432,7 +432,7 @@ jobs:
         components: llvm-tools-preview
 
     - name: Install cargo-llvm-cov
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: cargo-llvm-cov
 
@@ -442,7 +442,7 @@ jobs:
     # updated the justfile and left this workflow silently counting ~9k lines of
     # @generated wire types.
     - name: Install just
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: just
 
@@ -732,7 +732,7 @@ jobs:
       run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
 
     - name: Install just
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: just
 
@@ -793,12 +793,12 @@ jobs:
         toolchain: stable
 
     - name: Install cargo-semver-checks
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: cargo-semver-checks
 
     - name: Install just
-      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
         tool: just
 
