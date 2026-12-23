@@ -255,3 +255,127 @@ fn per_skill_limits_are_enforced_and_overridable() {
         .unwrap();
     assert_eq!(catalog.skills().len(), 1);
 }
+
+#[test]
+fn dynamic_limits_include_nested_files_but_exclude_sibling_prefixes() {
+    let uri = "skill://reports/SKILL.md";
+    let md = skill_md("reports", "Generate reports");
+    let bytes = md.len() as u64 + 1;
+    let build = |limits| {
+        let entry = Skill::from_skill_md(uri, &md).unwrap();
+        SkillCatalog::builder()
+            .skill(Skill::dynamic(uri, entry.frontmatter))
+            .file(uri, md.clone())
+            .file("skill://reports/parts/a.txt", vec![1])
+            .file("skill://reports-old/a.txt", vec![2])
+            .file("skill://reports2/a.txt", vec![3])
+            .with_skill_limits(limits)
+            .build()
+    };
+    build(SkillLimits::new(2, bytes)).unwrap();
+    assert!(matches!(
+        build(SkillLimits::new(1, bytes)),
+        Err(CatalogError::SkillLimit { what: "files", .. })
+    ));
+    assert!(matches!(
+        build(SkillLimits::new(2, bytes - 1)),
+        Err(CatalogError::SkillLimit { what: "bytes", .. })
+    ));
+}
+
+#[test]
+fn publication_requires_a_marker_and_global_budget_counts_extras() {
+    use turbomcp_ext_skills::DirectoryOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let md = skill_md("reports", "Reports");
+    write(&root.join("reports/SKILL.md"), &md);
+    write(&root.join("reports-old/private.txt"), b"old");
+    let mut options = DirectoryOptions {
+        max_bytes: md.len() as u64,
+        ..DirectoryOptions::default()
+    };
+    let load = |opts| SkillCatalog::from_dir_with_options(root, opts);
+    let catalog = load(options).unwrap();
+    assert!(!catalog.contains_file("skill://reports-old/private.txt"));
+    assert!(!catalog.contains_directory("skill://reports-old"));
+    options.include_unlisted = true;
+    assert!(matches!(
+        load(options),
+        Err(CatalogError::Limit { what: "bytes", .. })
+    ));
+    options.max_bytes += 3;
+    assert!(
+        load(options)
+            .unwrap()
+            .contains_file("skill://reports-old/private.txt")
+    );
+    options.max_directories = 1;
+    assert!(matches!(
+        load(options),
+        Err(CatalogError::Limit {
+            what: "directories",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn nested_files_count_once_globally_and_against_the_parent() {
+    use turbomcp_ext_skills::DirectoryOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("reports");
+    let parent = skill_md("reports", "Reports");
+    let nested = skill_md("sales", "Sales");
+    write(&root.join("SKILL.md"), &parent);
+    write(&root.join("nested/sales/SKILL.md"), &nested);
+    let n = (parent.len() + nested.len()) as u64;
+    let mut opts = DirectoryOptions {
+        max_bytes: n,
+        skill_limits: SkillLimits::new(2, n),
+        ..Default::default()
+    };
+    let catalog = SkillCatalog::from_dir_with_options(&root, opts).unwrap();
+    assert_eq!(catalog.skills().len(), 2);
+    assert!(catalog.contains_file("skill://reports/nested/sales/SKILL.md"));
+    opts.skill_limits.max_bytes -= 1;
+    assert!(matches!(
+        SkillCatalog::from_dir_with_options(&root, opts),
+        Err(CatalogError::SkillLimit { what: "bytes", .. })
+    ));
+    opts.skill_limits = SkillLimits::new(1, n);
+    assert!(matches!(
+        SkillCatalog::from_dir_with_options(&root, opts),
+        Err(CatalogError::SkillLimit { what: "files", .. })
+    ));
+}
+
+#[test]
+fn sparse_files_are_skipped_outside_skills_and_bounded_inside_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.bin");
+    fs::File::create(&path).unwrap().set_len(1 << 30).unwrap();
+    assert!(
+        SkillCatalog::from_dir(dir.path())
+            .unwrap()
+            .skills()
+            .is_empty()
+    );
+    write(&dir.path().join("SKILL.md"), &skill_md("unused", "Test"));
+    assert!(matches!(
+        SkillCatalog::from_dir(dir.path()),
+        Err(CatalogError::SkillLimit { what: "bytes", .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_marker_does_not_publish_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("other"), b"private");
+    std::os::unix::fs::symlink("other", root.join("SKILL.md")).unwrap();
+    let catalog = SkillCatalog::from_dir(root).unwrap();
+    assert!(catalog.skills().is_empty());
+    assert!(!catalog.contains_file("skill://other"));
+}

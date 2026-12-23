@@ -213,7 +213,13 @@ pub(super) async fn enforce_rate_limit<S>(
 /// so `Accept: */*, text/event-stream;q=0` properly rejects `text/event-stream`.
 /// A missing `Accept` header fails: the spec says the client MUST include one.
 pub(super) fn accepts(headers: &HeaderMap, required: &mime::Mime) -> bool {
-    let mut best: Option<(u8, f32)> = None;
+    accepts_all(headers, [required])
+}
+
+/// Parse each range once, keeping independent specificity and quality
+/// for each required type. A later exact refusal can override a wildcard.
+pub(super) fn accepts_all<const N: usize>(headers: &HeaderMap, required: [&mime::Mime; N]) -> bool {
+    let mut best = [(0_u8, 0.0_f32); N];
     for range in headers
         .get_all(header::ACCEPT)
         .iter()
@@ -221,16 +227,6 @@ pub(super) fn accepts(headers: &HeaderMap, required: &mime::Mime) -> bool {
         .flat_map(|accept| accept.split(','))
         .filter_map(|part| part.trim().parse::<mime::Mime>().ok())
     {
-        let specificity =
-            if range.type_() == required.type_() && range.subtype() == required.subtype() {
-                3
-            } else if range.type_() == required.type_() && range.subtype() == mime::STAR {
-                2
-            } else if range.type_() == mime::STAR && range.subtype() == mime::STAR {
-                1
-            } else {
-                continue;
-            };
         let q = range
             .get_param("q")
             .and_then(|q| q.as_str().parse::<f32>().ok())
@@ -238,18 +234,23 @@ pub(super) fn accepts(headers: &HeaderMap, required: &mime::Mime) -> bool {
         if !q.is_finite() || q < 0.0 {
             continue;
         }
-        match best {
-            None => best = Some((specificity, q)),
-            Some((best_spec, _)) if specificity > best_spec => {
-                best = Some((specificity, q));
+        for (required, best) in required.iter().zip(&mut best) {
+            let specificity =
+                if range.type_() == required.type_() && range.subtype() == required.subtype() {
+                    3
+                } else if range.type_() == required.type_() && range.subtype() == mime::STAR {
+                    2
+                } else if range.type_() == mime::STAR && range.subtype() == mime::STAR {
+                    1
+                } else {
+                    continue;
+                };
+            if specificity > best.0 || (specificity == best.0 && q > best.1) {
+                *best = (specificity, q);
             }
-            Some((best_spec, best_q)) if specificity == best_spec && q > best_q => {
-                best = Some((specificity, q));
-            }
-            _ => {}
         }
     }
-    best.is_some_and(|(_, q)| q > 0.0)
+    best.iter().all(|(_, q)| *q > 0.0)
 }
 
 /// When a bearer token's `exp` claim (seconds since the epoch) passes: the
@@ -563,6 +564,11 @@ mod tests {
             &mime::TEXT_EVENT_STREAM
         ));
         assert!(!accepts(&with("*/*;q=0.0"), &mime::APPLICATION_JSON));
+        let both = [&mime::APPLICATION_JSON, &mime::TEXT_EVENT_STREAM];
+        for range in ["*/*, text/event-stream;q=0", "application/json;q=0, */*"] {
+            assert!(!accepts_all(&with(range), both));
+        }
+        assert!(accepts_all(&with("application/*, text/*"), both));
     }
 
     /// RFC 9110 lets the two types arrive on two `Accept` lines.
@@ -576,6 +582,10 @@ mod tests {
         );
         assert!(accepts(&h, &mime::APPLICATION_JSON));
         assert!(accepts(&h, &mime::TEXT_EVENT_STREAM));
+        let both = [&mime::APPLICATION_JSON, &mime::TEXT_EVENT_STREAM];
+        assert!(accepts_all(&h, both));
+        h.append(header::ACCEPT, "*/*;q=1".parse().unwrap());
+        assert!(accepts_all(&h, both));
         assert!(!accepts(&HeaderMap::new(), &mime::APPLICATION_JSON));
     }
 }

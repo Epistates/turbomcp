@@ -39,8 +39,8 @@ them out.
 
 | Line | Branch | Status |
 |---|---|---|
-| `4.x` | `main` | Release candidate (`4.0.0-rc.x`). API frozen except for defects. |
-| `3.x` | `v3.x` | Stable. Fixes and backward-compatible additions. |
+| `4.x` | `main` | Stable. New features and fixes. |
+| `3.x` | `v3.x` | Maintenance. Fixes and low-risk additions. |
 
 `3.x` is maintained for bug fixes and low-risk additions. It will get security
 fixes for at least six months after `4.0.0` is released. New features land on
@@ -66,9 +66,8 @@ Some things worth being explicit about:
   negotiating what they already negotiated.
 - **Removing one is a major bump**, because a peer that could connect can no
   longer connect.
-- **`2024-11-05` and `2025-03-26` are not served and will not be.** If you need
-  them, use [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), which
-  does.
+- **Client only** for `2024-11-05` and `2025-03-26`. Since `4.0.0-rc.2`,
+  the client also connects to servers on these two stateful revisions.
 - A revision that upstream marks as draft may change shape before it freezes. We
   only ship dated, frozen revisions.
 
@@ -95,7 +94,8 @@ These are excluded from the compatibility promise:
 
 - Anything `#[doc(hidden)]`, or documented as internal, including the
   `__private` modules the crates share with each other.
-- The generated wire modules, `turbomcp_protocol::v2025_06_18`, `v2025_11_25`
+- The generated wire modules, `turbomcp_protocol::v2024_11_05`,
+  `v2025_03_26`, `v2025_06_18`, `v2025_11_25`
   and `v2026_07_28`. They are hidden and track the upstream schema, so an
   erratum or a codegen fix can change them in any release. The `neutral`
   types are the contract; convert through their `From` impls.

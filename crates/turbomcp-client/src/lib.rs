@@ -18,7 +18,10 @@
 //! server answers ([`ProtocolVersion::CLIENT_STATEFUL`]). On the two oldest
 //! it declares no elicitation, refuses an `elicitation/create`, renders what
 //! it sends in that revision's shapes (a `2024-11-05` server gets no audio),
-//! and takes a `2025-03-26` server's JSON-RPC batches apart.
+//! and accepts batches on stdio and Streamable HTTP only on `2025-03-26`.
+//! Each batch may contain up to [`turbomcp_core::codec::MAX_BATCH_MEMBERS`]
+//! members. Invalid envelopes are handled independently after the complete
+//! array passes framing checks.
 //!
 //! The client speaks to any [`Transport`]. The
 //! Streamable HTTP one is `turbomcp-transport-http`'s `HttpClientTransport`

@@ -1,5 +1,12 @@
 use sdk::prelude::*;
 
+#[derive(sdk::serde::Serialize, sdk::schemars::JsonSchema)]
+#[serde(crate = "sdk::serde")]
+#[schemars(crate = "sdk::schemars")]
+struct Stats {
+    count: u64,
+}
+
 #[derive(Clone)]
 pub struct Renamed;
 
@@ -10,8 +17,16 @@ impl Renamed {
         Ok(value)
     }
 
+    #[tool]
+    async fn stats(&self) -> Json<Stats> {
+        Json(Stats { count: 3 })
+    }
+
     #[completion]
-    async fn complete(&self, params: neutral::CompleteParams) -> McpResult<neutral::CompleteResult> {
+    async fn complete(
+        &self,
+        params: neutral::CompleteParams,
+    ) -> McpResult<neutral::CompleteResult> {
         Ok(neutral::CompleteResult::new(vec![params.argument.value]))
     }
 

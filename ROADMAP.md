@@ -4,12 +4,11 @@ Where TurboMCP is going, and what it is deliberately not doing. No dates —
 this is maintained around a day job, and a date I can't keep is worse than none.
 Order within a section is roughly the order things will be picked up.
 
-Current release: **`4.0.0-rc.2`**, the release candidate for `4.0.0`
-(see [VERSIONING.md](VERSIONING.md)). The stable line is `3.x`.
+The current stable release is **`4.0.0`**. See [VERSIONING.md](VERSIONING.md).
 
 ## Shipped
 
-The v4 release candidate provides:
+The v4 release includes the following features.
 
 - **Three protocol revisions from one handler** — `2025-06-18`, `2025-11-25`,
   `2026-07-28` — each generated from its frozen upstream schema, with
@@ -34,19 +33,9 @@ The v4 release candidate provides:
 - **Conformance in CI, both directions** — the official suite scores the server
   *and* the client on every push.
 
+See [performance measurements](docs/PERFORMANCE.md) and the [release audit](docs/RC2_AUDIT.md).
+
 ## Next
-
-**`4.0.0` stable.** The API-consolidation pass has landed: facade transport
-features name exactly one role, client calls have awaitable request builders,
-fallible configuration and credential stores return `Result`, and client-auth
-and server-entry-point types share one public path. What remains is review,
-migration documentation, and evidence rather than another broad redesign.
-After the freeze, later breaking changes are for defects only.
-
-The rest of the GA work is evidence: reproducible HTTP and stdio performance
-numbers, soak and cancellation-storm runs, longer fuzz campaigns, and real
-deployments. The first performance sweep and soak are in
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 **The next MCP revision.** The specification moves to a release every six
 months, and the next one is due in late March 2027. Support for it lands as a
@@ -89,9 +78,9 @@ implementation as stable.
 
 Saying no is part of a roadmap.
 
-- **`2024-11-05` and `2025-03-26`.** Supporting five revisions is a real cost
-  and `rmcp` already does it well. If you need those peers, use `rmcp` — the
-  README says so too.
+- **Serving `2024-11-05` and `2025-03-26`.** TurboMCP clients can connect
+  to servers on these revisions. Servers that must accept clients limited
+  to those revisions can use `rmcp`.
 - **DPoP (RFC 9449).** Still absent from the MCP specification. Support will
   follow the spec, not lead it; `Identity` is non-exhaustive, so a DPoP
   variant can be added in a minor release.

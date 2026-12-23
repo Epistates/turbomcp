@@ -1,19 +1,19 @@
-//! TurboMCP v4 auth — the OAuth 2.1 **resource-server** half.
+//! TurboMCP v4 OAuth 2.1 resource server and client.
 //!
 //! An MCP HTTP server is an OAuth 2.1 resource server: it validates the bearer
 //! tokens clients present and tells clients where to get them. This crate
-//! provides that validation (JWTs with [`JwtValidator`]; opaque tokens by
+//! provides that validation (JWTs with `JwtValidator`, feature `jwt`; opaque tokens by
 //! RFC 7662 introspection with `IntrospectionValidator`, feature
 //! `introspection`), plus the RFC 9728 metadata document and the
 //! `WWW-Authenticate` challenges. The **client half** — discovery,
 //! registration, the PKCE authorization-code flow, refresh, and the
-//! issuer-keyed credential store — lives in [`client`] behind the
+//! issuer-keyed credential store — lives in `client` behind the
 //! `oauth-client` feature.
 //!
 //! Auth is HTTP-transport-level (the MCP authorization spec): the token rides
 //! the `Authorization` header, never `_meta`, and stdio has no auth. So the
-//! seam is [`turbomcp_service::HttpAuthenticator`], which [`ResourceServer`]
-//! implements; wire it into the HTTP transport with
+//! `ResourceServer` (feature `resource-server`) implements
+//! `turbomcp_service::HttpAuthenticator`. Wire it into the HTTP transport with
 //! `HttpConfig::with_authenticator`.
 //!
 //! ```no_run

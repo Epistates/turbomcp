@@ -48,8 +48,10 @@ where
     // Transports spec §Sending Messages to the Server: the client MUST list
     // both `application/json` and `text/event-stream` in `Accept` — a POST
     // may answer with either.
-    if !(accepts(&headers, &mime::APPLICATION_JSON) && accepts(&headers, &mime::TEXT_EVENT_STREAM))
-    {
+    if !guards::accepts_all(
+        &headers,
+        [&mime::APPLICATION_JSON, &mime::TEXT_EVENT_STREAM],
+    ) {
         return not_acceptable_rejection(
             "POST requires an Accept header listing both application/json and text/event-stream",
         );
@@ -156,12 +158,13 @@ where
     }
     // A body stating a revision this server doesn't serve (with no header to
     // refuse first) is answered as that, not as a session-less request.
-    if let Some(declared) = declared_version(&msg)
-        && !state.serves(&declared)
+    let body_version = declared_version(&msg);
+    if let Some(declared) = body_version
+        && !state.serves(declared)
     {
         return version_header_rejection(
             request_id(&msg).as_ref(),
-            &declared,
+            declared,
             &state.supported_versions,
         );
     }
@@ -177,8 +180,7 @@ where
     // is the primary signal, but a request whose envelope is *missing* has no
     // body signal to read — the header is what still identifies the wire, and
     // rejecting such a request is the whole point (SEP-2575).
-    let modern_wire = declared_version(&msg)
-        .as_deref()
+    let modern_wire = body_version
         .or(header_version)
         .is_some_and(|v| ProtocolVersion::from_wire(v) == ProtocolVersion::V2026_07_28);
     // `server/discover` exists only on 2026-07-28, so it rides that wire even
@@ -329,7 +331,6 @@ where
     // strict `2025-06-18` client may try to parse the empty data as JSON.
     // Its events still carry ids, so it can still resume.
     let prime = declared_version(&msg)
-        .as_deref()
         .or(header_version)
         .is_none_or(|v| ProtocolVersion::from_wire(v) != ProtocolVersion::V2025_06_18);
     let id = request_id(&msg);

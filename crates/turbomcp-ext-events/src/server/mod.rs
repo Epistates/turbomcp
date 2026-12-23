@@ -30,6 +30,7 @@ use crate::wire::{
 
 mod cursor;
 pub mod hooks;
+mod push;
 mod webhook;
 
 pub use hooks::{
@@ -39,6 +40,7 @@ pub use webhook::{WebhookConfig, WebhookRetry};
 
 use cursor::{Ring, now_rfc3339};
 use hooks::EmitOnly;
+use push::{PushLimits, PushSubscriber};
 use webhook::{PreparedSubscribe, WebhookService, parse_callback_url};
 
 pub use crate::EventsConfigError;
@@ -82,21 +84,6 @@ struct Listener {
     subscription_id: RequestId,
 }
 
-#[derive(Clone)]
-struct PushSubscriber {
-    name: String,
-    source: Arc<dyn EventSource>,
-    subscription: SubscriptionContext,
-    tx: mpsc::UnboundedSender<PushCommand>,
-}
-
-#[derive(Clone, Debug)]
-enum PushCommand {
-    Event(EventOccurrence),
-    Error(JsonRpcError),
-    Terminate(JsonRpcError),
-}
-
 struct Lease {
     expires_at: tokio::time::Instant,
     source: Arc<dyn EventSource>,
@@ -122,6 +109,7 @@ struct Inner {
     heartbeat_max: Duration,
     push_poll_interval: Duration,
     max_push_subscriptions: usize,
+    push_limits: PushLimits,
     max_poll_leases: usize,
     emit_max_events: usize,
     emit_max_age: Option<Duration>,
@@ -203,7 +191,7 @@ impl EventsExtension {
         // snapshot atomic with respect to subscription registration. Either
         // an emit is replayed by a subscription registered after it, or the
         // subscription is in this snapshot; never neither, never both.
-        let (push_targets, webhook_targets) = {
+        let (broadcast, webhook_targets) = {
             let _gate = self.inner.delivery_gate.lock().await;
             if emit_only {
                 let seq = registered.ring.lock().append(broadcast.clone());
@@ -213,34 +201,19 @@ impl EventsExtension {
                     seq,
                 ));
             }
-            let push_targets = self
-                .inner
-                .push
-                .lock()
-                .iter()
-                .filter(|(_, subscriber)| subscriber.name == broadcast.name)
-                .map(|(key, subscriber)| {
-                    (
-                        key.clone(),
-                        PushSubscriber {
-                            name: subscriber.name.clone(),
-                            source: Arc::clone(&subscriber.source),
-                            subscription: subscriber.subscription.clone(),
-                            tx: subscriber.tx.clone(),
-                        },
-                    )
-                })
-                .collect();
-            let webhook_targets = self
+            // Queue in ring order. The stream drives the hooks and writer,
+            // so neither can stall another subscription or the emitter.
+            let broadcast = Arc::new(broadcast);
+            push::fanout(&self.inner.push, &broadcast);
+            let targets = self
                 .inner
                 .webhooks
                 .as_ref()
                 .map(|webhooks| webhooks.targets_for(&broadcast.name))
                 .unwrap_or_default();
-            (push_targets, webhook_targets)
+            (broadcast, targets)
         };
 
-        self.fanout_push(push_targets, broadcast.clone()).await;
         if let Some(webhooks) = &self.inner.webhooks {
             for subscription in webhook_targets {
                 let id = subscription.id.clone();
@@ -279,50 +252,6 @@ impl EventsExtension {
             }
         }
         Ok(())
-    }
-
-    async fn fanout_push(
-        &self,
-        subscribers: Vec<(String, PushSubscriber)>,
-        occurrence: EventOccurrence,
-    ) {
-        for (key, subscriber) in subscribers {
-            match subscriber.source.authorize(&subscriber.subscription).await {
-                Ok(()) => {}
-                Err(error) => {
-                    let _ = subscriber
-                        .tx
-                        .send(PushCommand::Terminate(errors::wire_error(&error)));
-                    self.inner.push.lock().remove(&key);
-                    continue;
-                }
-            }
-            if !subscriber
-                .source
-                .matches(&subscriber.subscription, &occurrence)
-                .await
-            {
-                continue;
-            }
-            match subscriber
-                .source
-                .transform(&subscriber.subscription, &occurrence)
-                .await
-            {
-                Ok(Some(mut event)) => {
-                    if !subscriber.source.supports_replay() {
-                        event.cursor = None;
-                    }
-                    let _ = subscriber.tx.send(PushCommand::Event(event));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = subscriber
-                        .tx
-                        .send(PushCommand::Error(errors::wire_error(&error)));
-                }
-            }
-        }
     }
 
     /// Add or replace an event type. Purely additive schema changes keep
@@ -407,22 +336,9 @@ impl EventsExtension {
     }
 
     async fn terminate_event(&self, name: &str, error: JsonRpcError) {
-        let push: Vec<String> = self
-            .inner
-            .push
-            .lock()
-            .iter()
-            .filter(|(_, subscriber)| subscriber.name == name)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in push {
-            let subscriber = self.inner.push.lock().remove(&key);
-            if let Some(subscriber) = subscriber {
-                let _ = subscriber.tx.send(PushCommand::Terminate(error.clone()));
-                subscriber
-                    .source
-                    .on_unsubscribe(&subscriber.subscription)
-                    .await;
+        for subscriber in self.inner.push.lock().values_mut() {
+            if subscriber.name == name {
+                subscriber.terminate(error.clone());
             }
         }
         if let Some(webhooks) = &self.inner.webhooks {
@@ -714,6 +630,9 @@ impl EventsExtension {
                 Some(self.inner.max_push_subscriptions),
             ));
         }
+        if push.contains_key(&key) {
+            return Err(McpError::invalid_request("duplicate events/stream id"));
+        }
         push.insert(key, subscriber);
         Ok(())
     }
@@ -723,283 +642,6 @@ impl EventsExtension {
             .map(Duration::from_millis)
             .unwrap_or(self.inner.heartbeat_default);
         requested.clamp(self.inner.heartbeat_min, self.inner.heartbeat_max)
-    }
-
-    async fn stream(
-        &self,
-        request: JsonRpcRequest,
-        context: RequestContext,
-    ) -> Result<Value, McpError> {
-        let params: StreamParams = parse(request.params.clone().unwrap_or(Value::Null))?;
-        let event = self.event_for(&params.name, DeliveryMode::Push)?;
-        validate_arguments(&event, &params.arguments)?;
-        check_header_mirrors(&context, &event.header_params, &params.arguments)?;
-        if self.inner.push.lock().len() >= self.inner.max_push_subscriptions {
-            return Err(errors::resource_exhausted(
-                "subscriptions",
-                Some(self.inner.max_push_subscriptions),
-            ));
-        }
-        let peer = context.extensions.get::<Peer>().cloned().ok_or_else(|| {
-            McpError::invalid_request("events/stream requires a streaming transport")
-        })?;
-        let subscription = SubscriptionContext {
-            name: params.name.clone(),
-            arguments: params.arguments.clone(),
-            principal: context.identity.principal_key(),
-            subscription_id: Some(request.id.clone()),
-            request: context.clone(),
-        };
-        event.source.authorize(&subscription).await?;
-        event.source.on_subscribe(&subscription).await;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let key = push_key(peer.id(), &request.id);
-        let heartbeat = self.heartbeat(params.heartbeat_ms);
-        let heartbeat_ms = heartbeat.as_millis() as u64;
-        let mut cursor = params.cursor.clone();
-        let mut truncated;
-        let mut initial_events: Vec<EventOccurrence> = Vec::new();
-        let mut initial_errors: Vec<JsonRpcError> = Vec::new();
-        if event.source.poll_backed() {
-            let subscriber = PushSubscriber {
-                name: params.name.clone(),
-                source: Arc::clone(&event.source),
-                subscription: subscription.clone(),
-                tx,
-            };
-            if let Err(error) = self.insert_push(key.clone(), subscriber) {
-                event.source.on_unsubscribe(&subscription).await;
-                return Err(error);
-            }
-            let batch = event
-                .source
-                .poll(SourceRequest {
-                    name: params.name.clone(),
-                    arguments: params.arguments.clone(),
-                    cursor: params.cursor.clone(),
-                    max_age_ms: params.max_age_ms,
-                    max_events: None,
-                    request: context.clone(),
-                })
-                .await;
-            match batch {
-                Ok(batch) => {
-                    // The active cursor is the position the stream starts
-                    // from. Replayed events carry their own positions.
-                    if params.cursor.is_none() || batch.truncated {
-                        cursor = batch.cursor.clone();
-                    }
-                    truncated = batch.truncated;
-                    let last = batch.events.len().saturating_sub(1);
-                    for (index, mut occurrence) in batch.events.into_iter().enumerate() {
-                        if occurrence.cursor.is_none() && index == last {
-                            occurrence.cursor = batch.cursor.clone();
-                        }
-                        initial_events.push(occurrence);
-                    }
-                }
-                Err(error) => {
-                    self.inner.push.lock().remove(&key);
-                    event.source.on_unsubscribe(&subscription).await;
-                    return Err(error);
-                }
-            }
-        } else {
-            let subscriber = PushSubscriber {
-                name: params.name.clone(),
-                source: Arc::clone(&event.source),
-                subscription: subscription.clone(),
-                tx,
-            };
-            let raw;
-            {
-                let _gate = self.inner.delivery_gate.lock().await;
-                if let Err(error) = self.insert_push(key.clone(), subscriber) {
-                    event.source.on_unsubscribe(&subscription).await;
-                    return Err(error);
-                }
-                let read =
-                    event
-                        .ring
-                        .lock()
-                        .read(params.cursor.as_deref(), params.max_age_ms, None);
-                match read {
-                    Ok(read) => {
-                        if params.cursor.is_none() || read.truncated {
-                            cursor = read.cursor.clone();
-                        }
-                        truncated = read.truncated;
-                        raw = read.events;
-                    }
-                    Err(_) => {
-                        self.inner.push.lock().remove(&key);
-                        event.source.on_unsubscribe(&subscription).await;
-                        return Err(McpError::invalid_params("invalid event cursor"));
-                    }
-                }
-            }
-            let shaped = shape_ring_replay(
-                &event.source,
-                &subscription,
-                raw,
-                self.inner.epoch,
-                &params.name,
-            )
-            .await;
-            for result in shaped {
-                match result {
-                    Ok(occurrence) => initial_events.push(occurrence),
-                    Err(error) => initial_errors.push(errors::wire_error(&error)),
-                }
-            }
-        }
-        if !event.source.supports_replay() {
-            cursor = None;
-            truncated = false;
-            for occurrence in &mut initial_events {
-                occurrence.cursor = None;
-            }
-        }
-
-        let meta = subscription_meta(&request.id);
-        let active = ActiveParams {
-            cursor: cursor.clone(),
-            truncated,
-            heartbeat_ms,
-            meta: meta.clone(),
-        };
-        if !send_notification(
-            &peer,
-            NOTIFICATIONS_EVENTS_ACTIVE,
-            serde_json::to_value(active).unwrap_or(Value::Null),
-        )
-        .await
-        {
-            self.inner.push.lock().remove(&key);
-            event.source.on_unsubscribe(&subscription).await;
-            return Ok(stream_result(&request.id));
-        }
-
-        let mut last_sent = tokio::time::Instant::now();
-        for error in initial_errors {
-            let params = StreamErrorParams {
-                error,
-                meta: meta.clone(),
-            };
-            if !send_notification(
-                &peer,
-                NOTIFICATIONS_EVENTS_ERROR,
-                serde_json::to_value(params).unwrap_or(Value::Null),
-            )
-            .await
-            {
-                self.inner.push.lock().remove(&key);
-                event.source.on_unsubscribe(&subscription).await;
-                return Ok(stream_result(&request.id));
-            }
-            last_sent = tokio::time::Instant::now();
-        }
-        for occurrence in initial_events {
-            if let Some(next) = occurrence.cursor.as_ref() {
-                cursor = Some(next.clone());
-            }
-            if !send_event(&peer, &request.id, &occurrence).await {
-                self.inner.push.lock().remove(&key);
-                event.source.on_unsubscribe(&subscription).await;
-                return Ok(stream_result(&request.id));
-            }
-            last_sent = tokio::time::Instant::now();
-        }
-
-        let mut heartbeat_tick = tokio::time::interval(heartbeat);
-        heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut poll_delay = self.inner.push_poll_interval;
-        let mut next_poll = tokio::time::Instant::now() + poll_delay;
-        'stream: loop {
-            tokio::select! {
-                biased;
-                _ = context.cancellation.cancelled() => break,
-                command = rx.recv() => {
-                    match command {
-                        Some(PushCommand::Event(occurrence)) => {
-                            if let Some(next) = occurrence.cursor.as_ref() {
-                                cursor = Some(next.clone());
-                            }
-                            if !send_event(&peer, &request.id, &occurrence).await { break; }
-                            last_sent = tokio::time::Instant::now();
-                        }
-                        Some(PushCommand::Error(error)) => {
-                            let params = StreamErrorParams { error, meta: meta.clone() };
-                            if !send_notification(&peer, NOTIFICATIONS_EVENTS_ERROR, serde_json::to_value(params).unwrap_or(Value::Null)).await { break; }
-                            last_sent = tokio::time::Instant::now();
-                        }
-                        Some(PushCommand::Terminate(error)) => {
-                            let params = StreamErrorParams { error, meta: meta.clone() };
-                            let _ = send_notification(&peer, NOTIFICATIONS_EVENTS_TERMINATED, serde_json::to_value(params).unwrap_or(Value::Null)).await;
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                _ = heartbeat_tick.tick() => {
-                    if last_sent.elapsed() >= heartbeat {
-                        let beat = HeartbeatParams { cursor: cursor.clone(), meta: meta.clone() };
-                        if !send_notification(&peer, NOTIFICATIONS_EVENTS_HEARTBEAT, serde_json::to_value(beat).unwrap_or(Value::Null)).await { break; }
-                        last_sent = tokio::time::Instant::now();
-                    }
-                }
-                _ = tokio::time::sleep_until(next_poll), if event.source.poll_backed() => {
-                    let batch = event.source.poll(SourceRequest {
-                        name: params.name.clone(),
-                        arguments: params.arguments.clone(),
-                        cursor: cursor.clone(),
-                        max_age_ms: params.max_age_ms,
-                        max_events: None,
-                        request: context.clone(),
-                    }).await;
-                    match batch {
-                        Ok(batch) => {
-                            if batch.truncated {
-                                cursor = batch.cursor.clone();
-                                let active = ActiveParams { cursor: cursor.clone(), truncated: true, heartbeat_ms, meta: meta.clone() };
-                                if !send_notification(&peer, NOTIFICATIONS_EVENTS_ACTIVE, serde_json::to_value(active).unwrap_or(Value::Null)).await { break; }
-                                last_sent = tokio::time::Instant::now();
-                            } else if let Some(next) = batch.cursor.clone() {
-                                cursor = Some(next);
-                            }
-                            let last = batch.events.len().saturating_sub(1);
-                            for (index, mut occurrence) in batch.events.into_iter().enumerate() {
-                                if occurrence.cursor.is_none() {
-                                    occurrence.cursor = if index == last { cursor.clone() } else { None };
-                                }
-                                if !send_event(&peer, &request.id, &occurrence).await {
-                                    break 'stream;
-                                }
-                                last_sent = tokio::time::Instant::now();
-                            }
-                            poll_delay = Duration::from_millis(batch.next_poll_ms.max(100));
-                        }
-                        Err(error) => {
-                            let code = error.jsonrpc_code(&context.protocol_version);
-                            if matches!(code, turbomcp_core::codes::FORBIDDEN | turbomcp_core::codes::NOT_FOUND | turbomcp_core::codes::UNSUPPORTED) {
-                                let params = StreamErrorParams { error: errors::wire_error(&error), meta: meta.clone() };
-                                let _ = send_notification(&peer, NOTIFICATIONS_EVENTS_TERMINATED, serde_json::to_value(params).unwrap_or(Value::Null)).await;
-                                break;
-                            }
-                            let params = StreamErrorParams { error: errors::wire_error(&error), meta: meta.clone() };
-                            if !send_notification(&peer, NOTIFICATIONS_EVENTS_ERROR, serde_json::to_value(params).unwrap_or(Value::Null)).await { break; }
-                            last_sent = tokio::time::Instant::now();
-                        }
-                    }
-                    next_poll = tokio::time::Instant::now() + poll_delay;
-                }
-            }
-        }
-
-        self.inner.push.lock().remove(&key);
-        event.source.on_unsubscribe(&subscription).await;
-        Ok(stream_result(&request.id))
     }
 
     async fn subscribe(
@@ -1267,6 +909,7 @@ pub struct EventsExtensionBuilder {
     heartbeat_max: Duration,
     push_poll_interval: Duration,
     max_push_subscriptions: usize,
+    push_limits: PushLimits,
     max_poll_leases: usize,
     emit_max_events: usize,
     emit_max_age: Option<Duration>,
@@ -1361,6 +1004,18 @@ impl EventsExtensionBuilder {
         self
     }
 
+    /// Per-stream live backlog in occurrences and compact JSON bytes,
+    /// including the occurrence currently being processed (defaults 128 and
+    /// 4 MiB). Limits apply before subscription filtering. The byte limit
+    /// also bounds each transformed occurrence and each source poll batch.
+    /// A full queue terminates only that stream with ResourceExhausted.
+    /// Zero selects one. Counts are capped at Tokio's semaphore limit.
+    #[must_use]
+    pub fn with_push_buffer(mut self, max_events: usize, max_bytes: usize) -> Self {
+        self.push_limits = PushLimits::new(max_events, max_bytes);
+        self
+    }
+
     /// Maximum concurrent push streams (default 1024).
     #[must_use]
     pub fn with_max_push_subscriptions(mut self, max: usize) -> Self {
@@ -1396,6 +1051,7 @@ impl EventsExtensionBuilder {
             heartbeat_max,
             push_poll_interval,
             max_push_subscriptions,
+            push_limits,
             max_poll_leases,
             emit_max_events,
             emit_max_age,
@@ -1451,6 +1107,7 @@ impl EventsExtensionBuilder {
             } else {
                 push_poll_interval
             },
+            push_limits,
             max_push_subscriptions: if max_push_subscriptions == 0 {
                 1024
             } else {
@@ -2373,23 +2030,13 @@ mod tests {
             .build()
             .unwrap();
         let registered = extension.inner.registry.lock().get("x").unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let subscription = SubscriptionContext {
-            name: "x".to_owned(),
-            arguments: Arguments::new(),
-            principal: None,
-            subscription_id: None,
-            request: RequestContext::default(),
-        };
-        extension.inner.push.lock().insert(
-            "test".to_owned(),
-            PushSubscriber {
-                name: "x".to_owned(),
-                source: Arc::clone(&registered.source),
-                subscription,
-                tx,
-            },
-        );
+        let (subscriber, mut rx, _stop) =
+            PushSubscriber::new("x".to_owned(), extension.inner.push_limits);
+        extension
+            .inner
+            .push
+            .lock()
+            .insert("test".to_owned(), subscriber);
         drop(registered);
 
         extension
@@ -2397,10 +2044,7 @@ mod tests {
             .await
             .unwrap();
 
-        match rx.try_recv().unwrap() {
-            PushCommand::Event(occurrence) => assert!(occurrence.cursor.is_some()),
-            other => panic!("expected an event, got {other:?}"),
-        }
+        assert!(rx.try_recv().unwrap().event.cursor.is_some());
     }
 
     #[tokio::test]

@@ -11,8 +11,7 @@
 //! never probed at all.
 //!
 //! What only one side uses is gated on that side's WebSocket half
-//! (`websocket-server` or `websocket-client`, or `websocket` with `server` or
-//! `client`): either half builds alone, with the other side's plain feature on.
+//! (`websocket-server` or `websocket-client`). The `websocket` alias enables both.
 
 use std::sync::Arc;
 

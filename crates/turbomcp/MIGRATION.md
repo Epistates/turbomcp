@@ -1,7 +1,7 @@
 # Migrating from v3 to v4
 
 v4 is a ground-up rewrite shipped as the same `turbomcp` crate at a new major
-version (`4.x`; the stable line is `3.x`). The macro surface — `#[server]`,
+version (`4.x`). The macro surface — `#[server]`,
 `#[tool]`, `#[resource]`, `#[prompt]` over a `Clone` struct — is intentionally
 source-compatible for the common case, so simple servers port with little more
 than a version bump. The deltas below are the places where v4 deliberately

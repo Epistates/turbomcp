@@ -15,6 +15,8 @@
 //! concurrency levels are `TURBOMCP_LOAD_CONCURRENCY` (default `1,16,64`);
 //! `TURBOMCP_LOAD_SDKS` and `TURBOMCP_LOAD_TRANSPORTS` narrow the run
 //! (defaults `turbomcp,rmcp` and `pipe,http`).
+//! Set `TURBOMCP_LOAD_ROUNDS=4` to alternate SDK order across four trials.
+//! The CSV appends a round number when more than one trial is requested.
 //! Rows also go to `TURBOMCP_LOAD_OUT` (default `target/load/<unix time>.csv`).
 //!
 //! rmcp is left out over HTTP unless `TURBOMCP_LOAD_RMCP_HTTP` is set: its
@@ -111,6 +113,11 @@ async fn load() {
         &std::env::var("TURBOMCP_LOAD_CONCURRENCY").unwrap_or_else(|_| "1,16,64".into()),
     )
     .expect("expected positive concurrency levels");
+    let rounds = std::env::var("TURBOMCP_LOAD_ROUNDS")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<std::num::NonZeroUsize>()
+        .expect("expected positive load rounds")
+        .get();
     let mut measured = 0;
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -127,7 +134,8 @@ async fn load() {
     let mut out = std::fs::File::create(&out_path).expect("output file");
     writeln!(
         out,
-        "transport,revision,sdk,concurrency,calls_per_sec,p50_us,p99_us"
+        "transport,revision,sdk,concurrency,calls_per_sec,p50_us,p99_us{}",
+        if rounds > 1 { ",round" } else { "" }
     )
     .expect("write");
 
@@ -156,19 +164,27 @@ async fn load() {
                 };
                 clients.push((name.clone(), Arc::new(sdk)));
             }
-            for &concurrency in &levels {
-                for (name, sdk) in &clients {
-                    let (rate, p50, p99) = cell(sdk.clone(), concurrency, secs).await;
-                    measured += 1;
-                    println!(
-                        "| {transport} | {revision} | {name} | {concurrency} | {rate:.0} | {p50} | {p99} |"
-                    );
-                    writeln!(
+            for round in 1..=rounds {
+                let suffix = if rounds > 1 {
+                    format!(",{round}")
+                } else {
+                    String::new()
+                };
+                for &concurrency in &levels {
+                    for (name, sdk) in &clients {
+                        let (rate, p50, p99) = cell(sdk.clone(), concurrency, secs).await;
+                        measured += 1;
+                        println!(
+                            "| {transport} | {revision} | {name} | {concurrency} | {rate:.0} | {p50} | {p99} |"
+                        );
+                        writeln!(
                         out,
-                        "{transport},{revision},{name},{concurrency},{rate:.0},{p50},{p99}"
+                        "{transport},{revision},{name},{concurrency},{rate:.0},{p50},{p99}{suffix}"
                     )
                     .expect("write");
+                    }
                 }
+                clients.reverse();
             }
         }
     }

@@ -31,7 +31,7 @@
 //! own work, names the owner, and a task another owner holds answers exactly
 //! as an unknown one does.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,9 +90,8 @@ pub struct NewTask {
     /// The polling interval to suggest, in milliseconds; `None`, or one that
     /// isn't positive, leaves it to the backend.
     pub poll_interval_ms: Option<i64>,
-    /// Who the per-owner running limit counts this task against, when that
-    /// isn't simply its owner: the client's address for an anonymous caller,
-    /// so one anonymous client can't use up the slots all of them share.
+    /// Account for running, retention and payload quotas. Defaults to the
+    /// owner. Anonymous callers can be grouped by client address.
     pub quota_key: Option<String>,
 }
 
@@ -119,7 +118,7 @@ impl NewTask {
         self
     }
 
-    /// Count this task's running slot against `key` rather than its owner.
+    /// Charge this task's running slot, retention and payload to `key`.
     #[must_use]
     pub fn with_quota_key(mut self, key: Option<String>) -> Self {
         self.quota_key = key;
@@ -168,7 +167,7 @@ pub enum TaskError {
     NotFound,
     /// The task is already terminal (`tasks/cancel`, or input for it).
     AlreadyTerminal,
-    /// The registry is full of running tasks.
+    /// No slot or retained payload budget is available for this operation.
     CapacityExhausted,
     /// This owner already runs as many tasks as it may: the per-requestor
     /// limit, so one caller cannot starve every other.
@@ -225,7 +224,7 @@ fn expired_error(max_run_ms: i64) -> JsonRpcError {
     }
 }
 
-/// What an unauthenticated caller's running tasks count against: its
+/// What an unauthenticated caller's task quotas count against: its
 /// address ([`NetworkFacts::client_key`](turbomcp_service::NetworkFacts::client_key)), where the transport knows one
 /// (see [`NewTask::quota_key`]). An authenticated caller is its own owner, so
 /// `None`.
@@ -549,17 +548,17 @@ struct Inputs {
     /// Outstanding input requests, keyed by their task-unique key.
     outstanding: Map<String, Value>,
     /// What resolves each outstanding key's waiter.
-    waiters: HashMap<String, oneshot::Sender<Result<Value, JsonRpcError>>>,
-    /// Every key ever issued for this task, so none is reused.
-    used: HashSet<String>,
+    waiters: HashMap<String, PendingInput>,
+    /// Each issued key and the last suffix issued from it. Repeated keys
+    /// resume from that suffix instead of rescanning the full history.
+    used: HashMap<String, usize>,
 }
 
-impl Inputs {
-    /// Stop waiting: dropping the senders resolves every waiter with `None`.
-    fn clear(&mut self) {
-        self.waiters.clear();
-        self.outstanding.clear();
-    }
+struct PendingInput {
+    reply: oneshot::Sender<Result<Value, JsonRpcError>>,
+    /// Request plus its two map keys. The historical key remains charged
+    /// through the end of the task to prevent key reuse.
+    bytes: usize,
 }
 
 struct Entry {
@@ -580,8 +579,11 @@ struct Entry {
     max_run_ms: Option<i64>,
     poll_interval_ms: Option<i64>,
     outcome: Option<Arc<Result<Value, JsonRpcError>>>,
-    /// Serialized byte size of `outcome` (for global `max_total_bytes` budget).
-    outcome_bytes: usize,
+    /// Serialized caller payloads retained by this entry, including active
+    /// input and status state. Internal fixed-size diagnostics are metadata.
+    payload_bytes: usize,
+    /// Live status message's share of the charge, for replacement.
+    status_bytes: usize,
     cancel: CancellationToken,
     /// Its work has started and not yet ended (see
     /// [`TaskBackend::work_started`]): the task holds its running slot, and
@@ -667,14 +669,15 @@ impl Entry {
         status: TaskStatus,
         message: Option<String>,
         outcome: Result<Value, JsonRpcError>,
-        outcome_bytes: usize,
+        payload_bytes: usize,
     ) {
         self.status = status;
         self.status_message = message;
         self.outcome = Some(Arc::new(outcome));
-        self.outcome_bytes = outcome_bytes;
+        self.payload_bytes = payload_bytes;
         self.finished = Some(Instant::now());
-        self.inputs.clear();
+        self.status_bytes = 0;
+        self.inputs = Inputs::default();
         self.touch();
     }
 
@@ -718,6 +721,31 @@ type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// Bounded, in-memory task registry: the default [`TaskBackend`] for both
 /// wires.
+///
+/// # Retention and quotas
+///
+/// The store charges serialized JSON bytes for caller-provided results,
+/// errors (including data), status messages, input requests and each stored
+/// copy of an input key. An error's message also counts when copied into the
+/// status. Each account (quota key or owner) and the entire store have limits
+/// in addition to the per-task cap. These are payload limits. They exclude
+/// allocator and index overhead, IDs, owner metadata, fixed-size internal
+/// diagnostics for expiry, cancellation and quota failures, and copies
+/// already returned to readers or sent to work.
+///
+/// Replacing status releases the previous charge. Answering or refusing input
+/// releases its request and pending keys. One copy of every issued key stays
+/// charged to prevent reuse until the task ends. Updates and input requests
+/// that would exceed a limit return [`TaskError::CapacityExhausted`] without
+/// changing the task. Finishing replaces all live state with the outcome.
+/// Removal releases the remaining charge.
+///
+/// A running handler keeps its slot through cancellation cleanup. Once work
+/// stops, a terminal task counts against the settled task limit. Only that
+/// account's oldest settled tasks can be evicted for capacity or byte pressure.
+/// Expiry is processed on access. Input waiters resolve to `None` when the
+/// task ends. A result waiter that observes eviction before reading the
+/// outcome gets [`TaskError::NotFound`], just like a subsequent lookup.
 pub struct TaskStore {
     inner: Mutex<Store>,
     next_seq: AtomicU64,
@@ -779,24 +807,22 @@ impl TaskStore {
     /// The polling interval suggested when the front-end names none, in
     /// milliseconds.
     pub const DEFAULT_POLL_INTERVAL_MS: i64 = 500;
-    /// The largest result (serialized) a task keeps for `tasks/result`, by
+    /// The largest serialized payload a task keeps, by
     /// default: 16 MiB.
     pub const DEFAULT_MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
-    /// Total serialized result bytes kept across all stored tasks, by default:
+    /// Total serialized payload bytes kept across all stored tasks, by default:
     /// 256 MiB.
     pub const DEFAULT_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
-    /// Keep at most `bytes` of serialized result per task. A larger result
-    /// fails the task with an error saying so, rather than holding it for
-    /// up to twice the TTL; capacity bounds how many tasks the store keeps,
-    /// this bounds how much each costs.
+    /// Cap the serialized [payload](TaskStore#retention-and-quotas) of each
+    /// task at `bytes`. An oversized outcome fails the task.
     #[must_use]
     pub fn with_max_result_bytes(mut self, bytes: usize) -> Self {
         self.max_result_bytes = bytes;
         self
     }
 
-    /// Cap the cumulative serialized result bytes retained across all finished
+    /// Cap the cumulative serialized payload bytes retained across all
     /// tasks in this store (default: [`Self::DEFAULT_MAX_TOTAL_BYTES`]). When a
     /// newly completed task would push the store over this budget, its
     /// owner's oldest finished tasks make room; if they can't, the task fails
@@ -816,23 +842,19 @@ impl TaskStore {
         self
     }
 
-    /// Let one owner keep at most `tasks` finished tasks (default: an eighth
-    /// of the [capacity](Self::with_capacity), at least one): starting
-    /// another past that drops its oldest finished one. An owner's results
-    /// wait for it to fetch them, so this is what keeps one owner that never
-    /// does from filling the store and leaving no room for everyone else.
+    /// Keep at most `tasks` settled tasks per account (default one eighth
+    /// of the [capacity](Self::with_capacity), minimum one). Enforced on
+    /// settlement, and when starting a task to make room for its result.
     #[must_use]
     pub fn with_owner_retention(mut self, tasks: usize) -> Self {
         self.owner_retention = Some(tasks.max(1));
         self
     }
 
-    /// Let one owner's finished tasks keep at most `bytes` of serialized
-    /// result between them (default: an eighth of
-    /// [`with_max_total_bytes`](Self::with_max_total_bytes)). A result that
-    /// would take it over drops the owner's oldest finished tasks to make
-    /// room, and one larger than `bytes` on its own fails its task, as one
-    /// over [`with_max_result_bytes`](Self::with_max_result_bytes) does.
+    /// Cap one account's serialized payload across running and settled tasks
+    /// (default one eighth of [`with_max_total_bytes`](Self::with_max_total_bytes)).
+    /// A completion can evict that account's oldest settled tasks to make
+    /// room. If the outcome still cannot fit, the task fails.
     #[must_use]
     pub fn with_owner_max_bytes(mut self, bytes: usize) -> Self {
         self.owner_max_bytes = Some(bytes);
@@ -884,6 +906,36 @@ impl TaskStore {
         self
     }
 
+    fn payload_limit(&self) -> usize {
+        self.max_result_bytes
+            .min(self.owner_max_bytes())
+            .min(self.max_total_bytes)
+    }
+
+    /// Active tasks never evict a completed result to make room for progress
+    /// or input. Replacing a message releases its earlier charge atomically.
+    fn check_active_payload(
+        &self,
+        store: &Store,
+        entry: &Entry,
+        bytes: usize,
+    ) -> Result<(), TaskError> {
+        let account = &store.accounts[&entry.account()];
+        if bytes > self.payload_limit()
+            || bytes
+                > self
+                    .owner_max_bytes()
+                    .saturating_sub(account.payload_bytes - entry.payload_bytes)
+            || bytes
+                > self
+                    .max_total_bytes
+                    .saturating_sub(store.total_payload_bytes - entry.payload_bytes)
+        {
+            return Err(TaskError::CapacityExhausted);
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> parking_lot::MutexGuard<'_, Store> {
         self.inner.lock()
     }
@@ -893,7 +945,7 @@ impl TaskStore {
     /// indexes, so a read doesn't scan every task in the registry.
     fn live(&self) -> parking_lot::MutexGuard<'_, Store> {
         let mut map = self.lock();
-        map.maintain(Instant::now());
+        map.maintain(Instant::now(), self.owner_retention());
         map
     }
 
@@ -940,7 +992,7 @@ impl TaskStore {
 
 /// Measure `value`'s serialized JSON byte length without allocating, returning
 /// `None` as soon as `limit` is exceeded.
-fn serialized_size_capped(value: &Value, limit: usize) -> Option<usize> {
+fn serialized_size_capped(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Option<usize> {
     struct CountingSink {
         written: usize,
         limit: usize,
@@ -990,8 +1042,9 @@ impl Entry {
 struct AccountIndex {
     tasks: usize,
     running: usize,
-    settled: BTreeSet<(Instant, String)>,
-    outcome_bytes: usize,
+    // Break clock ties by creation sequence, independently of random IDs.
+    settled: BTreeSet<(Instant, u64, String)>,
+    payload_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -1002,7 +1055,7 @@ struct IndexState {
     forgotten: bool,
     holds_slot: bool,
     settled_at: Option<Instant>,
-    outcome_bytes: usize,
+    payload_bytes: usize,
     deadline: Option<Instant>,
     expires_at: Option<Instant>,
 }
@@ -1028,7 +1081,7 @@ impl IndexState {
             forgotten: entry.forgotten,
             holds_slot: entry.holds_slot(),
             settled_at: entry.settled_at(),
-            outcome_bytes: entry.outcome_bytes,
+            payload_bytes: entry.payload_bytes,
             deadline,
             expires_at,
         }
@@ -1044,7 +1097,7 @@ struct Store {
     owners: HashMap<TaskOwner, BTreeSet<(u64, String)>>,
     deadlines: BTreeSet<(Instant, String)>,
     expirations: BTreeSet<(Instant, String)>,
-    total_outcome_bytes: usize,
+    total_payload_bytes: usize,
 }
 
 impl Store {
@@ -1090,9 +1143,9 @@ impl Store {
                     account.running = account.running.saturating_sub(1);
                 }
                 if let Some(at) = old.settled_at {
-                    account.settled.remove(&(at, id.to_owned()));
+                    account.settled.remove(&(at, old.seq, id.to_owned()));
                 }
-                account.outcome_bytes = account.outcome_bytes.saturating_sub(old.outcome_bytes);
+                account.payload_bytes = account.payload_bytes.saturating_sub(old.payload_bytes);
             }
             if self
                 .accounts
@@ -1117,7 +1170,7 @@ impl Store {
             if let Some(expires_at) = old.expires_at {
                 self.expirations.remove(&(expires_at, id.to_owned()));
             }
-            self.total_outcome_bytes = self.total_outcome_bytes.saturating_sub(old.outcome_bytes);
+            self.total_payload_bytes = self.total_payload_bytes.saturating_sub(old.payload_bytes);
         }
         if let Some(new) = new {
             let account = self.accounts.entry(new.account).or_default();
@@ -1126,9 +1179,9 @@ impl Store {
                 account.running += 1;
             }
             if let Some(at) = new.settled_at {
-                account.settled.insert((at, id.to_owned()));
+                account.settled.insert((at, new.seq, id.to_owned()));
             }
-            account.outcome_bytes = account.outcome_bytes.saturating_add(new.outcome_bytes);
+            account.payload_bytes = account.payload_bytes.saturating_add(new.payload_bytes);
             if !new.forgotten {
                 self.owners
                     .entry(new.owner)
@@ -1141,12 +1194,31 @@ impl Store {
             if let Some(expires_at) = new.expires_at {
                 self.expirations.insert((expires_at, id.to_owned()));
             }
-            self.total_outcome_bytes = self.total_outcome_bytes.saturating_add(new.outcome_bytes);
+            self.total_payload_bytes = self.total_payload_bytes.saturating_add(new.payload_bytes);
+        }
+    }
+
+    /// Enforce the count when the task settles, including after work
+    /// unwinds. Only settled tasks are eligible for eviction.
+    fn trim_settled(&mut self, id: &str, retention: usize) {
+        let Some(entry) = self.get(id).filter(|entry| entry.settled_at().is_some()) else {
+            return;
+        };
+        let account = entry.account();
+        while self
+            .accounts
+            .get(&account)
+            .is_some_and(|a| a.settled.len() > retention)
+        {
+            let Some((oldest, _)) = oldest_settled(self, &account, None) else {
+                break;
+            };
+            self.remove(&oldest);
         }
     }
 
     /// Fail overdue work and collect finished tasks whose retention passed.
-    fn maintain(&mut self, now: Instant) {
+    fn maintain(&mut self, now: Instant, retention: usize) {
         while let Some(&(deadline, ref id)) = self.deadlines.iter().next() {
             if deadline > now {
                 break;
@@ -1166,6 +1238,7 @@ impl Store {
                 entry.cancel.cancel();
                 entry.finish(TaskStatus::Failed, Some(message), Err(error), 0);
             });
+            self.trim_settled(&id, retention);
         }
         let mut deferred = Vec::new();
         while let Some(&(expires_at, ref id)) = self.expirations.iter().next() {
@@ -1207,12 +1280,12 @@ fn oldest_settled(
         .get(account)?
         .settled
         .iter()
-        .filter(|(_, id)| Some(id.as_str()) != except)
-        .find_map(|(_, id)| {
+        .filter(|(_, _, id)| Some(id.as_str()) != except)
+        .find_map(|(_, _, id)| {
             store
                 .entries
                 .get(id)
-                .map(|entry| (id.clone(), entry.outcome_bytes))
+                .map(|entry| (id.clone(), entry.payload_bytes))
         })
 }
 
@@ -1284,7 +1357,8 @@ impl TaskBackend for TaskStore {
                 .filter(|ms| *ms > 0)
                 .or(self.poll_interval_ms.filter(|ms| *ms > 0)),
             outcome: None,
-            outcome_bytes: 0,
+            payload_bytes: 0,
+            status_bytes: 0,
             cancel,
             notify: watch::channel(()).0,
             inputs: Inputs::default(),
@@ -1300,17 +1374,25 @@ impl TaskBackend for TaskStore {
         // Measure serialized result size *before* acquiring the global mutex
         // using a zero-allocation counting sink that aborts immediately past
         // the effective limit.
-        let single_cap = self
-            .max_result_bytes
-            .min(self.max_total_bytes)
-            .min(self.owner_max_bytes());
+        let single_cap = self.payload_limit();
+        // A failed task can retain both an outcome and a status copy.
         let measured = match &outcome {
-            TaskOutcome::Completed(v) | TaskOutcome::FailedResult { result: v, .. } => {
-                serialized_size_capped(v, single_cap)
+            TaskOutcome::Completed(v) => serialized_size_capped(v, single_cap),
+            TaskOutcome::FailedResult { result, message } => {
+                serialized_size_capped(result, single_cap).and_then(|size| match message {
+                    Some(message) => {
+                        serialized_size_capped(message, single_cap - size).map(|n| n + size)
+                    }
+                    None => Some(size),
+                })
             }
-            TaskOutcome::Error(_) => Some(0),
+            TaskOutcome::Error(error) => {
+                serialized_size_capped(error, single_cap).and_then(|size| {
+                    serialized_size_capped(&error.message, single_cap - size).map(|n| n + size)
+                })
+            }
         };
-        let (outcome, outcome_bytes) = match measured {
+        let (outcome, payload_bytes) = match measured {
             Some(bytes) => (outcome, bytes),
             None => (
                 TaskOutcome::Error(JsonRpcError {
@@ -1332,24 +1414,22 @@ impl TaskBackend for TaskStore {
             TaskOutcome::Error(e) => (TaskStatus::Failed, Some(e.message.clone()), Err(e)),
         };
         let mut store = self.live();
-        if store.get(task_id).is_none_or(|e| e.status.is_terminal()) {
+        if store
+            .get(task_id)
+            .is_none_or(|e| e.forgotten || e.status.is_terminal())
+        {
             return;
         }
         // The account's oldest finished tasks make room, for its share of
         // the bytes and then for the store's; another account's results are
         // never evicted, so a result there is no room for fails its task.
-        let (quota_key, owner) = match store.get(task_id) {
-            Some(entry) => (entry.quota_key.clone(), entry.owner.clone()),
-            None => return,
-        };
-        let account = AccountKey::of(quota_key.as_deref(), &owner);
-        let mut total = store.total_outcome_bytes;
-        let mut own = store
-            .accounts
-            .get(&account)
-            .map_or(0, |account| account.outcome_bytes);
-        while own.saturating_add(outcome_bytes) > self.owner_max_bytes()
-            || total.saturating_add(outcome_bytes) > self.max_total_bytes
+        let entry = &store.entries[task_id];
+        let account = entry.account();
+        // Finishing discards the entire active payload, including used keys.
+        let mut total = store.total_payload_bytes - entry.payload_bytes;
+        let mut own = store.accounts[&account].payload_bytes - entry.payload_bytes;
+        while payload_bytes > self.owner_max_bytes().saturating_sub(own)
+            || payload_bytes > self.max_total_bytes.saturating_sub(total)
         {
             let Some((id, freed)) = oldest_settled(&store, &account, Some(task_id)) else {
                 break;
@@ -1358,55 +1438,85 @@ impl TaskBackend for TaskStore {
             own = own.saturating_sub(freed);
             total = total.saturating_sub(freed);
         }
-        let (status, message, outcome, outcome_bytes) =
-            if total.saturating_add(outcome_bytes) > self.max_total_bytes {
-                let error = JsonRpcError {
-                    code: turbomcp_core::codes::INTERNAL_ERROR,
-                    message: "the task store has no room left for the task's result".to_owned(),
-                    data: None,
-                };
-                (
-                    TaskStatus::Failed,
-                    Some(error.message.clone()),
-                    Err(error),
-                    0,
-                )
-            } else {
-                (status, message, outcome, outcome_bytes)
+        let (status, message, outcome, payload_bytes) = if payload_bytes
+            > self.max_total_bytes.saturating_sub(total)
+            || payload_bytes > self.owner_max_bytes().saturating_sub(own)
+        {
+            let error = JsonRpcError {
+                code: turbomcp_core::codes::INTERNAL_ERROR,
+                message: "the task store has no room left for the task's result".to_owned(),
+                data: None,
             };
+            (
+                TaskStatus::Failed,
+                Some(error.message.clone()),
+                Err(error),
+                0,
+            )
+        } else {
+            (status, message, outcome, payload_bytes)
+        };
         store.update_entry(task_id, |entry| {
-            entry.finish(status, message, outcome, outcome_bytes);
+            entry.finish(status, message, outcome, payload_bytes);
         });
+        store.trim_settled(task_id, self.owner_retention());
     }
 
     async fn update(&self, task_id: &str, update: TaskUpdate) -> Result<bool, TaskError> {
+        let measured = update
+            .status_message
+            .as_ref()
+            .and_then(|message| serialized_size_capped(message, self.payload_limit()));
         let mut store = self.live();
-        let entry = store.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        let entry = store
+            .get(task_id)
+            .filter(|e| !e.forgotten)
+            .ok_or(TaskError::NotFound)?;
         if entry.status.is_terminal() {
             return Ok(false);
         }
-        let mut changed = false;
-        if let Some(message) = update.status_message
-            && entry.status_message.as_ref() != Some(&message)
-        {
-            entry.status_message = Some(message);
-            changed = true;
+        let message = update
+            .status_message
+            .filter(|m| entry.status_message.as_ref() != Some(m));
+        let interval = update
+            .poll_interval_ms
+            .filter(|n| entry.poll_interval_ms != Some(*n));
+        if message.is_none() && interval.is_none() {
+            return Ok(false);
         }
-        if let Some(interval) = update.poll_interval_ms
-            && entry.poll_interval_ms != Some(interval)
-        {
-            entry.poll_interval_ms = Some(interval);
-            changed = true;
-        }
-        if changed {
+        let status_bytes = if message.is_some() {
+            measured.ok_or(TaskError::CapacityExhausted)?
+        } else {
+            entry.status_bytes
+        };
+        let bytes = (entry.payload_bytes - entry.status_bytes)
+            .checked_add(status_bytes)
+            .ok_or(TaskError::CapacityExhausted)?;
+        self.check_active_payload(&store, entry, bytes)?;
+        store.update_entry(task_id, |entry| {
+            if let Some(message) = message {
+                entry.status_message = Some(message);
+                entry.status_bytes = status_bytes;
+                entry.payload_bytes = bytes;
+            }
+            if let Some(interval) = interval {
+                entry.poll_interval_ms = Some(interval);
+            }
             entry.touch();
-        }
-        Ok(changed)
+        });
+        Ok(true)
     }
 
     async fn get(&self, owner: &TaskOwner, task_id: &str) -> Result<TaskSnapshot, TaskError> {
-        let mut store = self.live();
-        owned(&mut store, owner, task_id).map(|entry| entry.snapshot(task_id))
+        // Keep metadata and outcome from the same instant, but copy a
+        // potentially multi-MiB result outside the shared store lock.
+        let (mut snapshot, outcome) = {
+            let mut store = self.live();
+            let entry = owned(&mut store, owner, task_id)?;
+            (entry.snapshot_summary(task_id), entry.outcome.clone())
+        };
+        snapshot.outcome = outcome.map(Arc::unwrap_or_clone);
+        Ok(snapshot)
     }
 
     async fn list(
@@ -1415,7 +1525,7 @@ impl TaskBackend for TaskStore {
         cursor: Option<&str>,
         page_size: usize,
     ) -> Result<(Vec<TaskSnapshot>, Option<String>), TaskError> {
-        // A monotonic keyset cursor, `{instance}:{seq}:{id}` of the last task
+        // A signed keyset cursor containing `{seq}:{id}` of the last task
         // returned: immune to wall-clock adjustments and timestamp ties, and
         // stable when an earlier task is collected between pages ("tasks/list
         // MUST include every retrievable task"). One this store didn't issue
@@ -1479,10 +1589,9 @@ impl TaskBackend for TaskStore {
                 0,
             );
         });
-        Ok(store
-            .get(task_id)
-            .expect("the entry was just updated")
-            .snapshot(task_id))
+        let snapshot = store.entries[task_id].snapshot(task_id);
+        store.trim_settled(task_id, self.owner_retention());
+        Ok(snapshot)
     }
 
     async fn wait_result(
@@ -1495,7 +1604,9 @@ impl TaskBackend for TaskStore {
                 let mut store = self.live();
                 let entry = owned(&mut store, owner, task_id)?;
                 if entry.status.is_terminal() {
-                    return Ok(entry.outcome.as_deref().cloned().unwrap_or_else(|| {
+                    let outcome = entry.outcome.clone();
+                    drop(store);
+                    return Ok(outcome.map(Arc::unwrap_or_clone).unwrap_or_else(|| {
                         Err(JsonRpcError {
                             code: turbomcp_core::codes::INTERNAL_ERROR,
                             message: "task finished without an outcome".to_owned(),
@@ -1529,26 +1640,60 @@ impl TaskBackend for TaskStore {
         key: &str,
         request: Value,
     ) -> Result<InputWaiter, TaskError> {
+        let limit = self.payload_limit();
+        let size = serialized_size_capped(&request, limit);
         let mut store = self.live();
-        let entry = store.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        let entry = store
+            .get(task_id)
+            .filter(|e| !e.forgotten)
+            .ok_or(TaskError::NotFound)?;
         if entry.status.is_terminal() {
             return Err(TaskError::AlreadyTerminal);
         }
         // The work's key as it is when fresh, else `key#2`, `key#3`, ...
-        let mut unique = key.to_owned();
-        let mut n = 1;
-        while entry.inputs.used.contains(&unique) {
+        let size = size
+            .filter(|n| key.len() <= limit - n)
+            .ok_or(TaskError::CapacityExhausted)?;
+        let mut n = entry.inputs.used.get(key).copied().unwrap_or(0) + 1;
+        let mut unique = if n == 1 {
+            key.to_owned()
+        } else {
+            format!("{key}#{n}")
+        };
+        while entry.inputs.used.contains_key(&unique) {
             n += 1;
             unique = format!("{key}#{n}");
         }
-        entry.inputs.used.insert(unique.clone());
+        let key_bytes =
+            serialized_size_capped(&unique, limit - size).ok_or(TaskError::CapacityExhausted)?;
+        let pending = size
+            .checked_add(key_bytes)
+            .and_then(|n| n.checked_add(key_bytes))
+            .ok_or(TaskError::CapacityExhausted)?;
+        let bytes = entry
+            .payload_bytes
+            .checked_add(pending)
+            .and_then(|n| n.checked_add(key_bytes))
+            .ok_or(TaskError::CapacityExhausted)?;
+        self.check_active_payload(&store, entry, bytes)?;
         let (tx, rx) = oneshot::channel();
-        entry.inputs.outstanding.insert(unique.clone(), request);
-        entry.inputs.waiters.insert(unique, tx);
-        if entry.status == TaskStatus::Working {
+        store.update_entry(task_id, |entry| {
+            entry.payload_bytes = bytes;
+            if let Some(last) = entry.inputs.used.get_mut(key) {
+                *last = n;
+            }
+            entry.inputs.used.insert(unique.clone(), 1);
+            entry.inputs.outstanding.insert(unique.clone(), request);
+            entry.inputs.waiters.insert(
+                unique,
+                PendingInput {
+                    reply: tx,
+                    bytes: pending,
+                },
+            );
             entry.status = TaskStatus::InputRequired;
-        }
-        entry.touch();
+            entry.touch();
+        });
         Ok(rx.map(Result::ok).boxed())
     }
 
@@ -1559,17 +1704,20 @@ impl TaskBackend for TaskStore {
         responses: &Map<String, Value>,
     ) -> Result<bool, TaskError> {
         let mut store = self.live();
-        let entry = owned(&mut store, owner, task_id)?;
-        for (key, value) in responses {
-            if entry.inputs.outstanding.remove(key).is_some()
-                && let Some(waiter) = entry.inputs.waiters.remove(key)
-            {
-                // A closed receiver means the work already unwound; the
-                // answer is dropped.
-                let _ = waiter.send(Ok(value.clone()));
-            }
-        }
-        Ok(entry.resume_if_answered())
+        owned(&mut store, owner, task_id)?;
+        store
+            .update_entry(task_id, |entry| {
+                for (key, value) in responses {
+                    if let Some(waiter) = entry.inputs.waiters.remove(key) {
+                        entry.inputs.outstanding.remove(key);
+                        entry.payload_bytes -= waiter.bytes;
+                        // A closed receiver means the work already unwound.
+                        let _ = waiter.reply.send(Ok(value.clone()));
+                    }
+                }
+                entry.resume_if_answered()
+            })
+            .ok_or(TaskError::NotFound)
     }
 
     async fn fail_input(
@@ -1580,13 +1728,17 @@ impl TaskBackend for TaskStore {
         error: JsonRpcError,
     ) -> Result<bool, TaskError> {
         let mut store = self.live();
-        let entry = owned(&mut store, owner, task_id)?;
-        if entry.inputs.outstanding.remove(key).is_some()
-            && let Some(waiter) = entry.inputs.waiters.remove(key)
-        {
-            let _ = waiter.send(Err(error));
-        }
-        Ok(entry.resume_if_answered())
+        owned(&mut store, owner, task_id)?;
+        store
+            .update_entry(task_id, |entry| {
+                if let Some(waiter) = entry.inputs.waiters.remove(key) {
+                    entry.inputs.outstanding.remove(key);
+                    entry.payload_bytes -= waiter.bytes;
+                    let _ = waiter.reply.send(Err(error));
+                }
+                entry.resume_if_answered()
+            })
+            .ok_or(TaskError::NotFound)
     }
 
     async fn end_session(&self, session_id: &SessionId) {
@@ -1603,9 +1755,15 @@ impl TaskBackend for TaskStore {
                     entry.cancel.cancel();
                 }
                 entry.forgotten = true;
+                entry.inputs = Inputs::default();
+                entry.outcome = None;
+                entry.status_message = None;
+                entry.payload_bytes = 0;
+                entry.status_bytes = 0;
+                entry.touch();
                 entry.work_running
             });
-            // Work still unwinding keeps its slot and accounting until it
+            // Work still unwinding keeps only its running slot until it
             // stops; everything else is gone now.
             if work_running == Some(false) {
                 store.remove(&id);
@@ -1626,6 +1784,8 @@ impl TaskBackend for TaskStore {
         });
         if forgotten == Some(true) {
             store.remove(task_id);
+        } else {
+            store.trim_settled(task_id, self.owner_retention());
         }
     }
 }
@@ -1658,17 +1818,18 @@ mod tests {
         let mut owners: HashMap<TaskOwner, BTreeSet<(u64, String)>> = HashMap::new();
         let mut deadlines = BTreeSet::new();
         let mut expirations = BTreeSet::new();
-        let mut total_outcome_bytes = 0usize;
+        let mut total_payload_bytes = 0usize;
 
         for (id, entry) in &store.entries {
             let state = IndexState::of(entry);
+            assert!(state.payload_bytes <= s.payload_limit());
             let account = accounts.entry(state.account).or_default();
             account.tasks += 1;
             account.running += usize::from(state.holds_slot);
             if let Some(at) = state.settled_at {
-                account.settled.insert((at, id.clone()));
+                account.settled.insert((at, state.seq, id.clone()));
             }
-            account.outcome_bytes += state.outcome_bytes;
+            account.payload_bytes += state.payload_bytes;
             if !state.forgotten {
                 owners
                     .entry(state.owner)
@@ -1681,7 +1842,7 @@ mod tests {
             if let Some(at) = state.expires_at {
                 expirations.insert((at, id.clone()));
             }
-            total_outcome_bytes += state.outcome_bytes;
+            total_payload_bytes += state.payload_bytes;
         }
 
         assert_eq!(store.accounts.len(), accounts.len());
@@ -1690,12 +1851,15 @@ mod tests {
             assert_eq!(actual.tasks, expected.tasks);
             assert_eq!(actual.running, expected.running);
             assert_eq!(actual.settled, expected.settled);
-            assert_eq!(actual.outcome_bytes, expected.outcome_bytes);
+            assert_eq!(actual.payload_bytes, expected.payload_bytes);
+            assert!(actual.payload_bytes <= s.owner_max_bytes());
+            assert!(actual.settled.len() <= s.owner_retention());
         }
         assert_eq!(store.owners, owners);
         assert_eq!(store.deadlines, deadlines);
         assert_eq!(store.expirations, expirations);
-        assert_eq!(store.total_outcome_bytes, total_outcome_bytes);
+        assert_eq!(store.total_payload_bytes, total_payload_bytes);
+        assert!(total_payload_bytes <= s.max_total_bytes);
     }
 
     /// Spawn work for `task_id` that has started when this returns, ignores
@@ -1839,6 +2003,187 @@ mod tests {
 
         s.end_session(&SessionId::from("indexed")).await;
         assert!(s.list(&owner, None, 10).await.unwrap().0.is_empty());
+        assert_indexes_match_entries(&s);
+    }
+
+    #[tokio::test]
+    async fn active_payload_charges_are_atomic_and_released_on_each_transition() {
+        let s = TaskStore::default()
+            .with_max_total_bytes(64)
+            .with_owner_max_bytes(48);
+        let a = session("a");
+        let b = session("b");
+        let kept = create(&s, &b, None).await.task_id;
+        let result = json!("x".repeat(30));
+        s.complete(&kept, TaskOutcome::Completed(result.clone()))
+            .await;
+        let id = create(&s, &a, None).await.task_id;
+        let bytes = || s.lock().total_payload_bytes;
+        s.update(&id, TaskUpdate::status_message("starting"))
+            .await
+            .unwrap();
+        assert_eq!(bytes(), 42);
+        s.update(&id, TaskUpdate::status_message("ok"))
+            .await
+            .unwrap();
+        assert_eq!(bytes(), 36);
+        let answer = s.request_input(&id, "a", json!(true)).await.unwrap();
+        assert_eq!(bytes(), 49); // true and three copies of "a"
+        assert_eq!(
+            s.update(&id, TaskUpdate::status_message("x".repeat(20)))
+                .await,
+            Err(TaskError::CapacityExhausted)
+        );
+        assert!(matches!(
+            s.request_input(&id, "b", json!("x".repeat(8))).await,
+            Err(TaskError::CapacityExhausted)
+        ));
+        assert_eq!(bytes(), 49);
+        let got = s.get(&a, &id).await.unwrap();
+        assert_eq!(got.status_message.as_deref(), Some("ok"));
+        assert_eq!(got.input_requests.len(), 1);
+        s.provide_input(&a, &id, json!({"a": 1}).as_object().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(answer.await, Some(Ok(json!(1))));
+        assert_eq!(bytes(), 39); // one historical key
+        let refused = s.request_input(&id, "b", json!(null)).await.unwrap();
+        let error = expired_error(1);
+        s.fail_input(&a, &id, "b", error.clone()).await.unwrap();
+        assert_eq!(refused.await, Some(Err(error)));
+        assert_eq!(bytes(), 42);
+        let pending = s.request_input(&id, "c", json!(0)).await.unwrap();
+        s.cancel(&a, &id).await.unwrap();
+        assert_eq!(pending.await, None);
+        assert_eq!(bytes(), 32);
+        assert_eq!(s.wait_result(&b, &kept).await.unwrap(), Ok(result));
+        assert_indexes_match_entries(&s);
+    }
+
+    #[tokio::test]
+    async fn errors_and_failed_tool_statuses_share_the_outcome_budget() {
+        let s = TaskStore::default().with_owner_max_bytes(100);
+        let id = create(&s, &sess(), None).await.task_id;
+        let error = JsonRpcError {
+            code: turbomcp_core::codes::INTERNAL_ERROR,
+            message: "oops".into(),
+            data: Some(json!({"x": 7})),
+        };
+        let expected = serde_json::to_vec(&error).unwrap().len()
+            + serde_json::to_vec(&error.message).unwrap().len();
+        s.complete(&id, TaskOutcome::Error(error)).await;
+        assert_eq!(s.lock().total_payload_bytes, expected);
+        for outcome in [
+            TaskOutcome::Error(JsonRpcError {
+                code: turbomcp_core::codes::INTERNAL_ERROR,
+                message: "oops".into(),
+                data: Some(json!("x".repeat(100))),
+            }),
+            TaskOutcome::failed_result(json!(null), Some("x".repeat(100))),
+        ] {
+            let task = create(&s, &sess(), None).await;
+            s.complete(&task.task_id, outcome).await;
+            let error = s
+                .wait_result(&sess(), &task.task_id)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(error.message.contains("100 bytes"));
+            assert!(error.data.is_none());
+            assert_eq!(s.lock().total_payload_bytes, expected);
+        }
+        let active = create(&s, &sess(), None).await.task_id;
+        assert_eq!(
+            s.update(&active, TaskUpdate::status_message("m".repeat(80)))
+                .await,
+            Err(TaskError::CapacityExhausted)
+        );
+        s.end_session(&"sess".into()).await;
+        assert_eq!(s.lock().total_payload_bytes, 0);
+        assert_indexes_match_entries(&s);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_settlement_trims_only_the_finishing_account() {
+        let s = Arc::new(
+            TaskStore::default()
+                .with_owner_retention(1)
+                .with_owner_max_bytes(128)
+                .with_max_total_bytes(160),
+        );
+        let owners = [session("a"), TaskOwner::Principal("b".into())];
+        let barrier = Arc::new(tokio::sync::Barrier::new(9));
+        let mut workers = Vec::new();
+        for owner in owners.iter().cycle().take(8) {
+            let id = create(&s, owner, None).await.task_id;
+            s.work_started(&id).await;
+            let (s, barrier) = (s.clone(), barrier.clone());
+            workers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                s.complete(&id, TaskOutcome::Completed(json!("payload")))
+                    .await;
+                s.work_ended(&id).await;
+            }));
+        }
+        barrier.wait().await;
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        assert_eq!(s.lock().total_payload_bytes, 18);
+        for owner in owners {
+            let (tasks, _) = s.list(&owner, None, 10).await.unwrap();
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(
+                s.wait_result(&owner, &tasks[0].task_id).await.unwrap(),
+                Ok(json!("payload"))
+            );
+        }
+        assert_indexes_match_entries(&s);
+    }
+
+    #[tokio::test]
+    async fn eviction_and_session_teardown_wake_existing_waiters() {
+        let s = TaskStore::default().with_owner_retention(1);
+        let owner = sess();
+        let first = create(&s, &owner, None).await.task_id;
+        let second = create(&s, &owner, None).await.task_id;
+        let mut waiter = s.wait_result(&owner, &first);
+        assert!(futures::poll!(&mut waiter).is_pending());
+        s.complete(&first, TaskOutcome::Completed(json!(1))).await;
+        s.complete(&second, TaskOutcome::Completed(json!(2))).await;
+        assert_eq!(waiter.await, Err(TaskError::NotFound));
+        let id = create(&s, &owner, None).await.task_id;
+        s.work_started(&id).await;
+        let input = s.request_input(&id, "a", json!(null)).await.unwrap();
+        let mut waiter = s.wait_result(&owner, &id);
+        assert!(futures::poll!(&mut waiter).is_pending());
+        s.end_session(&"sess".into()).await;
+        assert_eq!(input.await, None);
+        assert_eq!(waiter.await, Err(TaskError::NotFound));
+        assert_eq!(s.lock().total_payload_bytes, 0);
+        s.work_ended(&id).await;
+        assert_indexes_match_entries(&s);
+    }
+
+    #[tokio::test]
+    async fn expiry_releases_input_and_trims_settled_tasks() {
+        let s = TaskStore::default().with_owner_retention(1);
+        let other = create(&s, &session("other"), None).await.task_id;
+        s.complete(&other, TaskOutcome::Completed(json!(true)))
+            .await;
+        let old = create(&s, &sess(), None).await.task_id;
+        let id = create(&s, &sess(), Some(60_000)).await.task_id;
+        s.complete(&old, TaskOutcome::Completed(json!("old"))).await;
+        let input = s.request_input(&id, "a", json!(null)).await.unwrap();
+        s.lock()
+            .maintain(Instant::now() + Duration::from_secs(61), 1);
+        assert_eq!(input.await, None);
+        assert_eq!(s.get(&sess(), &old).await, Err(TaskError::NotFound));
+        assert_eq!(s.lock().total_payload_bytes, 4);
+        assert_eq!(
+            s.wait_result(&session("other"), &other).await.unwrap(),
+            Ok(json!(true))
+        );
         assert_indexes_match_entries(&s);
     }
 
@@ -2105,6 +2450,7 @@ mod tests {
             Some("the tool reported an error")
         );
         let outcome = s.wait_result(&sess(), &snap.task_id).await.unwrap();
+        assert_eq!(got.outcome, Some(outcome.clone()));
         assert_eq!(outcome.unwrap()["isError"], true);
     }
 
@@ -2486,6 +2832,18 @@ mod tests {
         assert_eq!(outstanding.len(), 2);
         assert!(outstanding.contains_key("confirm"));
         assert!(outstanding.contains_key("confirm#2"));
+        let _literal = s
+            .request_input(&task.task_id, "confirm#3", json!(3))
+            .await
+            .unwrap();
+        let _again = s
+            .request_input(&task.task_id, "confirm", json!(4))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get(&sess(), &task.task_id).await.unwrap().input_requests["confirm#4"],
+            4
+        );
     }
 
     #[tokio::test]

@@ -9,6 +9,8 @@ use clap::{Args, ValueEnum};
 use turbomcp::client::{Client, ClientBuilder, ConnectMode};
 use turbomcp::proxy::{Inherit, OutboundAuth, Upstream};
 
+const MAX_TOKEN_BYTES: u64 = 16 * 1024;
+
 /// Where to connect, and how.
 #[derive(Args, Debug, Clone)]
 pub struct Target {
@@ -30,11 +32,11 @@ pub struct Target {
     #[arg(long, conflicts_with_all = ["bearer_stdin", "bearer_file"])]
     pub bearer: Option<String>,
 
-    /// Read the bearer token from stdin (trimmed of trailing newline).
+    /// Read the bearer token from stdin (16 KiB maximum, whitespace trimmed).
     #[arg(long, conflicts_with_all = ["bearer", "bearer_file"])]
     pub bearer_stdin: bool,
 
-    /// Read the bearer token from a file (trimmed of trailing whitespace).
+    /// Read the bearer token from a file (16 KiB maximum, whitespace trimmed).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["bearer", "bearer_stdin"])]
     pub bearer_file: Option<PathBuf>,
 
@@ -258,11 +260,7 @@ impl Target {
         if let Some(token) = &self.bearer {
             auth = OutboundAuth::bearer(token.clone());
         } else if self.bearer_stdin {
-            use std::io::Read as _;
-            let mut buf = String::new();
-            std::io::stdin()
-                .take(16 * 1024)
-                .read_to_string(&mut buf)
+            let buf = crate::read_limited(std::io::stdin(), MAX_TOKEN_BYTES)
                 .context("reading bearer token from stdin")?;
             let token = buf.trim().to_owned();
             if token.is_empty() {
@@ -270,7 +268,9 @@ impl Target {
             }
             auth = OutboundAuth::bearer(token);
         } else if let Some(path) = &self.bearer_file {
-            let text = std::fs::read_to_string(path)
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("opening bearer token file {}", path.display()))?;
+            let text = crate::read_limited(file, MAX_TOKEN_BYTES)
                 .with_context(|| format!("reading bearer token from {}", path.display()))?;
             let token = text.trim().to_owned();
             if token.is_empty() {

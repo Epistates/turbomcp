@@ -12,8 +12,7 @@ Each [GitHub release](https://github.com/Epistates/turbomcp/releases) also
 carries the archives themselves (macOS, Linux glibc and static musl, Windows),
 their checksums, and shell and PowerShell installers; `gh attestation verify
 <file> --repo Epistates/turbomcp` checks that a download was built by this
-repository's release workflow. While 4.0 is in prerelease, name the version:
-`cargo binstall turbomcp-cli@<version>`.
+repository's release workflow.
 
 ## The gateway
 
@@ -22,7 +21,7 @@ turbomcp proxy --config servers.json                  # over stdio
 turbomcp proxy --config servers.json --http 127.0.0.1:8080
 ```
 
-The configuration is the one MCP hosts already share: Claude Desktop's,
+Configuration files may contain up to 4 MiB. The command reads the formats MCP hosts already share, including Claude Desktop's,
 Cursor's, Windsurf's and Gemini CLI's `mcpServers`, VS Code's `servers`
 (`mcp.json`), or its `mcp.servers` (`settings.json`), comments and trailing
 commas included. Windsurf's `serverUrl` and Gemini CLI's `httpUrl` are read
@@ -161,8 +160,9 @@ is, what it declares, and how much it offers. A call's arguments are
 the protocol's own shapes for scripts. `--mode stateless|stateful` pins the
 protocol model; `--header 'Name: value'` and `--bearer` authenticate to an HTTP or
 WebSocket server (refused for a command, which takes credentials from its
-environment), `--bearer-stdin` and `--bearer-file` read the token rather than
-take it on the command line, and without any of them a server given by URL
+environment). `--bearer-stdin` and `--bearer-file` accept up to 16 KiB
+including surrounding whitespace. Larger inputs are rejected. Without a bearer
+option, a server given by URL
 gets `TURBOMCP_BEARER` from the environment (a configured server keeps its
 own `auth`); `--inherit-env safe|all|none` says what a command inherits,
 and `-e KEY=VALUE` (or `-e KEY`, to pass this environment's value) sets

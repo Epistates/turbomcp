@@ -1,6 +1,6 @@
 # Deploying TurboMCP v4
 
-v4 remains a prerelease. The supported core revisions are `2025-06-18`,
+The supported core revisions are `2025-06-18`,
 `2025-11-25`, and `2026-07-28`; the client also connects to servers on
 `2025-03-26` and `2024-11-05`. Stdio and Streamable HTTP implement MCP
 transports; WebSocket is a convenience transport, served as a route on the
@@ -125,7 +125,7 @@ or default headers while keeping redirect, proxy, and DNS-resolution defenses en
 
 JWT validation checks signatures, issuer, audience, expiration, and `nbf` with
 configured clock skew. `IssuerValidators` binds independent issuers to separate
-validators and key sources. `JwtValidator::add_issuer` deliberately trusts every
+validators and key sources. `JwtValidator::with_issuer` deliberately trusts every
 key in that validator for every added issuer; use it only for shared key trust.
 JWKS refreshes coalesce and failed refreshes establish a cooldown.
 
@@ -134,10 +134,12 @@ Opaque access tokens are validated by RFC 7662 introspection:
 token to the authorization server's introspection endpoint, authenticated
 as the resource server (`ClientAuth::basic`, `post` or `bearer`), and
 accepts it only if it is `active`, names this resource in `aud`, and is
-inside `exp`/`nbf`; `require_issuer` checks `iss` too. Answers are cached
-under a SHA-256 of the token for `cache_ttl` (60 s by default, never past
+inside `exp`/`nbf` with the configured clock skew. Use `with_required_issuer`
+to check `iss` too. Answers are cached under a SHA-256 of the token
+for the configured TTL (60 s by default, never past
 the token's `exp`), so a token revoked at the authorization server is
-honoured for up to that long; `cache_ttl(Duration::ZERO)` asks every time.
+honoured for up to that long. Use `with_cache_ttl(Duration::ZERO)` to
+disable caching.
 An endpoint that fails or can't be reached rejects the token.
 
 Per-tool scopes drive step-up ("Runtime Insufficient Scope Errors"). A
@@ -163,10 +165,30 @@ client connection instead of spawning detached waiters. Stalled writes and
 shutdown are deadline-bounded. Configure server stream limits with `ServeConfig`.
 
 Client defaults bound pending requests and queued frames to 1,024 each, inbound
-callbacks to 128, HTTP POSTs to 1,024, and HTTP JSON bodies/SSE events to 1 MiB. Configure HTTP budgets with
+callbacks to 128, ordinary concurrent HTTP requests to 1,024, and each HTTP
+JSON response body or SSE event to 64 MiB. Configure HTTP budgets with
 `HttpClientTransport::with_limits` before connecting.
 Request admission uses the same deadline as response waiting. HTTP pumps and
 standalone streams are owned by the transport and cancelled on drop/close.
+
+On the `2025-03-26` client wire, the line and HTTP transports check the
+whole batch before decoding individual members. The frame byte limit still
+applies. Empty, malformed and over-1,024-member batches fail as a unit.
+An individually invalid JSON-RPC member in a valid array does not discard
+other members. No server revision accepts batches.
+
+The built-in [task store](../crates/turbomcp-server/src/tasks.rs) budgets
+16 MiB per task, 32 MiB per account and 256 MiB in total by default.
+Serialized results, errors, status messages, pending inputs and the history
+of input keys all count. A refused active update leaves the task unchanged.
+A completion may evict older settled tasks from the same account. A waiter
+that loses its result to eviction sees `NotFound`. Budget separately for
+indexes, IDs, internal diagnostics, caller copies and allocator overhead.
+
+For [Events](../crates/turbomcp-ext-events/README.md), size live push
+buffers per subscription and account separately for replay and transport
+buffers. For [Skills](../crates/turbomcp-ext-skills/README.md), use a stable
+publication tree and review every file beneath each `SKILL.md`.
 
 `HttpConfig` defaults to 1,024 concurrent HTTP requests (`with_max_in_flight`),
 a 60-second deadline to response headers (`with_request_timeout`), and a
@@ -220,7 +242,7 @@ needs, so round-robin load balancing works, with three things to set up:
     `TaskStore::with_id_generator` (`"replica-a.<uuid>"`, say) and match on
     the prefix. This needs nothing shared.
   - Share the record. A `TaskBackend` over a shared store
-    (`TasksExtension::backend`) lets any replica answer `tasks/get`. The work
+    (`TasksExtension::with_backend`) lets any replica answer `tasks/get`. The work
     still runs where it started, so `tasks/cancel` and `tasks/update`
     landing elsewhere have to reach that replica the backend's own way
     (pub/sub), or be routed as above. `create` has to return only once the
@@ -229,7 +251,7 @@ needs, so round-robin load balancing works, with three things to set up:
 
   One backend can serve both wires: hand the same one to
   `ServerBuilder::with_task_backend` (`2025-11-25` core Tasks) and
-  `TasksExtension::backend`. A task's `TaskOwner` (its session, or its
+  `TasksExtension::with_backend`. A task's `TaskOwner` (its session, or its
   caller's principal) keeps the two apart.
 - **Change notifications.** A `subscriptions/listen` stream (or a session's
   `GET` stream) is held by one replica, and on its own `ServerNotifier`

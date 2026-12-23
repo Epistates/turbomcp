@@ -1,4 +1,4 @@
-//! The draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663):
+//! The Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663):
 //! answer a `tools/call` with an asynchronous task handle instead of blocking.
 //!
 //! A `#[server]` exposes one slow tool, `generate_report`, which the

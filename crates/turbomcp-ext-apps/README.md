@@ -2,10 +2,10 @@
 
 MCP Apps (`io.modelcontextprotocol/ui`) support for TurboMCP v4.
 
-The extension carries UI metadata on tools and `ui://` resources, gates
-app-only tools on the client's negotiated MIME support, and serves HTML UI
-resources through ordinary `resources/read`. It deliberately does not
-implement the host/iframe `postMessage` protocol.
+The extension carries UI metadata on tools and `ui://` resources, filters
+app-only tools from `tools/list` based on negotiated MIME support, and serves
+HTML UI resources through ordinary `resources/read`. Apply authorization to
+`tools/call` separately. A client can name a tool without listing it first.
 
 ## Features
 
@@ -26,10 +26,9 @@ async fn weather(&self, city: String) -> McpResult<String> {
 }
 ```
 
-A resource uses the typed builder, which is the resource-side macro-free
-equivalent: `UiResource::html(...)` followed by `.with_csp(...)`,
-`.with_permissions(...)`, `.with_domain(...)`, or `.with_prefers_border(...)`.
-The extension serves the result:
+Build the HTML resource with `UiResource::html(...)`. Set the sandbox
+origin on `UiResourceMeta` and pass it to `with_meta` before adding any
+other metadata.
 
 ```rust,ignore
 let app = UiResource::html(
@@ -37,6 +36,7 @@ let app = UiResource::html(
     "Weather",
     "<!doctype html><html><body>Weather</body></html>",
 )?
+.with_meta(UiResourceMeta::new().with_domain("https://ui.example.com"))
 .with_csp(UiCsp::new().connect_domains(["https://api.example.com"]));
 
 let extension = AppsExtension::new().with_resource(app);

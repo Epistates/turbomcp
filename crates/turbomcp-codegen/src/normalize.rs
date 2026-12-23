@@ -298,9 +298,8 @@ pub fn open_embedded_schemas(schema: &mut Value) -> usize {
 /// `inputSchema`/`outputSchema`/`requestedSchema` do.
 ///
 /// The `const: "object"` pin is the whole discriminator (requiring `$schema`
-/// missed `2025-06-18`). Across all three schemas this predicate matches
-/// exactly the three schema-of-schema nodes and nothing else: a content block
-/// pins its `type` to `"text"`/`"image"`/…, never to `"object"`.
+/// missed `2025-06-18`). Earlier revisions have only `inputSchema`. Content
+/// blocks pin their `type` to values like `"text"` or `"image"`.
 fn is_embedded_schema(map: &Map<String, Value>) -> bool {
     if map.get("type").and_then(Value::as_str) != Some("object") {
         return false;

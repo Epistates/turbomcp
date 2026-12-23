@@ -512,12 +512,13 @@ impl Connection {
             Err(_recv) => Err(ClientError::Closed),
         };
         let reply_rx = abandon.reply.as_mut().expect("held until the guard drops");
-        let mut inbound = self.inner.inbound.clone();
         let mut ticks = wait.progress;
         let outcome = loop {
             tokio::select! {
                 r = &mut *reply_rx => break reply(r),
                 () = sleep_until(deadline) => {
+                    // Only a timed-out call needs a receiver of its own.
+                    let mut inbound = self.inner.inbound.clone();
                     if inbound.borrow().pauses(&id) {
                         // Paused: wait for the client to finish answering this
                         // request's questions (for so long at most), then give
@@ -919,6 +920,7 @@ async fn actor<T>(
     // Why the transport refused a write, when that is what ended the
     // connection: the waiting callers are told this rather than `Closed`.
     let mut refused: Option<String> = None;
+    let mut was_answering = false;
     loop {
         // Parked task requests whose task was announced, or whose wait ran
         // out: routed now, and never parked again.
@@ -956,18 +958,24 @@ async fn actor<T>(
             .flatten()
             .map(|parked| parked.since + PARK_FOR)
             .min();
-        let mut answering = Answering::default();
-        for Inflight { related, .. } in dispatch.inflight.values() {
-            match related {
-                Some(id) => *answering.by_request.entry(id.clone()).or_default() += 1,
-                None => answering.unattributed += 1,
+        // Only publish while answering server requests and once on
+        // returning to idle. Ordinary request/response traffic needs no
+        // watch write lock on either side of the round trip.
+        if was_answering || !dispatch.inflight.is_empty() {
+            was_answering = !dispatch.inflight.is_empty();
+            let mut answering = Answering::default();
+            for Inflight { related, .. } in dispatch.inflight.values() {
+                match related {
+                    Some(id) => *answering.by_request.entry(id.clone()).or_default() += 1,
+                    None => answering.unattributed += 1,
+                }
             }
+            state.inbound.send_if_modified(|n| {
+                let changed = *n != answering;
+                *n = answering;
+                changed
+            });
         }
-        state.inbound.send_if_modified(|n| {
-            let changed = *n != answering;
-            *n = answering;
-            changed
-        });
         tokio::select! {
             () = shutdown.cancelled() => break,
             () = async {

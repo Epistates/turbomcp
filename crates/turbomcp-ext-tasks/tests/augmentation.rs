@@ -585,3 +585,76 @@ async fn a_tool_error_stored_by_2025_11_25_reads_as_completed_with_its_result() 
         "got {result}"
     );
 }
+
+/// One account's unfetched result stays available on both wires while
+/// another fills its byte budget and exceeds its settled task count.
+#[tokio::test]
+async fn both_task_protocols_preserve_another_accounts_unfetched_result() {
+    use turbomcp_core::CancellationToken;
+    use turbomcp_server::{LegacySessionAdapter, NewTask, TaskOutcome};
+    let store = Arc::new(
+        TaskStore::default()
+            .with_owner_retention(1)
+            .with_owner_max_bytes(128)
+            .with_max_total_bytes(160),
+    );
+    let identity = Identity::bearer("alice", serde_json::Map::new());
+    let alice = TaskOwner::principal(identity.principal_key());
+    let kept = store
+        .create(&alice, NewTask::new(None), CancellationToken::new())
+        .await
+        .unwrap();
+    let result = json!({"content":[{"type":"text","text":"kept"}],"isError":false});
+    store
+        .complete(&kept.task_id, TaskOutcome::Completed(result.clone()))
+        .await;
+    let bob = TaskOwner::Principal("bob".into());
+    for _ in 0..3 {
+        let task = store
+            .create(&bob, NewTask::new(None), CancellationToken::new())
+            .await
+            .unwrap();
+        store
+            .complete(
+                &task.task_id,
+                TaskOutcome::Completed(json!("x".repeat(120))),
+            )
+            .await;
+        assert_eq!(
+            store.get(&bob, &task.task_id).await.unwrap().status,
+            neutral::TaskStatus::Failed
+        );
+    }
+    let mut modern = configured(
+        TasksExtension::new().with_backend(store.clone()),
+        turbomcp_server::ServerConfig::new().with_task_backend(store),
+    );
+    let mut legacy = LegacySessionAdapter::new(modern.clone());
+    let request = |id, method: &str, params| {
+        McpRequest::new(JsonRpcRequest::new(id, method, Some(params))).with(identity.clone())
+    };
+    legacy.ready().await.unwrap().call(request(1, "initialize", json!({
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy","version":"1"}
+    }))).await.unwrap();
+    let Some(JsonRpcMessage::Response(response)) = legacy
+        .ready()
+        .await
+        .unwrap()
+        .call(request(2, "tasks/result", json!({"taskId":kept.task_id})))
+        .await
+        .unwrap()
+    else {
+        panic!("missing legacy result")
+    };
+    assert_eq!(response.result.unwrap()["content"], result["content"]);
+    let response = call(
+        &mut modern,
+        request(
+            3,
+            "tasks/get",
+            json!({"taskId":kept.task_id,"_meta":draft_meta()}),
+        ),
+    )
+    .await;
+    assert_eq!(response["result"]["result"], result);
+}

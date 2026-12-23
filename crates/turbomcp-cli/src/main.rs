@@ -15,6 +15,27 @@ mod target;
 
 use target::Target;
 
+/// Bound the read itself, including pipes and files that grow while being read.
+/// One extra byte distinguishes an exact fit from truncated input.
+fn read_limited(input: impl std::io::Read, max_bytes: u64) -> Result<String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    input.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= max_bytes,
+        "input exceeds {max_bytes} bytes"
+    );
+    Ok(String::from_utf8(bytes)?)
+}
+
+#[test]
+fn limited_input_rejects_truncation_and_stops_after_one_extra_byte() {
+    let mut input = &b"abcdef"[..];
+    assert!(read_limited(&mut input, 3).is_err());
+    assert_eq!(input, b"ef");
+    assert_eq!(read_limited(input, 2).unwrap(), "ef");
+}
+
 /// What ended a command, for its exit status: `1` a tool that reported an
 /// error, `2` a usage error, `3` a server that couldn't be reached or
 /// started, `4` a server that answered with an error, `130` a signal, and

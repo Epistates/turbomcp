@@ -82,8 +82,8 @@ impl ProtocolVersion {
     /// handshake, with per-session state.
     ///
     /// Narrower than [`is_stateful`](Self::is_stateful), which also holds for
-    /// the stateful revisions this build doesn't speak (`2024-11-05`,
-    /// `2025-03-26`). Ask this one when deciding what to negotiate.
+    /// the client-only revisions (`2024-11-05`, `2025-03-26`). Servers use
+    /// this list for negotiation. Clients use [`Self::CLIENT_STATEFUL`].
     pub const SUPPORTED_STATEFUL: &'static [Self] = &[Self::V2025_06_18, Self::V2025_11_25];
 
     /// The stateful revisions a client negotiates: [`SUPPORTED_STATEFUL`]

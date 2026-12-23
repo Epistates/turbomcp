@@ -63,7 +63,7 @@ request the proxy can't attribute to a caller is refused, never shown to
 someone it may not belong to. Elicitation is forwarded by default, named
 after the upstream that asks; sampling (the caller's model, on the
 upstream's prompt) and roots (the caller's files) only with
-`forward_sampling` and `forward_roots`. An upstream announces changes only
+`with_forward_sampling(true)` and `with_forward_roots(true)`. An upstream announces changes only
 to resources it lists or templates, so in a composite one upstream can't
 send another's subscribers to re-read.
 
@@ -93,4 +93,4 @@ let remote = RemoteServer::builder(Upstream::stdio("my-server", ["--stdio"]))
 let server = remote.clone().into_server().with_session_observer(Arc::new(remote));
 ```
 
-Use it through the facade: `turbomcp = { version = "4.0.0-rc.2", features = ["proxy", "http"] }`.
+Use it through the facade: `turbomcp = { version = "4.0.0", features = ["proxy", "http"] }`.

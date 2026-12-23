@@ -157,6 +157,7 @@ pub struct Client {
     capabilities: neutral::ServerCapabilities,
     instructions: Option<String>,
     request_meta: Map<String, Value>,
+    wire_facts: Extensions,
     handler: ClientHandlers,
     /// Tool name → what `list_tools` last said about it: the `x-mcp-header`
     /// mirrors, its `taskSupport`, and its compiled `outputSchema`. Consulted
@@ -325,7 +326,7 @@ impl Client {
     /// negotiated protocol version and this client's declared capabilities
     /// (the same envelope the typed methods use). The escape hatch for methods
     /// the typed API doesn't model — notably extension methods such as the
-    /// draft Tasks extension's `tasks/get`/`tasks/update`/`tasks/cancel`
+    /// Tasks extension's `tasks/get`/`tasks/update`/`tasks/cancel`
     /// (SEP-2663). Returns the raw result `Value`.
     ///
     /// # Errors
@@ -823,11 +824,11 @@ impl Client {
         });
         let task = self.task_augmentation(name, task.as_ref()).await?;
         let build = |client: &Self, arguments: Map<String, Value>| {
-            let (mut params, facts) = client.tool_call_params(name, arguments);
+            let (mut params, facts, epoch) = client.tool_call_params(name, arguments);
             if let Some(task) = &task {
                 params.insert("task".into(), task.clone());
             }
-            (params, facts)
+            (params, facts, epoch)
         };
         // Arguments can be large. Only `2026-07-28` may answer a mismatch
         // that calls for sending them again (below), so only there is a copy
@@ -838,8 +839,7 @@ impl Client {
             (arguments, None)
         };
         // What the catalog looked like when this call's mirrors were built.
-        let epoch = self.tools.lock().epoch;
-        let (params, facts) = build(self, first);
+        let (params, facts, epoch) = build(self, first);
         let v = match self
             .mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
             .await
@@ -868,7 +868,7 @@ impl Client {
                     "HeaderMismatch; refreshing tools/list and retrying once"
                 );
                 self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
-                let (params, facts) = build(self, arguments);
+                let (params, facts, _) = build(self, arguments);
                 self.mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
                     .await?
             }
@@ -1026,7 +1026,7 @@ impl Client {
             if result.is_error {
                 return Ok(());
             }
-            let Some((facts, epoch)) = self.tool_facts_at(name) else {
+            let (Some(facts), epoch) = self.tool_facts_at(name) else {
                 return Ok(());
             };
             let Some(validator) = facts.output else {
@@ -1068,9 +1068,10 @@ impl Client {
         &self,
         name: &str,
         arguments: Map<String, Value>,
-    ) -> (Map<String, Value>, Extensions) {
+    ) -> (Map<String, Value>, Extensions, u64) {
         let mut mirrors = std::collections::BTreeMap::new();
-        if let Some(facts) = self.tool_facts(name) {
+        let (tool, epoch) = self.tool_facts_at(name);
+        if let Some(facts) = tool {
             for param in &facts.headers {
                 let mut value: Option<&Value> = None;
                 for (i, segment) in param.path.iter().enumerate() {
@@ -1093,7 +1094,7 @@ impl Client {
         if !mirrors.is_empty() {
             facts.insert(ParamHeaders(mirrors));
         }
-        (params, facts)
+        (params, facts, epoch)
     }
 
     /// List one page of the server's resources.

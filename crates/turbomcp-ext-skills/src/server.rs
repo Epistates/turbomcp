@@ -162,14 +162,10 @@ impl Extension for SkillsExtension {
     }
 
     async fn dispatch(&self, request: ExtensionRequest) -> JsonRpcMessage {
-        let id = request.request.id.clone();
+        let id = request.request.id;
         let version = request.context.protocol_version.clone();
         let method = request.request.method.as_str();
-        let params = request
-            .request
-            .params
-            .clone()
-            .unwrap_or(Value::Object(Map::new()));
+        let params = request.request.params.unwrap_or(Value::Object(Map::new()));
         let result = match method {
             SKILLS_LIST => parse(params).and_then(|params| self.list(params)),
             SKILLS_GET => parse(params).and_then(|params| self.get(params)),
@@ -252,16 +248,16 @@ fn next_cursor(end: usize, len: usize) -> Option<String> {
 
 fn contents(file: &CatalogFile) -> neutral::ResourceContents {
     let mime = file.mime_type.clone();
-    match String::from_utf8(file.bytes.clone()) {
-        Ok(text) if is_text_mime(&mime) => {
-            neutral::ResourceContents::text(file.uri.clone(), text).with_mime_type(mime)
-        }
-        _ => neutral::ResourceContents::blob(
-            file.uri.clone(),
-            base64::engine::general_purpose::STANDARD.encode(&file.bytes),
-        )
-        .with_mime_type(mime),
+    if is_text_mime(&mime)
+        && let Ok(text) = std::str::from_utf8(&file.bytes)
+    {
+        return neutral::ResourceContents::text(file.uri.clone(), text).with_mime_type(mime);
     }
+    neutral::ResourceContents::blob(
+        file.uri.clone(),
+        base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+    )
+    .with_mime_type(mime)
 }
 
 fn directory_resource(entry: &DirectoryEntry) -> v0728::Resource {

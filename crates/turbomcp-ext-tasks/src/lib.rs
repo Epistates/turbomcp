@@ -1,12 +1,12 @@
 //! TurboMCP v4 Tasks extension — `io.modelcontextprotocol/tasks` (SEP-2663).
 //!
-//! The draft (`2026-07-28`) moves Tasks out of the core protocol into an
+//! MCP `2026-07-28` moves Tasks out of the core protocol into an
 //! **official extension**: a server may answer a `tools/call` with an
 //! asynchronous *task handle* ([`wire::CreateTaskResult`],
 //! `resultType: "task"`) instead of a final result, and the client polls
 //! `tasks/get` / drives input via `tasks/update` / cancels via `tasks/cancel`.
-//! This crate owns those wire types (the core draft schema defines none of
-//! them) and plugs into the dispatcher through the [`Extension`] seam:
+//! This crate re-exports the shared `turbomcp_protocol::ext_tasks` wire types
+//! through [`wire`] and plugs into the dispatcher through [`Extension`].
 //!
 //! ```no_run
 //! # use turbomcp_server::{IntoServerBuilder, McpServerCore};
@@ -39,7 +39,8 @@
 //! server decides per request whether to materialize a task. A client that has
 //! not declared the extension capability gets `-32021` for `tasks/*` (enforced
 //! by the dispatcher before [`TasksExtension::dispatch`]) and is never returned
-//! a `CreateTaskResult` (it always runs the call synchronously).
+//! a `CreateTaskResult`. Optional tasks run synchronously for that client.
+//! Required tasks return `-32021`.
 //!
 //! ## Which calls become tasks
 //!
@@ -127,7 +128,7 @@ type TaskDecider = Arc<dyn Fn(&str, &RequestContext) -> bool + Send + Sync>;
 /// Custom task id generator for the bundled [`TaskStore`].
 type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 
-/// The draft Tasks extension (`io.modelcontextprotocol/tasks`).
+/// The Tasks extension (`io.modelcontextprotocol/tasks`).
 ///
 /// Register it with `ServerBuilder::with_extension(Arc::new(TasksExtension::new()))`.
 #[derive(Clone)]
@@ -300,7 +301,8 @@ impl TasksExtension {
         self
     }
 
-    /// Cap the serialized result size retained per task in the bundled store.
+    /// Cap serialized payload bytes per task, including errors, status messages,
+    /// input requests and keys. See [`TaskStore`] for release and eviction rules.
     /// A [`with_backend`](Self::with_backend), set before or after, keeps its own limits.
     #[must_use]
     pub fn with_max_result_bytes(mut self, bytes: usize) -> Self {
@@ -311,7 +313,7 @@ impl TasksExtension {
         self
     }
 
-    /// Cap the cumulative serialized result bytes retained across all tasks in
+    /// Cap the cumulative serialized payload bytes retained across all tasks in
     /// the bundled store. A [`with_backend`](Self::with_backend), set before or
     /// after, keeps its own limits.
     #[must_use]
@@ -323,9 +325,8 @@ impl TasksExtension {
         self
     }
 
-    /// Bound how many finished tasks one principal keeps in the bundled
-    /// registry (default: an eighth of the capacity); starting another drops
-    /// its oldest. See
+    /// Bound settled tasks per account in the bundled registry (default one
+    /// eighth of capacity). Enforced when work ends and at creation. See
     /// [`TaskStore::with_owner_retention`](turbomcp_server::TaskStore::with_owner_retention).
     /// A [`with_backend`](Self::with_backend), set before or after, keeps its
     /// own limits.
@@ -338,7 +339,7 @@ impl TasksExtension {
         self
     }
 
-    /// Cap the serialized result bytes one principal's finished tasks keep in
+    /// Cap one account's serialized payload across running and settled tasks in
     /// the bundled registry (default: an eighth of the total). See
     /// [`TaskStore::with_owner_max_bytes`](turbomcp_server::TaskStore::with_owner_max_bytes).
     /// A [`with_backend`](Self::with_backend), set before or after, keeps its

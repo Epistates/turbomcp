@@ -200,7 +200,7 @@ pub(super) async fn post_and_pump(
                 );
                 let _ = shared
                     .inbound_tx
-                    .send((JsonRpcMessage::Response(resp), None))
+                    .send((Ok(JsonRpcMessage::Response(resp)), None))
                     .await;
             }
             // Nobody here waits on a notification or a response, but the
@@ -442,7 +442,7 @@ pub(super) async fn pump(
         )
         .await?;
     } else {
-        // application/json: a single response frame (202 with no body → nothing).
+        // A JSON response or negotiated batch. A 202 may have no body.
         let text = String::from_utf8(bounded_body(resp, &shared.limits).await?)
             .map_err(|e| e.to_string())?;
         if text.trim().is_empty() {
@@ -454,37 +454,25 @@ pub(super) async fn pump(
                 Ok(())
             };
         }
-        let mut frames = frames(&text).map_err(|e| format!("json decode failed: {e}"))?;
-        for frame in &frames {
-            learn_negotiated_version(shared, &msg, frame);
-        }
-        if stateful && is_initialize {
-            ensure_listening(shared).await;
-        }
-        // A JSON body to a request is that request's response. An error with
-        // no id (the server couldn't read one) answers it too; anything else
-        // is delivered as itself, and the request fails rather than waiting
-        // for an answer this POST will never carry.
-        let mut unanswered = false;
-        if let JsonRpcMessage::Request(q) = &msg {
-            let answer = frames.iter_mut().find_map(|frame| match frame {
-                JsonRpcMessage::Response(r)
-                    if r.id.as_ref() == Some(&q.id) || (r.id.is_none() && r.error.is_some()) =>
-                {
-                    Some(r)
-                }
-                _ => None,
-            });
-            match answer {
-                Some(r) => {
-                    r.id.get_or_insert_with(|| q.id.clone());
-                }
-                None => unanswered = true,
-            }
-        }
+        let frames = frames(&text, version.as_deref())?;
+        let mut unanswered = matches!(msg, JsonRpcMessage::Request(_));
         slot.take();
-        for frame in frames {
-            shared.deliver(frame, None).await;
+        for mut frame in frames {
+            let Some(answers) = post_member(&mut frame, &msg, !unanswered) else {
+                continue;
+            };
+            if answers {
+                unanswered = false;
+                if let Ok(answer) = &frame {
+                    learn_negotiated_version(shared, &msg, answer);
+                    if stateful && is_initialize {
+                        ensure_listening(shared).await;
+                    }
+                }
+            }
+            if !shared.deliver(frame, None).await {
+                return Ok(());
+            }
         }
         if unanswered {
             return Err(PumpFailure::Failed(
@@ -495,15 +483,59 @@ pub(super) async fn pump(
     Ok(())
 }
 
-/// The messages in one body or event: one message, or the members of a
-/// JSON-RPC batch. Only a `2025-03-26` server sends a batch, and its clients
-/// "MUST support receiving" them; a later one never does.
-fn frames(text: &str) -> Result<Vec<JsonRpcMessage>, serde_json::Error> {
-    if text.trim_start().starts_with('[') {
-        serde_json::from_str(text)
-    } else {
-        serde_json::from_str(text).map(|frame| vec![frame])
+/// Validate the batch framing before delivery, then decode members on
+/// demand. Single-message POST failures still belong to the POST itself.
+fn frames<'a>(
+    text: &'a str,
+    version: Option<&str>,
+) -> Result<impl Iterator<Item = Result<JsonRpcMessage, InvalidFrame>> + 'a, String> {
+    use turbomcp_core::codec::{SerdeJsonCodec, batch_spans, decode_message};
+    let bytes = text.as_bytes();
+    let (single, spans) = match batch_spans(bytes, version) {
+        Some(result) => (None, result.map_err(|error| error.to_string())?),
+        None => (
+            Some(Ok(
+                serde_json::from_str(text).map_err(|e| format!("json decode failed: {e}"))?
+            )),
+            Default::default(),
+        ),
+    };
+    Ok(single
+        .into_iter()
+        .chain(spans.map(move |span| decode_message(&SerdeJsonCodec, &bytes[span]))))
+}
+
+/// Classify a POST member. A response can only belong to that POST, and
+/// only the first answer counts. A malformed response with a readable id
+/// finishes its request as a decode failure. Server requests and notifications
+/// use a separate id space. `None` means the member must not be forwarded.
+fn post_member(
+    frame: &mut Result<JsonRpcMessage, InvalidFrame>,
+    request: &JsonRpcMessage,
+    finished: bool,
+) -> Option<bool> {
+    let (id, idless_error) = match frame {
+        Ok(JsonRpcMessage::Response(r)) => (&mut r.id, r.error.is_some()),
+        Err(bad) if bad.is_response => (&mut bad.id, false),
+        _ => return Some(false),
+    };
+    let JsonRpcMessage::Request(q) = request else {
+        return None;
+    };
+    if finished {
+        return None;
     }
+    match (&q.id, id.as_ref()) {
+        // A server unable to read the id may still answer with an error.
+        (_, None) if idless_error => *id = Some(q.id.clone()),
+        // Preserve the client's tolerance of integers echoed as strings.
+        (RequestId::Number(n), Some(RequestId::String(s))) if s.parse::<i64>() == Ok(*n) => {
+            *id = Some(q.id.clone());
+        }
+        (expected, Some(actual)) if expected == actual => {}
+        _ => return None,
+    }
+    Some(true)
 }
 
 /// Record the version an `initialize` answer negotiated. It is the one frame
@@ -603,17 +635,19 @@ pub(super) async fn pump_sse(
             // A message got through: the stream works again. (The priming
             // event every resumed stream opens with, empty, proves nothing.)
             resume_failures = 0;
-            let frames =
-                frames(&event.data).map_err(|e| format!("sse frame decode failed: {e}"))?;
+            let frames = frames(&event.data, version)?;
             let mut finished = false;
-            for frame in frames {
-                let answers = matches!(&frame, JsonRpcMessage::Response(r)
-                    if matches!(request, JsonRpcMessage::Request(q) if r.id.as_ref() == Some(&q.id)));
+            for mut frame in frames {
+                let Some(answers) = post_member(&mut frame, request, finished) else {
+                    continue;
+                };
                 if answers {
                     finished = true;
-                    learn_negotiated_version(shared, request, &frame);
-                    if open_stream_on_answer {
-                        ensure_listening(shared).await;
+                    if let Ok(answer) = &frame {
+                        learn_negotiated_version(shared, request, answer);
+                        if open_stream_on_answer {
+                            ensure_listening(shared).await;
+                        }
                     }
                     slot.take();
                 }
@@ -913,11 +947,21 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                     {
                         continue; // keep-alive / priming / non-message event
                     }
-                    match serde_json::from_str::<JsonRpcMessage>(&event.data) {
-                        // Closed receiver: the connection is gone for good.
-                        Ok(frame) => {
-                            if !shared.deliver(frame, None).await {
-                                return;
+                    let decoded = frames(&event.data, shared.version.lock().as_deref());
+                    match decoded {
+                        Ok(members) => {
+                            for frame in members {
+                                // A standalone GET only carries messages the
+                                // server originates. Even an id-less error
+                                // might otherwise settle an unrelated POST.
+                                if matches!(&frame, Ok(JsonRpcMessage::Response(_)))
+                                    || matches!(&frame, Err(bad) if bad.is_response)
+                                {
+                                    continue;
+                                }
+                                if !shared.deliver(frame, None).await {
+                                    return;
+                                }
                             }
                         }
                         // One malformed frame is not a reason to abandon the

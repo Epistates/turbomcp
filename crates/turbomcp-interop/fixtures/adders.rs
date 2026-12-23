@@ -78,7 +78,7 @@ impl ServerHandler for RmcpAdder {
 }
 
 #[derive(Clone)]
-struct TurboAdder;
+pub(crate) struct TurboAdder;
 
 #[server(name = "turbo-adder", version = "1.0.0")]
 impl TurboAdder {

@@ -5,6 +5,12 @@
 //! and owns the resulting cursor and deduplication state. The extension is
 //! defined for protocol revision `2026-07-28` and later.
 //!
+//! Server push streams buffer at most 128 live items and 4 MiB of compact
+//! JSON by default. Configure `EventsExtensionBuilder::with_push_buffer`
+//! to tune the limits. A slow reader receives `ResourceExhausted` and can
+//! reconnect with its last processed cursor. Inspect `truncated` on the
+//! next active notification to detect lost history.
+//!
 //! ```no_run
 //! # #[cfg(feature = "server")]
 //! # use turbomcp_server::{IntoServerBuilder, McpServerCore};

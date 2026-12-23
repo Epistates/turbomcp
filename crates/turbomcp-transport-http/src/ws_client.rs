@@ -1,5 +1,5 @@
 //! The WebSocket client transport (feature `websocket-client`, or
-//! `client` + `websocket`).
+//! `websocket` for both roles).
 //!
 //! Standalone from `reqwest` and `turbomcp-client`: enabling `websocket-client`
 //! alone compiles only `tokio-tungstenite` and this module.

@@ -36,8 +36,9 @@
 //! The proxy authenticates upstream as itself ([`OutboundAuth`]); the
 //! downstream caller's token is never passed through. Cancellation, progress
 //! and the caller's trace context cross the hop, and so do the upstream's
-//! requests for input: its elicitation, sampling and roots requests reach the
-//! downstream caller whose call caused them, on any pair of revisions.
+//! requests for input. Elicitation reaches the caller by default. Enable
+//! [`RemoteServerBuilder::with_forward_sampling`] and
+//! [`RemoteServerBuilder::with_forward_roots`] separately for trusted upstreams.
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]

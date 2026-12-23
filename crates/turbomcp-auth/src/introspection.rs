@@ -15,7 +15,7 @@
 //! time and never past the token's own `exp`. The trade is revocation
 //! latency: a token revoked at the authorization server is honoured here for
 //! up to that long ("the protected resource ... MAY cache the response"
-//! with exactly this caveat, RFC 7662 §4). `cache_ttl(Duration::ZERO)` asks
+//! with exactly this caveat, RFC 7662 §4). `with_cache_ttl(Duration::ZERO)` asks
 //! every time.
 //!
 //! Failure closes: an endpoint that can't be reached, answers an error, or
@@ -118,18 +118,22 @@ struct Cached {
 /// A [`BearerValidator`] for opaque tokens, by RFC 7662 introspection.
 ///
 /// ```no_run
-/// # use turbomcp_auth::{ClientAuth, IntrospectionValidator, ResourceMetadata, ResourceServer};
+/// # use turbomcp_auth::{ClientAuth, IntrospectionValidator};
 /// let validator = IntrospectionValidator::new(
 ///     "https://auth.example.com/oauth2/introspect",
 ///     "https://mcp.example.com",
 ///     ClientAuth::basic("mcp-server", "secret-from-your-vault"),
 /// )
 /// .with_required_issuer("https://auth.example.com");
+/// # #[cfg(feature = "resource-server")]
+/// # {
+/// use turbomcp_auth::{ResourceMetadata, ResourceServer};
 /// let resource_server = ResourceServer::new(
 ///     validator,
 ///     ResourceMetadata::new("https://mcp.example.com", ["https://auth.example.com"]),
 ///     "https://mcp.example.com/.well-known/oauth-protected-resource",
 /// );
+/// # }
 /// ```
 ///
 /// Every token it hasn't seen costs one call to the endpoint, and a caller

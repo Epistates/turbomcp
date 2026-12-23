@@ -1,34 +1,23 @@
-//! The Streamable HTTP client transport (feature `client`).
+//! The Streamable HTTP client transport (feature `http-client`).
 //!
 //! Streamable HTTP is request-scoped — each JSON-RPC request is its own POST —
 //! yet the [`Connection`](turbomcp_client::Connection) actor wants the persistent
 //! [`Transport`] `send`/`recv` shape. This transport bridges the two: `send`
-//! fires a POST in a spawned task whose response (a single `application/json`
-//! frame, or a `text/event-stream` of frames) is funneled into an inbound
-//! channel that `recv` drains. Response correlation happens one layer up (by
-//! request id in the `Connection`), so the transport never has to match
-//! requests to responses itself — it only has to deliver every inbound frame.
+//! fires a POST in a spawned task whose response feeds the inbound channel
+//! that `recv` drains. A JSON body or SSE event can carry a batch only on
+//! `2025-03-26`. The pump checks each response against the POST that carried
+//! it. The standalone GET delivers only server requests and notifications.
 //!
-//! The `Mcp-Session-Id` minted by a legacy `initialize` response is captured
-//! and replayed on subsequent requests (the stateful path); the stateless draft
-//! path simply never sets it.
+//! A stateful session's `Mcp-Session-Id` is replayed on subsequent requests.
+//! A transport failure on a POST becomes an error for the waiting caller.
+//! Malformed batch members use [`Transport::invalid_frame`] so the client can
+//! handle the error and continue with the other members.
 //!
-//! Per-request failures are scoped to that request: a POST that fails (network,
-//! HTTP status, decode) synthesizes a JSON-RPC error *response* for the
-//! request's id rather than tearing down the whole connection — only the one
-//! waiting caller sees the error.
+//! ## Cancellation
 //!
-//! ## Cancellation is the disconnect
-//!
-//! On this transport, `notifications/cancelled` alone cannot stop a server: it
-//! travels on a POST of its own, and a server scopes an in-flight request to
-//! the POST that carried it. What the transports spec designates instead is
-//! closing the request's response stream ("the server **MUST** treat a client
-//! disconnect as cancellation of that request"), which for us means dropping
-//! the POST task. So [`send`](Transport::send) reads the cancellations passing
-//! through it and aborts the task it names — turning the portable signal the
-//! [`Connection`](turbomcp_client::Connection) emits into the one HTTP actually listens
-//! for.
+//! Cancelling a call aborts its POST. On `2026-07-28` this disconnect signals
+//! cancellation to the server. Stateful revisions also receive an explicit
+//! `notifications/cancelled` notification.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -42,8 +31,8 @@ use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use tokio::sync::{mpsc, watch};
 use turbomcp_core::{
-    CancellationToken, Extensions, JsonRpcError, JsonRpcMessage, JsonRpcResponse, ProtocolVersion,
-    RequestId,
+    CancellationToken, Extensions, InvalidFrame, JsonRpcError, JsonRpcMessage, JsonRpcResponse,
+    ProtocolVersion, RequestId,
 };
 use turbomcp_protocol::methods::{notification, request};
 use turbomcp_service::spi::mcp_headers;
@@ -59,6 +48,10 @@ pub use server_card::{FetchedCard, fetch_server_card, fetch_server_card_with};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HttpClientError {
+    /// One malformed member of an otherwise well-framed JSON-RPC batch.
+    /// The next receive continues with the following member.
+    #[error("invalid batch member: {0}")]
+    InvalidFrame(InvalidFrame),
     /// The transport's inbound channel closed (connection torn down).
     #[error("http client transport closed")]
     Closed,
@@ -137,7 +130,7 @@ const MAX_SSE_RETRY: Duration = Duration::from_secs(30);
 const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A frame for the client and the request whose stream carried it.
-type Inbound = (JsonRpcMessage, Option<RequestId>);
+type Inbound = (Result<JsonRpcMessage, InvalidFrame>, Option<RequestId>);
 
 /// HTTP transport resource budgets. Applied before connecting the transport.
 #[derive(Clone, Debug)]
@@ -245,12 +238,21 @@ const MAX_ASKED: usize = 1024;
 impl Shared {
     /// Hand `frame` to the client, noting a server request under the session
     /// it arrived on. `false`: the client is gone.
-    async fn deliver(&self, frame: JsonRpcMessage, related: Option<RequestId>) -> bool {
-        if let JsonRpcMessage::Request(r) = &frame {
+    async fn deliver(
+        &self,
+        frame: Result<JsonRpcMessage, InvalidFrame>,
+        related: Option<RequestId>,
+    ) -> bool {
+        let asked_id = match &frame {
+            Ok(JsonRpcMessage::Request(r)) => Some(&r.id),
+            Err(bad) if !bad.is_response => bad.id.as_ref(),
+            _ => None,
+        };
+        if let Some(id) = asked_id {
             let session = self.session.lock().clone();
             let mut asked = self.asked.lock();
-            if asked.len() < MAX_ASKED || asked.contains_key(&r.id) {
-                asked.insert(r.id.clone(), session);
+            if asked.len() < MAX_ASKED || asked.contains_key(id) {
+                asked.insert(id.clone(), session);
             }
         }
         self.inbound_tx.send((frame, related)).await.is_ok()
@@ -283,7 +285,7 @@ impl Shared {
             );
             if self
                 .inbound_tx
-                .send((cancelled.into(), None))
+                .send((Ok(cancelled.into()), None))
                 .await
                 .is_err()
             {
@@ -721,7 +723,7 @@ impl Transport for HttpClientTransport {
                     // client `Connection::actor` is the sole consumer of
                     // `inbound_rx` and calls `send_with` inline, so blocking
                     // here would self-deadlock when `inbound_tx` is full.
-                    let msg = (JsonRpcMessage::Response(refused), None);
+                    let msg = (Ok(JsonRpcMessage::Response(refused)), None);
                     if let Err(mpsc::error::TrySendError::Full(msg)) =
                         shared.inbound_tx.try_send(msg)
                     {
@@ -764,22 +766,34 @@ impl Transport for HttpClientTransport {
         self.recv_with().await.map(|opt| opt.map(|(msg, _)| msg))
     }
 
+    fn invalid_frame(error: Self::Error) -> Result<InvalidFrame, Self::Error> {
+        match error {
+            HttpClientError::InvalidFrame(frame) => Ok(frame),
+            other => Err(other),
+        }
+    }
+
     async fn recv_with(&mut self) -> Result<Option<(JsonRpcMessage, Extensions)>, Self::Error> {
-        Ok(self.inbound_rx.recv().await.map(|(msg, related)| {
-            let mut facts = Extensions::new();
-            if let Some(id) = related {
-                facts.insert(turbomcp_service::RelatedRequest(id));
-            }
-            // An error this transport answered itself carries what it saw
-            // (the HTTP status, a lost stream) beside it.
-            if let JsonRpcMessage::Response(response) = &msg
-                && let Some(id) = &response.id
-                && let Some(failure) = self.shared.failures.lock().remove(id)
-            {
-                facts.insert(failure);
-            }
-            (msg, facts)
-        }))
+        self.inbound_rx
+            .recv()
+            .await
+            .map(|(msg, related)| {
+                let msg = msg.map_err(HttpClientError::InvalidFrame)?;
+                let mut facts = Extensions::new();
+                if let Some(id) = related {
+                    facts.insert(turbomcp_service::RelatedRequest(id));
+                }
+                // An error this transport answered itself carries what it saw
+                // (the HTTP status, a lost stream) beside it.
+                if let JsonRpcMessage::Response(response) = &msg
+                    && let Some(id) = &response.id
+                    && let Some(failure) = self.shared.failures.lock().remove(id)
+                {
+                    facts.insert(failure);
+                }
+                Ok((msg, facts))
+            })
+            .transpose()
     }
 
     async fn close(self) -> Result<(), Self::Error> {

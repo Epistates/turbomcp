@@ -104,10 +104,12 @@ impl Revision {
             let Some(method) = props["method"]["const"].as_str() else {
                 continue;
             };
-            // A request has an `id`; an MRTR input request (no `id`) is not
-            // something either side sends as a frame.
+            // Through 2025-06-18, method definitions describe only the body.
+            // Later schemas include the envelope, so requiring an id there
+            // keeps MRTR input requests out of the frame index.
             if name.ends_with("Request")
-                && (props.get("id").is_some()
+                && (defs_key == "definitions"
+                    || props.get("id").is_some()
                     || def["allOf"][0]["$ref"] == "#/$defs/JSONRPCRequest")
             {
                 requests.insert(method.to_owned(), name.clone());
@@ -126,6 +128,22 @@ impl Revision {
 
     fn has(&self, def: &str) -> bool {
         self.root[self.defs_key].get(def).is_some()
+    }
+
+    fn method_violations(
+        &self,
+        envelope: &str,
+        definition: Option<&String>,
+        message: &Value,
+    ) -> Vec<String> {
+        let Some(definition) = definition else {
+            return self.violations(envelope, message);
+        };
+        let mut problems = self.violations(definition, message);
+        if self.defs_key == "definitions" {
+            problems.extend(self.violations(envelope, message));
+        }
+        problems
     }
 
     fn first_of<'a>(&self, defs: &[&'a str]) -> Option<&'a str> {
@@ -230,20 +248,14 @@ pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Opt
         );
     }
     let mut problems = match message {
-        JsonRpcMessage::Request(r) => rev
-            .requests
-            .get(&r.method)
-            .map(String::as_str)
-            .or_else(|| rev.first_of(&["JSONRPCRequest"]))
-            .map(|def| rev.violations(def, &json))
-            .unwrap_or_default(),
-        JsonRpcMessage::Notification(n) => rev
-            .notifications
-            .get(&n.method)
-            .map(String::as_str)
-            .or_else(|| rev.first_of(&["JSONRPCNotification"]))
-            .map(|def| rev.violations(def, &json))
-            .unwrap_or_default(),
+        JsonRpcMessage::Request(r) => {
+            rev.method_violations("JSONRPCRequest", rev.requests.get(&r.method), &json)
+        }
+        JsonRpcMessage::Notification(n) => rev.method_violations(
+            "JSONRPCNotification",
+            rev.notifications.get(&n.method),
+            &json,
+        ),
         JsonRpcMessage::Response(r) if r.error.is_some() => {
             let mut problems = rev
                 .first_of(&["JSONRPCErrorResponse", "JSONRPCError"])
@@ -609,6 +621,34 @@ mod tests {
 
     fn result(value: serde_json::Value) -> JsonRpcMessage {
         JsonRpcResponse::success(1, value).into()
+    }
+
+    #[test]
+    fn legacy_schemas_check_method_bodies_and_envelopes_separately() {
+        for version in ProtocolVersion::CLIENT_STATEFUL {
+            let rev = revision(version).unwrap();
+            let def = rev.requests.get("tools/call");
+            let missing_name = json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{}});
+            let missing_id = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"x"}});
+            for invalid in [missing_name, missing_id] {
+                assert!(
+                    !rev.method_violations("JSONRPCRequest", def, &invalid)
+                        .is_empty(),
+                    "{version} accepted {invalid}"
+                );
+            }
+            assert_eq!(
+                rev.result_def("tools/call", &json!({})).as_deref(),
+                Some("CallToolResult"),
+                "{version}"
+            );
+        }
+        assert!(
+            !revision(&V0728)
+                .unwrap()
+                .requests
+                .contains_key("sampling/createMessage")
+        );
     }
 
     #[test]

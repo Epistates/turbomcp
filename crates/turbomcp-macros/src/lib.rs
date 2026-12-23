@@ -5,8 +5,8 @@
 //! capability trait impls, JSON schemas (via `schemars`), argument validation,
 //! and the `into_server()` / `run_stdio()` entry points.
 //!
-//! `#[tool]`, `#[resource]`, `#[prompt]`, `#[completion]`, and `#[mcp_header]`
-//! are markers that `#[server]` consumes. `#[server]` is an outer attribute,
+//! `#[server]` consumes the handler markers, `#[completion]`, `#[mcp_header]`,
+//! `#[on_initialize]` and `#[on_cancelled]`. It is an outer attribute,
 //! so it always expands first and removes them; a marker macro that runs at
 //! all was never consumed (it sits outside a `#[server]` impl), and it says
 //! so with a compile error instead of quietly registering nothing.
@@ -65,7 +65,7 @@
 //!
 //! # Metadata
 //!
-//! Every marker takes `icon("https://…")` (or `icon(src = …, mime_type = …,
+//! Tools, resources and prompts take `icon("https://…")` (or `icon(src = …, mime_type = …,
 //! sizes("48x48"), theme = "dark")`, repeatable) and `meta("key" = <json>)`;
 //! a `#[tool]` takes `output_schema = T` for a tool that returns a
 //! `CallToolResult` itself; a `#[resource]` takes `size = N`,

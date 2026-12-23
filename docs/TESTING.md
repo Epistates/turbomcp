@@ -48,6 +48,38 @@ facade's `proxy` suite (connection keying and pooling, transports, URI
 templates, token exchange) and `crates/turbomcp-cli/tests/cli.rs`, which runs
 the built binary (exit codes, configuration refusals, strict startup,
 shutdown on `SIGTERM`). The unpublished code generator has a CLI, tested by
-regenerating all three schemas with `just codegen-check`. Shell publication
+regenerating all five schemas with `just codegen-check`. Shell publication
 entry points are dry-run by default and share the justfile's package order
 and failure handling.
+
+## Legacy batch coverage
+
+The `client_http_resilience` tests send the same arrays over stdio, JSON
+POST and SSE POST before negotiation, on `2025-03-26`, and on `2025-11-25`.
+They cover mixed members, malformed and empty arrays, invalid whitespace,
+concurrent calls and unsolicited responses on the standalone GET stream.
+The `older_servers` suite drives the client actor against a scripted peer.
+See the [client policy](../crates/turbomcp-client/README.md#legacy-batches).
+
+The parser stores up to 1,024 ranges (16 KiB of range data on 64-bit
+targets). It validates the array before decoding the original member slices
+on demand. The public `decode_batch` convenience API collects the decoded
+members. The transports use the range iterator directly.
+
+To reproduce the memory check, run `cargo test --locked -p turbomcp-core
+--test batch_memory --no-run`. Run the printed test binary in a fresh
+process per case with `TURBOMCP_BATCH_MAX_FRAME=1` and `--exact <case>`.
+Peak resident memory on macOS arm64 in an unoptimized test build on
+December 23, 2026, measured with `wait4` at the 64 MiB default frame size,
+was as follows.
+
+| Case | Payload | Peak RSS |
+| --- | --- | ---: |
+| `one_large_member` | One notification with a large string | 130.8 MiB |
+| `maximum_members` | 1,024 notifications with equal-sized strings | 67.1 MiB |
+| `many_small_members` | A dense array of zeros rejected at the member limit | 66.7 MiB |
+
+This measures the shared framing and serde_json decoding loop with the
+input resident and each decoded value dropped before the next. Nested
+values and escaped strings may cost more. The results exclude network
+buffers, HTTP channel backlog, concurrent POSTs and application retention.

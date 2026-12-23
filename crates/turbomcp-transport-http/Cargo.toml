@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-transport-http"
-version = "4.0.0-rc.2"
+version = "4.0.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -14,7 +14,7 @@ categories = ["network-programming", "web-programming::http-server", "web-progra
 
 [features]
 default = ["http-server"]
-# The axum endpoint: `router`, `serve_http`, `HttpConfig`.
+# The axum endpoint: `service`, `Http`, `HttpConfig`.
 http-server = ["dep:axum", "dep:http-body", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:url", "dep:mime", "dep:tower", "dep:tower-http", "dep:uuid", "tokio/net", "turbomcp-service/governor", "dep:tokio-util", "dep:turbomcp-protocol", "dep:sha2"]
 # `HttpClientTransport` for `turbomcp-client`'s `Client`.
 http-client = [

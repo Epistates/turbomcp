@@ -2,12 +2,12 @@
 //!
 //! The Streamable HTTP transport, both halves of it:
 //!
-//! - **`server`** (default): a single MCP endpoint served by **axum 0.8**
+//! - **`http-server`** (default): a single MCP endpoint served by **axum 0.8**
 //!   ([`Http`], [`HttpConfig`], and [`service`] to mount it in an app).
-//! - **`client`**: [`HttpClientTransport`], a
+//! - **`http-client`**: `HttpClientTransport`, a
 //!   [`Transport`](turbomcp_service::Transport) for `turbomcp-client`'s
 //!   `Client` (paired with `turbomcp::client::connect_http` in the facade). **`oauth`** adds the challenge-driven
-//!   OAuth 2.1 bearer source ([`oauth::OAuthSession`]).
+//!   OAuth 2.1 bearer source (`oauth::OAuthSession`).
 //!
 //! The two halves share the protocol's header names ([`headers`]), so they
 //! can't drift apart on how either spells them.
@@ -15,10 +15,10 @@
 //! ## The server
 //!
 //! Unlike stdio (one long-lived bidirectional byte stream driven by the
-//! [`serve`](turbomcp_service::serve) loop), HTTP is request/response — axum
-//! owns the accept loop and concurrency. So this crate is *not* a
-//! [`Transport`](turbomcp_service::Transport) impl; it is a runner that drives
-//! an [`McpService`] directly: each `POST` body is decoded to a
+//! [`serve`](turbomcp_service::serve) loop), HTTP is request/response.
+//! The built-in runner accepts connections with hyper and routes requests
+//! through axum. The endpoint drives an [`McpService`] directly.
+//! Each `POST` body is decoded to a
 //! [`JsonRpcMessage`](turbomcp_core::JsonRpcMessage), handed to a per-request clone of the service, and the
 //! reply encoded back.
 //!
@@ -51,7 +51,7 @@
 //!   end unless `notifications/cancelled`, the session's end or shutdown stops
 //!   it.
 //! - **`GET {path}`** — with an `Mcp-Session-Id` header: the legacy
-//!   (`2025-11-25`) server→client SSE stream for that session (list_changed,
+//!   (`2025-06-18` / `2025-11-25`) server→client SSE stream for that session (list_changed,
 //!   resources/updated). Without `Mcp-Session-Id` on a dual-stack/stateful
 //!   endpoint: `400`. On an endpoint that serves only `2026-07-28`: `405` —
 //!   that revision replaced the GET stream with `subscriptions/listen`.
@@ -67,7 +67,7 @@
 //! Modern `2026-07-28` messages are stateless (version inside the body's
 //! `_meta`, or the `MCP-Protocol-Version` header) and pass through untouched;
 //! an `Mcp-Session-Id` header on one is ignored, as that revision says. The
-//! legacy `2025-11-25` stateful path
+//! legacy `2025-06-18` / `2025-11-25` stateful path
 //! is routed from HTTP headers, and what the endpoint learns (the session, the
 //! authenticated identity, the mirrored headers) is attached to the request
 //! beside the message, where a client can't write:

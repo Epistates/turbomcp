@@ -51,7 +51,7 @@ pub trait BearerValidator: Send + Sync {
     fn validate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<AuthPrincipal, AuthError>>;
 
     /// The audiences this validator accepts, when it knows them. A
-    /// [`ResourceServer`](crate::ResourceServer) checks its metadata's
+    /// `ResourceServer` checks its metadata's
     /// `resource` is among them. The default, empty, means unknown.
     fn audiences(&self) -> Vec<String> {
         Vec::new()

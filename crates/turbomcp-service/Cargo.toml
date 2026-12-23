@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-service"
-version = "4.0.0-rc.2"
+version = "4.0.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -34,7 +34,7 @@ default = ["stdio"]
 # (`io::LineTransport`, `io::StdioTransport`, `io::stdio`).
 stdio = ["tokio/io-std", "tokio/io-util", "dep:tokio-util"]
 # `GovernorRateLimiter`, the in-process rate limiter the HTTP transport's
-# `server` feature turns on. Stdio is never rate limited, so a stdio-only
+# `http-server` feature turns on. Stdio is never rate limited, so a stdio-only
 # build doesn't link it.
 governor = ["dep:governor"]
 

@@ -5,7 +5,7 @@ members = ["cargo:."]
 # `.github/workflows/release.yml` when a version tag is pushed. That workflow
 # is generated: change this file, then run `dist generate`.
 #
-# Crates are still published by hand with `cargo publish --workspace`, and the
+# Crates are still published by hand with `CONFIRM=yes just publish`, and the
 # GitHub release is still written by hand from the CHANGELOG: the workflow only
 # uploads binaries to it. Create the release (a draft is fine) before or with
 # the tag; if the tag lands first, the upload job fails and re-running it once

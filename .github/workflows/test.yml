@@ -356,6 +356,9 @@ jobs:
     - name: Lockfiles match the manifests
       run: just lock-check
 
+    - name: Check release metadata, exact sibling pins and package contents
+      run: just publish-check
+
     - name: No numeric JSON-RPC codes
       run: just codes-check
 

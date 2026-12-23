@@ -303,3 +303,46 @@ async fn a_batch_from_a_2025_03_26_server_is_taken_apart() {
         .unwrap();
     drop(client);
 }
+
+/// A malformed response fails only the matching call, while a bad server
+/// request gets its own reply and a valid sibling completes the other call.
+#[tokio::test]
+async fn mixed_batch_settles_each_outstanding_request_once() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let script = tokio::spawn(async move {
+        let mut server = Server::new(server_io);
+        server.handshake("2025-03-26").await;
+        let mut a = server.recv().await;
+        let mut b = server.recv().await;
+        if a["method"] != "tools/list" {
+            std::mem::swap(&mut a, &mut b);
+        }
+        assert_eq!(a["method"], "tools/list");
+        assert_eq!(b["method"], "tools/call");
+        let batch = json!([
+            {"jsonrpc": "2.0", "id": a["id"], "error": false},
+            {"jsonrpc": "2.0", "id": "bad", "method": "roots/list", "params": "wrong"},
+            {
+                "jsonrpc": "2.0",
+                "id": b["id"],
+                "result": {"content": [{"type": "text", "text": "ok"}]}
+            }
+        ]);
+        server.send(batch).await;
+        let error = server.recv().await;
+        assert_eq!(error["id"], "bad");
+        assert_eq!(error["error"]["code"], -32600);
+    });
+    let client = client(false).connect(transport(client_io)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (list, call) = tokio::join!(
+            client.list_tools(),
+            client.call_tool("echo").arguments(json!({}))
+        );
+        assert!(matches!(list, Err(turbomcp_client::ClientError::Decode(_))));
+        assert_eq!(call.unwrap().text_content().as_deref(), Some("ok"));
+        script.await.unwrap();
+    })
+    .await
+    .expect("a malformed response must not hold a pending request");
+}

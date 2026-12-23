@@ -1,6 +1,7 @@
 //! Opaque, process-local cursors and the bounded emit-only ring.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -77,7 +78,7 @@ fn name_fingerprint(name: &str) -> [u8; 4] {
 struct Entry {
     seq: u64,
     at: Instant,
-    event: EventOccurrence,
+    event: Arc<EventOccurrence>,
 }
 
 /// What a ring read produced.
@@ -129,12 +130,55 @@ impl Ring {
         self.entries.push_back(Entry {
             seq,
             at: Instant::now(),
-            event,
+            event: Arc::new(event),
         });
         while self.entries.len() > self.max_events {
             self.entries.pop_front();
         }
         seq
+    }
+
+    // A push replay pins two sequence numbers, never the entire retained
+    // window. New emits after end are already in the live delivery queue.
+    pub(super) fn push_window(
+        &mut self,
+        cursor: Option<&str>,
+        max_age_ms: Option<u64>,
+    ) -> Result<PushWindow, CursorError> {
+        let (after, mut truncated) = self.start_after(cursor)?;
+        let floor = age_floor(max_age_ms);
+        if floor.is_some()
+            && self
+                .entries
+                .iter()
+                .any(|e| e.seq > after && e.before(floor))
+        {
+            truncated = true;
+        }
+        Ok(PushWindow {
+            after,
+            end: self.next_seq,
+            floor,
+            cursor: Cursor::encode(self.epoch, &self.name, after),
+            truncated,
+        })
+    }
+
+    fn start_after(&mut self, cursor: Option<&str>) -> Result<(u64, bool), CursorError> {
+        self.purge();
+        let Some(raw) = cursor else {
+            return Ok((self.next_seq, false));
+        };
+        let seq = match Cursor::decode(raw, self.epoch, &self.name) {
+            Ok(seq) if seq <= self.next_seq => seq,
+            Ok(_) | Err(CursorError::Stale) => return Ok((self.next_seq, true)),
+            Err(CursorError::Malformed) => return Err(CursorError::Malformed),
+        };
+        let floor = self
+            .entries
+            .front()
+            .map_or(self.next_seq, |e| e.seq.saturating_sub(1));
+        Ok((seq.max(floor), seq < floor))
     }
 
     /// Read after `cursor`. `None` bootstraps at "now" with no events.
@@ -144,60 +188,24 @@ impl Ring {
         max_age_ms: Option<u64>,
         max_events: Option<std::num::NonZeroUsize>,
     ) -> Result<RingRead, CursorError> {
-        self.purge();
-        let Some(raw) = cursor else {
-            return Ok(RingRead {
-                cursor: Some(self.current_cursor()),
-                ..RingRead::default()
-            });
-        };
-        let seq = match Cursor::decode(raw, self.epoch, &self.name) {
-            Ok(seq) => seq,
-            Err(CursorError::Stale) => {
-                return Ok(RingRead {
-                    cursor: Some(self.current_cursor()),
-                    truncated: true,
-                    ..RingRead::default()
-                });
-            }
-            Err(CursorError::Malformed) => return Err(CursorError::Malformed),
-        };
-        if seq > self.next_seq {
-            return Ok(RingRead {
-                cursor: Some(self.current_cursor()),
-                truncated: true,
-                ..RingRead::default()
-            });
-        }
-
-        let oldest = self.entries.front().map_or(self.next_seq + 1, |e| e.seq);
-        let mut truncated = seq < oldest.saturating_sub(1);
-        let floor = max_age_ms.and_then(|ms| {
-            let ms = i64::try_from(ms).unwrap_or(i64::MAX);
-            OffsetDateTime::now_utc().checked_sub(time::Duration::milliseconds(ms))
-        });
+        let (seq, mut truncated) = self.start_after(cursor)?;
+        let floor = age_floor(max_age_ms);
 
         let cap = max_events.map_or(usize::MAX, std::num::NonZeroUsize::get);
         let mut has_more = false;
         let mut selected = Vec::new();
-        for entry in &self.entries {
-            if entry.seq <= seq {
+        // Sequence numbers are contiguous and start_after clamps to retention.
+        let remaining = (self.next_seq - seq) as usize;
+        for entry in self.entries.range(self.entries.len() - remaining..) {
+            if entry.before(floor) {
+                truncated = true;
                 continue;
-            }
-            if let Some(floor) = floor {
-                let too_old = OffsetDateTime::parse(&entry.event.timestamp, &Rfc3339)
-                    .map(|at| at < floor)
-                    .unwrap_or(false);
-                if too_old {
-                    truncated = true;
-                    continue;
-                }
             }
             if selected.len() == cap {
                 has_more = true;
                 break;
             }
-            selected.push((entry.seq, entry.event.clone()));
+            selected.push((entry.seq, (*entry.event).clone()));
         }
 
         let cursor = if has_more {
@@ -227,6 +235,52 @@ impl Ring {
         {
             self.entries.pop_front();
         }
+    }
+}
+
+fn age_floor(max_age_ms: Option<u64>) -> Option<OffsetDateTime> {
+    max_age_ms.and_then(|ms| {
+        let ms = i64::try_from(ms).unwrap_or(i64::MAX);
+        OffsetDateTime::now_utc().checked_sub(time::Duration::milliseconds(ms))
+    })
+}
+
+impl Entry {
+    fn before(&self, floor: Option<OffsetDateTime>) -> bool {
+        floor.is_some_and(|floor| {
+            OffsetDateTime::parse(&self.event.timestamp, &Rfc3339).is_ok_and(|at| at < floor)
+        })
+    }
+}
+
+pub(super) struct PushWindow {
+    after: u64,
+    end: u64,
+    floor: Option<OffsetDateTime>,
+    pub cursor: String,
+    pub truncated: bool,
+}
+
+impl PushWindow {
+    // Failure means retention overtook an in-progress replay. The stream
+    // must stop before advancing to any newer live cursor.
+    pub fn next(
+        &mut self,
+        ring: &Ring,
+    ) -> Result<Option<(u64, Arc<EventOccurrence>)>, CursorError> {
+        while self.after < self.end {
+            self.after += 1;
+            let first = ring.entries.front().ok_or(CursorError::Stale)?.seq;
+            let offset = self.after.checked_sub(first).ok_or(CursorError::Stale)?;
+            let entry = ring
+                .entries
+                .get(offset as usize)
+                .ok_or(CursorError::Stale)?;
+            if !entry.before(self.floor) {
+                return Ok(Some((entry.seq, Arc::clone(&entry.event))));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -302,6 +356,23 @@ mod tests {
             .unwrap();
         assert_eq!(rest.events.len(), 1);
         assert!(!rest.has_more);
+    }
+
+    #[test]
+    fn push_replay_never_advances_past_evicted_or_unread_items() {
+        let mut ring = Ring::new(7, "x", 2, None);
+        let start = ring.current_cursor();
+        for id in ["a", "b", "c"] {
+            ring.append(event(id));
+        }
+        let mut replay = ring.push_window(Some(&start), None).unwrap();
+        assert!(replay.truncated);
+        // The initial cursor precedes b, not the end of the batch.
+        assert_eq!(replay.cursor, Cursor::encode(7, "x", 1));
+        assert_eq!(replay.next(&ring).unwrap().unwrap().1.event_id, "b");
+        ring.append(event("d"));
+        ring.append(event("e"));
+        assert!(matches!(replay.next(&ring), Err(CursorError::Stale)));
     }
 
     #[test]

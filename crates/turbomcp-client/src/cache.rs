@@ -8,7 +8,7 @@
 //! A missing or zero `ttlMs` (including every legacy `2025-11-25` result,
 //! whose wire has no cache fields) is never stored, so the cache is inert
 //! unless the server opts in. It holds about 64 MiB of parsed results, by an
-//! estimate of what each holds, and keeps none longer than an hour.
+//! estimate including cursor and URI bytes, and keeps none longer than an hour.
 //!
 //! Scope: this cache is per-[`Client`](crate::Client) connection. On a
 //! transport that guarantees one principal for the connection, `"private"`
@@ -94,11 +94,12 @@ mod imp {
     /// actor (notification-driven invalidation).
     #[derive(Debug)]
     pub(crate) struct ResponseCache {
+        budget: u64,
         entries: moka::sync::Cache<Key, Entry>,
         /// Whether only `cacheScope: "public"` results may be kept (see the
         /// module docs).
         public_only: bool,
-        /// Per [`Family`], how many notifications have invalidated it, so a
+        /// Per [`Family`], how many invalidations have occurred, so a
         /// response requested before one isn't stored after it.
         generations: [AtomicU64; 3],
     }
@@ -150,6 +151,7 @@ mod imp {
 
         fn with_budget(public_only: bool, bytes: u64) -> Self {
             Self {
+                budget: bytes,
                 entries: moka::sync::Cache::builder()
                     .max_capacity(bytes)
                     .weigher(|_: &Key, entry: &Entry| entry.weight)
@@ -173,6 +175,10 @@ mod imp {
         /// ("clients SHOULD discard cached pages" for a cursor it no longer
         /// honours), so the rest may be from a list that no longer exists.
         pub(crate) fn forget(&self, method: &str) {
+            // A concurrent page request also belongs to the old listing.
+            if let Some(family) = Family::of_method(method) {
+                self.generations[family as usize].fetch_add(1, Ordering::AcqRel);
+            }
             let method = method.to_owned();
             let _ = self
                 .entries
@@ -223,13 +229,24 @@ mod imp {
             {
                 return;
             }
+            // A cursor or URI can dwarf its result. Charge both, and skip
+            // cloning a result that already exceeds the entire cache budget.
+            let key_bytes = method
+                .len()
+                .saturating_add(discriminator.map_or(0, str::len));
+            let weight = u32::try_from(key_bytes)
+                .unwrap_or(u32::MAX)
+                .saturating_add(weight(value));
+            if u64::from(weight) > self.budget {
+                return;
+            }
             let key = (method.to_owned(), discriminator.map(str::to_owned));
             self.entries.insert(
                 key.clone(),
                 Entry {
                     value: value.clone(),
                     ttl: Duration::from_millis(ttl_ms).min(MAX_TTL),
-                    weight: weight(value),
+                    weight,
                 },
             );
             // Close the check-then-insert race: if an invalidating notification
@@ -275,6 +292,10 @@ mod imp {
 
         /// Drop every entry.
         pub(crate) fn clear(&self) {
+            // An outstanding request must not refill a manually cleared cache.
+            for generation in &self.generations {
+                generation.fetch_add(1, Ordering::AcqRel);
+            }
             self.entries.invalidate_all();
         }
     }
@@ -346,6 +367,25 @@ mod imp {
         }
 
         #[test]
+        fn late_responses_cannot_refill_forgotten_pages_or_a_cleared_cache() {
+            let cache = ResponseCache::default();
+            let result = json!({ "ttlMs": 60_000 });
+            let tools = cache.requesting(request::TOOLS_LIST);
+            let prompts = cache.requesting(request::PROMPTS_LIST);
+            cache.forget(request::TOOLS_LIST);
+            cache.store(request::TOOLS_LIST, Some("next"), &result, tools);
+            cache.store(request::PROMPTS_LIST, None, &result, prompts);
+            assert!(cache.get(request::TOOLS_LIST, Some("next")).is_none());
+            assert!(cache.get(request::PROMPTS_LIST, None).is_some());
+
+            let read = cache.requesting(request::RESOURCES_READ);
+            cache.clear();
+            cache.store(request::RESOURCES_READ, Some("uri"), &result, read);
+            assert!(cache.get(request::RESOURCES_READ, Some("uri")).is_none());
+            assert!(cache.get(request::PROMPTS_LIST, None).is_none());
+        }
+
+        #[test]
         fn fresh_entries_hit_and_cursors_are_distinct_entries() {
             let cache = ResponseCache::default();
             let result = json!({ "tools": [], "ttlMs": 60_000 });
@@ -386,6 +426,14 @@ mod imp {
             );
             cache.entries.run_pending_tasks();
             assert!(cache.get("resources/read", Some("huge")).is_none());
+            let cursor = "c".repeat(20_000);
+            cache.store(
+                request::TOOLS_LIST,
+                Some(&cursor),
+                &item(1),
+                Requested(None),
+            );
+            assert!(cache.get(request::TOOLS_LIST, Some(&cursor)).is_none());
             for i in 0..100 {
                 cache.store(
                     "resources/read",

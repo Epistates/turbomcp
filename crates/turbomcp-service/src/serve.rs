@@ -327,6 +327,25 @@ where
     let closed = turbomcp_core::CancellationToken::new();
     // Set if the connection ends in failure: see `ConnectionFailed`.
     let failed = crate::session_observer::ConnectionFailed::default();
+    // Immutable facts are shared across frames. Admission and reply tracking
+    // stay private to each request through Extensions' copy-on-write map.
+    let mut connection_facts = turbomcp_core::Extensions::new()
+        .with(connection_id)
+        .with(peer)
+        .with(turbomcp_core::ConnectionClosed(closed.clone()))
+        .with(failed.clone());
+    if let Some(identity) = identity {
+        connection_facts.insert(identity);
+    }
+    if let Some(token) = subject_token {
+        connection_facts.insert(token);
+    }
+    if let Some(rules) = scope_rules {
+        connection_facts.insert(rules);
+    }
+    if let Some(network) = network {
+        connection_facts.insert(network);
+    }
     let mut eof = false;
     let controls = Arc::new(Semaphore::new(
         max_control_in_flight.clamp(1, Semaphore::MAX_PERMITS),
@@ -403,25 +422,10 @@ where
                 _ => None,
             };
             let queued = ReplyQueued::default();
-            let mut request = McpRequest::new(msg)
-                .with(queued.clone())
-                .with(admission.clone())
-                .with(connection_id.clone())
-                .with(peer.clone())
-                .with(turbomcp_core::ConnectionClosed(closed.clone()))
-                .with(failed.clone());
-            if let Some(identity) = &identity {
-                request.extensions.insert(identity.clone());
-            }
-            if let Some(token) = &subject_token {
-                request.extensions.insert(token.clone());
-            }
-            if let Some(rules) = &scope_rules {
-                request.extensions.insert(rules.clone());
-            }
-            if let Some(network) = &network {
-                request.extensions.insert(network.clone());
-            }
+            let mut request = McpRequest::new(msg);
+            request.extensions = connection_facts.clone();
+            request.extensions.insert(queued.clone());
+            request.extensions.insert(admission.clone());
             let frame = Frame {
                 reply_id,
                 admission,
@@ -515,7 +519,7 @@ where
                 }
             }
             // Dispatch a parked control frame as soon as a control permit frees.
-            permit = Arc::clone(&controls).acquire_owned(), if pending_control.is_some() && parked.is_none() => {
+            permit = async { Arc::clone(&controls).acquire_owned().await }, if pending_control.is_some() && parked.is_none() => {
                 let permit = permit.expect("the control budget is never closed");
                 if let Some(msg) = pending_control.take() {
                     dispatch_frame!(msg, permit);
@@ -676,7 +680,7 @@ where
         // Drain, phase 2: drop our own sender, the only strong one (every `Peer`
         // is weak), so `rx` reports closure once the queue empties; flush what's
         // left (including any buffered reader-synthesized error replies).
-        drop(peer);
+        drop(connection_facts);
         drop(tx);
         let close = tokio::time::timeout_at(deadline, async {
             while let Some(out) = rx.recv().await {

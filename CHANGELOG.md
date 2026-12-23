@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-23
+
+The first stable v4 release serves three MCP revisions and connects to five.
+It includes stdio, Streamable HTTP, WebSocket, OAuth, telemetry, Tasks and the
+gateway. Apps, Skills and Events remain opt-in and outside the stability
+commitment. See the [v3 migration guide](https://github.com/Epistates/turbomcp/blob/v4.0.0/crates/turbomcp/MIGRATION.md)
+and [performance results](https://github.com/Epistates/turbomcp/blob/v4.0.0/docs/PERFORMANCE.md).
+
+### Upgrading from 4.0.0-rc.2
+
+- Directory Skills catalogs now publish only regular files within a skill
+  tree. A root `SKILL.md` still publishes every regular file below it.
+  For a dedicated public tree with additional files, set
+  `DirectoryOptions::include_unlisted` in `SkillCatalog::from_dir_with_options`.
+  New defaults cap a snapshot at 64 MiB of raw content and traversal at
+  10,000 subdirectories.
+- The built-in task store counts serialized errors, status, pending input
+  and input key history against its byte limits. It enforces per-account
+  retention as tasks settle. Fetch results promptly and review configured
+  quotas if your applications keep many tasks awaiting input.
+- Events push streams can terminate with `ResourceExhausted` when a reader
+  falls behind. Resume from the last processed cursor. Tune the default
+  128-event and 4 MiB live buffer with `with_push_buffer`.
+- Stdio and HTTP clients accept batches only on negotiated `2025-03-26`,
+  with at most 1,024 members per frame. Custom line-transport drivers
+  using `with_batches` must supply `WireVersion` on the initialized notification.
+
+### Performance
+
+- Reuse negotiated transport metadata and connection facts across pipe calls.
+  Tool calls snapshot the catalog epoch and header metadata under one lock.
+  The dispatcher copies handshake cleanup state only for initialization.
+
+### Fixed
+
+- Clients decode batches one member at a time after validating the frame.
+  Invalid members no longer discard otherwise valid HTTP siblings.
+- HTTP POST validation parses Accept ranges in one pass. The client avoids
+  updating the timeout watch while there are no server requests to answer.
+- The client counts cursor and URI bytes toward the response cache budget.
+  Clearing the cache or discarding pages invalidates outstanding fills.
+- The CLI rejects bearer files and stdin tokens over 16 KiB, including
+  whitespace. It enforces the 4 MiB configuration limit during reads.
+- Skills enforces per-skill file and byte limits for dynamic entries too.
+  Catalog construction now moves file contents into storage and scans only
+  the relevant URI range when constructing a manifest.
+- The in-memory task store copies completed outcomes outside its shared lock
+  when fetching a task or waiting for its result.
+- The test schema checker now validates known request bodies and their
+  result types on the three oldest client revisions.
+
 ## [4.0.0-rc.2] - 2026-12-15
 
 The second release candidate for 4.0.0. A tool's errors now always reach the

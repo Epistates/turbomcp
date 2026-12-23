@@ -22,13 +22,11 @@ rather we didn't. If it is declined you will get the reasoning, not silence.
 
 | Version | Supported |
 |---|---|
-| `4.0.x` (pre-release) | Yes — fixes land on `main` |
+| `4.x` | Yes — fixes land on `main` |
 | `3.x` | Yes — fixes ship as new `3.x` releases from `v3.x`, security fixes for at least six months after `4.0.0` ([VERSIONING.md](VERSIONING.md)) |
 | `< 3.0` | No |
 
-`4.0.0-alpha`/`-beta`/`-rc` releases are pre-release software. Report
-vulnerabilities in them as normal, but expect fixes as a new pre-release rather
-than a patch to an existing one.
+Users of pre-release builds should upgrade to the latest stable 4.x.
 
 ## Scope
 

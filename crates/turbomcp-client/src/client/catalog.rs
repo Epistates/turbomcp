@@ -30,20 +30,16 @@ impl Client {
     /// different now, and holding a call to the old one refused results the
     /// server was right to send.
     pub(super) fn tool_facts(&self, name: &str) -> Option<ToolFacts> {
-        let catalog = self.tools.lock();
-        (catalog.generation == self.conn.tools_generation())
-            .then(|| catalog.facts.get(name).cloned())
-            .flatten()
+        self.tool_facts_at(name).0
     }
 
-    /// [`tool_facts`](Self::tool_facts), with the catalog's epoch when read.
-    #[cfg(feature = "schema-validation")]
-    pub(super) fn tool_facts_at(&self, name: &str) -> Option<(ToolFacts, u64)> {
+    /// Snapshot the epoch even on a miss so concurrent retries can share a refresh.
+    pub(super) fn tool_facts_at(&self, name: &str) -> (Option<ToolFacts>, u64) {
         let catalog = self.tools.lock();
-        (catalog.generation == self.conn.tools_generation())
+        let facts = (catalog.generation == self.conn.tools_generation())
             .then(|| catalog.facts.get(name).cloned())
-            .flatten()
-            .map(|facts| (facts, catalog.epoch))
+            .flatten();
+        (facts, catalog.epoch)
     }
 
     /// Whether a complete listing finished since the server last said its

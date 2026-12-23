@@ -110,44 +110,93 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
     }
 }
 
+/// Maximum members in a received JSON-RPC batch. This bounds the span
+/// index and the number of messages a single input can generate, in addition
+/// to the transport's byte limit.
+pub const MAX_BATCH_MEMBERS: usize = 1024;
+
 /// Decode `bytes` as a JSON-RPC batch, one result per member, or `None` when
-/// `bytes` isn't a JSON array (decode it with [`decode_message`]).
+/// the frame does not begin with an array.
 ///
-/// Only `2025-03-26` has batches, and a client speaking it "MUST support
-/// receiving" them, so client transports opt in to this; servers refuse a
-/// batch as [`decode_message`] does. Each member is decoded as a message of
-/// its own, so one bad member is owed its own error and the rest still count.
-/// An empty batch is one Invalid Request.
+/// Only clients speaking `2025-03-26` should use this. A malformed array, an
+/// empty batch or more than [`MAX_BATCH_MEMBERS`] members produces one error.
+/// A well-formed array preserves member order, duplicate envelope fields and
+/// individual decoding errors. Framing uses serde_json's nesting limit even
+/// when the member codec allows deeper values.
 #[must_use]
 pub fn decode_batch<C: Codec>(
     codec: &C,
     bytes: &[u8],
 ) -> Option<alloc::vec::Vec<Result<JsonRpcMessage, InvalidFrame>>> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    if bytes.trim_ascii_start().first() != Some(&b'[') {
-        return None;
-    }
-    let members = match codec.decode::<alloc::vec::Vec<serde_json::Value>>(bytes) {
-        Ok(members) => members,
-        Err(error) => return Some(alloc::vec![Err(InvalidFrame::unparseable(error))]),
-    };
-    if members.is_empty() {
-        return Some(alloc::vec![Err(InvalidFrame {
-            id: None,
-            is_response: false,
-            code: crate::codes::INVALID_REQUEST,
-            message: "Invalid Request: an empty batch".into(),
-        })]);
-    }
-    Some(
-        members
-            .iter()
-            .map(|member| match codec.encode(member) {
-                Ok(encoded) => decode_message(codec, &encoded),
-                Err(error) => Err(InvalidFrame::unparseable(error)),
-            })
+    let spans = batch_spans(bytes, Some(crate::ProtocolVersion::V2025_03_26.as_str()))?;
+    Some(match spans {
+        Err(error) => alloc::vec![Err(error)],
+        Ok(spans) => spans
+            .map(|span| decode_message(codec, &bytes[span]))
             .collect(),
-    )
+    })
+}
+
+/// Shared by the line and HTTP transports. Validate the entire array before
+/// releasing any member, then decode one original slice at a time. The
+/// transport already owns the frame and keeps it alive until the last span.
+#[doc(hidden)]
+#[must_use]
+pub fn batch_spans(
+    bytes: &[u8],
+    version: Option<&str>,
+) -> Option<Result<alloc::vec::IntoIter<core::ops::Range<usize>>, InvalidFrame>> {
+    let input = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let whitespace = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let first = input.iter().position(|b| !whitespace(b))?;
+    let rest = input[first..].strip_prefix(b"[")?;
+    let invalid = |detail: &str| InvalidFrame {
+        id: None,
+        is_response: false,
+        code: crate::codes::INVALID_REQUEST,
+        message: alloc::format!("Invalid Request: {detail}"),
+    };
+    if version != Some(crate::ProtocolVersion::V2025_03_26.as_str()) {
+        return Some(Err(invalid("batch requires negotiated 2025-03-26")));
+    }
+    let mut start = bytes.len() - rest.len();
+    let Some(end) = rest
+        .iter()
+        .rposition(|b| !whitespace(b))
+        .filter(|&i| rest[i] == b']')
+    else {
+        return Some(Err(InvalidFrame::unparseable("unterminated batch")));
+    };
+    let mut rest = &rest[..end];
+    if rest.iter().all(whitespace) {
+        return Some(Err(invalid("empty batch")));
+    }
+    let mut spans = alloc::vec::Vec::new();
+    loop {
+        if spans.len() == MAX_BATCH_MEMBERS {
+            return Some(Err(invalid("batch member limit exceeded")));
+        }
+        let mut values = serde_json::Deserializer::from_slice(rest)
+            .into_iter::<crate::jsonrpc::ValidatedIgnored>();
+        match values.next() {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Some(Err(InvalidFrame::unparseable(error))),
+            None => return Some(Err(InvalidFrame::unparseable("missing batch member"))),
+        }
+        let len = values.byte_offset();
+        spans.push(start..start + len);
+        rest = &rest[len..];
+        let Some(at) = rest.iter().position(|b| !whitespace(b)) else {
+            return Some(Ok(spans.into_iter()));
+        };
+        if rest[at] != b',' {
+            return Some(Err(InvalidFrame::unparseable(
+                "expected comma between batch members",
+            )));
+        }
+        start += len + at + 1;
+        rest = &rest[at + 1..];
+    }
 }
 
 /// Lightweight single-pass classifier for a frame that failed
@@ -367,7 +416,7 @@ impl Codec for SonicRsCodec {
 }
 
 /// The codec selected by default for the current build: delegates to
-/// [`SonicRsCodec`] when `simd` is enabled on `x86_64`/`aarch64`, otherwise
+/// `SonicRsCodec` when `simd` is enabled on `x86_64`/`aarch64`, otherwise
 /// [`SerdeJsonCodec`]. Wrapped as a concrete newtype so enabling `simd` is
 /// strictly additive under Cargo feature unification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -687,6 +736,50 @@ mod tests {
         assert_eq!(
             broken[0].as_ref().unwrap_err().code,
             crate::codes::PARSE_ERROR
+        );
+    }
+
+    #[test]
+    fn batch_framing_preserves_duplicate_fields_and_original_member_boundaries() {
+        let bytes = b"\xef\xbb\xbf [  {\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"ping\"} ,\n {\"jsonrpc\":\"2.0\",\"method\":\"a,]b\"} ] \r\n";
+        let members = decode_batch(&DefaultCodec, bytes).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].as_ref().unwrap_err().id, None);
+        assert_eq!(members[1].as_ref().unwrap().method(), Some("a,]b"));
+        assert!(decode_batch(&DefaultCodec, b"\x0c[1]").is_none());
+        for invalid in [
+            "[1]\x0c",
+            "[1,]",
+            "[1 2]",
+            "[{},[",
+            "[{},{}] []",
+            "[{},,{}]",
+        ] {
+            let errors = decode_batch(&DefaultCodec, invalid.as_bytes()).unwrap();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(
+                errors[0].as_ref().unwrap_err().code,
+                crate::codes::PARSE_ERROR
+            );
+        }
+    }
+
+    #[test]
+    fn batch_member_budget_is_enforced_before_delivery() {
+        let mut bytes = alloc::format!("[{}0]", "0,".repeat(MAX_BATCH_MEMBERS - 1));
+        assert_eq!(
+            batch_spans(bytes.as_bytes(), Some("2025-03-26"))
+                .unwrap()
+                .unwrap()
+                .len(),
+            MAX_BATCH_MEMBERS
+        );
+        bytes.insert_str(1, "0,");
+        let errors = decode_batch(&DefaultCodec, bytes.as_bytes()).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].as_ref().unwrap_err().code,
+            crate::codes::INVALID_REQUEST
         );
     }
 

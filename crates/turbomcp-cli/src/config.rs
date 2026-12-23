@@ -157,16 +157,9 @@ const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 /// The enabled servers in the file at `path`, in name order: all of them,
 /// or just those named in `only`.
 pub fn load(path: &Path, only: &[String]) -> Result<Loaded> {
-    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    if meta.len() > MAX_CONFIG_BYTES {
-        bail!(
-            "{} exceeds the {} byte configuration file limit",
-            path.display(),
-            MAX_CONFIG_BYTES
-        );
-    }
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let text = crate::read_limited(file, MAX_CONFIG_BYTES)
+        .with_context(|| format!("reading {}", path.display()))?;
     parse(&text, only).with_context(|| format!("in {}", path.display()))
 }
 

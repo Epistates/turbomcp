@@ -748,12 +748,20 @@ audit:
   set -euo pipefail
   # Each lockfile can reference unique sparse-index entries. --no-fetch
   # would skip yank checks for those packages on a clean CI runner.
-  args=(audit --deny warnings)
+  # cargo-audit can exit successfully after printing registry lookup errors.
+  # Keep the scanner exit code and reject incomplete yank checks as well.
+  log=$(mktemp)
+  trap 'rm -f "$log"' EXIT
+  args=(audit --deny warnings --color never)
   if [[ -n "${TURBOMCP_AUDIT_DB:-}" ]]; then args+=(--db "$TURBOMCP_AUDIT_DB"); fi
   for file in Cargo.lock crates/turbomcp-{conformance,interop}/Cargo.lock fuzz/Cargo.lock \
               crates/turbomcp/tests/renamed_dependency/Cargo.lock \
               crates/turbomcp-protocol/tests/arbitrary_precision/Cargo.lock; do
-    cargo "${args[@]}" --file "$file"
+    cargo "${args[@]}" --file "$file" 2>&1 | tee "$log"
+    if grep -Eq '^(error|warning):' "$log"; then
+      echo "Audit incomplete or reported warnings for $file" >&2
+      exit 1
+    fi
   done
 
 # Fuzz every untrusted-input decoder briefly (needs nightly + cargo-fuzz)
@@ -1111,10 +1119,20 @@ publish-order:
       sys.exit("No publishable crates")
   graph = {}
   for name, package in sorted(packages.items()):
-      graph[name] = sorted({
-          dep["name"] for dep in package["dependencies"]
-          if dep["kind"] != "dev" and dep["name"] in packages
-      })
+      siblings = set()
+      for dep in package["dependencies"]:
+          if dep["kind"] == "dev":
+              continue
+          sibling = dep["name"]
+          if sibling not in packages:
+              if "path" in dep:
+                  sys.exit(f"{name}: unpublished path dependency {sibling}")
+              continue
+          pin = "=" + package["version"]
+          if dep["req"] != pin:
+              sys.exit(f"{name}: {sibling} must require {pin}")
+          siblings.add(sibling)
+      graph[name] = sorted(siblings)
   order = tuple(graphlib.TopologicalSorter(graph).static_order())
   print(*order, sep="\n")
   '

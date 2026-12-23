@@ -11,9 +11,7 @@ parts you'd otherwise build yourself are already here: OAuth, OpenTelemetry,
 `tower` middleware, composition, per-caller visibility and a gateway. The
 client half ships too.
 
-> **`4.0.0-rc.2` is the release candidate for 4.0.0.** Until 4.0.0, the API
-> changes only to fix a defect. It's a ground-up rewrite; the stable line is
-> `3.x`. Edition 2024, MSRV 1.95. Both halves pass the official MCP
+> **TurboMCP 4.0.0 is stable.** Edition 2024, MSRV 1.95. Both halves pass the official MCP
 > conformance suite with zero failures, and interoperate in both directions
 > with the official Rust, TypeScript, Python and Go SDKs.
 
@@ -86,7 +84,7 @@ plain async function to a served tool.
 server doesn't speak them), or you'd rather build on the SDK maintained in the
 `modelcontextprotocol` organization.
 
-On speed the two are close. In our latest run at 64 concurrent callers,
+On speed the two are close. In the four-round RC.2 comparison at 64 concurrent callers,
 TurboMCP had higher throughput and rmcp a lower p99.
 [PERFORMANCE.md](https://github.com/Epistates/turbomcp/blob/main/docs/PERFORMANCE.md)
 has the numbers, the machine and the commands to rerun them.
@@ -95,12 +93,9 @@ covers limits and security contracts.
 
 ## Quickstart
 
-v4 is a prerelease, so name the version: a bare `cargo add turbomcp` picks the
-latest stable 3.x.
-
 ```toml
 [dependencies]
-turbomcp = "4.0.0-rc.2"
+turbomcp = "4.0.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -214,22 +209,25 @@ versions that *are* served:
 #[server(name = "prod", version = "1.0.0", protocols("2025-11-25"))]
 ```
 
-Tools return `String`/`&str`, any numeric or `bool` scalar, `()` (empty
-success), `Json<T>` (structured output, see below), or a
-`neutral::CallToolResult`, each optionally wrapped in `McpResult<_>`. A
-returned `McpError` becomes a tool-level error (`CallToolResult { isError }`) the
-model can see, not a transport error.
+Tools return `String`/`&str`, a numeric or `bool` scalar, `()` (empty success),
+`Image`, `Audio`, `Json<T>` (structured output), or a `neutral::CallToolResult`.
+Each can be wrapped in `McpResult<_>`. Ordinary handler errors become tool
+results with `isError: true`. The dispatcher handles input requests, missing
+capabilities, insufficient scopes and explicit RPC errors separately.
 
 ### Structured output
 
 Return `Json<T>` (where `T: Serialize + schemars::JsonSchema`) to produce a typed
 result: the value goes in `structuredContent` with a JSON text mirror for
 backward compatibility, and the macro generates the tool's `outputSchema` from
-`T`.
+`T`. On `2025-06-18` and `2025-11-25`, structured content must be an object.
+Scalar and array results use only the text mirror on those revisions and
+the server omits their non-object output schemas.
 
 ```rust,ignore
-#[derive(serde::Serialize, turbomcp::schemars::JsonSchema)]
-#[schemars(crate = "turbomcp::schemars")] // needed when `schemars` is not a direct dependency
+#[derive(turbomcp::serde::Serialize, turbomcp::schemars::JsonSchema)]
+#[serde(crate = "turbomcp::serde")]
+#[schemars(crate = "turbomcp::schemars")]
 struct Stats { count: u64, mean: f64 }
 
 #[tool(description = "Compute stats")]
@@ -258,15 +256,15 @@ async fn stats(&self) -> Json<Stats> { Json(Stats { count: 3, mean: 1.5 }) }
 | `otlp-grpc` | OpenTelemetry OTLP export (traces + metrics) over gRPC (implies `telemetry`) |
 | `otlp-http` | OpenTelemetry OTLP export (traces + metrics) over HTTP (implies `telemetry`) |
 | `otlp` | both OTLP exporters |
-| `ext-tasks` | the draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) |
+| `ext-tasks` | the Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) |
 | `ext-skills` | the Skills extension server (`skills/list`, `skills/get`, optional directory reads) |
 | `ext-skills-client` | typed Skills discovery and digest/frontmatter verification on `client` |
 | `ext-apps` | the MCP Apps server: capability-gated `_meta.ui`, validated `ui://` resources |
 | `ext-apps-client` | Apps capability declaration and typed tool/resource `_meta.ui` readers on `client` |
 | `ext-events` | the Events extension server: discovery, polling, push, and webhook delivery |
 | `ext-events-client` | typed Events discovery, polling, and push subscriptions on `client` |
-| `proxy` | the gateway: `proxy::RemoteServer` serves an upstream server as a local, mountable one (HTTP and WebSocket upstreams with `http` / `websocket` or `websocket-client`) |
-| `simd` | SIMD JSON (sonic-rs) as the default codec on native x86_64/aarch64; byte-compatible with the serde_json baseline |
+| `proxy` | the gateway: `proxy::RemoteServer` serves an upstream server as a local, mountable one (add `http-client` for HTTP upstreams or `websocket-client` for WebSocket upstreams) |
+| `simd` | SIMD JSON (sonic-rs) as the default codec on native x86_64/aarch64, with a higher nesting limit than serde_json |
 
 ## Examples
 
@@ -286,7 +284,7 @@ In [`examples/`](examples/), run with `cargo run -p turbomcp --example <name>`:
 | `composition` | three servers mounted under prefixes and served as one |
 | `gateway` | a remote MCP server (any command) beside local tools, under one visibility policy, over HTTP (`--features "proxy http"`) |
 | `dual_transport` | one server over stdio **and** HTTP (`--features http`) |
-| `tasks` | the draft Tasks extension (`--features ext-tasks`) |
+| `tasks` | the Tasks extension (`--features ext-tasks`) |
 | `skills_directory` | a directory-backed Agent Skills server with discovery and directory reads (`--features ext-skills`) |
 | `skills_dynamic` | an in-code Skills catalog with a dynamic manifest (`--features ext-skills`) |
 | `apps_server` | MCP Apps metadata from `#[tool(ui = …, visibility(…))]` and a CSP/permission-bearing `ui://` resource (`--features ext-apps`) |

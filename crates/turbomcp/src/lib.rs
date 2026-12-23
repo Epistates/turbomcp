@@ -29,20 +29,22 @@
 //! ## Tool return types
 //!
 //! A `#[tool]` returns `String`/`&str`, any numeric or `bool` scalar, `()`
-//! (empty success), [`Json<T>`] (structured output — the value lands in
+//! (empty success), `Json<T>` (structured output — the value lands in
 //! `structuredContent` and the macro generates the tool's `outputSchema` from
-//! `T`), [`Image`] / [`Audio`] (base64 `data` + `mime_type` → a content
+//! `T`), `Image` / `Audio` (base64 `data` + `mime_type` → a content
 //! block), or a [`neutral::CallToolResult`] — each optionally wrapped in
-//! [`McpResult`]. A returned [`McpError`] becomes a *tool-level* error
-//! (`CallToolResult { isError: true }`) the model can read and correct, not a
-//! transport error.
+//! [`McpResult`]. Ordinary handler errors become tool results with
+//! `isError: true`. The dispatcher handles input requests, missing
+//! capabilities, insufficient scopes and explicit RPC errors separately.
 //!
 #![cfg_attr(feature = "server", doc = "```")]
 #![cfg_attr(not(feature = "server"), doc = "```ignore")]
 //! use turbomcp::prelude::*;
 //! use turbomcp::{Image, Json};
 //!
-//! #[derive(serde::Serialize, turbomcp::schemars::JsonSchema)]
+//! #[derive(turbomcp::serde::Serialize, turbomcp::schemars::JsonSchema)]
+//! #[serde(crate = "turbomcp::serde")]
+//! #[schemars(crate = "turbomcp::schemars")]
 //! struct Stats { count: u64, mean: f64 }
 //!
 //! #[derive(Clone)]
@@ -64,7 +66,7 @@
 //!         Image::new(String::new(), "image/png")
 //!     }
 //!
-//!     /// A returned `McpError` is a tool-level error, not a transport error.
+//!     /// Invalid parameters here produce a tool-level error.
 //!     #[tool]
 //!     async fn divide(&self, a: f64, b: f64) -> McpResult<f64> {
 //!         if b == 0.0 {
@@ -75,7 +77,7 @@
 //! }
 //! ```
 //!
-//! Note: on the `2025-11-25` wire `structuredContent` must be a JSON object,
+//! On `2025-06-18` and `2025-11-25`, `structuredContent` must be a JSON object,
 //! so a `Json<T>` serializing to a scalar or array carries its value in the
 //! text mirror only there; the `2026-07-28` wire accepts any JSON value.
 //!
@@ -603,7 +605,7 @@ pub mod client {
     pub use turbomcp_transport_http::oauth;
 }
 
-/// The draft Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663):
+/// The Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663):
 /// register [`ext_tasks::TasksExtension`] with `ServerBuilder::with_extension`
 /// to answer `tools/call` with an async task handle. Enable with the
 /// `ext-tasks` feature.
@@ -612,7 +614,7 @@ pub mod client {
 pub use turbomcp_ext_tasks as ext_tasks;
 
 /// The Skills extension (`io.modelcontextprotocol/skills`): register
-/// [`skills::SkillsExtension`] with `ServerBuilder::with_extension` to publish
+/// `skills::SkillsExtension` with `ServerBuilder::with_extension` to publish
 /// Agent Skills as resources, and use the typed discovery/verification helpers
 /// on `client`. Enable with `ext-skills` and/or `ext-skills-client`.
 #[cfg(any(feature = "ext-skills", feature = "ext-skills-client"))]
@@ -625,7 +627,7 @@ pub mod skills {
 }
 
 /// MCP Apps (`io.modelcontextprotocol/ui`): register
-/// [`apps::AppsExtension`] with `ServerBuilder::with_extension` to associate
+/// `apps::AppsExtension` with `ServerBuilder::with_extension` to associate
 /// tools with `ui://` HTML resources and negotiate host UI support. Enable
 /// with `ext-apps` and/or `ext-apps-client`.
 #[cfg(any(feature = "ext-apps", feature = "ext-apps-client"))]
@@ -638,7 +640,7 @@ pub mod apps {
 }
 
 /// The Events extension (`io.modelcontextprotocol/events`): register
-/// [`events::EventsExtension`] with `ServerBuilder::with_extension` to expose
+/// `events::EventsExtension` with `ServerBuilder::with_extension` to expose
 /// poll, push and webhook event delivery, and use the typed client helpers to
 /// subscribe. Enable with `ext-events` and/or `ext-events-client`.
 #[cfg(any(feature = "ext-events", feature = "ext-events-client"))]
@@ -651,7 +653,7 @@ pub mod events {
 }
 
 /// The gateway: [`proxy::RemoteServer`] serves an upstream MCP server (a
-/// command over stdio; with `http`/`websocket`, an endpoint) as if it were
+/// command over stdio or an endpoint with `http-client` or `websocket-client`) as if it were
 /// local, to bridge it across transports and revisions or mount it in a
 /// [`Composite`] beside your own tools. Enable with the `proxy` feature.
 #[cfg(feature = "proxy")]

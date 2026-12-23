@@ -10,7 +10,7 @@
 //!   `"2025-11-25"` … `"2026-07-28"`).
 //! - [`JsonRpcMessage`] and its envelope ([`JsonRpcRequest`],
 //!   [`JsonRpcResponse`], [`JsonRpcNotification`], [`JsonRpcError`],
-//!   [`RequestId`]). No batches.
+//!   [`RequestId`]). [`codec::decode_batch`] handles `2025-03-26` batches.
 //! - [`McpError`] / [`McpResult`] — the unified error type and its JSON-RPC ↔
 //!   HTTP mapping.
 //! - [`Identity`] — who made the request (redaction-aware `Debug`).

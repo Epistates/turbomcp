@@ -3,8 +3,8 @@
 //! Servers publish Agent Skills as ordinary resources. The extension adds
 //! `skills/list`, `skills/get`, and (optionally) `resources/directory/read`;
 //! file bytes always flow through the base `resources/read` method. Each
-//! entry carries verbatim frontmatter and a complete digest manifest, so a
-//! host can verify every file it later reads.
+//! entry carries frontmatter and either a complete digest manifest for file
+//! verification or an explicit `dynamic` marker.
 //!
 //! ```no_run
 //! # #[cfg(feature = "server")]
@@ -43,8 +43,8 @@ pub mod server;
 mod frontmatter;
 
 pub use catalog::{
-    CatalogError, CatalogFile, DirectoryEntry, SkillCatalog, SkillCatalogBuilder, SkillLimits,
-    digest_of,
+    CatalogError, CatalogFile, DirectoryEntry, DirectoryOptions, SkillCatalog, SkillCatalogBuilder,
+    SkillLimits, digest_of,
 };
 pub use frontmatter::FrontmatterError;
 pub use wire::{

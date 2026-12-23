@@ -154,19 +154,18 @@ plain async function to a served tool.
 server doesn't speak them), or you'd rather build on the SDK maintained in the
 `modelcontextprotocol` organization.
 
-On speed the two are close. In our latest run at 64 concurrent callers,
+On speed the two are close. In the four-round RC.2 comparison at 64 concurrent callers,
 TurboMCP had higher throughput and rmcp a lower p99.
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the numbers, the machine and
 the commands to rerun them.
 
 ## Get started
 
-v4 is a release candidate, so name the version (a bare `cargo add turbomcp`
-picks the stable 3.x line):
+Add TurboMCP to your project with `cargo add turbomcp` or edit `Cargo.toml`.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.0-rc.2"
+turbomcp = "4.0.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -183,9 +182,7 @@ Then:
 
 ## Status
 
-`4.0.0-rc.2` is the release candidate for 4.0.0. Until 4.0.0, the API changes
-only to fix a defect. It's a ground-up rewrite; the stable line is `3.x`, and
-[`MIGRATION.md`](crates/turbomcp/MIGRATION.md) covers moving from v3, where
+`4.0.0` is the first stable v4 release. [`MIGRATION.md`](crates/turbomcp/MIGRATION.md) covers moving from v3, where
 the common macro surface stays source-compatible. Edition 2024, MSRV 1.95.
 
 Found something broken or awkward? Please

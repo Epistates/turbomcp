@@ -4,10 +4,10 @@
 //! response, notification, error, and id. Per-version semantic types
 //! (`CallToolRequest` etc.) live in `turbomcp-protocol`, not here.
 //!
-//! **No `Batch` variant.** JSON-RPC batches were added in MCP `2025-03-26` and
-//! removed in `2025-06-18`; no supported revision includes them. A received
-//! batch is well-formed JSON that is not a valid message: an
-//! [`InvalidFrame`] answered with Invalid Request (`-32600`).
+//! [`JsonRpcMessage`] represents one message. All supported server revisions
+//! reject batches as Invalid Request (`-32600`). Clients can use
+//! [`decode_batch`](crate::codec::decode_batch) for `2025-03-26`, the only
+//! revision that includes JSON-RPC batches.
 
 use alloc::string::String;
 use serde_json::Value;

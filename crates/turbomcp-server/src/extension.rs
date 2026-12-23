@@ -201,7 +201,7 @@ pub enum SubscribeOutcome {
 ///
 /// An extension bundles a cohesive feature that lives outside the core protocol
 /// surface — owning its own wire types and request methods — and plugs into the
-/// dispatcher without the core needing to know about it. The draft Tasks
+/// dispatcher without the core needing to know about it. The Tasks
 /// extension (`io.modelcontextprotocol/tasks`, SEP-2663) is the reference
 /// implementation; see `turbomcp-ext-tasks`.
 #[async_trait]

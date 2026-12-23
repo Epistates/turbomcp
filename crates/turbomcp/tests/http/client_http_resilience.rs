@@ -912,3 +912,195 @@ async fn a_replay_outlives_the_call_that_started_it() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Feed exactly the same bytes through stdio, JSON POST and SSE POST.
+/// A rejected line has no associated request. A rejected POST has precisely
+/// one caller to fail, even if none of the members carried an id.
+#[tokio::test]
+async fn batches_are_negotiated_and_members_are_recoverable_on_both_transports() {
+    use turbomcp::{Extensions, JsonRpcMessage, JsonRpcRequest, ProtocolVersion, Transport};
+    use turbomcp_service::{WireVersion, io::LineTransport};
+
+    const MIXED: &str = r#"[{"jsonrpc":"2.0","method":"notifications/x"},7,{"jsonrpc":"2.0","id":"broken","method":42},{"jsonrpc":"2.0","id":7,"result":{}}]"#;
+
+    async fn check<T: Transport>(
+        mut transport: T,
+        version: Option<ProtocolVersion>,
+        body: &str,
+        post: bool,
+    ) {
+        let accepted = version == Some(ProtocolVersion::V2025_03_26) && body == MIXED;
+        if let Some(version) = version {
+            transport
+                .send_with(
+                    turbomcp::JsonRpcNotification::new("notifications/initialized", None).into(),
+                    Extensions::new().with(WireVersion(version)),
+                )
+                .await
+                .unwrap();
+        }
+        transport
+            .send(JsonRpcRequest::new(7, "ping", None).into())
+            .await
+            .unwrap();
+        if accepted {
+            assert!(matches!(
+                transport.recv().await.unwrap(),
+                Some(JsonRpcMessage::Notification(_))
+            ));
+            for id in [None, Some("broken".into())] {
+                let error = T::invalid_frame(transport.recv().await.unwrap_err()).unwrap();
+                assert_eq!(error.id, id);
+                assert!(!error.is_response);
+            }
+        }
+        if post || accepted {
+            let Some(JsonRpcMessage::Response(answer)) = transport.recv().await.unwrap() else {
+                panic!("expected POST outcome or final batch member");
+            };
+            assert_eq!(answer.id, Some(7.into()));
+            assert_eq!(answer.is_error(), !accepted);
+        } else {
+            let error = T::invalid_frame(transport.recv().await.unwrap_err()).unwrap();
+            assert_eq!(error.id, None);
+            assert!(transport.recv().await.unwrap().is_none());
+        }
+        transport.close().await.unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for body in [MIXED, "[]", "[1,]", "\x0c[1]", "[1]\x0c"] {
+            let mock = Mock::new(move |_, rpc, _, _| match rpc {
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "<stream>" => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                _ => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+            });
+            let json_url = serve(mock).await;
+            let mock = Mock::new(move |_, rpc, _, _| match rpc {
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "<stream>" => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                _ => (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {body}\n\n"),
+                )
+                    .into_response(),
+            });
+            let sse_url = serve(mock).await;
+            for version in [
+                None,
+                Some(ProtocolVersion::V2025_03_26),
+                Some(ProtocolVersion::V2025_11_25),
+            ] {
+                let line = LineTransport::new(body.as_bytes(), Vec::new(), turbomcp::DefaultCodec)
+                    .with_batches();
+                check(line, version.clone(), body, false).await;
+                for url in [&json_url, &sse_url] {
+                    check(
+                        HttpClientTransport::new(url).unwrap(),
+                        version.clone(),
+                        body,
+                        true,
+                    )
+                    .await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("batch handling left a request waiting");
+}
+
+#[tokio::test]
+async fn standalone_batch_responses_cannot_answer_a_post() {
+    use turbomcp::{Extensions, JsonRpcMessage, JsonRpcRequest, ProtocolVersion, Transport};
+    use turbomcp_service::WireVersion;
+    let mock = Mock::new(|_, rpc, _, _| {
+        match rpc {
+        "<stream>" => (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            concat!(
+                "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\n",
+                "data: [{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":false},",
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}},",
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"bad\"}},",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}]\n\n"
+            )
+        ).into_response(),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        _ => idle_stream(),
+    }
+    });
+    let mut transport = HttpClientTransport::new(serve(mock).await).unwrap();
+    transport
+        .send_with(
+            turbomcp::JsonRpcNotification::new("notifications/initialized", None).into(),
+            Extensions::new().with(WireVersion(ProtocolVersion::V2025_03_26)),
+        )
+        .await
+        .unwrap();
+    transport
+        .send(JsonRpcRequest::new(7, "ping", None).into())
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), transport.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(received, Some(JsonRpcMessage::Notification(_))));
+    transport.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_broken_batch_response_fails_the_matching_call_only() {
+    use turbomcp::client::ClientError;
+    for sse in [false, true] {
+        let mock = Mock::new(move |_, rpc, msg, _| {
+            let id = &msg["id"];
+            let batch = match rpc {
+                "initialize" => {
+                    return result(
+                        id,
+                        json!({
+                            "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                            "serverInfo": {"name":"legacy","version":"1"}
+                        }),
+                    );
+                }
+                "<stream>" => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                "tools/list" => json!([
+                    {"jsonrpc":"2.0","id":id,"error":false},
+                    {"jsonrpc":"2.0","id":id,"result":{"tools":[]}}
+                ]),
+                "tools/call" => json!([
+                    {"jsonrpc":"2.0","id":"unrelated","error":false},
+                    {"jsonrpc":"2.0","id":id.to_string(),"result":{"content":[{"type":"text","text":"ok"}]}}
+                ]),
+                _ => return StatusCode::ACCEPTED.into_response(),
+            };
+            if sse {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {batch}\n\n"),
+                )
+                    .into_response()
+            } else {
+                Json(batch).into_response()
+            }
+        });
+        let client = ClientBuilder::new("strict", "1")
+            .with_connect_mode(ConnectMode::Stateful)
+            .connect(HttpClientTransport::new(serve(mock).await).unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (list, call) = tokio::join!(
+                client.list_tools(),
+                client.call_tool("echo").arguments(json!({}))
+            );
+            assert!(matches!(list, Err(ClientError::Decode(_))));
+            assert_eq!(call.unwrap().text_content().as_deref(), Some("ok"));
+        })
+        .await
+        .expect("a broken batch response must settle its call");
+    }
+}

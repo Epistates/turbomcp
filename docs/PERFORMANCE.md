@@ -1,15 +1,120 @@
 # Performance
 
-These are measurements of TurboMCP 4.0.0-beta.4 on one machine, with the
+These are measurements of TurboMCP v4 prereleases on one machine, with the
 commands that produced them, so anyone can rerun them. They cover a single
 dispatch, a tool call's round trip, throughput and tail latency under
-concurrency, and a four-hour soak run on beta.1. Where the official Rust SDK
+concurrency, and four-hour soak runs on beta.1 and the RC.2 working tree. Where the official Rust SDK
 (`rmcp`) was measured too, both numbers are here, including the cases where
 rmcp is faster.
 
 Nothing here is a general claim. The numbers hold for this machine, this
 toolchain, a one-tool server and small messages. Compare results only within one
 run on one machine.
+
+## December 23 follow-up
+
+The [working tree](RC2_AUDIT.md) was tested on macOS 27.2.1 arm64 with
+Rust 1.100.1 and rmcp 3.13.0. The benchmarks ran sequentially after builds,
+the soak and codec checks finished. Each SDK used its own client and server.
+The interleaved release parity gate measured 21.536 µs per call for TurboMCP
+and 25.944 µs for rmcp on `2025-11-25`. On `2026-07-28`, the medians were
+25.444 µs and 26.653 µs respectively. Both ratios passed the 1.25 gate.
+
+### Concurrent calls
+
+The [72 measurements](measurements/2026-12-23-trials.csv) cover four rounds,
+alternating SDK order, with a one-second warmup and ten seconds per cell.
+Each figure below is the median of four per-round values. The p99 columns
+show medians of per-round p99s in microseconds. Only TurboMCP ran over HTTP.
+
+| Revision | Callers | Pipe calls/s | Pipe p99 | rmcp pipe calls/s | rmcp pipe p99 | HTTP calls/s | HTTP p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2025-11-25 | 1 | 73,252 | 19 | 54,801.5 | 23.5 | 16,447.5 | 82.5 |
+| 2025-11-25 | 16 | 137,743 | 195 | 147,322 | 159.5 | 100,682.5 | 257.5 |
+| 2025-11-25 | 64 | 153,989 | 643.5 | 148,413.5 | 553 | 115,005 | 886 |
+| 2026-07-28 | 1 | 56,326.5 | 21 | 49,397 | 27 | 15,615 | 89.5 |
+| 2026-07-28 | 16 | 117,991.5 | 213.5 | 129,549.5 | 175.5 | 98,259.5 | 262.5 |
+| 2026-07-28 | 64 | 135,048 | 670 | 129,926.5 | 620.5 | 113,812.5 | 895 |
+
+HTTP throughput rose from 16 to 64 callers in each trial, including on
+`2026-07-28`. TurboMCP led on median pipe throughput at one and 64 callers.
+At 16 callers rmcp led on throughput. It also had lower pipe p99 at both
+concurrent settings on each revision. The earlier throughput drop did
+not recur here. The runs cannot isolate the effect of any single edit.
+
+### HTTP diagnostics
+
+A [separate run](measurements/2026-12-23-http-profile.csv) used the same
+tool with a client observer and a counted loopback listener. Each cell
+warmed for one second at the measured concurrency, then ran for five.
+There were zero new TCP accepts during all four measured windows.
+The observer starts before admission and the transport records when
+it takes the request. Every 97th request is also JSON-encoded separately
+to estimate serialization cost. This adds overhead to the diagnostic run.
+
+On `2026-07-28`, p99 time from observation to transport increased from
+30.833 µs to 140.250 µs between 16 and 64 callers. Sampled encoding p99
+rose from 2.583 µs to 2.875 µs. Client queueing and scheduling deserve
+further profiling. These numbers exclude server dispatch and response
+handling. Percentiles from different measurements cannot be subtracted
+to infer the remaining time.
+
+Run from `crates/turbomcp-interop` or use the manual
+[Release performance workflow](../.github/workflows/release-performance.yml)
+to collect per-host evidence.
+
+```sh
+cargo test --release --locked --test perf_parity --test load --test http_profile --no-run
+cargo test --release --locked --test perf_parity -- --ignored --nocapture
+TURBOMCP_LOAD_ROUNDS=4 cargo test --release --locked --test load -- --ignored --nocapture
+cargo test --release --locked --test http_profile -- --ignored --nocapture
+```
+
+### Mixed HTTP soak
+
+The [four-hour run](measurements/2026-12-23-soak.csv) sampled every ten
+seconds. It completed 1,525,302,611 steady calls, 288,002 sessions, 288,000
+cancellations and 71,639 listens with zero errors. Median resident memory
+was 50,000 KiB in hour two and 50,928 KiB in hour four. Peak sampled
+memory reached 114,832 KiB. After drain the process had 50,848 KiB resident
+and 11 open descriptors. The test passed its growth and drain thresholds.
+Other verification ran concurrently during the first part of this soak.
+Use this run to assess stability. The throughput table above was measured
+separately. Reproduce from the workspace root with `just soak 14400`.
+
+## December 23 release candidate
+
+Before the follow-up changes, the [RC.2 working tree](RC2_AUDIT.md) was measured on macOS 27.2.1 arm64
+with Rust 1.100.1 and rmcp 3.13.0 after builds finished. The interleaved
+release parity test measured median batch times per call of 22.448 µs for
+TurboMCP and 26.875 µs for rmcp on `2025-11-25`, and 26.356 µs and
+28.388 µs on `2026-07-28`. Both passed the configured 1.25 ratio threshold.
+
+The [18 load measurements](measurements/2026-12-23-load.csv) used the
+default one-second warmup and ten-second measurement per cell. TurboMCP
+handled more pipe calls per second at one caller on both revisions.
+At 16 callers rmcp led on both. At 64 callers TurboMCP handled 95,859
+calls/s versus 108,044 on the older revision and 94,053 versus 79,192 on
+the newer one. TurboMCP's newer HTTP path fell from 58,160 calls/s at
+16 callers to 47,022 at 64, with p99 rising from 777 µs to 3,018 µs.
+Only TurboMCP was measured over HTTP.
+
+A [repeat with the SDK order reversed](measurements/2026-12-23-reverse.csv)
+put TurboMCP ahead on throughput in all four concurrent pipe comparisons.
+Three of the four throughput rankings changed. At 64 callers on
+`2025-11-25`, TurboMCP had higher p99 in both runs (1,134 vs 1,069 µs,
+then 1,361 vs 979 µs). Two runs cannot isolate the effect of execution
+order. Alternate the order across repeated trials and profile queue wait
+time before attributing these differences to the dispatcher or codec.
+
+Run from `crates/turbomcp-interop` with no other builds running.
+
+```sh
+cargo test --release --locked --test perf_parity -- --ignored --nocapture
+cargo test --release --locked --test load -- --ignored --nocapture
+TURBOMCP_LOAD_SDKS=rmcp,turbomcp TURBOMCP_LOAD_TRANSPORTS=pipe \
+  TURBOMCP_LOAD_CONCURRENCY=16,64 cargo test --release --locked --test load -- --ignored --nocapture
+```
 
 ## December 11 validation run
 
@@ -294,16 +399,18 @@ and 77,755 on `2025-11-25` (p50 815 µs, p99 1,314 µs). One caller's round trip
 didn't change (68.62 µs on `2026-07-28`), since the lock only cost anything when
 requests contended for it.
 
-## Open work
+## Stable release changes and remaining work
 
-This is the measured gap we're working on before 4.0.0. This page will carry
-before and after numbers from the same sweep on the same machine.
+The 4.0.0 pipe driver shares connection facts across frames, retaining
+per-request admission and reply tracking. The client reuses the negotiated
+wire version and snapshots tool metadata and its epoch together. Dispatch
+now copies handshake cleanup state only for initialization with a session ID.
+The read and write branches still compete fairly so an outbound notification
+flood cannot prevent incoming cancellations.
 
-- **The pipe at 16 callers**, where rmcp is 4-5% ahead on both revisions, and
-  **tail latency at 16 and 64 callers**, where rmcp's p99 is 10-23% lower. The
-  old `2026-07-28` gap is otherwise closed: TurboMCP now leads by 5% at 64
-  callers and its throughput no longer falls between 16 and 64. A profile of the
-  old gap showed a `2026-07-28` call costing about 60% more CPU than a
-  `2025-11-25` call, spread over the larger messages each request and response
-  carries on that revision and the per-request handling of them. A larger pipe
-  buffer didn't change it.
+The December 23 table predates these changes. The outstanding comparisons
+are throughput at 16 callers and p99 at 16 and 64 callers. Use the
+[release performance workflow](../.github/workflows/release-performance.yml)
+to collect four alternating rounds and compare each SDK within the same host
+and protocol revision. A faster single-call median alone does not establish
+an improvement in concurrent p99.

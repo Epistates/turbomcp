@@ -849,13 +849,14 @@ async fn handle<S: McpServerCore>(
             // it once in.
             let identity = shared
                 .server_info
-                .clone()
+                .as_ref()
                 .filter(|_| {
                     matches!(
                         classify_version(req.params.as_ref(), &supported),
                         VersionRoute::Modern
                     )
                 })
+                .cloned()
                 .map(|meta| (meta, server.server_info()));
             // Everything the handler sends on the request's behalf (progress,
             // logs) stops when it is answered: see `RequestLifetime`.
@@ -866,8 +867,8 @@ async fn handle<S: McpServerCore>(
             // client was told the id of; see `handshake::abandon`.
             let abandoned_handshake = (req.method == methods::request::INITIALIZE)
                 .then(|| ext.get::<SessionId>().cloned())
-                .flatten();
-            let shared_for_handshake = shared.clone();
+                .flatten()
+                .map(|session| (session, shared.clone()));
             // Stopped while the call waits on its client: see `clock`.
             let clock = shared.call_timeout.map(crate::clock::CallClock::start);
             if let Some(clock) = &clock {
@@ -990,7 +991,7 @@ async fn handle<S: McpServerCore>(
                 // `InFlightGuard` release without stalling for 30s.
                 () = cancel.cancelled() => {
                     let _ = abort_on_cancel;
-                    if let Some(session) = abandoned_handshake {
+                    if let Some((session, shared_for_handshake)) = abandoned_handshake {
                         handshake::abandon(&shared_for_handshake, &session).await;
                     }
                     return Ok(None);
@@ -1000,7 +1001,7 @@ async fn handle<S: McpServerCore>(
                     // The handler is dropped here; firing the token tells
                     // anything it spawned to stop too.
                     cancel.cancel();
-                    if let Some(session) = abandoned_handshake {
+                    if let Some((session, shared_for_handshake)) = abandoned_handshake {
                         handshake::abandon(&shared_for_handshake, &session).await;
                     }
                     // A request cancelled before its limit is owed nothing,
@@ -1015,7 +1016,7 @@ async fn handle<S: McpServerCore>(
                 }
             };
             if cancel.is_cancelled() {
-                if let Some(session) = abandoned_handshake {
+                if let Some((session, shared_for_handshake)) = abandoned_handshake {
                     handshake::abandon(&shared_for_handshake, &session).await;
                 }
                 return Ok(None);

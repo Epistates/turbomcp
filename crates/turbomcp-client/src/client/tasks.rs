@@ -886,7 +886,7 @@ impl Client {
                 meta.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
-        facts.insert(WireVersion(self.version.clone()));
+        facts.extend(&self.wire_facts);
     }
 
     /// Resolve one call's options against this session.

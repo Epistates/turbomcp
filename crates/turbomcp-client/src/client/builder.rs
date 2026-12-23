@@ -257,16 +257,16 @@ impl ClientBuilder {
         self
     }
 
-    /// Enable or disable the SEP-2549 response cache (default: enabled).
+    /// Enable or disable the SEP-2549 response cache. Enabled by default
+    /// with the `cache` feature and inert without it.
     ///
-    /// When enabled, `*/list` and `resources/read` results whose server
-    /// declared a positive `ttlMs` are served from memory until they expire
-    /// or a `*_list_changed` / `resources/updated` notification invalidates
-    /// them. Servers that don't opt in (`ttlMs: 0`, the wire default — and
-    /// every `2025-11-25` server, whose wire has no cache fields) are never
-    /// cached, so enabling this is safe against any server. A result is kept
-    /// for at most an hour whatever its `ttlMs`, and the cache holds about
-    /// 64 MiB of parsed results, evicting the least used past that.
+    /// Tool, prompt, resource and resource template lists and resource reads
+    /// are eligible when the server supplies a positive `ttlMs`. Transports
+    /// that can change principals cache only explicit `public` results.
+    /// List change and resource update notifications invalidate entries early.
+    ///
+    /// Entries expire within one hour. The cache budget is approximately
+    /// 64 MiB across parsed values and their keys, including cursors and URIs.
     #[must_use]
     pub fn with_response_cache(mut self, enabled: bool) -> Self {
         self.response_cache = enabled;
@@ -405,6 +405,7 @@ impl ClientBuilder {
 
         let client = Client {
             conn,
+            wire_facts: Extensions::new().with(WireVersion(outcome.version.clone())),
             version: outcome.version,
             server_info: outcome.server_info,
             capabilities: neutral::ServerCapabilities::from_wire(&outcome.server_capabilities),

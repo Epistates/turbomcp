@@ -32,16 +32,32 @@ let server = my_server
     .build();
 ```
 
-A directory root with its own `SKILL.md` is one skill. Otherwise each
-subdirectory is indexed independently and nested `SKILL.md` files become flat
-skill entries. Symlinks and special files are skipped, and reads never join a
-client-provided URI onto the filesystem.
+Use a trusted, stable publication tree. A regular `SKILL.md` publishes **all
+regular files in its directory and descendants**, including hidden files.
+A marker at the root publishes the whole tree. The walk skips symlinks and
+special files. Every nested skill remains independently discoverable and
+belongs to its parent manifest. Reads use the in-memory snapshot.
 
-The default catalog bounds are 10,000 files, depth 64, 512 files per skill,
-and 16 MiB per skill. Use `from_dir_bounded` / `from_dir_with_limits` to tune
-them, or `SkillLimits::unlimited()` as an explicit per-skill escape hatch.
-Catalogs are snapshots: rebuild and re-register the extension to publish
-changes.
+**Migrating from RC.2** — Files outside all skills are no longer read or
+served by default. To keep intentionally public extras in a dedicated
+publication tree, opt in explicitly.
+
+```rust
+use turbomcp_ext_skills::{DirectoryOptions, SkillCatalog};
+
+let catalog = SkillCatalog::from_dir_with_options("./public", DirectoryOptions {
+    include_unlisted: true,
+    max_bytes: 32 * 1024 * 1024,
+    ..DirectoryOptions::default()
+})?;
+```
+
+Default traversal limits are 10,000 regular files, 10,000 subdirectories and
+depth 64. Each skill can contain 512 files and 16 MiB, including descendants.
+The entire snapshot can read 64 MiB of file content, counting nested files
+once. These are raw byte limits, excluding indexes and parsed metadata.
+`SkillLimits::unlimited()` disables only the per-skill bounds. Keep the tree
+unchanged during indexing and rebuild the snapshot to publish updates.
 
 In-code catalogs use the same resolver:
 

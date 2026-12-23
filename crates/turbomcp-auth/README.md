@@ -1,6 +1,10 @@
 # turbomcp-auth
 
-TurboMCP v4 auth: OAuth 2.1 resource-server validation (JWT/JWKS bearer tokens, RFC 8707 audience binding, RFC 9728 protected-resource metadata) and, behind the `oauth-client` feature, the OAuth 2.1 client flow (authorization-code + PKCE, discovery, dynamic registration, RFC 9207 issuer validation).
+TurboMCP v4 supports both OAuth 2.1 resource servers and clients.
+
+- The default `resource-server` and `jwt` features enable HTTP bearer authentication, JWT validation with static keys, audience binding and protected resource metadata.
+- Add `http-jwks` to fetch signing keys or `introspection` to validate opaque tokens. For opaque tokens alone, disable defaults and select `resource-server` and `introspection`.
+- Enable `oauth-client` for discovery, registration, authorization code with PKCE, client credentials and enterprise authorization.
 
 Part of [TurboMCP](https://github.com/Epistates/turbomcp), a Rust SDK for the
 [Model Context Protocol](https://modelcontextprotocol.io). Most users should

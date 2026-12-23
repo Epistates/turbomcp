@@ -21,7 +21,7 @@ pub(super) fn request_id(msg: &JsonRpcMessage) -> Option<RequestId> {
 /// The protocol version a message's own `_meta` declares, if any — the
 /// stateless draft envelope. Must be read **before** the dual-stack routing
 /// stamps a session's negotiated version into version-less legacy bodies.
-pub(super) fn declared_version(msg: &JsonRpcMessage) -> Option<String> {
+pub(super) fn declared_version(msg: &JsonRpcMessage) -> Option<&str> {
     let params = match msg {
         JsonRpcMessage::Request(r) => r.params.as_ref(),
         JsonRpcMessage::Notification(n) => n.params.as_ref(),
@@ -31,19 +31,8 @@ pub(super) fn declared_version(msg: &JsonRpcMessage) -> Option<String> {
         .get("_meta")?
         .get(meta::keys::PROTOCOL_VERSION)?
         .as_str()
-        .map(str::to_owned)
 }
 
-/// Validate the transport's request-metadata headers against the body
-/// (transports spec §Request Metadata / §Server Validation). Applies to
-/// messages whose body `_meta` declares a protocol version — the stateless
-/// draft envelope; the legacy `2025-11-25` session flow keeps its
-/// negotiated-version tolerance. Any failure is `400` + a
-/// `HeaderMismatch` JSON-RPC error (`-32020`).
-///
-/// Headers are pure **mirrors** — the body stays authoritative and values are
-/// never sourced *from* headers (the earlier fill-absent `Mcp-Param-*` merge
-/// is gone; it let a header inject an argument the body omitted).
 /// The request's `MCP-Protocol-Version`, if it sent one. `Err` (with what to
 /// report as the requested version) for a value that isn't visible ASCII or
 /// a header sent more than once: "invalid" is answered `400`, not read as
@@ -64,20 +53,32 @@ fn repeated(headers: &HeaderMap, name: &axum::http::HeaderName) -> bool {
     headers.get_all(name).iter().nth(1).is_some()
 }
 
+/// Validate the transport's request-metadata headers against the body
+/// (transports spec §Request Metadata / §Server Validation). Applies to
+/// messages whose body `_meta` declares a protocol version — the stateless
+/// draft envelope; the legacy `2025-11-25` session flow keeps its
+/// negotiated-version tolerance. Any failure is `400` + a
+/// `HeaderMismatch` JSON-RPC error (`-32020`).
+///
+/// Headers are pure **mirrors** — the body stays authoritative and values are
+/// never sourced *from* headers (the earlier fill-absent `Mcp-Param-*` merge
+/// is gone; it let a header inject an argument the body omitted).
 pub(super) fn validate_request_headers(
     msg: &JsonRpcMessage,
     headers: &HeaderMap,
 ) -> Option<Response> {
     let declared = declared_version(msg);
     // Every rejection below echoes this, so the client can correlate it.
-    let id = request_id(msg);
-    let id = id.as_ref();
+    let id = match msg {
+        JsonRpcMessage::Request(r) => Some(&r.id),
+        _ => None,
+    };
     // A malformed or repeated header was refused before this point.
     let header_version = version_header(headers).ok().flatten();
 
     // The mirror invariant: when both the header and the body name a version,
     // they MUST agree — whatever the versions.
-    if let (Some(h), Some(d)) = (header_version, declared.as_deref())
+    if let (Some(h), Some(d)) = (header_version, declared)
         && h != d
     {
         return Some(header_mismatch_rejection(
@@ -92,9 +93,8 @@ pub(super) fn validate_request_headers(
     // session flow governs); a *header*-only draft version on an
     // envelope-less body (e.g. a notification, whose params carry no
     // envelope) requires nothing further.
-    let declared_draft = declared
-        .as_deref()
-        .is_some_and(|d| ProtocolVersion::from_wire(d) == ProtocolVersion::V2026_07_28);
+    let declared_draft =
+        declared.is_some_and(|d| ProtocolVersion::from_wire(d) == ProtocolVersion::V2026_07_28);
     if !declared_draft {
         return None;
     }

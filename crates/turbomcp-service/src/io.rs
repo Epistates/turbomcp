@@ -14,8 +14,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::io::StreamReader;
-use turbomcp_core::codec::{Bytes, Codec, CodecError, DefaultCodec, decode_message};
-use turbomcp_core::{InvalidFrame, JsonRpcMessage};
+use turbomcp_core::codec::{Bytes, Codec, CodecError, DefaultCodec, batch_spans, decode_message};
+use turbomcp_core::{Extensions, InvalidFrame, JsonRpcMessage, ProtocolVersion};
 
 use crate::Transport;
 
@@ -85,8 +85,9 @@ pub struct LineTransport<R, W, C = DefaultCodec> {
     /// Whether a line holding a JSON-RPC batch is taken apart
     /// ([`with_batches`](LineTransport::with_batches)).
     batches: bool,
-    /// The members of a batch not handed out yet.
-    batched: std::collections::VecDeque<Result<JsonRpcMessage, InvalidFrame>>,
+    batch_version: Option<ProtocolVersion>,
+    /// Offsets in `buf`. Decode only the member requested by this recv.
+    batched: std::vec::IntoIter<std::ops::Range<usize>>,
 }
 
 impl<R, W, C> core::fmt::Debug for LineTransport<R, W, C> {
@@ -254,7 +255,8 @@ impl<R, W, C: Codec> LineTransport<R, W, C> {
             write_timeout: None,
             discarding: false,
             batches: false,
-            batched: std::collections::VecDeque::new(),
+            batch_version: None,
+            batched: Default::default(),
         }
     }
 
@@ -262,11 +264,22 @@ impl<R, W, C: Codec> LineTransport<R, W, C> {
     /// at a time, for a client talking to a `2025-03-26` server: that
     /// revision's clients "MUST support receiving JSON-RPC batches". Off by
     /// default, so a server refuses a batch as every later revision says to.
-    /// Replies to a batch's requests go back one by one.
+    /// The client's `notifications/initialized` carries [`crate::WireVersion`]
+    /// via [`Transport::send_with`]. Before that signal and on other revisions,
+    /// arrays count as one invalid frame. Each accepted batch is limited to
+    /// [`turbomcp_core::codec::MAX_BATCH_MEMBERS`] members. Replies to its
+    /// requests go back one by one.
     #[must_use]
     pub fn with_batches(mut self) -> Self {
         self.batches = true;
         self
+    }
+
+    fn clear_line(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > 64 * 1024 {
+            self.buf.shrink_to(64 * 1024);
+        }
     }
 
     /// Cap a single inbound line at `max` bytes; a longer line is refused with
@@ -380,9 +393,28 @@ where
         }
     }
 
+    async fn send_with(
+        &mut self,
+        msg: JsonRpcMessage,
+        facts: Extensions,
+    ) -> Result<(), Self::Error> {
+        let initialized = self.batches
+            && matches!(&msg, JsonRpcMessage::Notification(n) if n.method == "notifications/initialized");
+        self.send(msg).await?;
+        if initialized {
+            self.batch_version = facts.get::<crate::WireVersion>().map(|v| v.0.clone());
+        }
+        Ok(())
+    }
+
     /// Queues the frame for the writer task; waits only while the queue is
     /// full. A write error surfaces on the next `send` (or `close`).
     async fn send(&mut self, msg: JsonRpcMessage) -> Result<(), Self::Error> {
+        let reset = self.batches
+            && matches!(
+                msg.method(),
+                Some("initialize" | "notifications/initialized")
+            );
         let frame = self.codec.encode(&msg)?;
         if self
             .writer
@@ -392,6 +424,9 @@ where
             .is_err()
         {
             return Err(self.writer.failure().await);
+        }
+        if reset {
+            self.batch_version = None;
         }
         Ok(())
     }
@@ -407,7 +442,12 @@ where
     /// `discarding` is a field so a dropped skip picks up where it left off.
     async fn recv(&mut self) -> Result<Option<JsonRpcMessage>, Self::Error> {
         loop {
-            if let Some(member) = self.batched.pop_front() {
+            if let Some(span) = self.batched.next() {
+                let member = decode_message(&self.codec, &self.buf[span]);
+                if self.batched.len() == 0 {
+                    self.clear_line();
+                    self.batched = Default::default();
+                }
                 return member.map(Some).map_err(StdioError::InvalidFrame);
             }
             if self.discarding {
@@ -419,40 +459,35 @@ where
             match read_line_capped(&mut self.reader, &mut self.buf, self.max_line_bytes).await? {
                 LineRead::Eof => return Ok(None),
                 LineRead::TooLong => {
-                    self.buf.clear();
-                    if self.buf.capacity() > 64 * 1024 {
-                        self.buf.shrink_to(64 * 1024);
-                    }
+                    self.clear_line();
                     self.discarding = true;
                     return Err(StdioError::LineTooLong {
                         max: self.max_line_bytes,
                     });
                 }
                 LineRead::Line => {
-                    // Decode before clearing, so the line leaves the buffer on
-                    // every path out of here; shrink back after oversized lines
-                    // so one large frame doesn't pin multi-MiB capacity forever.
-                    let decoded = match self.buf.trim_ascii() {
-                        [] => None, // tolerate blank keep-alive lines
-                        trimmed if self.batches => {
-                            match turbomcp_core::codec::decode_batch(&self.codec, trimmed) {
-                                Some(members) => {
-                                    self.batched.extend(members);
-                                    None
-                                }
-                                None => Some(decode_message(&self.codec, trimmed)),
+                    if self.batches
+                        && let Some(spans) = batch_spans(
+                            &self.buf,
+                            self.batch_version.as_ref().map(ProtocolVersion::as_str),
+                        )
+                    {
+                        match spans {
+                            Ok(spans) => {
+                                self.batched = spans;
+                                continue;
+                            }
+                            Err(error) => {
+                                self.clear_line();
+                                return Err(StdioError::InvalidFrame(error));
                             }
                         }
-                        trimmed => Some(decode_message(&self.codec, trimmed)),
-                    };
-                    self.buf.clear();
-                    if self.buf.capacity() > 64 * 1024 {
-                        self.buf.shrink_to(64 * 1024);
                     }
-                    match decoded {
-                        None => continue,
-                        Some(Ok(msg)) => return Ok(Some(msg)),
-                        Some(Err(frame)) => return Err(StdioError::InvalidFrame(frame)),
+                    let line = self.buf.trim_ascii();
+                    let decoded = (!line.is_empty()).then(|| decode_message(&self.codec, line));
+                    self.clear_line();
+                    if let Some(frame) = decoded {
+                        return frame.map(Some).map_err(StdioError::InvalidFrame);
                     }
                 }
             }
@@ -696,6 +731,13 @@ mod tests {
             Err(StdioError::InvalidFrame(_))
         ));
         let mut taken = transport(line).with_batches();
+        taken
+            .send_with(
+                turbomcp_core::JsonRpcNotification::new("notifications/initialized", None).into(),
+                Extensions::new().with(crate::WireVersion(ProtocolVersion::V2025_03_26)),
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             taken.recv().await.unwrap(),
             Some(JsonRpcMessage::Notification(_))
@@ -709,6 +751,51 @@ mod tests {
             Some(JsonRpcMessage::Request(_))
         ));
         assert!(taken.recv().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_permission_requires_initialization_and_resets_on_renegotiation() {
+        let line = b"[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}]\n";
+        let mut transport = LineTransport::new(
+            std::io::Cursor::new(line.repeat(3)),
+            Vec::new(),
+            DefaultCodec,
+        )
+        .with_batches();
+        let facts = || Extensions::new().with(crate::WireVersion(ProtocolVersion::V2025_03_26));
+        transport
+            .send_with(
+                turbomcp_core::JsonRpcRequest::new(1, "ping", None).into(),
+                facts(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            transport.recv().await,
+            Err(StdioError::InvalidFrame(_))
+        ));
+        transport
+            .send_with(
+                turbomcp_core::JsonRpcNotification::new("notifications/initialized", None).into(),
+                facts(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            transport.recv().await.unwrap(),
+            Some(JsonRpcMessage::Notification(_))
+        ));
+        transport
+            .send_with(
+                turbomcp_core::JsonRpcRequest::new(2, "initialize", None).into(),
+                facts(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            transport.recv().await,
+            Err(StdioError::InvalidFrame(_))
+        ));
     }
 
     #[tokio::test]

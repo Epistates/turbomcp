@@ -2,7 +2,7 @@
 //!
 //! Activation, user approval, `allowed-tools`, cross-server reads, nested
 //! skills, and model-context insertion remain host decisions. These helpers
-//! make the safe path — declare, discover, verify, then read — explicit.
+//! make the safe path — declare, discover, read, then verify — explicit.
 
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};

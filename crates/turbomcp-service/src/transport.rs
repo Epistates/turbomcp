@@ -21,7 +21,7 @@
 //!
 //! # The production parity contract
 //!
-//! Every bundled server transport — stdio ([`io::LineTransport`](crate::io::LineTransport)),
+//! Every bundled server transport — stdio (`io::LineTransport`, feature `stdio`),
 //! WebSocket (a route on the HTTP endpoint), and Streamable HTTP
 //! (`turbomcp-transport-http`, a runner rather than a `Transport`) — must
 //! uphold the same production guarantees. A new transport (or a change to one)
@@ -54,9 +54,9 @@
 //! 6. **Backpressure.** Inbound dispatch is bounded (`max_in_flight` in the
 //!    serve driver; connection/request limits in the HTTP stack) so a fast
 //!    peer cannot grow memory without bound.
-//! 7. **TLS.** Terminate at the ingress/proxy, or layer a TLS stream under the
-//!    transport (`WebSocketTransport::accept` / `LineTransport::new` take any
-//!    byte stream). No transport hand-rolls crypto.
+//! 7. **TLS.** Terminate HTTP and WebSocket TLS at the ingress proxy or
+//!    mount the HTTP service in a TLS-enabled server. For a custom line
+//!    transport, pass the TLS stream halves to `LineTransport::new`.
 
 use core::future::Future;
 use std::time::Instant;
