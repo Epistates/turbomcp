@@ -1109,9 +1109,9 @@ pre-release: test audit docs-check
 publish-order:
   #!/usr/bin/env bash
   set -euo pipefail
-  # Only runtime and build dependencies constrain publication. Local dev
-  # fixtures can depend on the facade that consumes them. Resolve the entire
-  # graph before printing anything so a cycle never produces a partial order.
+  # Cargo resolves versioned dev dependencies for the packaged lockfile.
+  # Path-only dev fixtures (including the facade used to test macros) are
+  # stripped. Resolve the graph before printing anything to reject cycles.
   cargo metadata --locked --no-deps --format-version 1 | python3 -c '
   import graphlib, json, sys
   packages = {p["name"]: p for p in json.load(sys.stdin)["packages"] if p["publish"] != []}
@@ -1121,7 +1121,7 @@ publish-order:
   for name, package in sorted(packages.items()):
       siblings = set()
       for dep in package["dependencies"]:
-          if dep["kind"] == "dev":
+          if dep["kind"] == "dev" and dep["req"] == "*":
               continue
           sibling = dep["name"]
           if sibling not in packages:

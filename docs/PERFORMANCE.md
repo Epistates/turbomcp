@@ -1,6 +1,6 @@
 # Performance
 
-These are measurements of TurboMCP v4 prereleases on one machine, with the
+These are measurements of TurboMCP v4 on the hosts listed below, with the
 commands that produced them, so anyone can rerun them. They cover a single
 dispatch, a tool call's round trip, throughput and tail latency under
 concurrency, and four-hour soak runs on beta.1 and the RC.2 working tree. Where the official Rust SDK
@@ -10,6 +10,46 @@ rmcp is faster.
 Nothing here is a general claim. The numbers hold for this machine, this
 toolchain, a one-tool server and small messages. Compare results only within one
 run on one machine.
+
+## 4.0.0 release
+
+[Commit 227526be](https://github.com/Epistates/turbomcp/tree/227526be35b234320ed3c97f2bb1838551edf4ed)
+passed [CI](https://github.com/Epistates/turbomcp/actions/runs/51445092996)
+and a [four-hour Linux soak](https://github.com/Epistates/turbomcp/actions/runs/51445098808).
+The [1,440 samples](measurements/2026-12-23-stable-soak.csv) total 289,482,655 calls,
+288,000 cancellations and zero errors. Peak sampled RSS was 32,524 KiB
+and peak sampled open descriptors were 58.
+
+### Pipe comparison
+
+On macOS arm64 with Rust 1.100.1 the single-call parity test measured
+23.421 µs against rmcp 3.13.0 at 28.113 µs on `2025-11-25`, and
+27.821 µs against 29.411 µs on `2026-07-28`. Two four-round sweeps
+([A](measurements/2026-12-23-stable-a.csv), [B](measurements/2026-12-23-stable-b.csv))
+used ten seconds per cell and alternated SDK order. Background load varied
+considerably. TurboMCP led at one caller in both sweeps. At 64 callers
+on `2025-11-25`, rmcp had lower median p99 in both sweeps. On
+`2026-07-28` the lead changed hands. Compare SDKs within a sweep.
+
+### Effect of the final pipe changes
+
+[Eight paired trials](measurements/2026-12-23-pipe-pairs.csv) used the same
+release toolchain and workload with four Tokio workers, one second of warmup
+and six seconds per cell. The control build removed the final changes to
+connection facts, catalog reads, handshake cleanup and control permits.
+Each pair reversed the previous pair’s run order. The table reports the
+median of eight within-pair percentage changes, calculated independently
+for each column. Lower p99 is better.
+
+| Revision | Callers | Calls/s change | p99 change |
+| --- | ---: | ---: | ---: |
+| 2025-11-25 | 16 | +9.4% | −6.9% |
+| 2025-11-25 | 64 | +2.0% | +0.9% |
+| 2026-07-28 | 16 | +10.8% | −7.7% |
+| 2026-07-28 | 64 | −3.5% | +3.7% |
+
+Individual changes varied widely in both directions. The 16-caller results
+suggest a benefit. At 64 callers, a consistent improvement remains unproven.
 
 ## December 23 follow-up
 
