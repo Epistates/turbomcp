@@ -769,10 +769,15 @@ jobs:
     - name: Compare this revision with it
       run: |
         if [ -n "${BASELINE:-}" ]; then
-          just bench-instructions "$BASELINE"
+          just bench-instructions "$BASELINE" --save-summary=json
         else
-          just bench-instructions
+          just bench-instructions --save-summary=json
         fi
+
+    - name: Summarize dispatch and codec instructions
+      run: |
+        python3 scripts/test_instruction_report.py
+        python3 scripts/instruction_report.py ${BASELINE:+--paired} >> "$GITHUB_STEP_SUMMARY"
 
   semver:
     name: SemVer (public API)
