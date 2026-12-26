@@ -101,7 +101,7 @@ identical calls, which averages out the run-to-run variation that randomly
 seeded hash maps cause (under 2% between runs). Instruction counts don't move
 with the machine's load, so CI uses them as the regression gate: it measures
 each change's base revision first, and fails the change when any case costs
-more than 5% more instructions.
+more than 5% more instructions. See the [per-case instruction report](INSTRUCTION_REPORT.md) for comparison commands.
 
 ## One tool call, round trip
 
