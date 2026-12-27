@@ -105,9 +105,13 @@ impl Revision {
                 continue;
             };
             // A request has an `id`; an MRTR input request (no `id`) is not
-            // something either side sends as a frame.
+            // something either side sends as a frame. On older revisions
+            // (`definitions` instead of `$defs`), none of the `*Request`
+            // definitions repeat the JSON-RPC envelope, so accept them all
+            // and let `check` validate the envelope separately.
             if name.ends_with("Request")
-                && (props.get("id").is_some()
+                && (defs_key == "definitions"
+                    || props.get("id").is_some()
                     || def["allOf"][0]["$ref"] == "#/$defs/JSONRPCRequest")
             {
                 requests.insert(method.to_owned(), name.clone());
@@ -230,20 +234,45 @@ pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Opt
         );
     }
     let mut problems = match message {
-        JsonRpcMessage::Request(r) => rev
-            .requests
-            .get(&r.method)
-            .map(String::as_str)
-            .or_else(|| rev.first_of(&["JSONRPCRequest"]))
-            .map(|def| rev.violations(def, &json))
-            .unwrap_or_default(),
-        JsonRpcMessage::Notification(n) => rev
-            .notifications
-            .get(&n.method)
-            .map(String::as_str)
-            .or_else(|| rev.first_of(&["JSONRPCNotification"]))
-            .map(|def| rev.violations(def, &json))
-            .unwrap_or_default(),
+        JsonRpcMessage::Request(r) => {
+            let mut problems = Vec::new();
+            // On `definitions` revisions, method-specific `*Request` schemas
+            // omit `jsonrpc` and `id`, so check the JSON-RPC envelope too.
+            if rev.defs_key == "definitions"
+                && let Some(env) = rev.first_of(&["JSONRPCRequest"])
+            {
+                problems.extend(rev.violations(env, &json));
+            }
+            if let Some(def) = rev.requests.get(&r.method).map(String::as_str).or_else(|| {
+                (rev.defs_key != "definitions")
+                    .then(|| rev.first_of(&["JSONRPCRequest"]))
+                    .flatten()
+            }) {
+                problems.extend(rev.violations(def, &json));
+            }
+            problems
+        }
+        JsonRpcMessage::Notification(n) => {
+            let mut problems = Vec::new();
+            if rev.defs_key == "definitions"
+                && let Some(env) = rev.first_of(&["JSONRPCNotification"])
+            {
+                problems.extend(rev.violations(env, &json));
+            }
+            if let Some(def) = rev
+                .notifications
+                .get(&n.method)
+                .map(String::as_str)
+                .or_else(|| {
+                    (rev.defs_key != "definitions")
+                        .then(|| rev.first_of(&["JSONRPCNotification"]))
+                        .flatten()
+                })
+            {
+                problems.extend(rev.violations(def, &json));
+            }
+            problems
+        }
         JsonRpcMessage::Response(r) if r.error.is_some() => {
             let mut problems = rev
                 .first_of(&["JSONRPCErrorResponse", "JSONRPCError"])
@@ -743,5 +772,45 @@ mod tests {
     fn url_elicitation_required_without_elicitations_fails() {
         let bad = rpc_error(1, codes::URL_ELICITATION_REQUIRED, Some(json!({})));
         check(&V1125, &bad, Some("tools/call"));
+    }
+
+    #[test]
+    fn older_revisions_index_and_validate_requests_and_results() {
+        for version in [
+            ProtocolVersion::V2024_11_05,
+            ProtocolVersion::V2025_03_26,
+            ProtocolVersion::V2025_06_18,
+        ] {
+            let rev = revision(&version).expect("vendored revision");
+            assert!(
+                rev.requests.contains_key("tools/call"),
+                "{version} must index tools/call"
+            );
+            let call = JsonRpcRequest::new(
+                1,
+                "tools/call",
+                Some(json!({ "name": "echo", "arguments": {} })),
+            );
+            check(&version, &call.into(), None);
+            let ok = json!({ "content": [{ "type": "text", "text": "hi" }] });
+            check(&version, &result(ok), Some("tools/call"));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CallToolRequest")]
+    fn v2025_06_18_invalid_request_params_fail() {
+        let bad = JsonRpcRequest::new(1, "tools/call", Some(json!({ "arguments": {} })));
+        check(&ProtocolVersion::V2025_06_18, &bad.into(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "CallToolResult")]
+    fn v2025_06_18_invalid_result_fails() {
+        check(
+            &ProtocolVersion::V2025_06_18,
+            &result(json!({ "content": "not an array" })),
+            Some("tools/call"),
+        );
     }
 }
