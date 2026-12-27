@@ -472,10 +472,17 @@ impl Connection {
             Some(wait.timeout.unwrap_or(self.inner.request_timeout))
         };
         let mut deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-        let _admission = within(deadline, self.inner.admission.acquire())
-            .await
-            .ok_or(ClientError::Timeout)?
-            .map_err(|_| ClientError::Closed)?;
+        // Fast path: skip Tokio timer-wheel registration when uncontended.
+        let _admission = match self.inner.admission.try_acquire() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                within(deadline, self.inner.admission.acquire())
+                    .await
+                    .ok_or(ClientError::Timeout)?
+                    .map_err(|_| ClientError::Closed)?
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(ClientError::Closed),
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         // Routed before the request goes out: its server requests may arrive
         // before anything else does.
@@ -493,16 +500,30 @@ impl Connection {
             id: id.clone(),
             reason: Some("the caller dropped the request"),
             notify: false,
+            sent: false,
             reply: Some(reply_rx),
             task_augmented: task_augmented(params.as_ref()),
         };
         let notify_on_abandon = cancellable(&method, params.as_ref());
-        let msg = JsonRpcMessage::Request(JsonRpcRequest::new(id.clone(), method, params));
-        let sent = within(deadline, self.inner.outbound.send(Frame::new(msg, facts)))
-            .await
-            .ok_or(ClientError::Timeout)?;
+        let frame = Frame::new(
+            JsonRpcMessage::Request(JsonRpcRequest::new(id.clone(), method, params)),
+            facts,
+        );
+        // Fast path: skip Tokio timer-wheel registration when the queue has room.
+        let sent = match self.inner.outbound.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                within(deadline, self.inner.outbound.send(frame))
+                    .await
+                    .ok_or(ClientError::Timeout)?
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(ClientError::Closed),
+        };
         match sent {
-            Ok(()) => abandon.notify = notify_on_abandon,
+            Ok(()) => {
+                abandon.sent = true;
+                abandon.notify = notify_on_abandon;
+            }
             Err(_) => return Err(ClientError::Closed),
         }
 
@@ -512,12 +533,13 @@ impl Connection {
             Err(_recv) => Err(ClientError::Closed),
         };
         let reply_rx = abandon.reply.as_mut().expect("held until the guard drops");
-        let mut inbound = self.inner.inbound.clone();
         let mut ticks = wait.progress;
         let outcome = loop {
             tokio::select! {
                 r = &mut *reply_rx => break reply(r),
                 () = sleep_until(deadline) => {
+                    // Clone the watch receiver only on timeout, not on every normal RPC.
+                    let mut inbound = self.inner.inbound.clone();
                     if inbound.borrow().pauses(&id) {
                         // Paused: wait for the client to finish answering this
                         // request's questions (for so long at most), then give
@@ -760,6 +782,8 @@ struct AbandonGuard<'a> {
     /// Cleared for the requests [`cancellable`] rules out. The pending entry is
     /// still retracted; only the notification is withheld.
     notify: bool,
+    /// Whether the request actually reached the outbound queue.
+    sent: bool,
     /// Where the answer arrives, held here so an abandoned task-augmented
     /// request can still learn which task to cancel.
     reply: Option<Reply>,
@@ -771,6 +795,7 @@ impl Drop for AbandonGuard<'_> {
     fn drop(&mut self) {
         let Some(reason) = self.reason else { return };
         if self.task_augmented
+            && self.sent
             && let Some(reply) = self.reply.take()
         {
             self.conn.cancel_task_when_named(self.id.clone(), reply);
@@ -919,6 +944,7 @@ async fn actor<T>(
     // Why the transport refused a write, when that is what ended the
     // connection: the waiting callers are told this rather than `Closed`.
     let mut refused: Option<String> = None;
+    let mut inbound_active = false;
     loop {
         // Parked task requests whose task was announced, or whose wait ran
         // out: routed now, and never parked again.
@@ -956,26 +982,30 @@ async fn actor<T>(
             .flatten()
             .map(|parked| parked.since + PARK_FOR)
             .min();
-        let mut answering = Answering::default();
-        for Inflight { related, .. } in dispatch.inflight.values() {
-            match related {
-                Some(id) => *answering.by_request.entry(id.clone()).or_default() += 1,
-                None => answering.unattributed += 1,
+        // Avoid taking the watch channel write lock on every frame when no
+        // server-to-client request is in flight (the common hot path).
+        if !dispatch.inflight.is_empty() || inbound_active {
+            let mut answering = Answering::default();
+            for Inflight { related, .. } in dispatch.inflight.values() {
+                match related {
+                    Some(id) => *answering.by_request.entry(id.clone()).or_default() += 1,
+                    None => answering.unattributed += 1,
+                }
             }
+            inbound_active = !dispatch.inflight.is_empty();
+            state.inbound.send_if_modified(|n| {
+                let changed = *n != answering;
+                *n = answering;
+                changed
+            });
         }
-        state.inbound.send_if_modified(|n| {
-            let changed = *n != answering;
-            *n = answering;
-            changed
-        });
         tokio::select! {
             () = shutdown.cancelled() => break,
             () = async {
-                match park_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
+                if let Some(deadline) = park_deadline {
+                    tokio::time::sleep_until(deadline).await;
                 }
-            } => {
+            }, if park_deadline.is_some() => {
                 // No task was announced for these in time: route them as
                 // they are (to the client's own handler, or refused).
                 let now = tokio::time::Instant::now();
@@ -1025,8 +1055,12 @@ async fn actor<T>(
                                         }
                                     }
                                     Ok(Err(e)) => {
-                                        tracing::debug!(error = %e, "client transport send_with failed; closing");
-                                        refused = Some(e.to_string());
+                                        let reason = e.to_string();
+                                        tracing::debug!(error = %reason, "client transport send_with failed; closing");
+                                        if let Some(sent) = sent {
+                                            sent.written(Err(ClientError::Transport(reason.clone())));
+                                        }
+                                        refused = Some(reason);
                                         break;
                                     }
                                     Err(_) => {
@@ -1225,10 +1259,11 @@ impl Dispatch {
         self.requests.len() + self.parked.values().map(Vec::len).sum::<usize>()
     }
 
-    /// Whether `id` is already in flight or parked.
+    /// Whether `id` is already in flight, parked, or queued for replay.
     fn has_inbound_id(&self, id: &RequestId) -> bool {
         self.inflight.contains_key(id)
             || self.parked.values().flatten().any(|p| p.request.id == *id)
+            || self.replay.iter().any(|(req, _)| req.id == *id)
     }
 
     /// Remove any parked request matching `id` (e.g. on `notifications/cancelled`).
@@ -2063,5 +2098,50 @@ mod tests {
         assert!(cancellable("tools/call", Some(&json!({ "name": "slow" }))));
         // Including the task methods themselves.
         assert!(cancellable("tasks/get", Some(&json!({ "taskId": "t1" }))));
+    }
+
+    #[tokio::test]
+    async fn unsent_task_augmented_request_forgets_immediately() {
+        let (_server, client) = turbomcp_service::memory::pair();
+        let conn = Connection::connect_with_cache(
+            client,
+            (Duration::from_secs(30), Duration::from_secs(30)),
+            ClientHandlers::default(),
+            None,
+            None,
+        );
+        let id = RequestId::Number(42);
+        let (tx, rx) = oneshot::channel();
+        conn.inner.pending.lock().insert(id.clone(), tx);
+        let guard = AbandonGuard {
+            conn: &conn,
+            id: id.clone(),
+            reason: Some("abandoned before send"),
+            notify: false,
+            sent: false,
+            reply: Some(rx),
+            task_augmented: true,
+        };
+        drop(guard);
+        assert!(
+            !conn.inner.pending.lock().contains_key(&id),
+            "unsent task-augmented request must be removed from pending synchronously"
+        );
+    }
+
+    #[test]
+    fn has_inbound_id_checks_replay_queue() {
+        let mut dispatch = Dispatch::new(
+            &ClientHandlers::default(),
+            false,
+            turbomcp_core::CancellationToken::new(),
+        );
+        let id = RequestId::Number(7);
+        assert!(!dispatch.has_inbound_id(&id));
+        dispatch.replay.push_back((
+            JsonRpcRequest::new(id.clone(), "sampling/createMessage", None),
+            None,
+        ));
+        assert!(dispatch.has_inbound_id(&id));
     }
 }

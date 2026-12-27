@@ -95,6 +95,7 @@ mod imp {
     #[derive(Debug)]
     pub(crate) struct ResponseCache {
         entries: moka::sync::Cache<Key, Entry>,
+        max_bytes: u64,
         /// Whether only `cacheScope: "public"` results may be kept (see the
         /// module docs).
         public_only: bool,
@@ -156,6 +157,7 @@ mod imp {
                     .expire_after(PerEntryTtl)
                     .support_invalidation_closures()
                     .build(),
+                max_bytes: bytes,
                 public_only,
                 generations: Default::default(),
             }
@@ -173,6 +175,9 @@ mod imp {
         /// ("clients SHOULD discard cached pages" for a cursor it no longer
         /// honours), so the rest may be from a list that no longer exists.
         pub(crate) fn forget(&self, method: &str) {
+            if let Some(family) = Family::of_method(method) {
+                self.generations[family as usize].fetch_add(1, Ordering::AcqRel);
+            }
             let method = method.to_owned();
             let _ = self
                 .entries
@@ -223,13 +228,18 @@ mod imp {
             {
                 return;
             }
+            // Skip cloning and inserting results that already exceed the budget.
+            let entry_weight = weight(value);
+            if u64::from(entry_weight) > self.max_bytes {
+                return;
+            }
             let key = (method.to_owned(), discriminator.map(str::to_owned));
             self.entries.insert(
                 key.clone(),
                 Entry {
                     value: value.clone(),
                     ttl: Duration::from_millis(ttl_ms).min(MAX_TTL),
-                    weight: weight(value),
+                    weight: entry_weight,
                 },
             );
             // Close the check-then-insert race: if an invalidating notification
@@ -273,8 +283,12 @@ mod imp {
             }
         }
 
-        /// Drop every entry.
+        /// Drop every entry and bump all invalidation generations so any
+        /// in-flight response started before `clear` is not stored late.
         pub(crate) fn clear(&self) {
+            for generation in &self.generations {
+                generation.fetch_add(1, Ordering::AcqRel);
+            }
             self.entries.invalidate_all();
         }
     }
@@ -474,6 +488,36 @@ mod imp {
             }
             // A resource changed, not the set of them.
             assert!(cache.get(request::RESOURCES_LIST, None).is_some());
+        }
+
+        #[test]
+        fn clear_and_forget_prevent_stale_in_flight_stores() {
+            let cache = ResponseCache::default();
+            let stale = json!({ "tools": [{ "name": "old" }], "ttlMs": 60_000 });
+            let fresh = json!({ "tools": [{ "name": "new" }], "ttlMs": 60_000 });
+
+            let before_clear = cache.requesting(request::TOOLS_LIST);
+            cache.clear();
+            cache.store(request::TOOLS_LIST, None, &stale, before_clear);
+            assert!(cache.get(request::TOOLS_LIST, None).is_none());
+
+            let before_forget = cache.requesting(request::TOOLS_LIST);
+            cache.forget(request::TOOLS_LIST);
+            cache.store(request::TOOLS_LIST, None, &stale, before_forget);
+            assert!(cache.get(request::TOOLS_LIST, None).is_none());
+
+            let after_forget = cache.requesting(request::TOOLS_LIST);
+            cache.store(request::TOOLS_LIST, None, &fresh, after_forget);
+            assert_eq!(cache.get(request::TOOLS_LIST, None), Some(fresh));
+        }
+
+        #[test]
+        fn oversized_entry_is_skipped_without_storing() {
+            let cache = ResponseCache::with_budget(false, 256);
+            let huge = json!({ "ttlMs": 60_000, "text": "x".repeat(512) });
+            cache.store("resources/read", Some("big"), &huge, Requested(None));
+            assert!(cache.get("resources/read", Some("big")).is_none());
+            assert_eq!(cache.entries.entry_count(), 0);
         }
     }
 } // mod imp
