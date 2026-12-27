@@ -163,16 +163,6 @@ struct Shared {
 /// [`ServerBuilder::with_roots_changed_handler`](crate::ServerBuilder::with_roots_changed_handler).
 pub type RootsChangedHandler = dyn Fn(&RequestContext) + Send + Sync;
 
-/// One `x-mcp-header` annotation: the `{name}` portion of the
-/// `Mcp-Param-{name}` header (lowercased for the case-insensitive comparison
-/// the spec requires) and the `properties` chain locating the argument it
-/// mirrors.
-#[derive(Clone, Debug)]
-struct HeaderParam {
-    header: String,
-    path: Vec<String>,
-}
-
 /// Per-capability cache defaults (SEP-2549) for the `2026-07-28` wire's
 /// `ttlMs`/`cacheScope` fields — one [`CachePolicy`] per cacheable surface
 /// (the four `*/list`s, `resources/read`, and `server/discover`). The default
@@ -1702,55 +1692,6 @@ fn classify_version(params: Option<&Value>, supported: &[ProtocolVersion]) -> Ve
         // omitted a required field, not an un-negotiated legacy one.
         None => VersionRoute::InvalidEnvelope(meta::keys::PROTOCOL_VERSION),
     }
-}
-
-/// Collect a tool `inputSchema`'s `x-mcp-header` annotations.
-///
-/// Only *statically reachable* properties count, which the spec defines as a
-/// chain consisting solely of `properties` keys: an annotation under `items`,
-/// a composition keyword (`oneOf`/`anyOf`/`allOf`/`not`), a conditional
-/// (`if`/`then`/`else`), or behind a `$ref` is invalid and is ignored here
-/// rather than half-honored. Recursing only through `properties` is what
-/// enforces that.
-fn collect_header_params(schema: &Value, path: &mut Vec<String>, out: &mut Vec<HeaderParam>) {
-    if path.len() >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
-        return;
-    }
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return;
-    };
-    for (name, subschema) in properties {
-        path.push(name.clone());
-        if let Some(header) = subschema.get("x-mcp-header").and_then(Value::as_str)
-            && !header.is_empty()
-        {
-            out.push(HeaderParam {
-                header: header.to_ascii_lowercase(),
-                path: path.clone(),
-            });
-        }
-        collect_header_params(subschema, path, out);
-        path.pop();
-    }
-}
-
-/// Whether `schema` declares any `x-mcp-header` parameter: what
-/// [`collect_header_params`] would find something in, without building
-/// anything.
-fn declares_header_params(schema: &Value, depth: usize) -> bool {
-    if depth >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
-        return false;
-    }
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return false;
-    };
-    properties.values().any(|subschema| {
-        subschema
-            .get("x-mcp-header")
-            .and_then(Value::as_str)
-            .is_some_and(|header| !header.is_empty())
-            || declares_header_params(subschema, depth + 1)
-    })
 }
 
 /// Read the value a [`HeaderParam`] mirrors out of a call's `arguments`.
