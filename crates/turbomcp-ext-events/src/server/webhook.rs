@@ -512,11 +512,7 @@ impl WebhookService {
             .await?;
 
         let ttl = self.grant_ttl(prepared.ttl_ms);
-        let refresh_before = ttl.map(|ttl| {
-            format_time(
-                time::OffsetDateTime::now_utc() + time::Duration::seconds(ttl.as_secs() as i64),
-            )
-        });
+        let refresh_before = ttl.and_then(refresh_deadline);
         let (tx, rx) = mpsc::unbounded_channel();
         let subscription = Arc::new(WebhookSubscription {
             id: id.clone(),
@@ -672,11 +668,7 @@ impl WebhookService {
         existing.rotate_secret(secret);
         let generation = existing.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *existing.expires_at.lock() = ttl.map(|ttl| Instant::now() + ttl);
-        *existing.refresh_before.lock() = ttl.map(|ttl| {
-            format_time(
-                time::OffsetDateTime::now_utc() + time::Duration::seconds(ttl.as_secs() as i64),
-            )
-        });
+        *existing.refresh_before.lock() = ttl.and_then(refresh_deadline);
         existing.state.reactivate();
         self.schedule_expiry(&existing, ttl, generation);
         let cursor = existing.state.watermark.lock().current.clone();
@@ -823,22 +815,30 @@ impl WebhookService {
             return;
         };
         let weak = Arc::downgrade(self);
+        let sub_weak = Arc::downgrade(subscription);
         let id = subscription.id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
             let Some(service) = weak.upgrade() else {
                 return;
             };
-            let current = service.subscriptions.lock().get(&id).cloned();
-            let Some(current) = current else {
+            let Some(expected) = sub_weak.upgrade() else {
                 return;
             };
-            if current.generation.load(Ordering::Acquire) != generation {
-                return;
-            }
-            service.subscriptions.lock().remove(&id);
-            current.cancel.cancel();
-            current.source.on_unsubscribe(&current.context).await;
+            let removed = {
+                let mut subscriptions = service.subscriptions.lock();
+                let Some(current) = subscriptions.get(&id) else {
+                    return;
+                };
+                if !Arc::ptr_eq(current, &expected)
+                    || current.generation.load(Ordering::Acquire) != generation
+                {
+                    return;
+                }
+                subscriptions.remove(&id).expect("checked present")
+            };
+            removed.cancel.cancel();
+            removed.source.on_unsubscribe(&removed.context).await;
         });
     }
 
@@ -849,12 +849,15 @@ impl WebhookService {
         secret: &[u8],
         subscription_id: &str,
     ) -> Result<(), McpError> {
+        const VERIFIED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+        const MAX_VERIFIED_CACHE: usize = 4096;
+
         if self.config.insecure_skip_verification {
             return Ok(());
         }
         let key = (principal.to_owned(), url.as_str().to_owned());
         if let Some(verified) = self.verified.lock().get(&key)
-            && verified.elapsed() < Duration::from_secs(24 * 60 * 60)
+            && verified.elapsed() < VERIFIED_TTL
         {
             return Ok(());
         }
@@ -862,7 +865,7 @@ impl WebhookService {
             .config
             .allowed_url_prefixes
             .iter()
-            .any(|prefix| url.as_str().starts_with(prefix));
+            .any(|prefix| url_matches_prefix(url, prefix));
         let well_known = if allowed {
             false
         } else if self.config.verify_well_known {
@@ -873,14 +876,29 @@ impl WebhookService {
         if !allowed && !well_known {
             self.challenge(url, secret, subscription_id).await?;
         }
-        self.verified.lock().insert(key, Instant::now());
+        let mut cache = self.verified.lock();
+        if cache.len() >= MAX_VERIFIED_CACHE {
+            cache.retain(|_, at| at.elapsed() < VERIFIED_TTL);
+            if cache.len() >= MAX_VERIFIED_CACHE
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, Instant::now());
         Ok(())
     }
 
     async fn well_known_allows(&self, url: &Url) -> bool {
+        const WELL_KNOWN_TTL: Duration = Duration::from_secs(5 * 60);
+        const MAX_WELL_KNOWN_CACHE: usize = 1024;
+
         let origin = url.origin().ascii_serialization();
         if let Some((fetched, prefixes)) = self.well_known.lock().get(&origin)
-            && fetched.elapsed() < Duration::from_secs(5 * 60)
+            && fetched.elapsed() < WELL_KNOWN_TTL
         {
             return prefixes.iter().any(|prefix| url.path().starts_with(prefix));
         }
@@ -920,9 +938,19 @@ impl WebhookService {
             })
             .unwrap_or_default();
         let allowed = prefixes.iter().any(|prefix| url.path().starts_with(prefix));
-        self.well_known
-            .lock()
-            .insert(origin, (Instant::now(), prefixes));
+        let mut cache = self.well_known.lock();
+        if cache.len() >= MAX_WELL_KNOWN_CACHE {
+            cache.retain(|_, (at, _)| at.elapsed() < WELL_KNOWN_TTL);
+            if cache.len() >= MAX_WELL_KNOWN_CACHE
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(origin, (Instant::now(), prefixes));
         allowed
     }
 
@@ -1025,7 +1053,7 @@ impl WebhookService {
         use futures::StreamExt as _;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| classify_reqwest(&error))?;
-            if bytes.len() + chunk.len() > 64 * 1024 {
+            if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
                 return Err(DeliveryFailure::Http4xx);
             }
             bytes.extend_from_slice(&chunk);
@@ -1317,7 +1345,14 @@ async fn deliver_control(
             .initial_backoff
             .saturating_mul(1u32 << (attempt - 1).min(16))
             .min(retry.max_backoff);
-        tokio::time::sleep(backoff).await;
+        if matches!(envelope, ControlEnvelope::Terminated { .. }) {
+            tokio::time::sleep(backoff).await;
+        } else {
+            tokio::select! {
+                _ = subscription.cancel.cancelled() => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+        }
     }
 }
 
@@ -1402,9 +1437,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
-fn format_time(time: time::OffsetDateTime) -> String {
-    time.format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| now_rfc3339())
+fn url_matches_prefix(url: &Url, prefix: &str) -> bool {
+    let raw = url.as_str();
+    let Some(rest) = raw.strip_prefix(prefix) else {
+        return false;
+    };
+    // Prevent authority-only prefixes like `https://trusted.example` from
+    // matching `https://trusted.example.evil.com/...`.
+    if !prefix.ends_with('/')
+        && let Some((_, after_scheme)) = prefix.split_once("://")
+        && !after_scheme.contains('/')
+    {
+        return rest.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('?')
+            || rest.starts_with('#');
+    }
+    true
+}
+
+fn refresh_deadline(ttl: Duration) -> Option<String> {
+    let secs = i64::try_from(ttl.as_secs()).ok()?;
+    let deadline = time::OffsetDateTime::now_utc().checked_add(time::Duration::seconds(secs))?;
+    deadline
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }
 
 fn classify_reqwest(error: &reqwest::Error) -> DeliveryFailure {
@@ -2268,5 +2325,75 @@ mod tests {
             }
         }
         assert!(terminated);
+    }
+
+    #[test]
+    fn authority_only_allow_prefix_does_not_match_lookalike_hosts() {
+        let prefix = "https://trusted.example";
+        assert!(url_matches_prefix(
+            &Url::parse("https://trusted.example/hooks").unwrap(),
+            prefix
+        ));
+        assert!(url_matches_prefix(
+            &Url::parse("https://trusted.example").unwrap(),
+            prefix
+        ));
+        assert!(!url_matches_prefix(
+            &Url::parse("https://trusted.example.evil.com/hooks").unwrap(),
+            prefix
+        ));
+        assert!(url_matches_prefix(
+            &Url::parse("https://trusted.example/hooks/v2").unwrap(),
+            "https://trusted.example/hooks"
+        ));
+    }
+
+    #[test]
+    fn refresh_deadline_handles_extreme_ttl_without_overflow() {
+        assert!(refresh_deadline(Duration::MAX).is_none());
+        assert!(refresh_deadline(Duration::from_secs(60)).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_expiry_timer_does_not_remove_resubscribed_entry() {
+        let (url, _delivered, _) = spawn_receiver(200).await;
+        let service = Arc::new(WebhookService::new(
+            WebhookConfig::new().insecure_for_tests(),
+            Arc::new(tokio::sync::Mutex::new(())),
+        ));
+        let context = authenticated_context("alice");
+        let secret =
+            || crate::signature::decode_secret(&crate::signature::generate_secret()).unwrap();
+
+        let first = service
+            .subscribe(prepared_for(&url, secret(), &context, Some(Some(50))))
+            .await
+            .unwrap();
+        service
+            .unsubscribe(
+                &context,
+                UnsubscribeParams {
+                    name: "x".to_owned(),
+                    arguments: Arguments::new(),
+                    delivery: crate::wire::UnsubscribeDelivery {
+                        url: url.as_str().to_owned(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let second = service
+            .subscribe(prepared_for(&url, secret(), &context, Some(Some(5_000))))
+            .await
+            .unwrap();
+        assert_eq!(first.id, second.id);
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(
+            service.get(&second.id).is_some(),
+            "expired timer for the previous subscription must not drop the new one"
+        );
     }
 }

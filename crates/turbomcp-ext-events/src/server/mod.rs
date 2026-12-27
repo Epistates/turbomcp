@@ -349,12 +349,16 @@ impl EventsExtension {
             return Ok(());
         }
         // Keep the replay window and its cursors across descriptor updates;
-        // only the event's contract changes.
-        *replacement.ring.lock() = previous.ring.lock().clone();
-        self.inner.registry.lock().events.insert(
-            replacement.descriptor.name.clone(),
-            Arc::clone(&replacement),
-        );
+        // only the event's contract changes. Hold the delivery gate so a
+        // concurrent `emit` cannot append to `previous.ring` after the clone.
+        {
+            let _gate = self.inner.delivery_gate.lock().await;
+            *replacement.ring.lock() = previous.ring.lock().clone();
+            self.inner.registry.lock().events.insert(
+                replacement.descriptor.name.clone(),
+                Arc::clone(&replacement),
+            );
+        }
         self.notify_list_changed().await;
 
         let input_change = schema_change(
@@ -551,11 +555,11 @@ impl EventsExtension {
 
     async fn poll(
         &self,
-        params: PollParams,
+        mut params: PollParams,
         context: &RequestContext,
     ) -> Result<PollResult, McpError> {
         let event = self.event_for(&params.name, DeliveryMode::Poll)?;
-        validate_arguments(&event, &params.arguments)?;
+        validate_arguments(&event, &mut params.arguments)?;
         check_header_mirrors(context, &event.header_params, &params.arguments)?;
         let subscription = SubscriptionContext {
             name: params.name.clone(),
@@ -636,18 +640,18 @@ impl EventsExtension {
         self.ensure_reaper();
         let key = lease_key(subscription);
         let now = tokio::time::Instant::now();
-        let existing = self.inner.leases.lock().get(&key).is_some();
-        if existing {
-            if let Some(lease) = self.inner.leases.lock().get_mut(&key) {
+        {
+            let mut leases = self.inner.leases.lock();
+            if let Some(lease) = leases.get_mut(&key) {
                 lease.expires_at = now + self.inner.poll_lease_ttl;
+                return Ok(());
             }
-            return Ok(());
-        }
-        if self.inner.leases.lock().len() >= self.inner.max_poll_leases {
-            return Err(errors::resource_exhausted(
-                "subscriptions",
-                Some(self.inner.max_poll_leases),
-            ));
+            if leases.len() >= self.inner.max_poll_leases {
+                return Err(errors::resource_exhausted(
+                    "subscriptions",
+                    Some(self.inner.max_poll_leases),
+                ));
+            }
         }
         event.source.on_subscribe(subscription).await;
         enum Admission {
@@ -730,9 +734,9 @@ impl EventsExtension {
         request: JsonRpcRequest,
         context: RequestContext,
     ) -> Result<Value, McpError> {
-        let params: StreamParams = parse(request.params.clone().unwrap_or(Value::Null))?;
+        let mut params: StreamParams = parse_ref(request.params.as_ref())?;
         let event = self.event_for(&params.name, DeliveryMode::Push)?;
-        validate_arguments(&event, &params.arguments)?;
+        validate_arguments(&event, &mut params.arguments)?;
         check_header_mirrors(&context, &event.header_params, &params.arguments)?;
         if self.inner.push.lock().len() >= self.inner.max_push_subscriptions {
             return Err(errors::resource_exhausted(
@@ -1004,7 +1008,7 @@ impl EventsExtension {
 
     async fn subscribe(
         &self,
-        params: SubscribeParams,
+        mut params: SubscribeParams,
         context: &RequestContext,
     ) -> Result<Value, McpError> {
         let Some(webhooks) = &self.inner.webhooks else {
@@ -1021,7 +1025,7 @@ impl EventsExtension {
             ));
         }
         let event = self.event_for(&params.name, DeliveryMode::Webhook)?;
-        validate_arguments(&event, &params.arguments)?;
+        validate_arguments(&event, &mut params.arguments)?;
         check_header_mirrors(context, &event.header_params, &params.arguments)?;
         let url = parse_callback_url(&params.delivery.url, webhooks.config())?;
         let secret = crate::signature::decode_secret(&params.delivery.secret).ok_or_else(|| {
@@ -1157,13 +1161,13 @@ impl Extension for EventsExtension {
         let version = request.context.protocol_version.clone();
         let method = request.request.method.clone();
         let result: Result<Value, McpError> = match method.as_str() {
-            EVENTS_LIST => parse(request.request.params.clone().unwrap_or(Value::Null))
+            EVENTS_LIST => parse_opt(request.request.params.as_ref())
                 .and_then(|params| self.list(params))
                 .and_then(to_value),
             EVENTS_POLL => {
                 let context = request.context.clone();
                 async {
-                    let params = parse(request.request.params.clone().unwrap_or(Value::Null))?;
+                    let params = parse_ref(request.request.params.as_ref())?;
                     self.poll(params, &context).await
                 }
                 .await
@@ -1182,7 +1186,7 @@ impl Extension for EventsExtension {
             EVENTS_SUBSCRIBE => {
                 let context = request.context.clone();
                 async {
-                    let params = parse(request.request.params.clone().unwrap_or(Value::Null))?;
+                    let params = parse_ref(request.request.params.as_ref())?;
                     self.subscribe(params, &context).await
                 }
                 .await
@@ -1191,7 +1195,7 @@ impl Extension for EventsExtension {
             EVENTS_UNSUBSCRIBE => {
                 let context = request.context.clone();
                 async {
-                    let params = parse(request.request.params.clone().unwrap_or(Value::Null))?;
+                    let params = parse_ref(request.request.params.as_ref())?;
                     self.unsubscribe(params, &context).await
                 }
                 .await
@@ -1550,9 +1554,18 @@ async fn send_event(peer: &Peer, id: &RequestId, event: &EventOccurrence) -> boo
     send_notification(peer, NOTIFICATIONS_EVENTS_EVENT, params).await
 }
 
-fn parse<T: DeserializeOwned>(value: Value) -> Result<T, McpError> {
-    serde_json::from_value(value)
+fn parse_ref<T: DeserializeOwned>(value: Option<&Value>) -> Result<T, McpError> {
+    let value = value.unwrap_or(&Value::Null);
+    T::deserialize(value)
         .map_err(|error| McpError::invalid_params(format!("invalid Events params: {error}")))
+}
+
+fn parse_opt<T: DeserializeOwned + Default>(value: Option<&Value>) -> Result<T, McpError> {
+    match value {
+        Some(value) => T::deserialize(value)
+            .map_err(|error| McpError::invalid_params(format!("invalid Events params: {error}"))),
+        None => Ok(T::default()),
+    }
 }
 
 fn decode_page(cursor: Option<&str>, len: usize) -> Result<usize, McpError> {
@@ -1567,15 +1580,24 @@ fn decode_page(cursor: Option<&str>, len: usize) -> Result<usize, McpError> {
     Ok(offset)
 }
 
-fn validate_arguments(event: &Arc<RegisteredEvent>, arguments: &Arguments) -> Result<(), McpError> {
+fn validate_arguments(
+    event: &Arc<RegisteredEvent>,
+    arguments: &mut Arguments,
+) -> Result<(), McpError> {
     #[cfg(feature = "schema-validation")]
     {
-        let value = Value::Object(arguments.clone());
-        if let Err(error) = event.schemas.input.validate(&value) {
-            return Err(McpError::invalid_params(format!(
+        let value = Value::Object(core::mem::take(arguments));
+        let error = event.schemas.input.validate(&value).err().map(|error| {
+            McpError::invalid_params(format!(
                 "invalid arguments for `{}`: {error}",
                 event.descriptor.name
-            )));
+            ))
+        });
+        if let Value::Object(map) = value {
+            *arguments = map;
+        }
+        if let Some(error) = error {
+            return Err(error);
         }
     }
     #[cfg(not(feature = "schema-validation"))]
@@ -1706,6 +1728,11 @@ fn additive(old: &Value, new: &Value) -> bool {
             }
             _ => return false,
         }
+    }
+    // Newly introducing `additionalProperties: false` (or any restriction not
+    // present in `old`) rejects previously valid objects.
+    if !old.contains_key("additionalProperties") && new.contains_key("additionalProperties") {
+        return false;
     }
     // A schema change is additive only when every newly required property was
     // already required: making an existing optional property mandatory would
@@ -1994,6 +2021,17 @@ mod tests {
         let new = json!({"type": "object", "properties": {
             "a": {"type": "string"}
         }, "required": ["a"]});
+        assert_eq!(schema_change(&old, &new), SchemaChange::Breaking);
+    }
+
+    #[test]
+    fn introducing_additional_properties_restriction_is_breaking() {
+        let old = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let new = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "additionalProperties": false
+        });
         assert_eq!(schema_change(&old, &new), SchemaChange::Breaking);
     }
 

@@ -170,7 +170,10 @@ impl Ring {
             });
         }
 
-        let oldest = self.entries.front().map_or(self.next_seq + 1, |e| e.seq);
+        let oldest = self
+            .entries
+            .front()
+            .map_or(self.next_seq.saturating_add(1), |e| e.seq);
         let mut truncated = seq < oldest.saturating_sub(1);
         let floor = max_age_ms.and_then(|ms| {
             let ms = i64::try_from(ms).unwrap_or(i64::MAX);
