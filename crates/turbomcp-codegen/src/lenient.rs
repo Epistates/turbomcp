@@ -195,4 +195,22 @@ mod tests {
         ));
         assert_eq!(out.matches("crate::lenient::").count(), 9);
     }
+
+    #[test]
+    fn preserves_custom_default_and_leaves_plain_u64_untouched() {
+        let out = applied(
+            r#"
+            pub struct B {
+                #[serde(default = "custom_float")]
+                pub score: ::std::option::Option<f64>,
+                #[serde(rename = "sizeBytes")]
+                pub size_bytes: u64,
+            }
+            "#,
+        );
+        assert!(out.contains("#[serde(default = \"custom_float\")]"));
+        assert!(out.contains("#[serde(with = \"crate::lenient::option_float\")]"));
+        assert!(!out.contains("default, with"));
+        assert!(!out.contains("ttl_ms"));
+    }
 }

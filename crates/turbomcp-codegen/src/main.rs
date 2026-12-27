@@ -126,7 +126,10 @@ fn write_atomic(path: &str, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
         dest.extension().and_then(|e| e.to_str()).unwrap_or("gen"),
         std::process::id()
     ));
-    std::fs::write(&tmp, contents)?;
+    if let Err(err) = std::fs::write(&tmp, contents) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(err) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
