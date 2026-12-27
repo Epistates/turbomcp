@@ -268,3 +268,135 @@ fn extension_registration_revalidates_public_resource_fields() {
         Err(AppsError::InvalidHtml(_))
     ));
 }
+
+#[test]
+fn html_doctype_rejects_missing_close_bracket_before_next_tag() {
+    assert!(matches!(
+        UiResource::html(
+            "ui://dashboard",
+            "Dashboard",
+            "<!doctype html <html><body>oops</body></html>"
+        ),
+        Err(AppsError::InvalidHtml(_))
+    ));
+}
+
+#[test]
+fn csp_and_domain_reject_header_injection_and_empty_entries() {
+    let base = || {
+        UiResource::html(
+            "ui://dashboard",
+            "Dashboard",
+            "<!doctype html><html><body>ok</body></html>",
+        )
+        .unwrap()
+    };
+
+    for bad in [
+        "",
+        "https://api.example.com; script-src 'unsafe-inline'",
+        "https://api.example.com\r\nX-Injected: 1",
+        "https://api.example.com https://evil.example",
+    ] {
+        let resource = base().with_csp(UiCsp::new().connect_domains([bad]));
+        assert!(
+            matches!(
+                AppsExtension::new().try_with_resource(resource),
+                Err(AppsError::InvalidCsp {
+                    field: "connectDomains",
+                    ..
+                })
+            ),
+            "expected CSP rejection for {bad:?}"
+        );
+    }
+
+    let valid = base().with_csp(
+        UiCsp::new()
+            .connect_domains(["https://*.example.com:8443", "wss://api.example.com"])
+            .resource_domains(["'self'"]),
+    );
+    assert!(AppsExtension::new().try_with_resource(valid).is_ok());
+
+    for bad_domain in ["", "evil.example; x", "evil.example\n"] {
+        let resource = base().with_meta(UiResourceMeta::new().with_domain(bad_domain));
+        assert!(
+            matches!(
+                AppsExtension::new().try_with_resource(resource),
+                Err(AppsError::InvalidDomain { .. })
+            ),
+            "expected domain rejection for {bad_domain:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn uppercase_ui_scheme_is_still_capability_gated() {
+    let extension = AppsExtension::new();
+    let mut resources = vec![neutral::Resource::new("UI://secret/app", "Secret")];
+    extension
+        .transform_resources(
+            &mut resources,
+            &neutral::ListParams::default(),
+            &incapable(),
+        )
+        .await
+        .unwrap();
+    assert!(resources.is_empty());
+
+    let mut templates = vec![neutral::ResourceTemplate::new(
+        "UI://secret/{id}",
+        "Secret Template",
+    )];
+    extension
+        .transform_resource_templates(
+            &mut templates,
+            &neutral::ListParams::default(),
+            &incapable(),
+        )
+        .await
+        .unwrap();
+    assert!(templates.is_empty());
+
+    let read = extension
+        .read_resource("UI://secret/app", &incapable())
+        .await
+        .expect("claimed");
+    assert!(read.is_err());
+}
+
+#[tokio::test]
+async fn malformed_visibility_fails_closed_for_unsupported_clients() {
+    let extension = AppsExtension::new();
+    let mut tools = vec![
+        tool("broken", Some(json!({ "visibility": "app" }))),
+        tool("ok", Some(json!({ "resourceUri": "ui://dashboard" }))),
+    ];
+    extension
+        .transform_tools(&mut tools, &neutral::ListParams::default(), &incapable())
+        .await
+        .unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["ok"]);
+}
+
+#[tokio::test]
+async fn strip_ui_also_removes_legacy_resource_uri_key() {
+    let extension = AppsExtension::new().strip_ui_for_unsupported(true);
+    let mut t = tool("weather", Some(json!({ "resourceUri": "ui://dashboard" })));
+    t.meta.insert(
+        turbomcp_ext_apps::LEGACY_RESOURCE_URI_META_KEY.to_owned(),
+        json!("ui://dashboard"),
+    );
+    let mut tools = vec![t];
+    extension
+        .transform_tools(&mut tools, &neutral::ListParams::default(), &incapable())
+        .await
+        .unwrap();
+    assert!(!tools[0].meta.contains_key("ui"));
+    assert!(
+        !tools[0]
+            .meta
+            .contains_key(turbomcp_ext_apps::LEGACY_RESOURCE_URI_META_KEY)
+    );
+}

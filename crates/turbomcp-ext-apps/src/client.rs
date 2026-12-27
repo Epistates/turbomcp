@@ -51,7 +51,7 @@ pub fn server_supports_apps(client: &Client) -> bool {
 /// metadata.
 pub fn tool_meta(tool: &neutral::Tool) -> Result<Option<UiToolMeta>, serde_json::Error> {
     if let Some(value) = tool.meta.get("ui") {
-        return serde_json::from_value(value.clone()).map(Some);
+        return serde::Deserialize::deserialize(value).map(Some);
     }
     Ok(tool
         .meta
@@ -76,8 +76,7 @@ pub fn resource_meta(
     resource
         .meta
         .get("ui")
-        .cloned()
-        .map(serde_json::from_value)
+        .map(serde::Deserialize::deserialize)
         .transpose()
 }
 
@@ -97,8 +96,7 @@ pub fn resource_meta_from_contents(
         _ => return Ok(None),
     };
     meta.get("ui")
-        .cloned()
-        .map(serde_json::from_value)
+        .map(serde::Deserialize::deserialize)
         .transpose()
 }
 

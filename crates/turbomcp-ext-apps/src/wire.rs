@@ -308,12 +308,75 @@ impl UiResourceMeta {
     }
 }
 
+/// Case-insensitive `ui://` scheme check for capability gating and resource
+/// ownership (RFC 3986 schemes are case-insensitive).
+pub(crate) fn is_ui_scheme(uri: &str) -> bool {
+    uri.len() >= 5 && uri.as_bytes()[..5].eq_ignore_ascii_case(b"ui://")
+}
+
 pub(crate) fn validate_ui_uri(uri: &str) -> Result<(), AppsError> {
-    if uri.starts_with("ui://") {
-        Ok(())
-    } else {
-        Err(AppsError::InvalidResourceUri(uri.to_owned()))
+    let Some(rest) = uri.strip_prefix("ui://") else {
+        return Err(AppsError::InvalidResourceUri(uri.to_owned()));
+    };
+    if rest.is_empty()
+        || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+        || rest
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.split('/').any(|seg| seg == ".."))
+    {
+        return Err(AppsError::InvalidResourceUri(uri.to_owned()));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_csp(csp: &UiCsp) -> Result<(), AppsError> {
+    for (field, entries) in [
+        ("connectDomains", csp.connect_domains.as_slice()),
+        ("resourceDomains", csp.resource_domains.as_slice()),
+        ("frameDomains", csp.frame_domains.as_slice()),
+        ("baseUriDomains", csp.base_uri_domains.as_slice()),
+    ] {
+        for entry in entries {
+            if entry.is_empty() {
+                return Err(AppsError::InvalidCsp {
+                    field,
+                    value: entry.clone(),
+                    reason: "entry must not be empty",
+                });
+            }
+            if entry
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ';')
+            {
+                return Err(AppsError::InvalidCsp {
+                    field,
+                    value: entry.clone(),
+                    reason: "entry must not contain control characters, whitespace, or `;`",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_domain(domain: &str) -> Result<(), AppsError> {
+    if domain.is_empty() {
+        return Err(AppsError::InvalidDomain {
+            value: domain.to_owned(),
+            reason: "domain must not be empty",
+        });
+    }
+    if domain
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == ';')
+    {
+        return Err(AppsError::InvalidDomain {
+            value: domain.to_owned(),
+            reason: "domain must not contain control characters, whitespace, or `;`",
+        });
+    }
+    Ok(())
 }
 
 fn is_false(value: &bool) -> bool {
