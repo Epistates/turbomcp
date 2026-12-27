@@ -607,6 +607,9 @@ async fn relay_listen(
             failures = 0;
         }
         loop {
+            if client.is_closed() {
+                return;
+            }
             failures += 1;
             tokio::time::sleep(crate::pool::backoff(failures)).await;
             if client.is_closed() {

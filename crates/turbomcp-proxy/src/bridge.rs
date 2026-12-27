@@ -270,18 +270,16 @@ impl Bridge {
         )?;
         let elicitation_id = request.elicitation_id.clone();
         if let Some(id) = &elicitation_id {
-            // Bind `elicitation_id` exclusively to this caller: refuse if an
-            // upstream attempts to collide with another caller's in-flight ID.
-            if self.inner.completions.contains_key(id) {
+            // Atomically bind `elicitation_id` exclusively to this caller:
+            // refuse if an upstream attempts to collide with another caller's
+            // in-flight ID.
+            if !try_bind_completion(&self.inner.completions, id, self.inner.handle.clone()) {
                 return Err(ClientError::Rpc(JsonRpcError {
                     code: turbomcp_core::codes::INVALID_PARAMS,
                     message: "duplicate in-flight elicitationId".into(),
                     data: None,
                 }));
             }
-            self.inner
-                .completions
-                .insert(id.clone(), self.inner.handle.clone());
         }
         request.message = self.attributed(request.message);
         let asked = self.inner.handle.elicit_url(&key, request).await;
@@ -344,6 +342,27 @@ fn full_sampling() -> neutral::SamplingCapability {
 /// its `notifications/elicitation/complete` goes. Outlives the call (the
 /// flow finishes out of band), so bounded and expiring.
 pub(crate) type Completions = moka::sync::Cache<String, ClientHandle>;
+
+/// Atomically bind `id` exclusively in `completions`, returning `false` if
+/// another caller already holds an in-flight entry for `id`.
+fn try_bind_completion<V: Clone + Send + Sync + 'static>(
+    completions: &moka::sync::Cache<String, V>,
+    id: &str,
+    value: V,
+) -> bool {
+    let mut inserted = false;
+    completions
+        .entry(id.to_owned())
+        .and_compute_with(|existing| {
+            if existing.is_some() {
+                moka::ops::compute::Op::Nop
+            } else {
+                inserted = true;
+                moka::ops::compute::Op::Put(value.clone())
+            }
+        });
+    inserted
+}
 
 /// The completions registry for one upstream connection.
 pub(crate) fn completions() -> Completions {
@@ -492,5 +511,36 @@ mod tests {
             question_digest("sample", &a),
             "domain separation by kind"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_url_elicitations_bind_id_exclusively() {
+        use super::try_bind_completion;
+        use std::sync::Arc;
+
+        let reg: moka::sync::Cache<String, usize> =
+            moka::sync::Cache::builder().max_capacity(100).build();
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for caller in 0..8usize {
+            let reg = reg.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                (caller, try_bind_completion(&reg, "shared-eid", caller))
+            }));
+        }
+        let mut winners = Vec::new();
+        for task in tasks {
+            let (caller, won) = task.await.unwrap();
+            if won {
+                winners.push(caller);
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one caller must bind the id");
+        assert_eq!(reg.get("shared-eid"), Some(winners[0]));
+        reg.invalidate("shared-eid");
+        assert!(try_bind_completion(&reg, "shared-eid", 99));
+        assert_eq!(reg.get("shared-eid"), Some(99));
     }
 }
