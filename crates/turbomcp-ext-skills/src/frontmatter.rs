@@ -28,9 +28,16 @@ pub enum FrontmatterError {
 
 /// Parse the YAML frontmatter of a `SKILL.md` into its JSON object, preserving
 /// every field the author wrote.
-pub(crate) fn parse(bytes: Vec<u8>) -> Result<Map<String, Value>, FrontmatterError> {
-    let text = String::from_utf8(bytes)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+pub(crate) fn parse(bytes: &[u8]) -> Result<Map<String, Value>, FrontmatterError> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return Err(FrontmatterError::Utf8(
+                String::from_utf8(bytes.to_vec()).expect_err("already failed str::from_utf8"),
+            ));
+        }
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let yaml = frontmatter_block(text).ok_or(FrontmatterError::Missing)?;
     let value = serde_saphyr::from_str::<StrictJson>(yaml)
         .map_err(|e| FrontmatterError::Yaml(e.to_string()))?
@@ -199,8 +206,7 @@ mod tests {
     #[test]
     fn preserves_every_field() {
         let parsed = parse(
-            b"---\nname: refunds\ndescription: Process refunds\nlicense: Apache-2.0\nmetadata:\n  team: billing\n---\n# Body\n"
-                .to_vec(),
+            b"---\nname: refunds\ndescription: Process refunds\nlicense: Apache-2.0\nmetadata:\n  team: billing\n---\n# Body\n",
         )
         .unwrap();
         assert_eq!(parsed["name"], "refunds");
@@ -210,17 +216,16 @@ mod tests {
 
     #[test]
     fn crlf_and_bom_are_accepted() {
-        let parsed = parse(
-            b"\xef\xbb\xbf---\r\nname: refunds\r\ndescription: Process refunds\r\n---\r\n".to_vec(),
-        )
-        .unwrap();
+        let parsed =
+            parse(b"\xef\xbb\xbf---\r\nname: refunds\r\ndescription: Process refunds\r\n---\r\n")
+                .unwrap();
         assert_eq!(parsed["name"], "refunds");
     }
 
     #[test]
     fn required_fields_are_enforced() {
         assert!(matches!(
-            parse(b"---\nname: refunds\n---\n".to_vec()),
+            parse(b"---\nname: refunds\n---\n"),
             Err(FrontmatterError::RequiredField("description"))
         ));
     }
@@ -228,12 +233,26 @@ mod tests {
     #[test]
     fn duplicate_and_non_string_keys_are_rejected() {
         assert!(
-            parse(b"---\nname: refunds\nname: other\ndescription: Process refunds\n---\n".to_vec())
-                .is_err()
+            parse(b"---\nname: refunds\nname: other\ndescription: Process refunds\n---\n").is_err()
         );
         assert!(
-            parse(b"---\nname: refunds\ndescription: Process refunds\n1: value\n---\n".to_vec())
-                .is_err()
+            parse(b"---\nname: refunds\ndescription: Process refunds\n1: value\n---\n").is_err()
         );
+    }
+
+    #[test]
+    fn invalid_utf8_and_non_finite_numbers_are_rejected() {
+        assert!(matches!(
+            parse(&[0xff, 0xfe]),
+            Err(FrontmatterError::Utf8(_))
+        ));
+        assert!(matches!(
+            parse(b"---\nname: refunds\ndescription: ok\nscore: .nan\n---\n"),
+            Err(FrontmatterError::Yaml(_))
+        ));
+        assert!(matches!(
+            parse(b"---\n---\n"),
+            Err(FrontmatterError::NotObject(_))
+        ));
     }
 }

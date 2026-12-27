@@ -69,7 +69,7 @@ impl Skill {
     /// Returns [`FrontmatterError`] when `bytes` has no valid Skills
     /// frontmatter.
     pub fn from_skill_md(uri: impl Into<String>, bytes: &[u8]) -> Result<Self, FrontmatterError> {
-        let frontmatter = frontmatter::parse(bytes.to_vec())?;
+        let frontmatter = frontmatter::parse(bytes)?;
         Ok(Self::new(uri, frontmatter))
     }
 }

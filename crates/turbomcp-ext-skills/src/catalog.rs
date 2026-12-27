@@ -253,7 +253,10 @@ impl SkillCatalog {
         skill_limits: SkillLimits,
     ) -> Result<Self, CatalogError> {
         let root = root.as_ref();
-        let root_is_skill = root.join("SKILL.md").is_file();
+        // Use symlink_metadata so a symlinked root/SKILL.md matches `walk()`,
+        // which skips symlinks rather than following them.
+        let root_is_skill =
+            std::fs::symlink_metadata(root.join("SKILL.md")).is_ok_and(|meta| meta.is_file());
         let root_name = root
             .file_name()
             .and_then(|name| name.to_str())
@@ -267,6 +270,7 @@ impl SkillCatalog {
             root,
             max_files,
             max_depth,
+            skill_limits.max_bytes,
             0,
             &mut raw_files,
             &mut raw_dirs,
@@ -285,9 +289,20 @@ impl SkillCatalog {
         };
 
         let mut files = BTreeMap::new();
-        for (relative, bytes) in &raw_files {
-            let uri = uri_for(relative);
-            files.insert(uri.clone(), CatalogFile::inferred(uri, bytes.clone()));
+        let mut skill_md_entries = Vec::new();
+        for (relative, bytes) in raw_files {
+            let uri = uri_for(&relative);
+            if let Some(prefix) = relative.strip_suffix("SKILL.md") {
+                let skill_dir = match prefix.strip_suffix('/') {
+                    Some(dir) => Some(dir.to_owned()),
+                    None if prefix.is_empty() => Some(String::new()),
+                    None => None,
+                };
+                if let Some(skill_dir) = skill_dir {
+                    skill_md_entries.push((skill_dir, uri.clone()));
+                }
+            }
+            files.insert(uri.clone(), CatalogFile::inferred(uri, bytes));
         }
         let mut directories = BTreeMap::new();
         for relative in &raw_dirs {
@@ -305,23 +320,9 @@ impl SkillCatalog {
         }
 
         let mut skills = Vec::new();
-        for relative in raw_files.keys() {
-            let Some(prefix) = relative.strip_suffix("SKILL.md") else {
-                continue;
-            };
-            let skill_dir = match prefix.strip_suffix('/') {
-                Some(dir) => dir,
-                None if prefix.is_empty() => "",
-                None => continue,
-            };
-            let skill_md_relative = if skill_dir.is_empty() {
-                "SKILL.md".to_owned()
-            } else {
-                format!("{skill_dir}/SKILL.md")
-            };
-            let path = root.join(skill_dir);
-            let uri = uri_for(&skill_md_relative);
-            let frontmatter = frontmatter::parse(raw_files[relative].clone())
+        for (skill_dir, uri) in skill_md_entries {
+            let path = root.join(&skill_dir);
+            let frontmatter = frontmatter::parse(&files[&uri].bytes)
                 .map_err(|source| CatalogError::Frontmatter { path, source })?;
             let name = frontmatter
                 .get("name")
@@ -335,7 +336,7 @@ impl SkillCatalog {
                     format!("{root_name}/{skill_dir}")
                 }
             } else {
-                skill_dir.to_owned()
+                skill_dir
             };
             let segment = skill_path.rsplit('/').next().unwrap_or(&skill_path);
             if name != segment {
@@ -345,16 +346,7 @@ impl SkillCatalog {
                     segment: segment.to_owned(),
                 });
             }
-            let mut manifest = Vec::new();
-            for (file_uri, file) in &files {
-                if file_in_skill(file_uri, &uri) {
-                    manifest.push(SkillResource {
-                        uri: file_uri.clone(),
-                        digest: file.digest(),
-                        size: file.bytes.len() as u64,
-                    });
-                }
-            }
+            let manifest = build_manifest_for(&files, &uri);
             check_skill_limits(&uri, &manifest, skill_limits)?;
             skills.push(Skill::new(uri, frontmatter).with_resources(manifest));
         }
@@ -457,6 +449,9 @@ impl SkillCatalog {
             let Some(root) = skill.uri.strip_suffix("/SKILL.md") else {
                 return Err(CatalogError::SkillUri(skill.uri.clone()));
             };
+            if !is_safe_uri(&skill.uri) {
+                return Err(CatalogError::SkillUri(skill.uri.clone()));
+            }
             let segment = root.rsplit('/').next().unwrap_or(root);
             if name != segment {
                 return Err(CatalogError::NameMismatch {
@@ -468,7 +463,7 @@ impl SkillCatalog {
             let Some(skill_md) = self.files.get(&skill.uri) else {
                 return Err(CatalogError::MissingSkillMd(skill.uri.clone()));
             };
-            let served = frontmatter::parse(skill_md.bytes.clone()).map_err(|source| {
+            let served = frontmatter::parse(&skill_md.bytes).map_err(|source| {
                 CatalogError::Frontmatter {
                     path: PathBuf::from(&skill.uri),
                     source,
@@ -478,12 +473,20 @@ impl SkillCatalog {
                 return Err(CatalogError::FrontmatterMismatch(skill.uri.clone()));
             }
             if let SkillResources::Manifest(resources) = &skill.resources {
-                let expected: BTreeSet<&str> = self
-                    .files
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|uri| file_in_skill(uri, &skill.uri))
-                    .collect();
+                let prefix = skill_prefix(&skill.uri);
+                let expected: BTreeSet<&str> = match &prefix {
+                    Some(prefix) => self
+                        .files
+                        .range::<str, _>((
+                            std::ops::Bound::Included(prefix.as_str()),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .map(|(uri, _)| uri.as_str())
+                        .take_while(|uri| uri.starts_with(prefix.as_str()))
+                        .filter(|uri| uri.len() > prefix.len())
+                        .collect(),
+                    None => BTreeSet::new(),
+                };
                 let mut actual = BTreeSet::new();
                 for resource in resources {
                     let Some(file) = self.files.get(&resource.uri) else {
@@ -630,9 +633,15 @@ impl SkillCatalogBuilder {
     /// manifests, and configured skill-limit violations.
     pub fn build(mut self) -> Result<SkillCatalog, CatalogError> {
         for uri in self.files.keys() {
+            if !is_safe_uri(uri) {
+                return Err(CatalogError::SkillUri(uri.clone()));
+            }
             add_directory_ancestors(&mut self.directories, uri);
         }
         for uri in self.directories.keys().cloned().collect::<Vec<_>>() {
+            if !is_safe_uri(&uri) {
+                return Err(CatalogError::SkillUri(uri));
+            }
             add_directory_ancestors(&mut self.directories, &uri);
         }
         let mut skills = std::mem::take(&mut self.skills);
@@ -640,16 +649,7 @@ impl SkillCatalogBuilder {
             if let SkillResources::Manifest(resources) = &skill.resources
                 && resources.is_empty()
             {
-                let mut manifest = Vec::new();
-                for (uri, file) in &self.files {
-                    if file_in_skill(uri, &skill.uri) {
-                        manifest.push(SkillResource {
-                            uri: uri.clone(),
-                            digest: file.digest(),
-                            size: file.bytes.len() as u64,
-                        });
-                    }
-                }
+                let manifest = build_manifest_for(&self.files, &skill.uri);
                 skill.resources = SkillResources::Manifest(manifest);
             }
             if let SkillResources::Manifest(resources) = &skill.resources {
@@ -671,12 +671,13 @@ impl SkillCatalogBuilder {
 /// SHA-256 digest in the extension's `sha256:<hex>` form.
 #[must_use]
 pub fn digest_of(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(7 + digest.len() * 2);
     out.push_str("sha256:");
     for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
 }
@@ -747,20 +748,98 @@ fn add_directory_ancestors(directories: &mut BTreeMap<String, DirectoryEntry>, u
     }
 }
 
-fn file_in_skill(file_uri: &str, skill_md_uri: &str) -> bool {
-    let Some(root) = skill_md_uri.strip_suffix("/SKILL.md") else {
+fn is_safe_uri(uri: &str) -> bool {
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
-    };
-    file_uri
-        .strip_prefix(root)
-        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    }
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rest = path
+        .split_once("://")
+        .map_or(path, |(_, remainder)| remainder);
+    !rest
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
 }
 
+fn skill_prefix(skill_md_uri: &str) -> Option<String> {
+    let root = skill_md_uri.strip_suffix("/SKILL.md")?;
+    let mut prefix = String::with_capacity(root.len() + 1);
+    prefix.push_str(root);
+    prefix.push('/');
+    Some(prefix)
+}
+
+fn build_manifest_for(
+    files: &BTreeMap<String, CatalogFile>,
+    skill_md_uri: &str,
+) -> Vec<SkillResource> {
+    let Some(prefix) = skill_prefix(skill_md_uri) else {
+        return Vec::new();
+    };
+    let mut manifest = Vec::new();
+    for (file_uri, file) in files.range::<str, _>((
+        std::ops::Bound::Included(prefix.as_str()),
+        std::ops::Bound::Unbounded,
+    )) {
+        if !file_uri.starts_with(prefix.as_str()) {
+            break;
+        }
+        if file_uri.len() > prefix.len() {
+            manifest.push(SkillResource {
+                uri: file_uri.clone(),
+                digest: file.digest(),
+                size: file.bytes.len() as u64,
+            });
+        }
+    }
+    manifest
+}
+
+fn read_file_bounded(
+    path: &Path,
+    relative: &str,
+    max_file_bytes: u64,
+) -> Result<Vec<u8>, CatalogError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(CatalogError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("`{relative}` is not a regular file"),
+        )));
+    }
+    if max_file_bytes < u64::MAX && meta.len() > max_file_bytes {
+        return Err(CatalogError::SkillLimit {
+            skill: relative.to_owned(),
+            limit: max_file_bytes,
+            what: "bytes",
+        });
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    let read_cap = if max_file_bytes < u64::MAX {
+        max_file_bytes.saturating_add(1)
+    } else {
+        u64::MAX
+    };
+    file.take(read_cap).read_to_end(&mut bytes)?;
+    if max_file_bytes < u64::MAX && bytes.len() as u64 > max_file_bytes {
+        return Err(CatalogError::SkillLimit {
+            skill: relative.to_owned(),
+            limit: max_file_bytes,
+            what: "bytes",
+        });
+    }
+    Ok(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk(
     root: &Path,
     dir: &Path,
     max_files: usize,
     max_depth: usize,
+    max_file_bytes: u64,
     depth: usize,
     files: &mut BTreeMap<String, Vec<u8>>,
     dirs: &mut BTreeSet<String>,
@@ -787,7 +866,16 @@ fn walk(
             .join("/");
         if file_type.is_dir() {
             dirs.insert(relative.clone());
-            walk(root, &path, max_files, max_depth, depth + 1, files, dirs)?;
+            walk(
+                root,
+                &path,
+                max_files,
+                max_depth,
+                max_file_bytes,
+                depth + 1,
+                files,
+                dirs,
+            )?;
         } else if file_type.is_file() {
             if files.len() >= max_files {
                 return Err(CatalogError::Limit {
@@ -795,7 +883,10 @@ fn walk(
                     what: "files",
                 });
             }
-            files.insert(relative, std::fs::read(path)?);
+            files.insert(
+                relative.clone(),
+                read_file_bounded(&path, &relative, max_file_bytes)?,
+            );
         }
     }
     Ok(())

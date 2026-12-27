@@ -204,3 +204,16 @@ async fn resource_reads_cover_files_but_not_unrelated_schemes() {
     assert_eq!(extension.id(), EXTENSION_ID);
     assert!(extension.contributes_resources());
 }
+
+#[tokio::test]
+async fn uppercase_skill_scheme_is_claimed() {
+    let extension = SkillsExtension::new(catalog());
+    let context = RequestContext::default();
+    assert!(
+        extension
+            .read_resource("SKILL://refunds/missing.md", &context)
+            .await
+            .expect("claimed")
+            .is_err()
+    );
+}
