@@ -59,7 +59,7 @@ pub struct Target {
     pub env: Vec<String>,
 
     /// Give up on a request after this many seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
 
     /// The server: an `http(s)://` or `ws(s)://` URL, or a command and its
@@ -258,20 +258,36 @@ impl Target {
         if let Some(token) = &self.bearer {
             auth = OutboundAuth::bearer(token.clone());
         } else if self.bearer_stdin {
+            const MAX_BEARER_BYTES: u64 = 16 * 1024;
             use std::io::Read as _;
             let mut buf = String::new();
             std::io::stdin()
-                .take(16 * 1024)
+                .take(MAX_BEARER_BYTES + 1)
                 .read_to_string(&mut buf)
                 .context("reading bearer token from stdin")?;
+            if buf.len() as u64 > MAX_BEARER_BYTES {
+                bail!("`--bearer-stdin` exceeds the {MAX_BEARER_BYTES} byte limit");
+            }
             let token = buf.trim().to_owned();
             if token.is_empty() {
                 bail!("`--bearer-stdin` received an empty token");
             }
             auth = OutboundAuth::bearer(token);
         } else if let Some(path) = &self.bearer_file {
-            let text = std::fs::read_to_string(path)
+            const MAX_BEARER_BYTES: u64 = 16 * 1024;
+            use std::io::Read as _;
+            let file = std::fs::File::open(path)
                 .with_context(|| format!("reading bearer token from {}", path.display()))?;
+            let mut text = String::new();
+            file.take(MAX_BEARER_BYTES + 1)
+                .read_to_string(&mut text)
+                .with_context(|| format!("reading bearer token from {}", path.display()))?;
+            if text.len() as u64 > MAX_BEARER_BYTES {
+                bail!(
+                    "`--bearer-file` {} exceeds the {MAX_BEARER_BYTES} byte limit",
+                    path.display()
+                );
+            }
             let token = text.trim().to_owned();
             if token.is_empty() {
                 bail!("`--bearer-file` {} is empty", path.display());
@@ -476,6 +492,25 @@ mod tests {
         assert!(
             target(&["--env", "A=b", "https://mcp.example.com/mcp"])
                 .upstream_with(None, here)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn oversized_bearer_file_and_zero_timeout_are_rejected() {
+        let path =
+            std::env::temp_dir().join(format!("turbomcp-cli-bearer-{}.txt", std::process::id()));
+        std::fs::write(&path, "t".repeat(16 * 1024 + 1)).unwrap();
+        let path_str = path.to_string_lossy();
+        let err = target(&["--bearer-file", &path_str, "https://mcp.example.com/mcp"])
+            .upstream_with(None, none)
+            .err()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+
+        assert!(
+            Line::try_parse_from(["turbomcp", "--timeout", "0", "https://mcp.example.com/mcp"])
                 .is_err()
         );
     }

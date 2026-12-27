@@ -163,16 +163,21 @@ fn front_door(args: &ProxyArgs, requested: SocketAddr) -> Result<()> {
         }
         return Ok(());
     };
-    if jwks
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        && !args.insecure
-        && !is_loopback_url(jwks)
-    {
-        bail!(
-            "--auth-jwks `{jwks}` is plain HTTP: whoever is on the path could hand the gateway \
-             their own keys (use https, or --insecure)"
-        );
+    let jwks_uri: http::Uri = jwks
+        .parse()
+        .with_context(|| format!("--auth-jwks `{jwks}` is not a valid URL"))?;
+    match jwks_uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") => {}
+        Some(s) if s.eq_ignore_ascii_case("http") && (args.insecure || is_loopback_url(jwks)) => {}
+        Some(s) if s.eq_ignore_ascii_case("http") => {
+            bail!(
+                "--auth-jwks `{jwks}` is plain HTTP: whoever is on the path could hand the gateway \
+                 their own keys (use https, or --insecure)"
+            );
+        }
+        _ => bail!(
+            "--auth-jwks `{jwks}` must be an https:// URL (or http:// on loopback / with --insecure)"
+        ),
     }
     if let Some(audience) = &args.auth_audience {
         let parsed: http::Uri = audience
@@ -586,4 +591,45 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
     // Each stdio upstream gets the spec's shutdown, whatever ended serving.
     futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown())).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: ProxyArgs,
+    }
+
+    fn parse(extra: &[&str]) -> ProxyArgs {
+        let mut argv = vec!["turbomcp", "--config", "c.json", "--http", "127.0.0.1:0"];
+        argv.extend_from_slice(extra);
+        Line::try_parse_from(argv).unwrap().args
+    }
+
+    #[test]
+    fn front_door_validates_jwks_scheme() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let with_jwks = |url: &str, insecure: bool| {
+            let mut extra = vec![
+                "--auth-issuer",
+                "https://issuer.example",
+                "--auth-jwks",
+                url,
+            ];
+            if insecure {
+                extra.push("--insecure");
+            }
+            parse(&extra)
+        };
+        assert!(front_door(&with_jwks("https://issuer.example/jwks", false), addr).is_ok());
+        assert!(front_door(&with_jwks("http://127.0.0.1:8080/jwks", false), addr).is_ok());
+        assert!(front_door(&with_jwks("http://issuer.example/jwks", false), addr).is_err());
+        assert!(front_door(&with_jwks("http://issuer.example/jwks", true), addr).is_ok());
+        assert!(front_door(&with_jwks("file:///etc/passwd", true), addr).is_err());
+        assert!(front_door(&with_jwks("ftp://issuer.example/jwks", false), addr).is_err());
+    }
 }
