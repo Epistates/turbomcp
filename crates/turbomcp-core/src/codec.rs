@@ -92,6 +92,13 @@ pub trait Codec: Send + Sync + 'static {
 /// The [`InvalidFrame`] describing the error response this frame is owed.
 pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessage, InvalidFrame> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    decode_message_no_bom(codec, bytes)
+}
+
+fn decode_message_no_bom<C: Codec>(
+    codec: &C,
+    bytes: &[u8],
+) -> Result<JsonRpcMessage, InvalidFrame> {
     match codec.decode::<JsonRpcMessage>(bytes) {
         Ok(msg) => Ok(msg),
         Err(first) => match codec.decode::<ClassifiedFrame>(bytes) {
@@ -110,6 +117,101 @@ pub fn decode_message<C: Codec>(codec: &C, bytes: &[u8]) -> Result<JsonRpcMessag
     }
 }
 
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn trim_json_ws_start(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if is_json_ws(b) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_json_ws_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_last() {
+        if is_json_ws(b) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Split a top-level JSON array into raw element slices without constructing a
+/// DOM or re-encoding members, preserving duplicate keys and raw escapes for
+/// [`decode_message_no_bom`].
+fn split_json_array(bytes: &[u8]) -> Result<alloc::vec::Vec<&[u8]>, &'static str> {
+    let trimmed = trim_json_ws_end(trim_json_ws_start(bytes));
+    let Some(inner) = trimmed.strip_prefix(b"[") else {
+        return Err("expected array");
+    };
+    let Some(inner) = inner.strip_suffix(b"]") else {
+        return Err("unterminated batch array");
+    };
+    let inner = trim_json_ws_end(trim_json_ws_start(inner));
+    if inner.is_empty() {
+        return Ok(alloc::vec::Vec::new());
+    }
+
+    let mut members = alloc::vec::Vec::new();
+    let mut stack = alloc::vec::Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+    let mut elem_start = 0usize;
+
+    for (i, &b) in inner.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => stack.push(b),
+            b'}' => {
+                if stack.pop() != Some(b'{') {
+                    return Err("mismatched closing brace in batch");
+                }
+            }
+            b']' => {
+                if stack.pop() != Some(b'[') {
+                    return Err("mismatched closing bracket in batch");
+                }
+            }
+            b',' if stack.is_empty() => {
+                let slice = trim_json_ws_end(trim_json_ws_start(&inner[elem_start..i]));
+                if slice.is_empty() {
+                    return Err("empty member in batch");
+                }
+                members.push(slice);
+                elem_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if in_string || !stack.is_empty() {
+        return Err("unterminated batch array");
+    }
+    let last = trim_json_ws_end(trim_json_ws_start(&inner[elem_start..]));
+    if last.is_empty() {
+        return Err("trailing comma in batch");
+    }
+    members.push(last);
+    Ok(members)
+}
+
 /// Decode `bytes` as a JSON-RPC batch, one result per member, or `None` when
 /// `bytes` isn't a JSON array (decode it with [`decode_message`]).
 ///
@@ -124,10 +226,10 @@ pub fn decode_batch<C: Codec>(
     bytes: &[u8],
 ) -> Option<alloc::vec::Vec<Result<JsonRpcMessage, InvalidFrame>>> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    if bytes.trim_ascii_start().first() != Some(&b'[') {
+    if trim_json_ws_start(bytes).first() != Some(&b'[') {
         return None;
     }
-    let members = match codec.decode::<alloc::vec::Vec<serde_json::Value>>(bytes) {
+    let members = match split_json_array(bytes) {
         Ok(members) => members,
         Err(error) => return Some(alloc::vec![Err(InvalidFrame::unparseable(error))]),
     };
@@ -139,15 +241,17 @@ pub fn decode_batch<C: Codec>(
             message: "Invalid Request: an empty batch".into(),
         })]);
     }
-    Some(
-        members
-            .iter()
-            .map(|member| match codec.encode(member) {
-                Ok(encoded) => decode_message(codec, &encoded),
-                Err(error) => Err(InvalidFrame::unparseable(error)),
-            })
-            .collect(),
-    )
+    let mut results = alloc::vec::Vec::with_capacity(members.len());
+    for member in members {
+        let decoded = decode_message_no_bom(codec, member);
+        if let Err(err) = &decoded
+            && err.code == crate::codes::PARSE_ERROR
+        {
+            return Some(alloc::vec![Err(err.clone())]);
+        }
+        results.push(decoded);
+    }
+    Some(results)
 }
 
 /// Lightweight single-pass classifier for a frame that failed
@@ -213,19 +317,111 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                         self,
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
+                        enum ArbNumKey {
+                            Number,
+                            Other,
+                        }
+                        impl<'de> serde::Deserialize<'de> for ArbNumKey {
+                            fn deserialize<D: serde::Deserializer<'de>>(
+                                deserializer: D,
+                            ) -> Result<Self, D::Error> {
+                                struct K;
+                                impl Visitor<'_> for K {
+                                    type Value = ArbNumKey;
+                                    fn expecting(
+                                        &self,
+                                        f: &mut core::fmt::Formatter<'_>,
+                                    ) -> core::fmt::Result {
+                                        f.write_str("a field name")
+                                    }
+                                    fn visit_str<E>(self, key: &str) -> Result<Self::Value, E> {
+                                        Ok(if key == "$serde_json::private::Number" {
+                                            ArbNumKey::Number
+                                        } else {
+                                            ArbNumKey::Other
+                                        })
+                                    }
+                                }
+                                deserializer.deserialize_identifier(K)
+                            }
+                        }
+
+                        struct MaybeString(Option<String>);
+                        impl<'de> serde::Deserialize<'de> for MaybeString {
+                            fn deserialize<D: serde::Deserializer<'de>>(
+                                deserializer: D,
+                            ) -> Result<Self, D::Error> {
+                                struct S;
+                                impl<'de> Visitor<'de> for S {
+                                    type Value = MaybeString;
+                                    fn expecting(
+                                        &self,
+                                        f: &mut core::fmt::Formatter<'_>,
+                                    ) -> core::fmt::Result {
+                                        f.write_str("any valid JSON value")
+                                    }
+                                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(None))
+                                    }
+                                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(None))
+                                    }
+                                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(None))
+                                    }
+                                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(None))
+                                    }
+                                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(None))
+                                    }
+                                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(None))
+                                    }
+                                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(Some(v.into())))
+                                    }
+                                    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                                        Ok(MaybeString(Some(v)))
+                                    }
+                                    fn visit_seq<A: SeqAccess<'de>>(
+                                        self,
+                                        mut seq: A,
+                                    ) -> Result<Self::Value, A::Error>
+                                    {
+                                        while seq.next_element::<ValidatedIgnored>()?.is_some() {}
+                                        Ok(MaybeString(None))
+                                    }
+                                    fn visit_map<A: MapAccess<'de>>(
+                                        self,
+                                        mut map: A,
+                                    ) -> Result<Self::Value, A::Error>
+                                    {
+                                        while let Some(ValidatedIgnored) =
+                                            map.next_key::<ValidatedIgnored>()?
+                                        {
+                                            let _ = map.next_value::<ValidatedIgnored>()?;
+                                        }
+                                        Ok(MaybeString(None))
+                                    }
+                                }
+                                deserializer.deserialize_any(S)
+                            }
+                        }
+
                         let mut arb_num: Option<String> = None;
                         let mut count = 0usize;
-                        while let Some(k) = map.next_key::<String>()? {
+                        while let Some(k) = map.next_key::<ArbNumKey>()? {
                             count += 1;
-                            if count == 1 && k == "$serde_json::private::Number" {
-                                arb_num = Some(map.next_value::<String>()?);
+                            if count == 1 && matches!(k, ArbNumKey::Number) {
+                                arb_num = map.next_value::<MaybeString>()?.0;
                             } else {
                                 arb_num = None;
                                 map.next_value::<ValidatedIgnored>()?;
                             }
                         }
                         let id = arb_num
-                            .and_then(|s| s.parse::<i64>().ok())
+                            .and_then(|s| crate::jsonrpc::parse_json_i64(&s))
                             .map(crate::RequestId::Number);
                         Ok(MaybeRequestId(id))
                     }
@@ -290,13 +486,45 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                 })
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                enum FrameKey {
+                    Id,
+                    Method,
+                    ResultOrError,
+                    Other,
+                }
+                impl<'de> serde::Deserialize<'de> for FrameKey {
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> Result<Self, D::Error> {
+                        struct K;
+                        impl Visitor<'_> for K {
+                            type Value = FrameKey;
+                            fn expecting(
+                                &self,
+                                f: &mut core::fmt::Formatter<'_>,
+                            ) -> core::fmt::Result {
+                                f.write_str("a field name")
+                            }
+                            fn visit_str<E>(self, key: &str) -> Result<Self::Value, E> {
+                                Ok(match key {
+                                    "id" => FrameKey::Id,
+                                    "method" => FrameKey::Method,
+                                    "result" | "error" => FrameKey::ResultOrError,
+                                    _ => FrameKey::Other,
+                                })
+                            }
+                        }
+                        deserializer.deserialize_identifier(K)
+                    }
+                }
+
                 let mut id: Option<crate::RequestId> = None;
                 let mut id_count = 0u8;
                 let mut has_method = false;
                 let mut has_result_or_error = false;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "id" => {
+                while let Some(key) = map.next_key::<FrameKey>()? {
+                    match key {
+                        FrameKey::Id => {
                             id_count = id_count.saturating_add(1);
                             let parsed = map.next_value::<MaybeRequestId>()?.0;
                             if id_count == 1 {
@@ -305,15 +533,15 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                                 id = None;
                             }
                         }
-                        "method" => {
+                        FrameKey::Method => {
                             has_method = true;
                             map.next_value::<ValidatedIgnored>()?;
                         }
-                        "result" | "error" => {
+                        FrameKey::ResultOrError => {
                             has_result_or_error = true;
                             map.next_value::<ValidatedIgnored>()?;
                         }
-                        _ => {
+                        FrameKey::Other => {
                             map.next_value::<ValidatedIgnored>()?;
                         }
                     }
@@ -688,6 +916,50 @@ mod tests {
             broken[0].as_ref().unwrap_err().code,
             crate::codes::PARSE_ERROR
         );
+    }
+
+    #[test]
+    fn batch_refuses_duplicate_keys_trailing_commas_and_syntax_errors() {
+        let dup = br#"[{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}]"#;
+        let members = decode_batch(&SerdeJsonCodec, dup).expect("batch");
+        assert_eq!(members.len(), 1);
+        let refused = members[0].as_ref().unwrap_err();
+        assert_eq!(refused.code, crate::codes::INVALID_REQUEST);
+        assert_eq!(refused.id, None);
+
+        for bad in [
+            &br#"[{"jsonrpc":"2.0","id":1,"method":"ping"},]"#[..],
+            &br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}] junk"#[..],
+            &br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}, {bad}]"#[..],
+            &br#"[{"jsonrpc":"2.0","id":1,"method":"ping"} {"jsonrpc":"2.0","id":2,"method":"ping"}]"#[..],
+            b"[\xEF\xBB\xBF{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]",
+            &br#"[,{"jsonrpc":"2.0","id":1,"method":"ping"}]"#[..],
+        ] {
+            let out = decode_batch(&SerdeJsonCodec, bad).expect("batch");
+            assert_eq!(out.len(), 1, "{:?}", String::from_utf8_lossy(bad));
+            assert_eq!(
+                out[0].as_ref().unwrap_err().code,
+                crate::codes::PARSE_ERROR,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // Form feed is not RFC 8259 whitespace.
+        assert!(decode_batch(&SerdeJsonCodec, b"\x0c[]").is_none());
+    }
+
+    #[test]
+    fn bogus_arbitrary_precision_id_is_invalid_request_not_parse_error() {
+        for frame in [
+            br#"{"jsonrpc":"2.0","id":{"$serde_json::private::Number":123},"method":"ping"}"#
+                .as_slice(),
+            br#"{"jsonrpc":"2.0","id":{"$serde_json::private::Number":"+7"},"method":"ping"}"#
+                .as_slice(),
+        ] {
+            let refused = decode_message(&SerdeJsonCodec, frame).unwrap_err();
+            assert_eq!(refused.code, crate::codes::INVALID_REQUEST);
+            assert_eq!(refused.id, None);
+        }
     }
 
     #[test]

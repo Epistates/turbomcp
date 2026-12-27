@@ -268,11 +268,18 @@ impl Extensions {
         if other_entries.is_empty() {
             return;
         }
-        if self.entries.is_none() {
+        let Some(self_entries) = &mut self.entries else {
             self.entries = Some(Arc::clone(other_entries));
             return;
+        };
+        if Arc::ptr_eq(self_entries, other_entries) {
+            return;
         }
-        let entries = Arc::make_mut(self.entries.get_or_insert_with(|| Arc::new(Vec::new())));
+        if self_entries.is_empty() {
+            *self_entries = Arc::clone(other_entries);
+            return;
+        }
+        let entries = Arc::make_mut(self_entries);
         for (key, value) in other_entries.iter() {
             if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
                 *slot = Arc::clone(value);

@@ -202,8 +202,8 @@ fn expansion_impl(schema: &Value) -> u64 {
     let mut ids: BTreeMap<Base, &Value> = BTreeMap::new();
     // Anchors per resource, keyed by the resource's base and then the name.
     let mut anchors: BTreeMap<Base, BTreeMap<&str, &Value>> = BTreeMap::new();
-    let mut any_anchors: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    let mut recursive_anchors: Vec<&Value> = Vec::new();
+    let mut any_anchors: BTreeMap<&str, Vec<(&Value, Base)>> = BTreeMap::new();
+    let mut recursive_anchors: Vec<(&Value, Base)> = Vec::new();
     // Each `$id`-bearing value's resolved base, worked out once, here, from
     // its place in the document, which is where a schema's base comes from.
     let mut bases: BTreeMap<usize, Base> = BTreeMap::new();
@@ -219,11 +219,13 @@ fn expansion_impl(schema: &Value) -> u64 {
                     if resolved_bytes > MAX_RESOLVED_ID_BYTES {
                         return u64::MAX;
                     }
-                    let resolved = Base::from(resolved.as_ref());
-                    ids.entry(Rc::clone(&resolved)).or_insert(value);
-                    ids.entry(Base::from(raw_id.as_str())).or_insert(value);
-                    bases.insert(address(value), Rc::clone(&resolved));
-                    resolved
+                    let resolved_base = Base::from(resolved.as_ref());
+                    ids.entry(Rc::clone(&resolved_base)).or_insert(value);
+                    if resolved.as_ref() != raw_id.as_str() {
+                        ids.entry(Base::from(raw_id.as_str())).or_insert(value);
+                    }
+                    bases.insert(address(value), Rc::clone(&resolved_base));
+                    resolved_base
                 } else {
                     base
                 };
@@ -236,11 +238,14 @@ fn expansion_impl(schema: &Value) -> u64 {
                             .or_default()
                             .entry(name.as_str())
                             .or_insert(value);
-                        any_anchors.entry(name.as_str()).or_default().push(value);
+                        any_anchors
+                            .entry(name.as_str())
+                            .or_default()
+                            .push((value, Rc::clone(&current_base)));
                     }
                 }
                 if map.get("$recursiveAnchor").and_then(Value::as_bool) == Some(true) {
-                    recursive_anchors.push(value);
+                    recursive_anchors.push((value, Rc::clone(&current_base)));
                 }
                 for child in map.values() {
                     stack.push((child, Rc::clone(&current_base)));
@@ -274,8 +279,8 @@ struct Sizer<'a> {
     root: &'a Value,
     ids: BTreeMap<Base, &'a Value>,
     anchors: BTreeMap<Base, BTreeMap<&'a str, &'a Value>>,
-    any_anchors: BTreeMap<&'a str, Vec<&'a Value>>,
-    recursive_anchors: Vec<&'a Value>,
+    any_anchors: BTreeMap<&'a str, Vec<(&'a Value, Base)>>,
+    recursive_anchors: Vec<(&'a Value, Base)>,
     bases: BTreeMap<usize, Base>,
     /// Bytes of URIs resolved so far, both passes together.
     resolved_bytes: usize,
@@ -326,8 +331,10 @@ impl<'a> Sizer<'a> {
                         if matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef")
                             && let Value::String(reference) = child
                         {
-                            for target in sizer.resolve_all(&current_base, key, reference) {
-                                children.push((target, Rc::clone(&current_base)));
+                            for (target, target_base) in
+                                sizer.resolve_all(&current_base, key, reference)
+                            {
+                                children.push((target, target_base));
                             }
                         }
                     }
@@ -416,17 +423,23 @@ impl<'a> Sizer<'a> {
     }
 
     /// Resolve every local target a `$ref`, `$dynamicRef`, or `$recursiveRef`
-    /// could resolve to, including scoped `$anchor`s and relative `$id`s.
+    /// could resolve to, paired with the target's enclosing resource base URI,
+    /// including scoped `$anchor`s and relative `$id`s.
     fn resolve_all(
         &mut self,
-        current_base: &str,
+        current_base: &Base,
         keyword: &str,
         reference: &str,
-    ) -> Vec<&'a Value> {
+    ) -> Vec<(&'a Value, Base)> {
         if keyword == "$recursiveRef" && reference == "#" {
             let mut out = self.recursive_anchors.clone();
             if out.is_empty() {
-                out.push(self.root);
+                let root_base = self
+                    .bases
+                    .get(&address(self.root))
+                    .cloned()
+                    .unwrap_or_else(|| Base::from(""));
+                out.push((self.root, root_base));
             }
             return out;
         }
@@ -434,7 +447,7 @@ impl<'a> Sizer<'a> {
             Some((base, fragment)) => {
                 if base.is_empty() {
                     let node = self.ids.get(current_base).copied().unwrap_or(self.root);
-                    (Cow::Borrowed(current_base), node, fragment)
+                    (Rc::clone(current_base), node, fragment)
                 } else {
                     let Some(resolved) = self.charged(resolve_id(current_base, base)) else {
                         return Vec::new();
@@ -446,7 +459,12 @@ impl<'a> Sizer<'a> {
                     else {
                         return Vec::new();
                     };
-                    (resolved, node, fragment)
+                    let node_base = self
+                        .bases
+                        .get(&address(node))
+                        .cloned()
+                        .unwrap_or_else(|| Base::from(resolved.as_ref()));
+                    (node_base, node, fragment)
                 }
             }
             None => {
@@ -458,6 +476,14 @@ impl<'a> Sizer<'a> {
                     .get(resolved.as_ref())
                     .or_else(|| self.ids.get(reference))
                     .copied()
+                    .map(|node| {
+                        let node_base = self
+                            .bases
+                            .get(&address(node))
+                            .cloned()
+                            .unwrap_or_else(|| Base::from(resolved.as_ref()));
+                        (node, node_base)
+                    })
                     .into_iter()
                     .collect();
             }
@@ -470,19 +496,20 @@ impl<'a> Sizer<'a> {
             }
             if let Some(&target) = self
                 .anchors
-                .get(base_uri.as_ref())
+                .get(&base_uri)
                 .and_then(|named| named.get(fragment))
             {
-                return vec![target];
+                return vec![(target, base_uri)];
             }
             return self
                 .any_anchors
                 .get(fragment)
-                .and_then(|v| v.first().copied())
+                .and_then(|v| v.first().cloned())
                 .into_iter()
                 .collect();
         }
         let mut at = base_node;
+        let mut at_base = self.bases.get(&address(at)).cloned().unwrap_or(base_uri);
         for segment in fragment.split('/').skip(1) {
             let decoded = percent_decode(segment);
             let segment = decoded.replace("~1", "/").replace("~0", "~");
@@ -499,8 +526,11 @@ impl<'a> Sizer<'a> {
                 }
                 _ => return Vec::new(),
             };
+            if let Some(next_base) = self.bases.get(&address(at)) {
+                at_base = Rc::clone(next_base);
+            }
         }
-        vec![at]
+        vec![(at, at_base)]
     }
 }
 
@@ -737,6 +767,48 @@ mod tests {
             .unwrap()
             .remove("$recursiveAnchor");
         assert!(schema_within_budget(&recursive));
+    }
+
+    #[test]
+    fn cross_resource_pointer_ref_uses_target_base_uri() {
+        let build = |depth: usize| {
+            let mut defs = Map::new();
+            for i in 0..depth {
+                defs.insert(
+                    format!("d{i}"),
+                    json!({
+                        "$id": format!("d{i}.json"),
+                        "$defs": {
+                            "entry": {
+                                "allOf": [
+                                    { "$ref": format!("d{}.json#/$defs/entry", i + 1) },
+                                    { "$ref": format!("d{}.json#/$defs/entry", i + 1) }
+                                ]
+                            }
+                        }
+                    }),
+                );
+            }
+            defs.insert(
+                format!("d{depth}"),
+                json!({
+                    "$id": format!("d{depth}.json"),
+                    "$defs": { "entry": { "type": "string" } }
+                }),
+            );
+            json!({
+                "$id": "https://a.example/root.json",
+                "$defs": {
+                    "sub": {
+                        "$id": "https://b.example/sub/index.json",
+                        "$defs": defs
+                    }
+                },
+                "$ref": "#/$defs/sub/$defs/d0/$defs/entry"
+            })
+        };
+        assert!(schema_within_budget(&build(8)));
+        assert!(!schema_within_budget(&build(30)));
     }
 
     #[test]

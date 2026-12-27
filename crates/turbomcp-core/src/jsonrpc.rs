@@ -26,6 +26,15 @@ pub enum RequestId {
     String(String),
 }
 
+/// Parse an integer string matching the JSON number grammar (`-?[0-9]+`,
+/// rejecting leading `'+'` which `str::parse::<i64>` accepts).
+pub(crate) fn parse_json_i64(s: &str) -> Option<i64> {
+    if s.starts_with('+') {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
 impl<'de> serde::Deserialize<'de> for RequestId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::{Error, MapAccess, Visitor};
@@ -71,9 +80,9 @@ impl<'de> serde::Deserialize<'de> for RequestId {
                 if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
                     return Err(A::Error::custom("expected a string or integer request id"));
                 }
-                raw.parse::<i64>()
+                parse_json_i64(&raw)
                     .map(RequestId::Number)
-                    .map_err(|_| A::Error::custom("request id must be a string or integer"))
+                    .ok_or_else(|| A::Error::custom("request id must be a string or integer"))
             }
         }
 
@@ -355,41 +364,80 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
                 let mut has_error = false;
                 let mut error: Option<JsonRpcError> = None;
 
-                while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "jsonrpc" => {
+                enum MessageKey {
+                    JsonRpc,
+                    Id,
+                    Method,
+                    Params,
+                    Result,
+                    Error,
+                    Unknown,
+                }
+
+                impl<'de> serde::Deserialize<'de> for MessageKey {
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> Result<Self, D::Error> {
+                        struct KeyVisitor;
+                        impl serde::de::Visitor<'_> for KeyVisitor {
+                            type Value = MessageKey;
+                            fn expecting(
+                                &self,
+                                f: &mut core::fmt::Formatter<'_>,
+                            ) -> core::fmt::Result {
+                                f.write_str("a JSON-RPC envelope field name")
+                            }
+                            fn visit_str<E>(self, key: &str) -> Result<Self::Value, E> {
+                                Ok(match key {
+                                    "jsonrpc" => MessageKey::JsonRpc,
+                                    "id" => MessageKey::Id,
+                                    "method" => MessageKey::Method,
+                                    "params" => MessageKey::Params,
+                                    "result" => MessageKey::Result,
+                                    "error" => MessageKey::Error,
+                                    _ => MessageKey::Unknown,
+                                })
+                            }
+                        }
+                        deserializer.deserialize_identifier(KeyVisitor)
+                    }
+                }
+
+                while let Some(key) = map.next_key::<MessageKey>()? {
+                    match key {
+                        MessageKey::JsonRpc => {
                             if jsonrpc.is_some() {
                                 return Err(A::Error::duplicate_field("jsonrpc"));
                             }
                             jsonrpc = Some(map.next_value()?);
                         }
-                        "id" => {
+                        MessageKey::Id => {
                             if has_id {
                                 return Err(A::Error::duplicate_field("id"));
                             }
                             has_id = true;
                             id = map.next_value()?;
                         }
-                        "method" => {
+                        MessageKey::Method => {
                             if method.is_some() {
                                 return Err(A::Error::duplicate_field("method"));
                             }
                             method = Some(map.next_value()?);
                         }
-                        "params" => {
+                        MessageKey::Params => {
                             if params.is_some() {
                                 return Err(A::Error::duplicate_field("params"));
                             }
                             params = Some(map.next_value()?);
                         }
-                        "result" => {
+                        MessageKey::Result => {
                             if has_result {
                                 return Err(A::Error::duplicate_field("result"));
                             }
                             has_result = true;
                             result = Some(map.next_value()?);
                         }
-                        "error" => {
+                        MessageKey::Error => {
                             if has_error {
                                 return Err(A::Error::duplicate_field("error"));
                             }
@@ -401,7 +449,7 @@ impl<'de> serde::Deserialize<'de> for JsonRpcMessage {
                         // skips lone surrogates in `serde_json`), `ValidatedIgnored`
                         // visits every string, number, array, and object so bad
                         // UTF-8, lone surrogates, and excess nesting still fail.
-                        _ => {
+                        MessageKey::Unknown => {
                             let _ = map.next_value::<ValidatedIgnored>()?;
                         }
                     }

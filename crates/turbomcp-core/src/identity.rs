@@ -72,7 +72,7 @@ impl Identity {
     pub fn principal_key(&self) -> Option<String> {
         self.subject().map(|subject| {
             let iss = self.claim("iss").and_then(Value::as_str);
-            if self.is_client() {
+            if self.is_client_with_subject(subject) {
                 serde_json::to_string(&(iss, subject, "client"))
                     .unwrap_or_else(|_| alloc::format!("{iss:?}:{subject}:client"))
             } else {
@@ -95,11 +95,14 @@ impl Identity {
     /// but in that very collision.
     #[must_use]
     pub fn is_client(&self) -> bool {
-        self.subject().is_some_and(|subject| {
-            ["client_id", "azp", "cid"]
-                .into_iter()
-                .any(|claim| self.claim(claim).and_then(Value::as_str) == Some(subject))
-        })
+        self.subject()
+            .is_some_and(|subject| self.is_client_with_subject(subject))
+    }
+
+    fn is_client_with_subject(&self, subject: &str) -> bool {
+        ["client_id", "azp", "cid"]
+            .into_iter()
+            .any(|claim| self.claim(claim).and_then(Value::as_str) == Some(subject))
     }
 
     /// The authenticated subject, if this identity has one.
