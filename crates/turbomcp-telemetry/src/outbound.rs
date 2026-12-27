@@ -70,51 +70,66 @@ pub(crate) fn start(
     } else {
         tracing::Span::none()
     };
-    if let Some(id) = request.id {
+    let span_enabled = !span.is_disabled();
+    if span_enabled && let Some(id) = request.id {
         span.record(semconv::JSONRPC_REQUEST_ID, semconv::request_id(id));
     }
-    let mut base = vec![KeyValue::new(
-        semconv::MCP_METHOD_NAME,
-        method.clone().into_owned(),
-    )];
+    let mut base = if recorded.duration.is_some() {
+        vec![KeyValue::new(
+            semconv::MCP_METHOD_NAME,
+            method.clone().into_owned(),
+        )]
+    } else {
+        Vec::new()
+    };
     if let Some(network) = request.network {
-        for label in peer_labels(network, recorded.server_address) {
-            match &label.value {
-                opentelemetry::Value::I64(port) => span.record(label.key.as_str(), *port),
-                value => span.record(label.key.as_str(), value.as_str().as_ref()),
-            };
+        if span_enabled {
+            for label in peer_labels(network, recorded.server_address) {
+                match &label.value {
+                    opentelemetry::Value::I64(port) => span.record(label.key.as_str(), *port),
+                    value => span.record(label.key.as_str(), value.as_str().as_ref()),
+                };
+            }
         }
-        base.extend(peer_labels(
-            network,
-            recorded.server_address && recorded.server_address_on_metrics,
-        ));
+        if recorded.duration.is_some() {
+            base.extend(peer_labels(
+                network,
+                recorded.server_address && recorded.server_address_on_metrics,
+            ));
+        }
     }
     if let Some(version) = request.protocol_version {
         let version = semconv::version_label(version);
-        span.record(semconv::MCP_PROTOCOL_VERSION, version);
-        base.push(KeyValue::new(semconv::MCP_PROTOCOL_VERSION, version));
+        if span_enabled {
+            span.record(semconv::MCP_PROTOCOL_VERSION, version);
+        }
+        if recorded.duration.is_some() {
+            base.push(KeyValue::new(semconv::MCP_PROTOCOL_VERSION, version));
+        }
     }
-    match &target {
-        Some(Target::Tool(name)) => {
-            span.record(semconv::GEN_AI_TOOL_NAME, name.as_str());
-            span.record(semconv::GEN_AI_OPERATION_NAME, "execute_tool");
+    if span_enabled {
+        match &target {
+            Some(Target::Tool(name)) => {
+                span.record(semconv::GEN_AI_TOOL_NAME, name.as_str());
+                span.record(semconv::GEN_AI_OPERATION_NAME, "execute_tool");
+            }
+            Some(Target::Prompt(name)) => {
+                span.record(semconv::GEN_AI_PROMPT_NAME, name.as_str());
+            }
+            Some(Target::Resource(uri)) => match policy.resource_uri {
+                crate::ResourceUriPolicy::Sanitized => {
+                    let sanitized = semconv::sanitize_uri(uri);
+                    span.record(semconv::MCP_RESOURCE_URI, sanitized.as_ref());
+                }
+                crate::ResourceUriPolicy::Redacted => {
+                    span.record(semconv::MCP_RESOURCE_URI, policy.key.redact("uri", uri));
+                }
+                crate::ResourceUriPolicy::Raw => {
+                    span.record(semconv::MCP_RESOURCE_URI, uri.as_str());
+                }
+            },
+            None => {}
         }
-        Some(Target::Prompt(name)) => {
-            span.record(semconv::GEN_AI_PROMPT_NAME, name.as_str());
-        }
-        Some(Target::Resource(uri)) => match policy.resource_uri {
-            crate::ResourceUriPolicy::Sanitized => {
-                let sanitized = semconv::sanitize_uri(uri);
-                span.record(semconv::MCP_RESOURCE_URI, sanitized.as_ref());
-            }
-            crate::ResourceUriPolicy::Redacted => {
-                span.record(semconv::MCP_RESOURCE_URI, policy.key.redact("uri", uri));
-            }
-            crate::ResourceUriPolicy::Raw => {
-                span.record(semconv::MCP_RESOURCE_URI, uri.as_str());
-            }
-        },
-        None => {}
     }
     // "Instrumentations SHOULD propagate context ... by injecting it into
     // the MCP request `params._meta`": this span's, so the peer's span is
@@ -194,17 +209,19 @@ impl OperationScope {
 
     pub(crate) fn record(&mut self, outcome: &Outcome) {
         self.finished = true;
-        if let Some(code) = outcome.status_code {
-            self.span.record(semconv::RPC_STATUS_CODE, code.to_string());
-        }
-        if let Some(error_type) = &outcome.error_type {
-            self.span.record(semconv::ERROR_TYPE, error_type.as_ref());
-            self.span.record("otel.status_code", "ERROR");
-            if self.record_error_descriptions
-                && let Some(message) = &outcome.message
-            {
-                self.span
-                    .record("otel.status_description", message.as_str());
+        if !self.span.is_disabled() {
+            if let Some(code) = outcome.status_code {
+                self.span.record(semconv::RPC_STATUS_CODE, code.to_string());
+            }
+            if let Some(error_type) = &outcome.error_type {
+                self.span.record(semconv::ERROR_TYPE, error_type.as_ref());
+                self.span.record("otel.status_code", "ERROR");
+                if self.record_error_descriptions
+                    && let Some(message) = &outcome.message
+                {
+                    self.span
+                        .record("otel.status_description", message.as_str());
+                }
             }
         }
         let Some(duration) = &self.duration else {

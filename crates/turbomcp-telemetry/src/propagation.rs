@@ -148,7 +148,7 @@ pub(crate) fn adopt_parent(
 ) {
     use opentelemetry::trace::TraceContextExt as _;
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-    if policy.parent_policy == crate::ParentPolicy::Ignore {
+    if policy.parent_policy == crate::ParentPolicy::Ignore || meta.is_empty() {
         return;
     }
     let parent = extract_with_options(meta, policy.extract_baggage);
@@ -157,10 +157,13 @@ pub(crate) fn adopt_parent(
     }
     match policy.parent_policy {
         crate::ParentPolicy::Trust => {
-            let ambient = tracing::Span::current().context();
-            let ambient = ambient.span().span_context().clone();
+            let current = tracing::Span::current();
+            let ambient = (!current.is_disabled()).then(|| {
+                let cx = current.context();
+                cx.span().span_context().clone()
+            });
             let _ = span.set_parent(parent);
-            if ambient.is_valid() {
+            if let Some(ambient) = ambient.filter(opentelemetry::trace::SpanContext::is_valid) {
                 span.add_link(ambient);
             }
         }
@@ -187,7 +190,11 @@ pub(crate) fn extract_with_options(meta: &Map<String, Value>, allow_baggage: boo
 /// every server a client talks to. Use [`inject_with_baggage`] toward
 /// servers you trust with them.
 pub fn inject(cx: &Context, meta: &mut Map<String, Value>) {
-    inject_with_baggage(&cx.with_cleared_baggage(), meta);
+    if cx.baggage().is_empty() {
+        inject_with_baggage(cx, meta);
+    } else {
+        inject_with_baggage(&cx.with_cleared_baggage(), meta);
+    }
 }
 
 /// Inject the trace context and the baggage from `cx` into an MCP `_meta`
