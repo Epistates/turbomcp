@@ -74,35 +74,54 @@ fn into_v0728_input_schema(schema: Value) -> v0728::ToolInputSchema {
         type_: "object".to_string(),
         extra: Map::new(),
     };
-    let Value::Object(mut map) = object_root(schema) else {
+    let Value::Object(map) = object_root(schema) else {
         return empty();
     };
-    let schema = match map.remove("$schema") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s),
-        Some(_) => return empty(),
-    };
-    let type_ = match map.remove("type") {
-        Some(Value::String(s)) => s,
-        _ => "object".to_string(),
-    };
+    let mut schema = None;
+    let mut type_ = None;
+    let mut extra = Map::new();
+    for (k, v) in map {
+        match k.as_str() {
+            "$schema" => match v {
+                Value::Null => {}
+                Value::String(s) => schema = Some(s),
+                _ => return empty(),
+            },
+            "type" => {
+                if let Value::String(s) = v {
+                    type_ = Some(s);
+                }
+            }
+            _ => {
+                extra.insert(k, v);
+            }
+        }
+    }
     v0728::ToolInputSchema {
         schema,
-        type_,
-        extra: map,
+        type_: type_.unwrap_or_else(|| "object".to_string()),
+        extra,
     }
 }
 
 fn into_v0728_output_schema(value: Value) -> Option<v0728::ToolOutputSchema> {
-    let Value::Object(mut map) = value else {
+    let Value::Object(map) = value else {
         return None;
     };
-    let schema = match map.remove("$schema") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s),
-        Some(_) => return None,
-    };
-    Some(v0728::ToolOutputSchema { schema, extra: map })
+    let mut schema = None;
+    let mut extra = Map::new();
+    for (k, v) in map {
+        if k == "$schema" {
+            match v {
+                Value::Null => {}
+                Value::String(s) => schema = Some(s),
+                _ => return None,
+            }
+        } else {
+            extra.insert(k, v);
+        }
+    }
+    Some(v0728::ToolOutputSchema { schema, extra })
 }
 
 fn v0728_input_schema_to_value(s: v0728::ToolInputSchema) -> Value {
@@ -659,50 +678,53 @@ struct LegacySchemaFields {
     extra: Map<String, Value>,
 }
 
-fn split_legacy_schema_fields(mut map: Map<String, Value>) -> Option<LegacySchemaFields> {
-    let valid_properties = map
-        .get("properties")
-        .is_none_or(|v| v.is_null() || v.is_object());
-    let valid_required = map.get("required").is_none_or(|v| {
-        v.is_null()
-            || v.as_array()
-                .is_some_and(|arr| arr.iter().all(Value::is_string))
-    });
-    let valid_schema = map
-        .get("$schema")
-        .is_none_or(|v| v.is_null() || v.is_string());
-    let valid_type = map.get("type").is_some_and(Value::is_string);
-    if !valid_properties || !valid_required || !valid_schema || !valid_type {
-        return None;
+fn split_legacy_schema_fields(map: Map<String, Value>) -> Option<LegacySchemaFields> {
+    let mut properties = None;
+    let mut required = Vec::new();
+    let mut schema = None;
+    let mut type_ = None;
+    let mut extra = Map::new();
+    for (k, v) in map {
+        match k.as_str() {
+            "properties" => match v {
+                Value::Null => {}
+                Value::Object(obj) => properties = Some(legacy::JsonObject(obj)),
+                _ => return None,
+            },
+            "required" => match v {
+                Value::Null => {}
+                Value::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item {
+                            Value::String(s) => out.push(s),
+                            _ => return None,
+                        }
+                    }
+                    required = out;
+                }
+                _ => return None,
+            },
+            "$schema" => match v {
+                Value::Null => {}
+                Value::String(s) => schema = Some(s),
+                _ => return None,
+            },
+            "type" => match v {
+                Value::String(s) => type_ = Some(s),
+                _ => return None,
+            },
+            _ => {
+                extra.insert(k, v);
+            }
+        }
     }
-    let properties = match map.remove("properties") {
-        Some(Value::Object(obj)) => Some(legacy::JsonObject(obj)),
-        _ => None,
-    };
-    let required = match map.remove("required") {
-        Some(Value::Array(arr)) => arr
-            .into_iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let schema = match map.remove("$schema") {
-        Some(Value::String(s)) => Some(s),
-        _ => None,
-    };
-    let type_ = match map.remove("type") {
-        Some(Value::String(s)) => s,
-        _ => return None,
-    };
     Some(LegacySchemaFields {
         properties,
         required,
         schema,
-        type_,
-        extra: map,
+        type_: type_?,
+        extra,
     })
 }
 
