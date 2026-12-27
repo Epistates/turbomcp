@@ -390,7 +390,7 @@ impl Validators {
     }
 
     pub(crate) fn validate(&self, schema: &Value, value: &Value) -> McpResult<()> {
-        check(&*self.validator_with_headers(schema)?.0, value)
+        check(&self.validator_with_headers(schema)?.0, value)
     }
 
     /// The compiled validator and extracted header metadata for `schema`, from
