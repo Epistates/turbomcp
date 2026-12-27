@@ -584,6 +584,29 @@ impl<S: McpServerCore> MethodRouter<S> {
         self.logging
     }
 
+    /// `handler` behind the interceptors, taking an already-cloned `Arc` to
+    /// avoid a redundant refcount bump when no interceptors are installed.
+    fn intercept_arc<C, P, R>(
+        &self,
+        handler: Slot<S, C, P, R>,
+        hook: crate::intercept::Hook<C, P, R>,
+        server: S,
+        ctx: C,
+        params: P,
+    ) -> BoxFuture<'static, McpResult<R>>
+    where
+        C: Send + 'static,
+        P: Send + 'static,
+        R: Send + 'static,
+    {
+        if self.interceptors.is_empty() {
+            return handler(server, ctx, params);
+        }
+        let terminal: crate::intercept::Terminal<C, P, R> =
+            Arc::new(move |ctx, params| handler(server.clone(), ctx, params));
+        crate::intercept::Next::new(Arc::clone(&self.interceptors), hook, terminal).run(ctx, params)
+    }
+
     /// Run a `tools/list` through the interceptors to the handler, whose
     /// page the transforms define before any interceptor sees it.
     pub(crate) fn dispatch_list_tools(
@@ -592,10 +615,10 @@ impl<S: McpServerCore> MethodRouter<S> {
         ctx: ListToolsContext,
         params: neutral::ListParams,
     ) -> Option<BoxFuture<'static, McpResult<neutral::ListToolsResult>>> {
-        let handler = Arc::clone(self.list_tools.as_ref()?);
         let handler: ListToolsHandler<S> = match &self.tool_transforms {
-            None => handler,
+            None => return self.intercept(&self.list_tools, hooks::list_tools, server, ctx, params),
             Some(state) => {
+                let handler = Arc::clone(self.list_tools.as_ref()?);
                 let transforms = Arc::clone(&state.transforms);
                 Arc::new(move |server, ctx, params| {
                     let page = handler(server, ctx, params);
@@ -610,7 +633,7 @@ impl<S: McpServerCore> MethodRouter<S> {
                 })
             }
         };
-        self.intercept(&Some(handler), hooks::list_tools, server, ctx, params)
+        Some(self.intercept_arc(handler, hooks::list_tools, server, ctx, params))
     }
     /// Run a `tools/call` through the interceptors to the handler.
     ///
@@ -629,14 +652,14 @@ impl<S: McpServerCore> MethodRouter<S> {
             .extensions
             .get::<turbomcp_service::ScopeChallenge>()
             .cloned();
-        let handler = Arc::clone(self.call_tool.as_ref()?);
-        let handler: CallToolHandler<S> = match &self.tool_transforms {
-            None => handler,
+        let call = match &self.tool_transforms {
+            None => self.intercept(&self.call_tool, hooks::call_tool, server, ctx, params)?,
             // Last added first: each transform undoes its own definition from
             // a call shaped by the ones added after it.
             Some(state) => {
+                let handler = Arc::clone(self.call_tool.as_ref()?);
                 let transforms = Arc::clone(&state.transforms);
-                Arc::new(move |server, mut ctx, mut params| {
+                let wrapped: CallToolHandler<S> = Arc::new(move |server, mut ctx, mut params| {
                     for transform in transforms.iter().rev() {
                         if let Err(e) = transform.call(&mut ctx, &mut params) {
                             let answer = crate::IntoCallToolResult::into_call_tool_result_for(
@@ -647,10 +670,10 @@ impl<S: McpServerCore> MethodRouter<S> {
                         }
                     }
                     handler(server, ctx, params)
-                })
+                });
+                self.intercept_arc(wrapped, hooks::call_tool, server, ctx, params)
             }
         };
-        let call = self.intercept(&Some(handler), hooks::call_tool, server, ctx, params)?;
         Some(Box::pin(async move {
             match call.await {
                 Err(e) => match e.kind() {

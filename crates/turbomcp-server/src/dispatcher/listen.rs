@@ -78,11 +78,7 @@ pub(super) async fn handle_subscriptions_listen<S: McpServerCore>(
             ),
         )));
     };
-    let requested: RawListenParams = match req
-        .params
-        .as_ref()
-        .map(|p| serde_json::from_value(p.clone()))
-    {
+    let requested: RawListenParams = match req.params.as_ref().map(RawListenParams::deserialize) {
         Some(Ok(p)) => p,
         _ => {
             return Ok(Some(error_response(
@@ -213,6 +209,11 @@ pub(super) async fn handle_subscriptions_listen<S: McpServerCore>(
             "notifications": ack_notifications,
         })),
     );
+    // Already cancelled before reserving the stream: avoid sending an ack or
+    // firing spurious watch/extension activation hooks.
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     let Ok(slot) = peer.reserve().await else {
         return Ok(None); // connection already gone; nothing to answer
     };
@@ -245,4 +246,55 @@ pub(super) async fn handle_subscriptions_listen<S: McpServerCore>(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turbomcp_core::{Implementation, RequestId};
+
+    #[derive(Clone)]
+    struct EmptyServer;
+
+    impl McpServerCore for EmptyServer {
+        fn server_info(&self) -> Implementation {
+            Implementation::new("empty", "1.0.0")
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_listen_sends_no_ack_and_registers_nothing() {
+        let dispatcher = crate::VersionDispatcher::new(EmptyServer, MethodRouter::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let peer = Peer::new("cancelled-listen-conn", &tx);
+        let ext = Extensions::new().with(peer);
+        let req = JsonRpcRequest::new(
+            RequestId::from(1i64),
+            methods::request::SUBSCRIPTIONS_LISTEN,
+            Some(serde_json::json!({
+                "notifications": {},
+                "_meta": {
+                    meta::keys::PROTOCOL_VERSION: "2026-07-28",
+                    meta::keys::CLIENT_CAPABILITIES: {},
+                }
+            })),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let out = handle_subscriptions_listen(
+            &EmptyServer,
+            &dispatcher.router,
+            dispatcher.supported_versions(),
+            &dispatcher.shared,
+            &req,
+            &ext,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_none());
+        assert!(rx.try_recv().is_err(), "no acknowledgement should be sent");
+        assert!(!dispatcher.shared.subs.remove("cancelled-listen-conn", &req.id));
+    }
 }
