@@ -153,6 +153,7 @@ pub(super) fn gen_tools_impl(target: &Target, tools: &[Handler]) -> TokenStream 
         }
     });
 
+    let list_capacity = tools.len();
     quote! {
         #(#arg_structs)*
 
@@ -178,7 +179,7 @@ pub(super) fn gen_tools_impl(target: &Target, tools: &[Handler]) -> TokenStream 
             ) -> #facade::McpResult<#facade::neutral::ListToolsResult> {
                 params.reject_unknown_cursor("tools/list")?;
                 #[allow(unused_mut)]
-                let mut __items = ::std::vec::Vec::new();
+                let mut __items = ::std::vec::Vec::with_capacity(#list_capacity);
                 #(#list_pushes)*
                 ::core::result::Result::Ok(#facade::neutral::ListToolsResult::new(__items))
             }
@@ -441,12 +442,26 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
             }
         }
     });
-    let (_, ty_generics, _) = target.generics.split_for_impl();
-    let binding = if let Some(ty) = &t.params {
-        quote!(__tmcp_whole: #ty)
-    } else {
-        quote!(__args: #ident #ty_generics)
-    };
+    let decode = (t.params.is_some() || !t.args.is_empty()).then(|| {
+        let (_, ty_generics, _) = target.generics.split_for_impl();
+        let binding = if let Some(ty) = &t.params {
+            quote!(__tmcp_whole: #ty)
+        } else {
+            quote!(__args: #ident #ty_generics)
+        };
+        quote! {
+            let #binding = match #facade::__macros::decode_arguments(__tmcp_params.arguments) {
+                ::core::result::Result::Ok(a) => a,
+                ::core::result::Result::Err(e) => {
+                    return ::core::result::Result::Ok(
+                        #facade::neutral::CallToolResult::error(
+                            ::std::format!("invalid arguments for tool '{}': {}", #name, e)
+                        )
+                    );
+                }
+            };
+        }
+    });
     // Spanned at the return type, so a value no conversion accepts is
     // reported there rather than at `#[server]`.
     let ret = t.ret_span();
@@ -461,16 +476,7 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
         #(#cfgs)*
         #name => {
             #scope_guard
-            let #binding = match #facade::__macros::decode_arguments(__tmcp_params.arguments) {
-                ::core::result::Result::Ok(a) => a,
-                ::core::result::Result::Err(e) => {
-                    return ::core::result::Result::Ok(
-                        #facade::neutral::CallToolResult::error(
-                            ::std::format!("invalid arguments for tool '{}': {}", #name, e)
-                        )
-                    );
-                }
-            };
+            #decode
             #convert
         }
     }
@@ -530,8 +536,20 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
     let fixed: Vec<&Handler> = resources.iter().filter(|r| !is_template(r)).collect();
     let templated: Vec<&Handler> = resources.iter().filter(|r| is_template(r)).collect();
 
-    let res_fn = |r: &Handler| format_ident!("__tmcp_resource_{}", r.method.unraw());
-    let tmpl_fn = |r: &Handler| format_ident!("__tmcp_template_{}", r.method.unraw());
+    let res_fn = |r: &Handler| {
+        format_ident!(
+            "__tmcp_resource_{}",
+            r.method.unraw(),
+            span = Span::mixed_site()
+        )
+    };
+    let tmpl_fn = |r: &Handler| {
+        format_ident!(
+            "__tmcp_template_{}",
+            r.method.unraw(),
+            span = Span::mixed_site()
+        )
+    };
 
     let fixed_defs = fixed.iter().map(|r| {
         let cfgs = &r.cfgs;
@@ -678,11 +696,13 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         }
     });
 
-    // Each templated resource, by the index the resolver chose: bind its
-    // captures by name. The resolver already checked that they parse.
-    let template_arms = templated.iter().enumerate().map(|(i, r)| {
+    let fixed_capacity = fixed.len();
+    let templated_capacity = templated.len();
+    // Each templated resource, matched and parsed in one pass so typed
+    // captures (and `String` clones) are only parsed once on `resources/read`.
+    let template_dispatch_arms = templated.iter().map(|r| {
         let cfgs = &r.cfgs;
-        let index = i as u32;
+        let uri = r.resource_uri();
         let method = &r.method;
         let default_mime = declared_mime_default(r);
         let scope_guard = (!r.scopes.is_empty()).then(|| {
@@ -701,7 +721,10 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
             let arg_name = a.ident.unraw().to_string();
             let inner = option_inner(ty);
             let parse = quote_spanned! {inner.span()=>
-                #facade::__macros::parse_argument::<#inner>(#arg_name, __v)?
+                match #facade::__macros::parse_argument::<#inner>(#arg_name, __v) {
+                    ::core::result::Result::Ok(__parsed) => __parsed,
+                    ::core::result::Result::Err(_) => break '__tmcp_try_tmpl,
+                }
             };
             if a.is_option {
                 quote! {
@@ -714,11 +737,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
                 quote! {
                     let #ident: #ty = match __vars.iter().find(|(k, _)| k == #arg_name).map(|(_, v)| v) {
                         ::core::option::Option::Some(__v) => #parse,
-                        ::core::option::Option::None => {
-                            return ::core::result::Result::Err(#facade::McpError::internal(
-                                ::std::format!("template var '{}' missing", #arg_name)
-                            ));
-                        }
+                        ::core::option::Option::None => break '__tmcp_try_tmpl,
                     };
                 }
             }
@@ -737,10 +756,14 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         };
         quote! {
             #(#cfgs)*
-            #index => {
-                #(#extracts)*
-                #scope_guard
-                return #convert #default_mime;
+            '__tmcp_try_tmpl: {
+                if let ::core::option::Option::Some(__vars) =
+                    #facade::__macros::match_uri_template(#uri, __uri)
+                {
+                    #(#extracts)*
+                    #scope_guard
+                    return #convert #default_mime;
+                }
             }
         }
     });
@@ -754,7 +777,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
             ) -> #facade::McpResult<#facade::neutral::ListResourceTemplatesResult> {
                 params.reject_unknown_cursor("resources/templates/list")?;
                 #[allow(unused_mut)]
-                let mut __items = ::std::vec::Vec::new();
+                let mut __items = ::std::vec::Vec::with_capacity(#templated_capacity);
                 #(#template_pushes)*
                 ::core::result::Result::Ok(
                     #facade::neutral::ListResourceTemplatesResult::new(__items)
@@ -829,7 +852,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
             ) -> #facade::McpResult<#facade::neutral::ListResourcesResult> {
                 params.reject_unknown_cursor("resources/list")?;
                 #[allow(unused_mut)]
-                let mut __items = ::std::vec::Vec::new();
+                let mut __items = ::std::vec::Vec::with_capacity(#fixed_capacity);
                 #(#list_pushes)*
                 ::core::result::Result::Ok(#facade::neutral::ListResourcesResult::new(__items))
             }
@@ -847,14 +870,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
                     #(#fixed_arms)*
                     _ => {}
                 }
-                if let ::core::option::Option::Some((__index, __vars)) =
-                    Self::__tmcp_resolve_template(__uri)
-                {
-                    match __index {
-                        #(#template_arms)*
-                        _ => {}
-                    }
-                }
+                #(#template_dispatch_arms)*
                 ::core::result::Result::Err(
                     #facade::McpError::resource_not_found(__uri)
                 )
@@ -911,7 +927,13 @@ pub(super) fn gen_prompts_impl(target: &Target, prompts: &[Handler]) -> TokenStr
     let facade = target.facade();
     let head = target.head(Some(quote!(#facade::WithPrompts)));
     let inherent = target.head(None);
-    let prompt_fn = |p: &Handler| format_ident!("__tmcp_prompt_{}", p.method.unraw());
+    let prompt_fn = |p: &Handler| {
+        format_ident!(
+            "__tmcp_prompt_{}",
+            p.method.unraw(),
+            span = Span::mixed_site()
+        )
+    };
 
     let definitions = prompts.iter().map(|p| {
         let cfgs = &p.cfgs;
@@ -948,6 +970,7 @@ pub(super) fn gen_prompts_impl(target: &Target, prompts: &[Handler]) -> TokenStr
         }
     });
     let get_arms = prompts.iter().map(|p| gen_prompt_get_arm(p, facade));
+    let list_capacity = prompts.len();
     quote! {
         #inherent {
             #(#definitions)*
@@ -972,7 +995,7 @@ pub(super) fn gen_prompts_impl(target: &Target, prompts: &[Handler]) -> TokenStr
             ) -> #facade::McpResult<#facade::neutral::ListPromptsResult> {
                 params.reject_unknown_cursor("prompts/list")?;
                 #[allow(unused_mut)]
-                let mut __items = ::std::vec::Vec::new();
+                let mut __items = ::std::vec::Vec::with_capacity(#list_capacity);
                 #(#list_pushes)*
                 ::core::result::Result::Ok(#facade::neutral::ListPromptsResult::new(__items))
             }

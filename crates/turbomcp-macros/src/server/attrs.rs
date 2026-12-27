@@ -893,29 +893,18 @@ fn is_reserved_meta_prefix(key: &str) -> bool {
     let Some((prefix, _)) = key.split_once('/') else {
         return false;
     };
-    let lower = prefix.to_ascii_lowercase();
-    let labels: Vec<&str> = lower.split('.').collect();
-    if matches!(
-        lower.as_str(),
-        "io.modelcontextprotocol" | "modelcontextprotocol.io" | "io.turbomcp" | "turbomcp.org"
-    ) {
-        return true;
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.len() < 2 {
+        return false;
     }
-    // Reverse-DNS subdomains of modelcontextprotocol.{io,org} or *.modelcontextprotocol.*
-    if labels.len() >= 2 {
-        let first_two = (labels[0], labels[1]);
-        let last_two = (labels[labels.len() - 2], labels[labels.len() - 1]);
-        if matches!(
-            first_two,
-            ("io", "modelcontextprotocol") | ("org", "modelcontextprotocol") | ("io", "turbomcp")
-        ) || matches!(
-            last_two,
-            ("modelcontextprotocol", "io") | ("modelcontextprotocol", "org") | ("turbomcp", "org")
-        ) {
-            return true;
-        }
-    }
-    false
+    let is_mcp_label =
+        |s: &str| s.eq_ignore_ascii_case("modelcontextprotocol") || s.eq_ignore_ascii_case("mcp");
+    let is_turbomcp = |s: &str| s.eq_ignore_ascii_case("turbomcp");
+    is_mcp_label(labels[1])
+        || is_mcp_label(labels[labels.len() - 2])
+        || (is_turbomcp(labels[1]) && labels[0].eq_ignore_ascii_case("io"))
+        || (is_turbomcp(labels[labels.len() - 2])
+            && labels[labels.len() - 1].eq_ignore_ascii_case("org"))
 }
 
 /// `audience("user", "assistant")`, as parsed [`RoleKind`]s.
@@ -954,7 +943,11 @@ pub(super) fn priority_arg(meta: &Meta) -> syn::Result<Expr> {
     }
     let literal_number = match &value {
         Expr::Lit(ExprLit { lit, .. }) => match lit {
-            Lit::Float(f) => Some(f.base10_parse::<f64>().ok()),
+            Lit::Float(f) => Some(
+                matches!(f.suffix(), "" | "f64")
+                    .then(|| f.base10_digits().parse::<f64>().ok())
+                    .flatten(),
+            ),
             Lit::Int(i) => Some(i.base10_parse::<f64>().ok()),
             _ => Some(None),
         },
@@ -1402,4 +1395,70 @@ pub(super) fn take_marker(attrs: &mut Vec<Attribute>) -> syn::Result<Option<Mark
         desc,
         args: Box::new(args),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_meta_prefix_matches_core_rules_plus_turbomcp() {
+        for reserved in [
+            "io.modelcontextprotocol/protocolVersion",
+            "IO.ModelContextProtocol/x",
+            "com.modelcontextprotocol.sub/x",
+            "modelcontextprotocol.io/x",
+            "modelcontextprotocol.dev/x",
+            "io.mcp/foo",
+            "org.mcp/foo",
+            "api.mcp.org/foo",
+            "mcp.io/foo",
+            "io.turbomcp/tags",
+            "io.turbomcp.internal/x",
+            "turbomcp.org/x",
+            "sub.turbomcp.org/x",
+        ] {
+            assert!(
+                is_reserved_meta_prefix(reserved),
+                "expected reserved: {reserved}"
+            );
+        }
+        for allowed in [
+            "plain",
+            "com.example/ui",
+            "org.example/mcp",
+            "my-mcp.example.com/x",
+            "com.example.turbomcp/x",
+            "turbomcp.dev/x",
+        ] {
+            assert!(
+                !is_reserved_meta_prefix(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_arg_accepts_unsuffixed_and_f64_suffixed_literals() {
+        for src in [
+            "priority = 0",
+            "priority = 1",
+            "priority = 0.0",
+            "priority = 0.5",
+            "priority = 0.5_f64",
+            "priority = 1.0f64",
+        ] {
+            let meta: Meta = syn::parse_str(src).unwrap();
+            assert!(priority_arg(&meta).is_ok(), "{src}");
+        }
+        for bad in [
+            "priority = -0.1",
+            "priority = 1.1",
+            "priority = 0.5_f32",
+            "priority = \"high\"",
+        ] {
+            let meta: Meta = syn::parse_str(bad).unwrap();
+            assert!(priority_arg(&meta).is_err(), "{bad}");
+        }
+    }
 }

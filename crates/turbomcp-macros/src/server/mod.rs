@@ -537,9 +537,9 @@ fn params_inner(ty: &Type) -> Option<&Type> {
 
 /// `T` of an `Option<T>`, or the type itself.
 fn option_inner(ty: &Type) -> &Type {
-    if let Type::Path(p) = ty
+    if type_is_option(ty)
+        && let Type::Path(p) = ty
         && let Some(seg) = p.path.segments.last()
-        && seg.ident == "Option"
         && let Some(inner) = first_generic_type(seg)
     {
         return inner;
@@ -594,5 +594,47 @@ fn json_output_inner(ty: &Type) -> Option<&Type> {
         "Json" => first_generic_type(seg),
         "Result" | "McpResult" => json_output_inner(first_generic_type(seg)?),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_inner_only_unwraps_standard_option_paths() {
+        for (src, expected) in [
+            ("Option<u64>", "u64"),
+            ("std::option::Option<String>", "String"),
+            ("core::option::Option<i32>", "i32"),
+            ("my_mod::Option<u64>", "my_mod :: Option < u64 >"),
+        ] {
+            let ty: Type = syn::parse_str(src).unwrap();
+            assert_eq!(
+                option_inner(&ty).to_token_stream().to_string(),
+                expected,
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_vars_tracks_required_and_optional_operators() {
+        let vars = template_vars("file://{+path}{?fmt,limit}").unwrap();
+        assert_eq!(vars.len(), 3);
+        assert_eq!((vars[0].name.as_str(), vars[0].required), ("path", true));
+        assert_eq!((vars[1].name.as_str(), vars[1].required), ("fmt", false));
+        assert_eq!((vars[2].name.as_str(), vars[2].required), ("limit", false));
+        assert!(template_vars("bad://{unclosed").is_err());
+        assert!(template_vars("bad://unmatched}").is_err());
+    }
+
+    #[test]
+    fn validate_tool_name_enforces_length_and_charset() {
+        assert!(validate_tool_name("search.web_v2-beta", Span::call_site()).is_ok());
+        assert!(validate_tool_name("", Span::call_site()).is_err());
+        assert!(validate_tool_name(&"a".repeat(129), Span::call_site()).is_err());
+        assert!(validate_tool_name("bad/name", Span::call_site()).is_err());
+        assert!(validate_tool_name("bad name", Span::call_site()).is_err());
     }
 }
