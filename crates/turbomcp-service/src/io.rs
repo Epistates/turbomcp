@@ -349,7 +349,7 @@ where
             Some(i) => (i, i + 1, true), // exclude the trailing '\n' from payload length
             None => (available.len(), available.len(), false),
         };
-        if buf.len() + payload_take > max {
+        if payload_take > max.saturating_sub(buf.len()) {
             return Ok(LineRead::TooLong); // don't consume; the caller aborts
         }
         buf.extend_from_slice(&available[..payload_take]);
@@ -415,6 +415,42 @@ where
                     return Ok(None);
                 }
                 self.discarding = false;
+            }
+            // Zero-copy fast path: when no partial line is buffered and the
+            // reader already holds a complete newline-terminated frame, decode
+            // directly from the reader's buffer without copying into `self.buf`.
+            if self.buf.is_empty() {
+                let available = self.reader.fill_buf().await?;
+                if available.is_empty() {
+                    return Ok(None);
+                }
+                if let Some(newline) = available.iter().position(|&b| b == b'\n') {
+                    if newline > self.max_line_bytes {
+                        self.discarding = true;
+                        return Err(StdioError::LineTooLong {
+                            max: self.max_line_bytes,
+                        });
+                    }
+                    let decoded = match available[..newline].trim_ascii() {
+                        [] => None,
+                        trimmed if self.batches => {
+                            match turbomcp_core::codec::decode_batch(&self.codec, trimmed) {
+                                Some(members) => {
+                                    self.batched.extend(members);
+                                    None
+                                }
+                                None => Some(decode_message(&self.codec, trimmed)),
+                            }
+                        }
+                        trimmed => Some(decode_message(&self.codec, trimmed)),
+                    };
+                    self.reader.consume(newline + 1);
+                    match decoded {
+                        None => continue,
+                        Some(Ok(msg)) => return Ok(Some(msg)),
+                        Some(Err(frame)) => return Err(StdioError::InvalidFrame(frame)),
+                    }
+                }
             }
             match read_line_capped(&mut self.reader, &mut self.buf, self.max_line_bytes).await? {
                 LineRead::Eof => return Ok(None),
@@ -773,6 +809,45 @@ mod tests {
         assert!(matches!(
             t.recv().await.unwrap_err(),
             StdioError::LineTooLong { max: 8 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn complete_line_in_buffer_decodes_without_copying_into_buf() {
+        let mut t = transport(PING);
+        assert!(matches!(
+            t.recv().await.unwrap(),
+            Some(JsonRpcMessage::Request(_))
+        ));
+        assert_eq!(
+            t.buf.capacity(),
+            0,
+            "single-chunk frame must not allocate scratch buf"
+        );
+        assert!(t.recv().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn max_line_bytes_usize_max_does_not_overflow() {
+        let mut t = transport(PING).with_max_line_bytes(usize::MAX);
+        assert!(matches!(
+            t.recv().await.unwrap(),
+            Some(JsonRpcMessage::Request(_))
+        ));
+        // Also exercise the multi-chunk path through `read_line_capped`.
+        let (mut peer, io) = tokio::io::duplex(64);
+        let mut t = LineTransport::new(BufReader::new(io), Vec::new(), DefaultCodec)
+            .with_max_line_bytes(usize::MAX);
+        peer.write_all(&PING[..16]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), t.recv())
+                .await
+                .is_err()
+        );
+        peer.write_all(&PING[16..]).await.unwrap();
+        assert!(matches!(
+            t.recv().await.unwrap(),
+            Some(JsonRpcMessage::Request(_))
         ));
     }
 
