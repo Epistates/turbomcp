@@ -1649,3 +1649,111 @@ fn declared_keys_of_an_unknown_version_are_every_revisions() {
         &[v06::ElicitResult::DECLARED]
     );
 }
+
+#[test]
+fn incoming_meta_preserves_extra_and_server_info() {
+    let wire: v0728::CallToolResult = serde_json::from_value(json!({
+        "content": [{ "type": "text", "text": "ok" }],
+        "resultType": "complete",
+        "_meta": {
+            "io.modelcontextprotocol/serverInfo": { "name": "srv", "version": "1.0" },
+            "com.example/trace": "abc"
+        }
+    }))
+    .unwrap();
+    let neutral: CallToolResult = wire.into();
+    assert_eq!(neutral.meta["com.example/trace"], json!("abc"));
+    assert_eq!(
+        neutral.meta["io.modelcontextprotocol/serverInfo"]["name"],
+        json!("srv")
+    );
+    assert_eq!(
+        neutral.meta["io.modelcontextprotocol/serverInfo"]["version"],
+        json!("1.0")
+    );
+
+    let without_server_info: v0728::CallToolResult = serde_json::from_value(json!({
+        "content": [],
+        "resultType": "complete",
+        "_meta": { "com.example/k": 42 }
+    }))
+    .unwrap();
+    let neutral: CallToolResult = without_server_info.into();
+    assert_eq!(neutral.meta.len(), 1);
+    assert_eq!(neutral.meta["com.example/k"], json!(42));
+}
+
+#[test]
+fn direct_tool_schema_conversion_matches_serde_fallbacks() {
+    // Non-string `$schema` falls back to empty object schema on both wires.
+    let bad_schema_key = Tool::new("t", json!({ "type": "object", "$schema": 123 }))
+        .with_output_schema(json!({ "type": "object", "$schema": 456 }));
+    let draft: v0728::Tool = bad_schema_key.clone().into();
+    assert_eq!(draft.input_schema.type_, "object");
+    assert!(draft.input_schema.schema.is_none());
+    assert!(draft.input_schema.extra.is_empty());
+    assert!(draft.output_schema.is_none());
+
+    let leg: legacy::Tool = bad_schema_key.into();
+    assert_eq!(leg.input_schema.type_, "object");
+    assert!(leg.input_schema.properties.is_none());
+    assert!(leg.output_schema.is_none());
+
+    // Non-object `properties` or non-string `required` falls back on legacy.
+    for bad in [
+        json!({ "type": "object", "properties": "nope" }),
+        json!({ "type": "object", "required": [1, 2] }),
+    ] {
+        let leg: legacy::Tool = Tool::new("t", bad.clone()).with_output_schema(bad).into();
+        assert_eq!(leg.input_schema.type_, "object");
+        assert!(leg.input_schema.properties.is_none());
+        assert!(leg.input_schema.required.is_empty());
+        assert!(leg.output_schema.is_none());
+    }
+
+    // Valid schema round-trips all fields on both wires without loss.
+    let input = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": { "a": { "type": "string" } },
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let output = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+    let tool = Tool::new("t", input.clone()).with_output_schema(output.clone());
+    let draft_back: Tool = v0728::Tool::from(tool.clone()).into();
+    assert_eq!(draft_back.input_schema, input);
+    assert_eq!(draft_back.output_schema, Some(output.clone()));
+    let legacy_back: Tool = legacy::Tool::from(tool).into();
+    assert_eq!(legacy_back.input_schema, input);
+    assert_eq!(legacy_back.output_schema, Some(output));
+}
+
+#[test]
+fn text_content_handles_zero_one_and_many_blocks() {
+    assert_eq!(CallToolResult::new(alloc::vec![]).text_content(), None);
+    assert_eq!(
+        CallToolResult::new(alloc::vec![Content::image("AA==", "image/png")]).text_content(),
+        None
+    );
+    assert_eq!(
+        CallToolResult::text("only").text_content().as_deref(),
+        Some("only")
+    );
+    assert_eq!(
+        CallToolResult::new(alloc::vec![
+            Content::text("a"),
+            Content::image("AA==", "image/png"),
+            Content::text("b"),
+            Content::text("c"),
+        ])
+        .text_content()
+        .as_deref(),
+        Some("a\nb\nc")
+    );
+}

@@ -419,15 +419,23 @@ impl CallToolResult {
     /// The result's text blocks, joined by newlines; `None` if it has none.
     #[must_use]
     pub fn text_content(&self) -> Option<String> {
-        let texts: Vec<&str> = self
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                Content::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        (!texts.is_empty()).then(|| texts.join("\n"))
+        let mut texts = self.content.iter().filter_map(|block| match block {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        let first = texts.next()?;
+        let Some(second) = texts.next() else {
+            return Some(first.into());
+        };
+        let mut out = String::with_capacity(first.len() + 1 + second.len());
+        out.push_str(first);
+        out.push('\n');
+        out.push_str(second);
+        for text in texts {
+            out.push('\n');
+            out.push_str(text);
+        }
+        Some(out)
     }
 
     /// The structured result as `T`; `Ok(None)` if the tool returned none.

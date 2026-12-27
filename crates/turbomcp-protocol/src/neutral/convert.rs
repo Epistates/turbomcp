@@ -68,18 +68,67 @@ impl From<Content> for v0728::ContentBlock {
     }
 }
 
+fn into_v0728_input_schema(schema: Value) -> v0728::ToolInputSchema {
+    let empty = || v0728::ToolInputSchema {
+        schema: None,
+        type_: "object".to_string(),
+        extra: Map::new(),
+    };
+    let Value::Object(mut map) = object_root(schema) else {
+        return empty();
+    };
+    let schema = match map.remove("$schema") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => return empty(),
+    };
+    let type_ = match map.remove("type") {
+        Some(Value::String(s)) => s,
+        _ => "object".to_string(),
+    };
+    v0728::ToolInputSchema {
+        schema,
+        type_,
+        extra: map,
+    }
+}
+
+fn into_v0728_output_schema(value: Value) -> Option<v0728::ToolOutputSchema> {
+    let Value::Object(mut map) = value else {
+        return None;
+    };
+    let schema = match map.remove("$schema") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => return None,
+    };
+    Some(v0728::ToolOutputSchema { schema, extra: map })
+}
+
+fn v0728_input_schema_to_value(s: v0728::ToolInputSchema) -> Value {
+    let mut map = s.extra;
+    if let Some(schema) = s.schema {
+        map.insert("$schema".to_string(), Value::String(schema));
+    }
+    map.insert("type".to_string(), Value::String(s.type_));
+    Value::Object(map)
+}
+
+fn v0728_output_schema_to_value(s: v0728::ToolOutputSchema) -> Value {
+    let mut map = s.extra;
+    if let Some(schema) = s.schema {
+        map.insert("$schema".to_string(), Value::String(schema));
+    }
+    Value::Object(map)
+}
+
 impl From<Tool> for v0728::Tool {
     fn from(t: Tool) -> Self {
-        // The neutral `input_schema` is a JSON Schema object; deserialize it
-        // into the typed wrapper with its root spelled `type: "object"`. Only a
-        // value the wrapper still can't hold (a non-string `$schema`) falls
-        // back to an empty object schema.
-        let input_schema =
-            serde_json::from_value(object_root(t.input_schema)).unwrap_or(v0728::ToolInputSchema {
-                schema: None,
-                type_: "object".to_string(),
-                extra: Map::new(),
-            });
+        // Move the neutral schema map directly into the typed wrapper with its
+        // root spelled `type: "object"`, avoiding a serde round-trip over the
+        // entire schema tree. Only a value the wrapper still can't hold (a
+        // non-string `$schema`) falls back to an empty object schema.
+        let input_schema = into_v0728_input_schema(t.input_schema);
         v0728::Tool {
             extra: undeclared(t.extra, v0728::Tool::DECLARED),
             annotations: t.annotations.map(Into::into),
@@ -89,8 +138,8 @@ impl From<Tool> for v0728::Tool {
             meta: (!t.meta.is_empty()).then_some(v0728::MetaObject(t.meta)),
             name: t.name,
             // The draft `ToolOutputSchema` is a permissive bag ($schema + a
-            // flattened `extra`), so any JSON Schema object deserializes into it.
-            output_schema: t.output_schema.and_then(|v| serde_json::from_value(v).ok()),
+            // flattened `extra`), so any JSON Schema object converts directly.
+            output_schema: t.output_schema.and_then(into_v0728_output_schema),
             title: t.title,
         }
     }
@@ -177,13 +226,20 @@ fn result_meta(meta: Map<String, Value>) -> Option<v0728::ResultMetaObject> {
     })
 }
 
-/// A received result's `_meta`, every key included.
+/// A received result's `_meta`, every key included. Moves `extra` directly
+/// rather than round-tripping through `serde_json::to_value` so large `_meta`
+/// maps are never cloned.
 fn incoming_meta(meta: Option<v0728::ResultMetaObject>) -> Map<String, Value> {
-    meta.and_then(|m| match serde_json::to_value(m) {
-        Ok(Value::Object(map)) => Some(map),
-        _ => None,
-    })
-    .unwrap_or_default()
+    let Some(mut m) = meta else {
+        return Map::new();
+    };
+    if let Some(info) = m.io_modelcontextprotocol_server_info
+        && let Ok(val) = serde_json::to_value(info)
+    {
+        m.extra
+            .insert(turbomcp_core::meta::keys::SERVER_INFO.to_string(), val);
+    }
+    m.extra
 }
 
 impl From<ListToolsResult> for v0728::ListToolsResult {
@@ -595,23 +651,142 @@ fn object_property_schemas(mut schema: Value) -> Value {
     schema
 }
 
+struct LegacySchemaFields {
+    properties: Option<legacy::JsonObject>,
+    required: Vec<String>,
+    schema: Option<String>,
+    type_: String,
+    extra: Map<String, Value>,
+}
+
+fn split_legacy_schema_fields(mut map: Map<String, Value>) -> Option<LegacySchemaFields> {
+    let valid_properties = map
+        .get("properties")
+        .is_none_or(|v| v.is_null() || v.is_object());
+    let valid_required = map.get("required").is_none_or(|v| {
+        v.is_null()
+            || v.as_array()
+                .is_some_and(|arr| arr.iter().all(Value::is_string))
+    });
+    let valid_schema = map
+        .get("$schema")
+        .is_none_or(|v| v.is_null() || v.is_string());
+    let valid_type = map.get("type").is_some_and(Value::is_string);
+    if !valid_properties || !valid_required || !valid_schema || !valid_type {
+        return None;
+    }
+    let properties = match map.remove("properties") {
+        Some(Value::Object(obj)) => Some(legacy::JsonObject(obj)),
+        _ => None,
+    };
+    let required = match map.remove("required") {
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let schema = match map.remove("$schema") {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    };
+    let type_ = match map.remove("type") {
+        Some(Value::String(s)) => s,
+        _ => return None,
+    };
+    Some(LegacySchemaFields {
+        properties,
+        required,
+        schema,
+        type_,
+        extra: map,
+    })
+}
+
+fn into_legacy_input_schema(schema: Value) -> legacy::ToolInputSchema {
+    let empty = || legacy::ToolInputSchema {
+        properties: None,
+        required: Vec::new(),
+        schema: None,
+        type_: "object".to_string(),
+        extra: Map::new(),
+    };
+    let Value::Object(map) = object_property_schemas(object_root(schema)) else {
+        return empty();
+    };
+    let Some(fields) = split_legacy_schema_fields(map) else {
+        return empty();
+    };
+    legacy::ToolInputSchema {
+        properties: fields.properties,
+        required: fields.required,
+        schema: fields.schema,
+        type_: fields.type_,
+        extra: fields.extra,
+    }
+}
+
+fn into_legacy_output_schema(value: Value) -> Option<legacy::ToolOutputSchema> {
+    let Value::Object(map) = object_property_schemas(value) else {
+        return None;
+    };
+    let fields = split_legacy_schema_fields(map)?;
+    (fields.type_ == "object").then_some(legacy::ToolOutputSchema {
+        properties: fields.properties,
+        required: fields.required,
+        schema: fields.schema,
+        type_: fields.type_,
+        extra: fields.extra,
+    })
+}
+
+fn legacy_input_schema_to_value(s: legacy::ToolInputSchema) -> Value {
+    let mut map = s.extra;
+    if let Some(props) = s.properties {
+        map.insert("properties".to_string(), Value::Object(props.0));
+    }
+    if !s.required.is_empty() {
+        map.insert(
+            "required".to_string(),
+            Value::Array(s.required.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(schema) = s.schema {
+        map.insert("$schema".to_string(), Value::String(schema));
+    }
+    map.insert("type".to_string(), Value::String(s.type_));
+    Value::Object(map)
+}
+
+fn legacy_output_schema_to_value(s: legacy::ToolOutputSchema) -> Value {
+    let mut map = s.extra;
+    if let Some(props) = s.properties {
+        map.insert("properties".to_string(), Value::Object(props.0));
+    }
+    if !s.required.is_empty() {
+        map.insert(
+            "required".to_string(),
+            Value::Array(s.required.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(schema) = s.schema {
+        map.insert("$schema".to_string(), Value::String(schema));
+    }
+    map.insert("type".to_string(), Value::String(s.type_));
+    Value::Object(map)
+}
+
 impl From<Tool> for legacy::Tool {
     fn from(t: Tool) -> Self {
-        // Deserialize the neutral JSON Schema into the legacy wrapper with its
+        // Move the neutral JSON Schema map into the legacy wrapper with its
         // root spelled `type: "object"`; a value the wrapper can't hold (a
         // non-object `properties`) falls back to an empty object schema. `execution`
         // (task support) is left unset here — the dispatcher patches it when
         // the server has Tasks enabled, since a pure conversion can't know.
-        let input_schema = serde_json::from_value(object_property_schemas(object_root(
-            t.input_schema,
-        )))
-        .unwrap_or(legacy::ToolInputSchema {
-            properties: None,
-            required: Vec::new(),
-            schema: None,
-            type_: "object".to_string(),
-            extra: Map::new(),
-        });
+        let input_schema = into_legacy_input_schema(t.input_schema);
         legacy::Tool {
             extra: undeclared(t.extra, legacy::Tool::DECLARED),
             annotations: t.annotations.map(Into::into),
@@ -628,7 +803,7 @@ impl From<Tool> for legacy::Tool {
             // The legacy `ToolOutputSchema` requires `type: "object"` literally
             // — but the generated `type_` is a plain `String`, so a schema like
             // `{"type":"array"}` (from `-> Json<Vec<T>>`, legal on 2026-07-28
-            // where outputSchema is any JSON Schema) deserializes and would be
+            // where outputSchema is any JSON Schema) converts and would be
             // re-emitted verbatim onto a wire that forbids it.
             //
             // Worse, it would be advertised and then unsatisfiable: the
@@ -637,13 +812,7 @@ impl From<Tool> for legacy::Tool {
             // tool breaks "Servers MUST provide structured results that conform
             // to this schema". Dropping the advertisement is the honest
             // step-down — on this wire the tool returns its text mirror only.
-            output_schema: t
-                .output_schema
-                .and_then(|v| {
-                    serde_json::from_value::<legacy::ToolOutputSchema>(object_property_schemas(v))
-                        .ok()
-                })
-                .filter(|s| s.type_ == "object"),
+            output_schema: t.output_schema.and_then(into_legacy_output_schema),
             title: t.title,
         }
     }
@@ -983,9 +1152,8 @@ impl From<v0728::Tool> for Tool {
             name: t.name,
             title: t.title,
             description: t.description,
-            input_schema: serde_json::to_value(&t.input_schema)
-                .unwrap_or_else(|_| Value::Object(Map::new())),
-            output_schema: t.output_schema.and_then(|s| serde_json::to_value(s).ok()),
+            input_schema: v0728_input_schema_to_value(t.input_schema),
+            output_schema: t.output_schema.map(v0728_output_schema_to_value),
             // The draft models Tasks as a server-directed extension, not a
             // per-tool wire field.
             task_support: None,
@@ -1333,9 +1501,8 @@ impl From<legacy::Tool> for Tool {
             name: t.name,
             title: t.title,
             description: t.description,
-            input_schema: serde_json::to_value(&t.input_schema)
-                .unwrap_or_else(|_| Value::Object(Map::new())),
-            output_schema: t.output_schema.and_then(|s| serde_json::to_value(s).ok()),
+            input_schema: legacy_input_schema_to_value(t.input_schema),
+            output_schema: t.output_schema.map(legacy_output_schema_to_value),
             task_support: t.execution.and_then(|e| e.task_support).map(Into::into),
             deferred_task: false,
             annotations: t.annotations.map(Into::into),
