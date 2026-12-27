@@ -85,7 +85,7 @@ pub(crate) trait Frame: Send + Sized + 'static {
 pub(crate) mod close {
     pub(crate) const NORMAL: u16 = 1000;
     pub(crate) const GOING_AWAY: u16 = 1001;
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     pub(crate) const POLICY: u16 = 1008;
 }
 
@@ -103,7 +103,7 @@ pub(crate) struct Keepalive {
 pub(crate) struct CloseWith(Arc<Mutex<Option<(u16, &'static str)>>>);
 
 impl CloseWith {
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     pub(crate) fn set(&self, code: u16, reason: &'static str) {
         *self.0.lock() = Some((code, reason));
     }
@@ -128,19 +128,19 @@ pub(crate) struct Link<M, R> {
     going_away: Option<CancellationToken>,
     network: turbomcp_service::NetworkFacts,
     /// Charged once per inbound request; see [`Link::rate_limited`].
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     rate: Option<(
         Arc<dyn turbomcp_service::AsyncRateLimiter>,
         turbomcp_service::RateKey,
     )>,
     /// Decoded inbound message waiting on an async rate-limit check, kept on
     /// `self` so cancelling `recv()` mid-check never silently drops a frame.
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     pending_inbound: Option<JsonRpcMessage>,
     /// The refusal of a request over the rate limit, waiting for room in the
     /// write queue: kept on `self` for the same reason, and so a busy writer
     /// delays it rather than losing it.
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     pending_outbound: Option<M>,
 }
 
@@ -173,11 +173,11 @@ where
             close_with: CloseWith(Arc::default()),
             going_away: None,
             network: turbomcp_service::NetworkFacts::websocket(),
-            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+            #[cfg(feature = "websocket-server")]
             rate: None,
-            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+            #[cfg(feature = "websocket-server")]
             pending_inbound: None,
-            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+            #[cfg(feature = "websocket-server")]
             pending_outbound: None,
         }
     }
@@ -191,7 +191,7 @@ impl<M, R> Link<M, R> {
         self
     }
 
-    #[cfg(any(feature = "websocket-client", feature = "websocket-client"))]
+    #[cfg(feature = "websocket-client")]
     pub(crate) fn set_keepalive(&mut self, keepalive: Option<Keepalive>) {
         self.keepalive = keepalive;
     }
@@ -200,7 +200,7 @@ impl<M, R> Link<M, R> {
     /// POST: one over budget is answered with an error naming when to retry,
     /// and never dispatched. Charging only the upgrade let one connection
     /// call tools without limit.
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     pub(crate) fn rate_limited(
         mut self,
         limiter: Arc<dyn turbomcp_service::AsyncRateLimiter>,
@@ -211,14 +211,14 @@ impl<M, R> Link<M, R> {
     }
 
     /// Where to set the code this link closes with.
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     pub(crate) fn close_with(&self) -> CloseWith {
         self.close_with.clone()
     }
 
     /// Close with `1001 Going Away` rather than `1000` once `token` fires:
     /// the peer should know the server left, not that the exchange finished.
-    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+    #[cfg(feature = "websocket-server")]
     pub(crate) fn going_away_on(mut self, token: CancellationToken) -> Self {
         self.going_away = Some(token);
         self
@@ -228,14 +228,14 @@ impl<M, R> Link<M, R> {
 /// The answer to `msg` when it's a request over the rate limit: the error HTTP
 /// sends with its `429`, with the wait in `data`. Free function (rather than
 /// `&self`) so `Link::recv` stays `Send` without requiring `R: Sync`.
-#[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+#[cfg(feature = "websocket-server")]
 enum RateCheck {
     Allow,
     Refuse(Box<JsonRpcMessage>),
     Drop,
 }
 
-#[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+#[cfg(feature = "websocket-server")]
 async fn check_budget(
     rate: Option<&(
         Arc<dyn turbomcp_service::AsyncRateLimiter>,
@@ -392,14 +392,14 @@ where
             // the server answers. Dropping it when the queue was full (when
             // the server is busiest) left the client waiting on that id
             // forever.
-            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+            #[cfg(feature = "websocket-server")]
             if self.pending_outbound.is_some() {
                 let room = self.out.reserve().await.map_err(|_| WsError::Closed)?;
                 if let Some(refusal) = self.pending_outbound.take() {
                     room.send(refusal);
                 }
             }
-            #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+            #[cfg(feature = "websocket-server")]
             if let Some(msg) = self.pending_inbound.as_ref() {
                 match check_budget(self.rate.as_ref(), msg).await {
                     RateCheck::Allow => return Ok(self.pending_inbound.take()),
@@ -422,11 +422,11 @@ where
                     let msg = decode_message(&self.codec, bytes).map_err(WsError::InvalidFrame)?;
                     // Keep `msg` in `pending_inbound` across the async rate-limit
                     // check so cancelling `recv` mid-check never drops a frame.
-                    #[cfg(any(feature = "websocket-server", feature = "websocket-server"))]
+                    #[cfg(feature = "websocket-server")]
                     {
                         self.pending_inbound = Some(msg);
                     }
-                    #[cfg(not(any(feature = "websocket-server", feature = "websocket-server")))]
+                    #[cfg(not(feature = "websocket-server"))]
                     {
                         return Ok(Some(msg));
                     }
@@ -439,7 +439,25 @@ where
 
     /// Best-effort: a peer that already closed gets nothing more, and that is
     /// not a failure of this side.
-    async fn close(mut self) -> Result<(), WsError> {
+    async fn close(self) -> Result<(), WsError> {
+        const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        self.graceful_shutdown(std::time::Instant::now() + CLOSE_TIMEOUT)
+            .await
+    }
+
+    /// Best-effort close bounded by `deadline`. The writer task is aborted if
+    /// the deadline passes or this future is dropped, so a stalled socket
+    /// never leaves a detached writer running.
+    async fn graceful_shutdown(mut self, deadline: std::time::Instant) -> Result<(), WsError> {
+        struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+
         let (code, reason) = self.close_with.get().unwrap_or_else(|| {
             if self
                 .going_away
@@ -451,14 +469,12 @@ where
                 (close::NORMAL, "")
             }
         });
-        const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.out.send(M::close(code, reason))).await;
-        // Take the writer handle before dropping `self` so `Drop` won't abort
-        // it while we wait for the Close frame to flush cleanly.
-        let writer = self.writer.take();
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let mut writer = AbortOnDrop(self.writer.take());
+        let _ = tokio::time::timeout_at(deadline, self.out.send(M::close(code, reason))).await;
         drop(self);
-        if let Some(writer) = writer {
-            match tokio::time::timeout(CLOSE_TIMEOUT, writer).await {
+        if let Some(handle) = writer.0.as_mut() {
+            match tokio::time::timeout_at(deadline, handle).await {
                 Ok(Ok(Err(e))) => {
                     tracing::debug!(error = %e, "websocket close did not complete cleanly");
                 }
@@ -472,7 +488,7 @@ where
     }
 }
 
-#[cfg(all(test, any(feature = "websocket-server", feature = "websocket-server")))]
+#[cfg(all(test, feature = "websocket-server"))]
 mod tests {
     use super::*;
     use std::pin::Pin;
@@ -653,5 +669,59 @@ mod tests {
                 .expect("delivered");
             assert_eq!(msg.method(), Some(method));
         }
+    }
+
+    /// A `close` cut short by its deadline (or cancelled mid-flush) aborts the
+    /// writer task rather than leaving it detached on a stalled socket.
+    #[tokio::test]
+    async fn close_timeout_aborts_stalled_writer() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct StalledSink(Arc<std::sync::atomic::AtomicBool>);
+        impl Stream for StalledSink {
+            type Item = Result<TestFrame, std::io::Error>;
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        impl Sink<TestFrame> for StalledSink {
+            type Error = std::io::Error;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn start_send(self: Pin<&mut Self>, _: TestFrame) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+        }
+        impl Drop for StalledSink {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let link = Link::new(StalledSink(Arc::clone(&dropped)), None);
+        let deadline = std::time::Instant::now() + Duration::from_millis(30);
+        link.graceful_shutdown(deadline).await.unwrap();
+        for _ in 0..100 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the websocket writer task outlived the timed-out close");
     }
 }

@@ -157,11 +157,11 @@ where
     // A body stating a revision this server doesn't serve (with no header to
     // refuse first) is answered as that, not as a session-less request.
     if let Some(declared) = declared_version(&msg)
-        && !state.serves(&declared)
+        && !state.serves(declared)
     {
         return version_header_rejection(
             request_id(&msg).as_ref(),
-            &declared,
+            declared,
             &state.supported_versions,
         );
     }
@@ -178,7 +178,6 @@ where
     // body signal to read — the header is what still identifies the wire, and
     // rejecting such a request is the whole point (SEP-2575).
     let modern_wire = declared_version(&msg)
-        .as_deref()
         .or(header_version)
         .is_some_and(|v| ProtocolVersion::from_wire(v) == ProtocolVersion::V2026_07_28);
     // `server/discover` exists only on 2026-07-28, so it rides that wire even
@@ -213,9 +212,10 @@ where
             headers
                 .iter()
                 .filter_map(|(name, value)| {
+                    // `HeaderMap` stores header names lowercase already.
                     let param = name.as_str().strip_prefix(headers::MCP_PARAM_PREFIX)?;
                     let value = value.to_str().ok().map(str::to_owned);
-                    Some((param.to_ascii_lowercase(), value))
+                    Some((param.to_owned(), value))
                 })
                 .collect(),
         ));
@@ -329,7 +329,6 @@ where
     // strict `2025-06-18` client may try to parse the empty data as JSON.
     // Its events still carry ids, so it can still resume.
     let prime = declared_version(&msg)
-        .as_deref()
         .or(header_version)
         .is_none_or(|v| ProtocolVersion::from_wire(v) != ProtocolVersion::V2025_06_18);
     let id = request_id(&msg);
@@ -517,22 +516,19 @@ where
     // original `subscriptions/listen` request with a completion result
     // before closing the stream", as at shutdown; the client then listens
     // again with a new token.
-    let completion = id.map(|id| {
+    let last = expiry.and(id).and_then(|id| {
         let result = serde_json::json!({
             "resultType": turbomcp_protocol::neutral::result_type::COMPLETE,
             "_meta": { turbomcp_core::meta::keys::SUBSCRIPTION_ID: id },
         });
-        JsonRpcMessage::from(turbomcp_core::JsonRpcResponse::success(id, result))
+        let msg = JsonRpcMessage::from(turbomcp_core::JsonRpcResponse::success(id, result));
+        let json = state.codec.encode(&msg).ok()?;
+        let mut event = Vec::with_capacity(json.len() + 8);
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(&json);
+        event.extend_from_slice(b"\n\n");
+        Some(bytes::Bytes::from(event))
     });
-    let last = completion
-        .and_then(|msg| state.codec.encode(&msg).ok())
-        .map(|json| {
-            let mut event = Vec::with_capacity(json.len() + 8);
-            event.extend_from_slice(b"data: ");
-            event.extend_from_slice(&json);
-            event.extend_from_slice(b"\n\n");
-            bytes::Bytes::from(event)
-        });
     until_then(
         expiry,
         sse_response(
@@ -917,11 +913,17 @@ where
     // its `exp`, as a WebSocket connection does, and the client reconnects
     // (resuming, with an event store) on a fresh one.
     if let Some(store) = state.event_store.clone() {
-        let last_event = match headers.get(&headers::LAST_EVENT_ID) {
-            Some(v) => match v.to_str() {
-                Ok(s) => Some(s),
-                Err(_) => return unknown_event_rejection("<non-ascii>"),
-            },
+        let mut last_events = headers.get_all(&headers::LAST_EVENT_ID).iter();
+        let last_event = match last_events.next() {
+            Some(first) => {
+                if last_events.next().is_some() {
+                    return unknown_event_rejection("<repeated>");
+                }
+                match first.to_str() {
+                    Ok(s) => Some(s),
+                    Err(_) => return unknown_event_rejection("<non-ascii>"),
+                }
+            }
             None => None,
         };
         admission.release();

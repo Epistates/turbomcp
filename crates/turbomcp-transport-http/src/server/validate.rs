@@ -21,7 +21,7 @@ pub(super) fn request_id(msg: &JsonRpcMessage) -> Option<RequestId> {
 /// The protocol version a message's own `_meta` declares, if any — the
 /// stateless draft envelope. Must be read **before** the dual-stack routing
 /// stamps a session's negotiated version into version-less legacy bodies.
-pub(super) fn declared_version(msg: &JsonRpcMessage) -> Option<String> {
+pub(super) fn declared_version(msg: &JsonRpcMessage) -> Option<&str> {
     let params = match msg {
         JsonRpcMessage::Request(r) => r.params.as_ref(),
         JsonRpcMessage::Notification(n) => n.params.as_ref(),
@@ -31,7 +31,6 @@ pub(super) fn declared_version(msg: &JsonRpcMessage) -> Option<String> {
         .get("_meta")?
         .get(meta::keys::PROTOCOL_VERSION)?
         .as_str()
-        .map(str::to_owned)
 }
 
 /// Validate the transport's request-metadata headers against the body
@@ -77,7 +76,7 @@ pub(super) fn validate_request_headers(
 
     // The mirror invariant: when both the header and the body name a version,
     // they MUST agree — whatever the versions.
-    if let (Some(h), Some(d)) = (header_version, declared.as_deref())
+    if let (Some(h), Some(d)) = (header_version, declared)
         && h != d
     {
         return Some(header_mismatch_rejection(
@@ -92,9 +91,8 @@ pub(super) fn validate_request_headers(
     // session flow governs); a *header*-only draft version on an
     // envelope-less body (e.g. a notification, whose params carry no
     // envelope) requires nothing further.
-    let declared_draft = declared
-        .as_deref()
-        .is_some_and(|d| ProtocolVersion::from_wire(d) == ProtocolVersion::V2026_07_28);
+    let declared_draft =
+        declared.is_some_and(|d| ProtocolVersion::from_wire(d) == ProtocolVersion::V2026_07_28);
     if !declared_draft {
         return None;
     }
