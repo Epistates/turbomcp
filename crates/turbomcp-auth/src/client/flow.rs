@@ -713,7 +713,7 @@ impl OAuthClient {
                     .unwrap_or_default()
             )));
         }
-        let Some(code) = &callback.code else {
+        let Some(code) = callback.code.as_deref().filter(|c| !c.is_empty()) else {
             return Err(OAuthClientError::Authorization(
                 "authorization response carried no code".into(),
             ));
@@ -732,7 +732,7 @@ impl OAuthClient {
         let auth = self.token_auth(&discovered.server, credentials)?;
         let form = vec![
             ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
+            ("code", code),
             ("redirect_uri", self.redirect_uri.as_str()),
             ("code_verifier", pending.pkce_verifier.as_str()),
             ("resource", discovered.resource.resource.as_str()),

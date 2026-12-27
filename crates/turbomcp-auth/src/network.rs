@@ -307,8 +307,16 @@ impl NetworkPolicy {
         }
         // A name is only checkable once resolved (the resolver does that), with
         // the exception of the loopback names, which resolve nowhere else.
-        let literal = ip.or_else(|| local.then(|| IpAddr::from([127, 0, 0, 1])));
-        if literal.is_some_and(|ip| !self.permits(ip)) {
+        // Match `resolve()`'s behavior when only IPv6 loopback (`::1`) is allowed.
+        let allowed = match ip {
+            Some(ip) => self.permits(ip),
+            None if local => {
+                self.permits(IpAddr::from([127, 0, 0, 1]))
+                    || self.permits(IpAddr::V6(Ipv6Addr::LOCALHOST))
+            }
+            None => true,
+        };
+        if !allowed {
             return Err(
                 "endpoint address is neither public nor in an allowed range (for a trusted \
                  internal or local server, relax the NetworkPolicy: NetworkPolicy::default() \
@@ -477,6 +485,16 @@ mod tests {
         assert_eq!(
             strict.resolve("1.1.1.1", 443).await.unwrap(),
             [SocketAddr::from(([1, 1, 1, 1], 443))]
+        );
+        // A policy that allows IPv6 loopback alone treats `localhost` consistently
+        // across both `validate_url` and `resolve`.
+        let v6_only = NetworkPolicy::public_only()
+            .with_allowed_ranges(["::1/128".parse().unwrap()])
+            .with_loopback_http(true);
+        assert!(v6_only.validate_url("http://localhost/meta").is_ok());
+        assert_eq!(
+            v6_only.resolve("localhost", 80).await.unwrap(),
+            [SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 80))]
         );
     }
 

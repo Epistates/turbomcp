@@ -238,6 +238,18 @@ mod http {
         );
     }
 
+    #[tokio::test]
+    async fn zero_ttl_and_cooldown_does_not_double_fetch_on_unknown_kid() {
+        let (uri, ep) = spawn(vec![published("k1")]).await;
+        let source = HttpJwks::new(uri, Duration::ZERO).with_refresh_cooldown(Duration::ZERO);
+        assert!(source.verifying_key(Some("missing")).await.is_err());
+        assert_eq!(
+            ep.hits.load(Ordering::SeqCst),
+            1,
+            "a single lookup must not hit upstream twice when ttl and cooldown are zero"
+        );
+    }
+
     /// …and the cooldown expires, so a rotation is still picked up.
     #[tokio::test]
     async fn the_cooldown_expires_so_rotation_still_converges() {

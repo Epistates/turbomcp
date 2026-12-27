@@ -780,6 +780,20 @@ async fn a_callback_with_neither_code_nor_error_is_rejected() {
         .unwrap_err();
     assert!(err.to_string().contains("no code"), "got {err}");
     assert!(state.lock().unwrap().token_forms.is_empty());
+
+    // An empty `code=` is treated the same as a missing one.
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let empty_code = CallbackParams::from_query(&format!(
+        "?code=&state={}&iss={}",
+        urlencode(&pending.state),
+        urlencode(&base)
+    ));
+    let err = engine
+        .complete(&discovered, &credentials, pending, &empty_code)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no code"), "got {err}");
+    assert!(state.lock().unwrap().token_forms.is_empty());
 }
 
 /// Refresh-token rotation is a SHOULD, not a MUST. An authorization server

@@ -219,6 +219,9 @@ impl CredentialStore for MemoryCredentialStore {
         Box::pin(async move {
             self.clients.lock().remove(issuer);
             self.tokens.lock().retain(|(iss, _), _| iss != issuer);
+            self.refresh_locks
+                .lock()
+                .retain(|(iss, _), lock| iss != issuer || Arc::strong_count(lock) > 1);
             Ok(())
         })
     }
@@ -243,6 +246,9 @@ impl CredentialStore for MemoryCredentialStore {
     ) -> BoxFuture<'a, StoreResult<Box<dyn Send + 'a>>> {
         let lock = {
             let mut locks = self.refresh_locks.lock();
+            if locks.len() >= 256 {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
             Arc::clone(
                 locks
                     .entry((issuer.to_owned(), resource.to_owned()))
@@ -287,5 +293,24 @@ mod tests {
             "leaked refresh: {shown}"
         );
         assert!(shown.contains("tokens: 1"), "reports the count: {shown}");
+    }
+
+    #[tokio::test]
+    async fn clear_prunes_unused_refresh_locks() {
+        let store = MemoryCredentialStore::default();
+        let guard = store
+            .refresh_guard("https://issuer.example", "https://mcp.example")
+            .await
+            .unwrap();
+        assert_eq!(store.refresh_locks.lock().len(), 1);
+        store.clear("https://issuer.example").await.unwrap();
+        assert_eq!(
+            store.refresh_locks.lock().len(),
+            1,
+            "active guard retains its lock entry"
+        );
+        drop(guard);
+        store.clear("https://issuer.example").await.unwrap();
+        assert_eq!(store.refresh_locks.lock().len(), 0);
     }
 }

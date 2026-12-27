@@ -358,10 +358,10 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
         (_, TokenEndpointAuth::PrivateKeyJwt(key, audience)) => {
             #[cfg(feature = "jwt")]
             {
-                assertion = key.sign(&credentials.client_id, audience)?;
+                assertion = Zeroizing::new(key.sign(&credentials.client_id, audience)?);
                 form.push(("client_id", &credentials.client_id));
                 form.push(("client_assertion_type", JWT_BEARER_ASSERTION));
-                form.push(("client_assertion", &assertion));
+                form.push(("client_assertion", assertion.as_str()));
             }
             #[cfg(not(feature = "jwt"))]
             {
@@ -373,10 +373,9 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
             }
         }
         (Some(secret), TokenEndpointAuth::ClientSecretBasic) => {
-            request = request.basic_auth(
-                crate::network::form_urlencode(&credentials.client_id),
-                Some(crate::network::form_urlencode(secret)),
-            );
+            let encoded_id = crate::network::form_urlencode(&credentials.client_id);
+            let encoded_secret = Zeroizing::new(crate::network::form_urlencode(secret));
+            request = request.basic_auth(encoded_id, Some(encoded_secret.as_str()));
         }
         (Some(secret), TokenEndpointAuth::ClientSecretPost) => {
             form.push(("client_id", &credentials.client_id));
@@ -408,13 +407,20 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
         .map_err(OAuthClientError::TokenExchange)?;
     if !status.is_success() {
         // An OAuth error body on a 4xx is the server's answer; anything else
-        // (a 5xx, an HTML error page) is a failure to get one.
+        // (a 5xx, an HTML error page) is a failure to get one. Bound both
+        // fields so a misbehaving server cannot bloat logs or error strings.
         return Err(match serde_json::from_slice::<TokenError>(&body) {
             Ok(e) if status.is_client_error() => OAuthClientError::TokenRejected {
-                error: e.error,
-                description: e.error_description.map(|d| format!("{what}: {d}")),
+                error: turbomcp_core::budget::shortened(&e.error, 128).into_owned(),
+                description: e.error_description.map(|d| {
+                    let bounded = turbomcp_core::budget::shortened(&d, 512);
+                    format!("{what}: {bounded}")
+                }),
             },
-            Ok(e) => OAuthClientError::TokenExchange(format!("{what}: {}", e.error)),
+            Ok(e) => OAuthClientError::TokenExchange(format!(
+                "{what}: {}",
+                turbomcp_core::budget::shortened(&e.error, 128)
+            )),
             Err(_) => OAuthClientError::TokenExchange(format!("{what}: http status {status}")),
         });
     }
@@ -553,5 +559,59 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_token_error_fields_are_bounded() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        let huge_err = "e".repeat(2000);
+        let huge_desc = "d".repeat(5000);
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let err = huge_err.clone();
+                let desc = huge_desc.clone();
+                async move {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": err,
+                            "error_description": desc,
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let policy = crate::NetworkPolicy::default();
+        let http = policy.http_client().unwrap();
+        let creds = ClientCredentials::public("c");
+        let err = post_form::<TokenResponse>(
+            &http,
+            &policy,
+            &url,
+            "token",
+            &creds,
+            TokenEndpointAuth::None,
+            vec![("grant_type", "client_credentials")],
+        )
+        .await
+        .err()
+        .expect("400 must fail");
+        match err {
+            OAuthClientError::TokenRejected { error, description } => {
+                assert!(error.len() <= 128 + "…".len(), "error len: {}", error.len());
+                let desc = description.expect("description");
+                assert!(
+                    desc.len() <= "token: ".len() + 512 + "…".len(),
+                    "desc len: {}",
+                    desc.len()
+                );
+            }
+            other => panic!("expected TokenRejected, got {other:?}"),
+        }
+        task.abort();
     }
 }

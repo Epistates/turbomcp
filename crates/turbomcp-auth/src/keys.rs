@@ -58,8 +58,7 @@ impl Algorithm {
         }
     }
 
-    #[cfg(feature = "oauth-client")]
-    pub(crate) fn to_jwt(self) -> jsonwebtoken::Algorithm {
+    pub(crate) fn to_jwt_all(self) -> jsonwebtoken::Algorithm {
         use jsonwebtoken::Algorithm as J;
         match self {
             Self::HS256 => J::HS256,
@@ -75,6 +74,11 @@ impl Algorithm {
             Self::PS512 => J::PS512,
             Self::EdDSA => J::EdDSA,
         }
+    }
+
+    #[cfg(feature = "oauth-client")]
+    pub(crate) fn to_jwt(self) -> jsonwebtoken::Algorithm {
+        self.to_jwt_all()
     }
 
     /// `None` for an algorithm this crate doesn't name, which a validator
