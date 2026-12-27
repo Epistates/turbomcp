@@ -70,6 +70,10 @@ async fn turbomcp_keeps_pace_with_rmcp() {
             }
         }
         let (ours, theirs) = (median(ours), median(theirs));
+        assert!(
+            !theirs.is_zero(),
+            "{era:?}: rmcp median elapsed duration was zero"
+        );
         let ratio = ours.as_secs_f64() / theirs.as_secs_f64();
         println!("{era:?}: turbomcp {ours:?}, rmcp {theirs:?} per call (ratio {ratio:.2})");
         assert!(
