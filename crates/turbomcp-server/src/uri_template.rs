@@ -390,6 +390,10 @@ impl UriTemplate {
     /// As [`parse`](Self::parse); a refusal is cached as well.
     #[cfg(feature = "uri-templates")]
     pub fn cached(template: &str) -> Result<Arc<Self>, UriTemplateError> {
+        // Avoid allocating and keying oversized peer strings into the global cache.
+        if template.len() > Self::MAX_LEN {
+            return Self::parse(template).map(Arc::new);
+        }
         COMPILED.get_with_by_ref(template, || Self::parse(template).map(Arc::new))
     }
 
@@ -940,6 +944,17 @@ mod tests {
             COMPILED.weighted_size() <= CACHE_BUDGET,
             "{} > {CACHE_BUDGET}",
             COMPILED.weighted_size()
+        );
+    }
+
+    #[test]
+    fn oversized_templates_bypass_the_cache() {
+        let huge = format!("x://{}{{v}}", "z".repeat(UriTemplate::MAX_LEN + 10));
+        assert!(UriTemplate::cached(&huge).is_err());
+        COMPILED.run_pending_tasks();
+        assert!(
+            !COMPILED.contains_key(&huge),
+            "oversized template strings must not be stored as cache keys"
         );
     }
 }

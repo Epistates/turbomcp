@@ -195,7 +195,7 @@ impl From<SessionError> for ProtocolError {
     }
 }
 
-type SessionMeta = (Option<String>, ProtocolVersion);
+type SessionMeta = (usize, Option<String>, ProtocolVersion);
 
 /// The bundled in-memory session table: bounded, with an idle timeout.
 ///
@@ -302,7 +302,15 @@ impl SessionStore {
                 // anything else leaving the table frees its owner's slot.
                 if cause != RemovalCause::Replaced {
                     live_evict.fetch_sub(1, Ordering::Relaxed);
-                    meta_evict.lock().remove(id.as_str());
+                    {
+                        let mut meta = meta_evict.lock();
+                        if meta
+                            .get(id.as_str())
+                            .is_some_and(|(ptr, _, _)| *ptr == Arc::as_ptr(&state) as usize)
+                        {
+                            meta.remove(id.as_str());
+                        }
+                    }
                     if let Some(key) = state.quota_key() {
                         release(&mut counted.lock(), &key);
                     }
@@ -365,27 +373,45 @@ impl SessionStore {
                             release(&mut owners, k);
                         }
                     }
-                    self.meta
-                        .lock()
-                        .insert(id_key.clone(), (next.owner.clone(), next.version.clone()));
-                    return Ok(moka::ops::compute::Op::Put(Arc::new(next)));
+                    let arc = Arc::new(next);
+                    self.meta.lock().insert(
+                        id_key.clone(),
+                        (
+                            Arc::as_ptr(&arc) as usize,
+                            arc.owner.clone(),
+                            arc.version.clone(),
+                        ),
+                    );
+                    return Ok(moka::ops::compute::Op::Put(arc));
                 }
-                if self.live.load(Ordering::Acquire) >= self.capacity {
+                if self
+                    .live
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < self.capacity).then_some(n + 1)
+                    })
+                    .is_err()
+                {
                     return Err(SessionError::AtCapacity(self.capacity));
                 }
                 if let Some(key) = next.quota_key() {
                     let mut owners = self.owners.lock();
                     let held = owners.entry(key).or_default();
                     if let Some(quota) = self.owner_quota.filter(|quota| *held >= *quota) {
+                        self.live.fetch_sub(1, Ordering::AcqRel);
                         return Err(SessionError::QuotaExceeded(quota));
                     }
                     *held += 1;
                 }
-                self.live.fetch_add(1, Ordering::AcqRel);
-                self.meta
-                    .lock()
-                    .insert(id_key.clone(), (next.owner.clone(), next.version.clone()));
-                Ok(moka::ops::compute::Op::Put(Arc::new(next)))
+                let arc = Arc::new(next);
+                self.meta.lock().insert(
+                    id_key.clone(),
+                    (
+                        Arc::as_ptr(&arc) as usize,
+                        arc.owner.clone(),
+                        arc.version.clone(),
+                    ),
+                );
+                Ok(moka::ops::compute::Op::Put(arc))
             },
         )?;
         Ok(())
@@ -426,7 +452,10 @@ impl SessionStore {
         if !self.cache.contains_key(id.as_str()) {
             return None;
         }
-        self.meta.lock().get(id.as_str()).cloned()
+        self.meta
+            .lock()
+            .get(id.as_str())
+            .map(|(_, owner, version)| (owner.clone(), version.clone()))
     }
 
     /// Apply `change` to a session's state. Returns whether the session
@@ -443,7 +472,16 @@ impl SessionStore {
                 };
                 let mut next = SessionState::clone(existing.value());
                 change(&mut next);
-                moka::ops::compute::Op::Put(Arc::new(next))
+                let arc = Arc::new(next);
+                self.meta.lock().insert(
+                    id.as_str().to_owned(),
+                    (
+                        Arc::as_ptr(&arc) as usize,
+                        arc.owner.clone(),
+                        arc.version.clone(),
+                    ),
+                );
+                moka::ops::compute::Op::Put(arc)
             });
         matches!(result, moka::ops::compute::CompResult::ReplacedWith(_))
     }
@@ -816,5 +854,63 @@ mod tests {
         let bytes = serde_json::to_vec(&original).unwrap();
         let back: SessionState = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back, original);
+    }
+
+    #[test]
+    fn concurrent_inserts_at_capacity_never_evict_live_sessions() {
+        let cap = 4;
+        let store = Arc::new(SessionStore::with_capacity(cap));
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let id = SessionId::from(format!("s{i}").as_str());
+                    store.insert(&id, state()).map(|()| id)
+                })
+            })
+            .collect();
+        let accepted: Vec<SessionId> = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().ok())
+            .collect();
+        assert_eq!(accepted.len(), cap, "exactly capacity inserts should win");
+        let _ = store.sweep_expired();
+        for id in &accepted {
+            assert!(
+                store.contains(id),
+                "accepted session {id:?} must not be evicted"
+            );
+            assert!(
+                store.peek_owner_and_version(id).is_some(),
+                "accepted session {id:?} must have peek metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_then_reinsert_preserves_peek_metadata_across_maintenance() {
+        let store = SessionStore::with_capacity(4);
+        let id = SessionId::from("reused");
+        let old = state().with_owner(Some("alice".into()));
+        let new = state().with_owner(Some("bob".into()));
+
+        store.insert(&id, old).unwrap();
+        assert!(store.remove(&id).is_some());
+        // Intentionally do NOT call sweep_expired/len before re-inserting,
+        // and update so the eviction listener sees the replacement path too.
+        store.insert(&id, new).unwrap();
+        assert!(store.update(&id, |s| s.log_level = Some(LogLevel::Debug)));
+        let _ = store.sweep_expired();
+        assert_eq!(
+            store.peek_owner_and_version(&id),
+            Some((Some("bob".into()), ProtocolVersion::V2025_11_25))
+        );
+        // Removing again clears the metadata sidecar cleanly.
+        assert!(store.remove(&id).is_some());
+        let _ = store.sweep_expired();
+        assert_eq!(store.peek_owner_and_version(&id), None);
     }
 }
