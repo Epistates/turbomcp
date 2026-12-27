@@ -295,6 +295,11 @@ mod tests {
         .unwrap();
         assert!(out.is_none());
         assert!(rx.try_recv().is_err(), "no acknowledgement should be sent");
-        assert!(!dispatcher.shared.subs.remove("cancelled-listen-conn", &req.id));
+        assert!(
+            !dispatcher
+                .shared
+                .subs
+                .remove("cancelled-listen-conn", &req.id)
+        );
     }
 }

@@ -57,7 +57,8 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
             &McpError::invalid_params("initialize requires params"),
         ));
     };
-    let params = match <legacy::InitializeRequestParams as serde::Deserialize>::deserialize(params) {
+    let params = match <legacy::InitializeRequestParams as serde::Deserialize>::deserialize(params)
+    {
         Ok(p) => p,
         Err(e) => {
             return Ok(error_response(

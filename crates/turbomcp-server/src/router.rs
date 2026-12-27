@@ -616,7 +616,9 @@ impl<S: McpServerCore> MethodRouter<S> {
         params: neutral::ListParams,
     ) -> Option<BoxFuture<'static, McpResult<neutral::ListToolsResult>>> {
         let handler: ListToolsHandler<S> = match &self.tool_transforms {
-            None => return self.intercept(&self.list_tools, hooks::list_tools, server, ctx, params),
+            None => {
+                return self.intercept(&self.list_tools, hooks::list_tools, server, ctx, params);
+            }
             Some(state) => {
                 let handler = Arc::clone(self.list_tools.as_ref()?);
                 let transforms = Arc::clone(&state.transforms);
