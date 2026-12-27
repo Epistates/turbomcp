@@ -255,8 +255,12 @@ pub(crate) struct Validators {
 /// Header-metadata cache stub when the `schema-validation` feature is disabled.
 #[cfg(not(feature = "schema-validation"))]
 pub(crate) struct Validators {
-    by_tool: moka::sync::Cache<usize, Arc<(Weak<neutral::Tool>, Arc<HeaderSchemaMeta>)>>,
+    by_tool: moka::sync::Cache<usize, Arc<ByToolMeta>>,
 }
+
+/// Extracted header metadata and the shared tool it belongs to.
+#[cfg(not(feature = "schema-validation"))]
+type ByToolMeta = (Weak<neutral::Tool>, Arc<HeaderSchemaMeta>);
 
 /// A compiled validator, extracted header metadata, and the schema they were
 /// derived from.
