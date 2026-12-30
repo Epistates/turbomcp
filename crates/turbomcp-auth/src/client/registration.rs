@@ -481,10 +481,15 @@ fn applies(strategy: &RegistrationStrategy, as_meta: &AuthorizationServerMetadat
 fn require_metadata_document_url(url: &str) -> Result<(), OAuthClientError> {
     let parsed = url::Url::parse(url)
         .map_err(|_| OAuthClientError::Registration(format!("invalid client_id_url: {url:?}")))?;
-    if parsed.scheme() != "https" || matches!(parsed.path(), "" | "/") {
+    if parsed.scheme() != "https"
+        || matches!(parsed.path(), "" | "/")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
         return Err(OAuthClientError::Registration(format!(
-            "client_id_url must be an https URL with a path component (e.g. \
-             https://example.com/client.json), got {url:?}"
+            "client_id_url must be an https URL with a path component and no credentials or \
+             fragment (e.g. https://example.com/client.json), got {url:?}"
         )));
     }
     Ok(())
@@ -500,6 +505,8 @@ mod metadata_document_tests {
         for bad in [
             "https://example.com",
             "https://example.com/",
+            "https://user:pass@example.com/client.json",
+            "https://example.com/client.json#fragment",
             "http://example.com/client.json",
             "http://localhost/client.json",
             "not a url",

@@ -127,23 +127,35 @@ fn code(text: &str) -> String {
 /// `](/specification/2025-06-18/basic/index#meta)` →
 /// `](https://modelcontextprotocol.io/specification/2025-06-18/basic#meta)`.
 /// The site serves a section's index page at the section path, not at
-/// `/index`.
+/// `/index`. Only `///` doc lines are rewritten so code literals are untouched.
 fn absolute_links(src: &str) -> String {
     const OPEN: &str = "](/";
     let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    while let Some(start) = rest.find(OPEN) {
-        let Some(len) = rest[start..].find(')') else {
-            break;
-        };
-        let path = &rest[start + 2..start + len];
-        let (page, anchor) = path.split_at(path.find('#').unwrap_or(path.len()));
-        let page = page.strip_suffix("/index").unwrap_or(page);
-        out.push_str(&rest[..start]);
-        out.push_str(&format!("]({SITE}{page}{anchor})"));
-        rest = &rest[start + len + 1..];
+    for line in src.lines() {
+        if !line.trim_start().starts_with("///") {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find(OPEN) {
+            let Some(len) = rest[start..].find(')') else {
+                break;
+            };
+            let path = &rest[start + 2..start + len];
+            let (page, anchor) = path.split_at(path.find('#').unwrap_or(path.len()));
+            let page = page.strip_suffix("/index").unwrap_or(page);
+            out.push_str(&rest[..start]);
+            out.push_str("](");
+            out.push_str(SITE);
+            out.push_str(page);
+            out.push_str(anchor);
+            out.push(')');
+            rest = &rest[start + len + 1..];
+        }
+        out.push_str(rest);
+        out.push('\n');
     }
-    out.push_str(rest);
     out
 }
 
@@ -255,5 +267,7 @@ mod tests {
             scrubbed("[General fields](/specification/2025-06-18/basic/index#meta) and [x](/a/b)"),
             "[General fields](https://modelcontextprotocol.io/specification/2025-06-18/basic#meta) and [x](https://modelcontextprotocol.io/a/b)"
         );
+        let code = "pub const S: &str = \"[keep](/not/a/doc)\";\n";
+        assert_eq!(absolute_links(code), code);
     }
 }

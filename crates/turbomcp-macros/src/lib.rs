@@ -119,7 +119,11 @@ mod server;
 ///   (`#[server(crate = my_sdk::turbomcp, …)]`). Found by name otherwise.
 ///
 /// The `impl` block may be generic (`impl<S: Store> App<S>`): every generated
-/// impl repeats its generics and where-clause. Handlers take `&self`.
+/// impl repeats its generics and where-clause. Handlers take `&self`, and their
+/// returned futures must be `Send` (avoid holding `!Send` values such as
+/// `std::sync::MutexGuard` or `Rc` across `.await`). Serving via
+/// `into_server()` / `run_stdio()` requires the server type to be
+/// `Clone + Send + Sync + 'static`.
 #[proc_macro_attribute]
 pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
     server::expand(attr.into(), item.into())

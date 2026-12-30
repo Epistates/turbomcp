@@ -125,14 +125,15 @@ impl<V: BearerValidator> ResourceServer<V> {
     /// a token was presented and refused, the required scopes, and where the
     /// resource metadata is.
     fn unauthorized_challenge(&self, invalid: bool) -> String {
-        let mut params = Vec::new();
+        let scope = (!self.required_scopes.is_empty()).then(|| self.required_scopes.join(" "));
+        let mut params = Vec::with_capacity(3);
         if invalid {
-            params.push(("error".to_owned(), "invalid_token".to_owned()));
+            params.push(("error", "invalid_token"));
         }
-        if !self.required_scopes.is_empty() {
-            params.push(("scope".to_owned(), self.required_scopes.join(" ")));
+        if let Some(scope) = scope.as_deref() {
+            params.push(("scope", scope));
         }
-        params.push(("resource_metadata".to_owned(), self.metadata_url.clone()));
+        params.push(("resource_metadata", self.metadata_url.as_str()));
         www_authenticate(&params)
     }
 
@@ -142,8 +143,8 @@ impl<V: BearerValidator> ResourceServer<V> {
         AuthDecision::challenge(
             400,
             www_authenticate(&[
-                ("error".to_owned(), "invalid_request".to_owned()),
-                ("resource_metadata".to_owned(), self.metadata_url.clone()),
+                ("error", "invalid_request"),
+                ("resource_metadata", self.metadata_url.as_str()),
             ]),
         )
     }
@@ -158,17 +159,19 @@ impl<V: BearerValidator> ResourceServer<V> {
     }
 
     fn insufficient_scope_challenge(&self, scopes: &[String]) -> String {
-        let mut params = vec![("error".to_owned(), "insufficient_scope".to_owned())];
-        let scope = scopes
-            .iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !scope.is_empty() {
-            params.push(("scope".to_owned(), scope));
+        let mut scope = String::new();
+        for s in scopes.iter().filter(|s| !s.is_empty()) {
+            if !scope.is_empty() {
+                scope.push(' ');
+            }
+            scope.push_str(s);
         }
-        params.push(("resource_metadata".to_owned(), self.metadata_url.clone()));
+        let mut params = Vec::with_capacity(3);
+        params.push(("error", "insufficient_scope"));
+        if !scope.is_empty() {
+            params.push(("scope", scope.as_str()));
+        }
+        params.push(("resource_metadata", self.metadata_url.as_str()));
         www_authenticate(&params)
     }
 }
@@ -203,13 +206,15 @@ impl<V: BearerValidator> HttpAuthenticator for ResourceServer<V> {
                     return self.unauthorized(true);
                 }
             };
-            let required: Vec<&str> = self.required_scopes.iter().map(String::as_str).collect();
-            if !turbomcp_core::scopes::satisfies(
-                self.scope_rules.as_ref().map(|rules| rules.0.as_ref()),
-                &principal.scopes,
-                &required,
-            ) {
-                return self.forbidden();
+            if !self.required_scopes.is_empty() {
+                let required: Vec<&str> = self.required_scopes.iter().map(String::as_str).collect();
+                if !turbomcp_core::scopes::satisfies(
+                    self.scope_rules.as_ref().map(|rules| rules.0.as_ref()),
+                    &principal.scopes,
+                    &required,
+                ) {
+                    return self.forbidden();
+                }
             }
             AuthDecision::Allow(turbomcp_core::Identity::bearer(
                 principal.subject,
@@ -268,12 +273,23 @@ fn bearer_token(authorization: Option<&str>) -> Result<&str, AuthError> {
 /// Build a `Bearer <k>="<v>", …` header value. Values are quoted and stripped
 /// of ASCII control characters (including CR/LF) so no value can inject headers
 /// or break HTTP serialization.
-fn www_authenticate(params: &[(String, String)]) -> String {
+fn www_authenticate(params: &[(&str, &str)]) -> String {
     // Quoted-string escaping (RFC 9110 §5.6.4): a `"` or `\\` in a value
     // would otherwise end it early, and control characters (CR/LF/NUL) would
     // make the header value unserializable or smuggle another header.
-    let quote = |v: &str| {
-        let mut out = String::with_capacity(v.len());
+    let mut out = String::with_capacity(
+        7 + params
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 5)
+            .sum::<usize>(),
+    );
+    out.push_str("Bearer ");
+    for (idx, (k, v)) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(k);
+        out.push_str("=\"");
         for c in v.chars() {
             // HTTP header values (`HeaderValue::from_str`) require visible
             // ASCII; dropping non-ASCII here prevents a bad value from
@@ -286,14 +302,9 @@ fn www_authenticate(params: &[(String, String)]) -> String {
             }
             out.push(c);
         }
-        out
-    };
-    let body = params
-        .iter()
-        .map(|(k, v)| format!("{k}=\"{}\"", quote(v)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("Bearer {body}")
+        out.push('"');
+    }
+    out
 }
 
 /// Whether an `Authorization` value is Bearer's (however malformed).
@@ -325,18 +336,15 @@ mod tests {
 
     #[test]
     fn challenge_values_are_escaped() {
-        let h = www_authenticate(&[("scope".to_owned(), r#"a"b\c"#.to_owned())]);
+        let h = www_authenticate(&[("scope", r#"a"b\c"#)]);
         assert_eq!(h, r#"Bearer scope="a\"b\\c""#);
     }
 
     #[test]
     fn www_authenticate_shape() {
         let h = www_authenticate(&[
-            ("error".to_owned(), "invalid_token".to_owned()),
-            (
-                "resource_metadata".to_owned(),
-                "https://x/.well-known".to_owned(),
-            ),
+            ("error", "invalid_token"),
+            ("resource_metadata", "https://x/.well-known"),
         ]);
         assert_eq!(
             h,

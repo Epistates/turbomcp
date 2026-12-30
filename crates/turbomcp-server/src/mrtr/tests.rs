@@ -934,6 +934,7 @@ async fn a_request_needing_two_sampling_capabilities_checks_both() {
 /// "Servers SHOULD validate received data matches the requested schema."
 /// An accepted form is entirely client-supplied; on MRTR it is whatever
 /// the client put in `inputResponses`.
+#[cfg(feature = "schema-validation")]
 #[tokio::test]
 async fn an_accepted_answer_that_misses_the_schema_is_refused() {
     let schema = json!({

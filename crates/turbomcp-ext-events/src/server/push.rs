@@ -190,9 +190,9 @@ impl EventsExtension {
         request: JsonRpcRequest,
         context: RequestContext,
     ) -> Result<Value, McpError> {
-        let params: StreamParams = parse(request.params.unwrap_or(Value::Null))?;
+        let mut params: StreamParams = parse_ref(request.params.as_ref())?;
         let event = self.event_for(&params.name, DeliveryMode::Push)?;
-        validate_arguments(&event, &params.arguments)?;
+        validate_arguments(&event, &mut params.arguments)?;
         check_header_mirrors(&context, &event.header_params, &params.arguments)?;
         let peer = context.extensions.get::<Peer>().cloned().ok_or_else(|| {
             McpError::invalid_request("events/stream requires a streaming transport")

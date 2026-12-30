@@ -154,12 +154,17 @@ pub fn verify_file(skill: &Skill, uri: &str, bytes: &[u8]) -> Result<(), VerifyE
         SkillResources::Manifest(resources) => resources,
         SkillResources::Dynamic => return Err(VerifyError::DynamicManifest),
     };
-    let expected = resources
-        .iter()
-        .find(|resource| resource.uri == uri)
-        .ok_or_else(|| VerifyError::NotInManifest {
+    let mut matches = resources.iter().filter(|resource| resource.uri == uri);
+    let expected = matches.next().ok_or_else(|| VerifyError::NotInManifest {
+        uri: uri.to_owned(),
+    })?;
+    if matches.next().is_some() {
+        return Err(VerifyError::Digest {
             uri: uri.to_owned(),
-        })?;
+            expected: expected.digest.clone(),
+            actual: "duplicate manifest entry".to_owned(),
+        });
+    }
     if expected.size != bytes.len() as u64 {
         return Err(VerifyError::Size {
             uri: uri.to_owned(),
@@ -184,7 +189,7 @@ pub fn verify_file(skill: &Skill, uri: &str, bytes: &[u8]) -> Result<(), VerifyE
 /// Returns a frontmatter parse error or [`VerifyError::FrontmatterMismatch`]
 /// when the parsed frontmatter differs from the catalog entry.
 pub fn verify_frontmatter(skill: &Skill, skill_md: &[u8]) -> Result<(), VerifyError> {
-    let frontmatter = frontmatter::parse(skill_md.to_vec())?;
+    let frontmatter = frontmatter::parse(skill_md)?;
     if frontmatter != skill.frontmatter {
         return Err(VerifyError::FrontmatterMismatch);
     }

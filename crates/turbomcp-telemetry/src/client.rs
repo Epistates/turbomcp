@@ -171,26 +171,32 @@ impl RequestObserver for ClientTelemetry {
             "network.protocol.name" = Empty,
             "network.protocol.version" = Empty,
         );
-        if let Some(id) = request.id {
+        let span_enabled = !span.is_disabled();
+        if span_enabled && let Some(id) = request.id {
             span.record(semconv::JSONRPC_REQUEST_ID, semconv::request_id(id));
         }
         let mut base = vec![KeyValue::new(semconv::MCP_METHOD_NAME, method.into_owned())];
         // The peer is the server: `client.address` would be this process.
         if let Some(network) = request.network {
             for label in semconv::network_labels(network) {
-                span.record(label.key.as_str(), label.value.as_str().as_ref());
+                if span_enabled {
+                    span.record(label.key.as_str(), label.value.as_str().as_ref());
+                }
                 base.push(label);
             }
         }
         if let Some(version) = request.protocol_version {
             let version = semconv::version_label(version);
-            span.record(semconv::MCP_PROTOCOL_VERSION, version);
+            if span_enabled {
+                span.record(semconv::MCP_PROTOCOL_VERSION, version);
+            }
             base.push(KeyValue::new(semconv::MCP_PROTOCOL_VERSION, version));
         }
-        if let Some(meta) = request
-            .params
-            .and_then(|params| params.get("_meta"))
-            .and_then(Value::as_object)
+        if span_enabled
+            && let Some(meta) = request
+                .params
+                .and_then(|params| params.get("_meta"))
+                .and_then(Value::as_object)
         {
             propagation::adopt_parent(&span, meta, &self.policy);
         }

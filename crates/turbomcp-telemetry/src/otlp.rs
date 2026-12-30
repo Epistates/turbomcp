@@ -233,6 +233,7 @@ pub struct TelemetryGuard {
     provider: SdkTracerProvider,
     meter_provider: SdkMeterProvider,
     protocol: OtlpProtocol,
+    shut_down: bool,
 }
 
 impl core::fmt::Debug for TelemetryGuard {
@@ -273,15 +274,18 @@ impl TelemetryGuard {
     }
 
     /// Explicitly shut down the trace and metric providers cleanly.
-    pub fn shutdown(self) {
+    pub fn shutdown(mut self) {
+        self.shut_down = true;
         let _ = self.provider.shutdown();
         let _ = self.meter_provider.shutdown();
-        core::mem::forget(self);
     }
 }
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
+        if self.shut_down {
+            return;
+        }
         // The gRPC client's I/O runs on the application's runtime: on a
         // single-threaded one, a blocking `shutdown()` here would wait on
         // tasks scheduled on the very thread inside `Drop`. The HTTP client
@@ -325,6 +329,7 @@ fn build_providers(config: OtlpConfig) -> Result<TelemetryGuard, TelemetryError>
         provider,
         meter_provider,
         protocol,
+        shut_down: false,
     })
 }
 

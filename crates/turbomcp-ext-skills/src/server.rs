@@ -165,12 +165,16 @@ impl Extension for SkillsExtension {
         let id = request.request.id;
         let version = request.context.protocol_version.clone();
         let method = request.request.method.as_str();
-        let params = request.request.params.unwrap_or(Value::Object(Map::new()));
         let result = match method {
-            SKILLS_LIST => parse(params).and_then(|params| self.list(params)),
-            SKILLS_GET => parse(params).and_then(|params| self.get(params)),
+            SKILLS_LIST => {
+                parse_opt(request.request.params.as_ref()).and_then(|params| self.list(params))
+            }
+            SKILLS_GET => {
+                parse_opt(request.request.params.as_ref()).and_then(|params| self.get(params))
+            }
             RESOURCES_DIRECTORY_READ if self.directory_read => {
-                parse(params).and_then(|params| self.read_directory(params))
+                parse_opt(request.request.params.as_ref())
+                    .and_then(|params| self.read_directory(params))
             }
             _ => Err(McpError::method_not_found(method)),
         };
@@ -193,10 +197,10 @@ impl Extension for SkillsExtension {
                 "{uri} is a directory resource; use {RESOURCES_DIRECTORY_READ}"
             ))));
         }
-        // The extension owns the `skill:` scheme: an unknown URI there is a
-        // protocol error, not a reason to fall through to an unrelated core
-        // resource.
-        if uri.starts_with("skill:") {
+        // The extension owns the `skill:` scheme (case-insensitively per
+        // RFC 3986): an unknown URI there is a protocol error, not a reason to
+        // fall through to an unrelated core resource.
+        if uri.len() >= 6 && uri.as_bytes()[..6].eq_ignore_ascii_case(b"skill:") {
             return Some(Err(McpError::invalid_params(format!(
                 "No skill file is served at {uri}"
             ))));
@@ -221,9 +225,12 @@ struct ReadDirectoryParams {
     cursor: Option<String>,
 }
 
-fn parse<T: DeserializeOwned>(params: Value) -> Result<T, McpError> {
-    serde_json::from_value(params)
-        .map_err(|e| McpError::invalid_params(format!("invalid extension params: {e}")))
+fn parse_opt<T: DeserializeOwned>(params: Option<&Value>) -> Result<T, McpError> {
+    match params {
+        Some(value) => T::deserialize(value),
+        None => serde_json::from_value(Value::Object(Map::new())),
+    }
+    .map_err(|e| McpError::invalid_params(format!("invalid extension params: {e}")))
 }
 
 fn to_value<T: serde::Serialize>(value: T) -> Result<Value, McpError> {

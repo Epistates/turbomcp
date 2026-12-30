@@ -61,7 +61,7 @@ pub struct Target {
     pub env: Vec<String>,
 
     /// Give up on a request after this many seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
 
     /// The server: an `http(s)://` or `ws(s)://` URL, or a command and its
@@ -476,6 +476,25 @@ mod tests {
         assert!(
             target(&["--env", "A=b", "https://mcp.example.com/mcp"])
                 .upstream_with(None, here)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn oversized_bearer_file_and_zero_timeout_are_rejected() {
+        let path =
+            std::env::temp_dir().join(format!("turbomcp-cli-bearer-{}.txt", std::process::id()));
+        std::fs::write(&path, "t".repeat(16 * 1024 + 1)).unwrap();
+        let path_str = path.to_string_lossy();
+        let err = target(&["--bearer-file", &path_str, "https://mcp.example.com/mcp"])
+            .upstream_with(None, none)
+            .err()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+
+        assert!(
+            Line::try_parse_from(["turbomcp", "--timeout", "0", "https://mcp.example.com/mcp"])
                 .is_err()
         );
     }

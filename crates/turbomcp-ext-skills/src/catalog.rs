@@ -378,7 +378,7 @@ impl SkillCatalog {
             let skill_dir = relative.strip_suffix("/SKILL.md").unwrap_or("");
             let path = root.join(skill_dir);
             let uri = uri_for(relative);
-            let frontmatter = frontmatter::parse(files[&uri].bytes.clone())
+            let frontmatter = frontmatter::parse(&files[&uri].bytes)
                 .map_err(|source| CatalogError::Frontmatter { path, source })?;
             let name = frontmatter
                 .get("name")
@@ -504,6 +504,9 @@ impl SkillCatalog {
             let Some(root) = skill.uri.strip_suffix("/SKILL.md") else {
                 return Err(CatalogError::SkillUri(skill.uri.clone()));
             };
+            if !is_safe_uri(&skill.uri) {
+                return Err(CatalogError::SkillUri(skill.uri.clone()));
+            }
             let segment = root.rsplit('/').next().unwrap_or(root);
             if name != segment {
                 return Err(CatalogError::NameMismatch {
@@ -515,7 +518,7 @@ impl SkillCatalog {
             let Some(skill_md) = self.files.get(&skill.uri) else {
                 return Err(CatalogError::MissingSkillMd(skill.uri.clone()));
             };
-            let served = frontmatter::parse(skill_md.bytes.clone()).map_err(|source| {
+            let served = frontmatter::parse(&skill_md.bytes).map_err(|source| {
                 CatalogError::Frontmatter {
                     path: PathBuf::from(&skill.uri),
                     source,
@@ -678,9 +681,15 @@ impl SkillCatalogBuilder {
     /// manifests, and configured skill-limit violations.
     pub fn build(mut self) -> Result<SkillCatalog, CatalogError> {
         for uri in self.files.keys() {
+            if !is_safe_uri(uri) {
+                return Err(CatalogError::SkillUri(uri.clone()));
+            }
             add_directory_ancestors(&mut self.directories, uri);
         }
         for uri in self.directories.keys().cloned().collect::<Vec<_>>() {
+            if !is_safe_uri(&uri) {
+                return Err(CatalogError::SkillUri(uri));
+            }
             add_directory_ancestors(&mut self.directories, &uri);
         }
         let mut skills = std::mem::take(&mut self.skills);
@@ -707,12 +716,13 @@ impl SkillCatalogBuilder {
 /// SHA-256 digest in the extension's `sha256:<hex>` form.
 #[must_use]
 pub fn digest_of(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(7 + digest.len() * 2);
     out.push_str("sha256:");
     for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
 }
@@ -809,6 +819,19 @@ fn build_manifest(files: &BTreeMap<String, CatalogFile>, uri: &str) -> Vec<Skill
             size: file.bytes.len() as u64,
         })
         .collect()
+}
+
+fn is_safe_uri(uri: &str) -> bool {
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rest = path
+        .split_once("://")
+        .map_or(path, |(_, remainder)| remainder);
+    !rest
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
 }
 
 fn walk(

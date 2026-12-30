@@ -129,20 +129,36 @@ pub(super) fn build_context(req: &JsonRpcRequest, ext: &Extensions) -> RequestCo
     ctx
 }
 
-#[derive(Deserialize)]
-struct RawCallToolParams {
-    name: String,
-    #[serde(default)]
-    arguments: Map<String, Value>,
-}
-
 pub(super) fn parse_call_tool_params(
     params: Option<&Value>,
 ) -> Result<neutral::CallToolParams, McpError> {
     let params = params.ok_or_else(|| McpError::invalid_params("tools/call requires params"))?;
-    let raw = RawCallToolParams::deserialize(params)
-        .map_err(|e| McpError::invalid_params(format!("invalid tools/call params: {e}")))?;
-    Ok(neutral::CallToolParams::new(raw.name, raw.arguments))
+    let obj = params
+        .as_object()
+        .ok_or_else(|| McpError::invalid_params("invalid tools/call params: expected object"))?;
+    let name = match obj.get("name") {
+        Some(Value::String(name)) => name.clone(),
+        Some(_) => {
+            return Err(McpError::invalid_params(
+                "invalid tools/call params: `name` must be a string",
+            ));
+        }
+        None => {
+            return Err(McpError::invalid_params(
+                "invalid tools/call params: missing field `name`",
+            ));
+        }
+    };
+    let arguments = match obj.get("arguments") {
+        None => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err(McpError::invalid_params(
+                "invalid tools/call params: `arguments` must be an object",
+            ));
+        }
+    };
+    Ok(neutral::CallToolParams::new(name, arguments))
 }
 
 /// The pagination cursor: a missing `params` or an absent (or `null`) `cursor`

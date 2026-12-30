@@ -69,3 +69,25 @@ fn resource_metadata_uses_camel_case_and_empty_permission_objects() {
         })
     );
 }
+
+#[test]
+fn ui_uri_validation_rejects_empty_whitespace_control_and_traversal() {
+    for bad in [
+        "http://example.com",
+        "ui://",
+        "ui://app with spaces",
+        "ui://app\r\nheader",
+        "ui://app/../secret",
+        "UI://weather/dashboard",
+    ] {
+        assert!(
+            matches!(
+                UiToolMeta::new(bad),
+                Err(turbomcp_ext_apps::AppsError::InvalidResourceUri(_))
+            ),
+            "expected rejection for {bad:?}"
+        );
+    }
+    assert!(UiToolMeta::new("ui://weather/dashboard").is_ok());
+    assert!(UiToolMeta::new("ui://dashboard?v=1#top").is_ok());
+}

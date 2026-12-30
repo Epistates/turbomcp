@@ -32,3 +32,36 @@ pub fn rust_name<'a>(def: &str, types: &[&'a str]) -> Option<&'a str> {
     let wanted = key(def);
     types.iter().copied().find(|ty| key(ty) == wanted)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_top_level_public_type_names() {
+        let src = "\
+pub struct Tool {
+    pub name: String,
+}
+pub enum RequestId {
+    String(String),
+}
+pub type Cursor = String;
+struct PrivateIgnored;
+    pub struct IndentedIgnored;
+";
+        assert_eq!(generated_types(src), ["Tool", "RequestId", "Cursor"]);
+    }
+
+    #[test]
+    fn rust_name_prefers_exact_then_normalized_match() {
+        let types = ["JSONRPCMessage", "JsonrpcMessage", "CallToolRequest"];
+        assert_eq!(rust_name("JSONRPCMessage", &types), Some("JSONRPCMessage"));
+        assert_eq!(rust_name("JSONRPC_Message", &types), Some("JSONRPCMessage"));
+        assert_eq!(
+            rust_name("call_tool_request", &types),
+            Some("CallToolRequest")
+        );
+        assert_eq!(rust_name("Missing", &types), None);
+    }
+}

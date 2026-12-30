@@ -817,8 +817,13 @@ impl WebhookSubscription {
 #[derive(Debug)]
 pub struct Deduplicator {
     capacity: usize,
-    scopes: Mutex<HashMap<String, Seen>>,
-    order: Mutex<VecDeque<String>>,
+    inner: Mutex<DeduplicatorInner>,
+}
+
+#[derive(Debug, Default)]
+struct DeduplicatorInner {
+    scopes: HashMap<String, Seen>,
+    order: VecDeque<String>,
 }
 
 #[derive(Debug, Default)]
@@ -833,24 +838,22 @@ impl Deduplicator {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            scopes: Mutex::new(HashMap::new()),
-            order: Mutex::new(VecDeque::new()),
+            inner: Mutex::new(DeduplicatorInner::default()),
         }
     }
 
     /// Record `id` in `scope`; returns `true` when it was already present.
     pub fn is_duplicate(&self, scope: &str, id: &str) -> bool {
-        let mut scopes = self.scopes.lock();
-        if !scopes.contains_key(scope) {
-            let mut order = self.order.lock();
-            order.push_back(scope.to_owned());
-            while order.len() > 1024 {
-                if let Some(oldest) = order.pop_front() {
-                    scopes.remove(&oldest);
+        let mut inner = self.inner.lock();
+        if !inner.scopes.contains_key(scope) {
+            inner.order.push_back(scope.to_owned());
+            while inner.order.len() > 1024 {
+                if let Some(oldest) = inner.order.pop_front() {
+                    inner.scopes.remove(&oldest);
                 }
             }
         }
-        let seen = scopes.entry(scope.to_owned()).or_default();
+        let seen = inner.scopes.entry(scope.to_owned()).or_default();
         if seen.ids.contains(id) {
             return true;
         }
@@ -866,8 +869,9 @@ impl Deduplicator {
 
     /// Forget every id in every scope.
     pub fn clear(&self) {
-        self.scopes.lock().clear();
-        self.order.lock().clear();
+        let mut inner = self.inner.lock();
+        inner.scopes.clear();
+        inner.order.clear();
     }
 }
 
@@ -1062,59 +1066,88 @@ impl WebhookReceiver {
         let Some(subscription_id) = header(headers, SUBSCRIPTION_ID) else {
             return WebhookResponse::status(StatusCode::BAD_REQUEST);
         };
-        let control = serde_json::from_slice::<ControlEnvelope>(body).ok();
-        let verifying = matches!(control, Some(ControlEnvelope::Verification { .. }));
         let tolerance = self.inner.tolerance_secs.load(Ordering::Acquire);
-        let secrets = self.inner.secrets.lock();
-        let known = secrets.bound.contains_key(subscription_id);
-        if !verifying && !known {
-            // The subscribe response may not have reached this endpoint yet.
-            // Return a retryable status so the delivery is not burned.
-            return WebhookResponse::status(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let mut candidates: Vec<Vec<u8>> = Vec::new();
-        if let Some(bound) = secrets.bound.get(subscription_id) {
-            candidates.extend(bound.iter().cloned());
-        }
-        if verifying {
-            candidates.extend(secrets.pending.iter().cloned());
-        }
-        drop(secrets);
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        if (now - timestamp).abs() > tolerance {
+        if !crate::signature::timestamp_within_tolerance(now, timestamp, tolerance) {
             return WebhookResponse::status(StatusCode::UNAUTHORIZED);
         }
-        if !verify_any(&candidates, id, timestamp, body, signature, now, tolerance) {
-            return WebhookResponse::status(StatusCode::UNAUTHORIZED);
-        }
+
+        // Try bound secrets first so normal event deliveries authenticate
+        // before any JSON parsing (and forged deliveries on known
+        // subscriptions are rejected without parsing).
+        let (known, bound_candidates) = {
+            let secrets = self.inner.secrets.lock();
+            match secrets.bound.get(subscription_id) {
+                Some(bound) => (true, bound.clone()),
+                None => (false, Vec::new()),
+            }
+        };
+        let authenticated_by_bound = known
+            && verify_any(
+                &bound_candidates,
+                id,
+                timestamp,
+                body,
+                signature,
+                now,
+                tolerance,
+            );
+        let control = if authenticated_by_bound {
+            serde_json::from_slice::<ControlEnvelope>(body).ok()
+        } else {
+            let control = serde_json::from_slice::<ControlEnvelope>(body).ok();
+            let verifying = matches!(control, Some(ControlEnvelope::Verification { .. }));
+            if !verifying {
+                return if known {
+                    WebhookResponse::status(StatusCode::UNAUTHORIZED)
+                } else {
+                    // The subscribe response may not have reached this
+                    // endpoint yet. Return a retryable status so the delivery
+                    // is not burned.
+                    WebhookResponse::status(StatusCode::SERVICE_UNAVAILABLE)
+                };
+            }
+            let pending = self.inner.secrets.lock().pending.clone();
+            if !verify_any(&pending, id, timestamp, body, signature, now, tolerance) {
+                return WebhookResponse::status(StatusCode::UNAUTHORIZED);
+            }
+            let Some(ControlEnvelope::Verification { challenge }) = control else {
+                unreachable!("verifying checked ControlEnvelope::Verification");
+            };
+            if self.inner.seen.is_duplicate("challenge", &challenge) {
+                return WebhookResponse::status(StatusCode::UNAUTHORIZED);
+            }
+            if let Some(secret) = pending.into_iter().find(|secret| {
+                verify_any(
+                    std::slice::from_ref(secret),
+                    id,
+                    timestamp,
+                    body,
+                    signature,
+                    now,
+                    tolerance,
+                )
+            }) {
+                let mut secrets = self.inner.secrets.lock();
+                secrets.pending.retain(|pending| pending != &secret);
+                let bound = secrets.bound.entry(subscription_id.to_owned()).or_default();
+                if !bound.contains(&secret) {
+                    if bound.len() >= MAX_BOUND_SECRETS_PER_SUBSCRIPTION {
+                        bound.remove(0);
+                    }
+                    bound.push(secret);
+                }
+            }
+            return WebhookResponse {
+                body: Some(json!({ "challenge": challenge })),
+                ..WebhookResponse::status(StatusCode::OK)
+            };
+        };
         if let Some(control) = control {
             return match control {
                 ControlEnvelope::Verification { challenge } => {
                     if self.inner.seen.is_duplicate("challenge", &challenge) {
                         return WebhookResponse::status(StatusCode::UNAUTHORIZED);
-                    }
-                    // The challenge proved possession of one of our pending
-                    // secrets; bind the id now so subsequent deliveries use it.
-                    if let Some(secret) = candidates.into_iter().find(|secret| {
-                        verify_any(
-                            std::slice::from_ref(secret),
-                            id,
-                            timestamp,
-                            body,
-                            signature,
-                            now,
-                            tolerance,
-                        )
-                    }) {
-                        let mut secrets = self.inner.secrets.lock();
-                        secrets.pending.retain(|pending| pending != &secret);
-                        let bound = secrets.bound.entry(subscription_id.to_owned()).or_default();
-                        if !bound.contains(&secret) {
-                            if bound.len() >= MAX_BOUND_SECRETS_PER_SUBSCRIPTION {
-                                bound.remove(0);
-                            }
-                            bound.push(secret);
-                        }
                     }
                     WebhookResponse {
                         body: Some(json!({ "challenge": challenge })),
@@ -1450,5 +1483,46 @@ mod tests {
         ));
         assert!(stream.next().await.is_none());
         assert_eq!(stream.cursor(), Some((STREAM_BUFFER - 1).to_string()));
+    }
+
+    #[test]
+    fn overflow_webhook_timestamp_returns_unauthorized_without_panicking() {
+        let receiver = WebhookReceiver::new();
+        let secret = generate_secret();
+        receiver.add_secret(&secret).unwrap();
+        receiver.bind("sub-a", &secret).unwrap();
+        let body = event_body("cursor-1");
+        let headers = signed_headers(&secret, "msg_e1", i64::MIN, &body, "sub-a");
+        assert_eq!(
+            receiver.handle_webhook(&headers, &body).status,
+            StatusCode::UNAUTHORIZED.as_u16()
+        );
+    }
+
+    #[test]
+    fn forged_event_for_bound_subscription_is_unauthorized_even_with_malformed_body() {
+        let receiver = WebhookReceiver::new();
+        let secret = generate_secret();
+        let wrong = generate_secret();
+        receiver.add_secret(&secret).unwrap();
+        receiver.bind("sub-a", &secret).unwrap();
+        let body = b"{not valid json";
+        let headers = signed_headers(&wrong, "msg_e1", now(), body, "sub-a");
+        assert_eq!(
+            receiver.handle_webhook(&headers, body).status,
+            StatusCode::UNAUTHORIZED.as_u16()
+        );
+    }
+
+    #[test]
+    fn deduplicator_clear_resets_scopes_and_order_atomically() {
+        let dedupe = Deduplicator::new(4);
+        assert!(!dedupe.is_duplicate("scope-a", "evt-1"));
+        assert!(dedupe.is_duplicate("scope-a", "evt-1"));
+        dedupe.clear();
+        assert!(!dedupe.is_duplicate("scope-a", "evt-1"));
+        let inner = dedupe.inner.lock();
+        assert_eq!(inner.scopes.len(), 1);
+        assert_eq!(inner.order.len(), 1);
     }
 }

@@ -421,22 +421,15 @@ impl TasksExtension {
     }
 }
 
-/// The `taskId`-only parameter shared by `tasks/get`/`tasks/cancel` (and the
-/// `taskId` of `tasks/update`).
-#[derive(Deserialize)]
-struct TaskIdParams {
-    #[serde(rename = "taskId")]
-    task_id: String,
-}
-
 /// Parse the request's `taskId` (`-32602` on an absent/invalid one, SEP-2663
-/// §Error Handling).
+/// §Error Handling) without cloning `params`.
 fn parse_task_id(request: &JsonRpcRequest) -> Result<String, JsonRpcError> {
     request
         .params
         .as_ref()
-        .and_then(|p| serde_json::from_value::<TaskIdParams>(p.clone()).ok())
-        .map(|p| p.task_id)
+        .and_then(|p| p.get("taskId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
         .ok_or_else(|| invalid_params("a `taskId` string is required"))
 }
 
@@ -735,10 +728,7 @@ impl Extension for TasksExtension {
             method::TASKS_UPDATE => {
                 // `inputResponses` is required: a malformed update is an
                 // error, not an empty answer acknowledged as delivered.
-                let parsed = request
-                    .params
-                    .as_ref()
-                    .map(|p| serde_json::from_value::<UpdateTaskParams>(p.clone()));
+                let parsed = request.params.as_ref().map(UpdateTaskParams::deserialize);
                 let responses = match parsed {
                     Some(Ok(p)) => p.input_responses,
                     Some(Err(e)) => {
@@ -782,6 +772,32 @@ impl Extension for TasksExtension {
                     data: None,
                 },
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_task_id_validates_shape_without_cloning() {
+        let req = |params| JsonRpcRequest::new(1, method::TASKS_GET, params);
+        assert_eq!(
+            parse_task_id(&req(Some(json!({ "taskId": "task-123" })))).unwrap(),
+            "task-123"
+        );
+        for bad in [
+            None,
+            Some(json!(null)),
+            Some(json!([])),
+            Some(json!("task-123")),
+            Some(json!({})),
+            Some(json!({ "taskId": 42 })),
+            Some(json!({ "taskId": null })),
+        ] {
+            let err = parse_task_id(&req(bad)).unwrap_err();
+            assert_eq!(err.code, turbomcp_core::codes::INVALID_PARAMS);
         }
     }
 }

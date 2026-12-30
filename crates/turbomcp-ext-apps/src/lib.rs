@@ -73,4 +73,22 @@ pub enum AppsError {
     /// A UI resource must carry a safe, valid HTML5 document envelope.
     #[error("MCP Apps HTML document is invalid: {0}")]
     InvalidHtml(String),
+    /// A CSP source expression is malformed or contains header-injection characters.
+    #[error("MCP Apps CSP directive `{field}` contains invalid entry `{value}`: {reason}")]
+    InvalidCsp {
+        /// CSP directive field name.
+        field: &'static str,
+        /// Rejected entry.
+        value: String,
+        /// Why it was rejected.
+        reason: &'static str,
+    },
+    /// A dedicated sandbox domain is malformed or contains unsafe characters.
+    #[error("MCP Apps domain `{value}` is invalid: {reason}")]
+    InvalidDomain {
+        /// Rejected domain value.
+        value: String,
+        /// Why it was rejected.
+        reason: &'static str,
+    },
 }

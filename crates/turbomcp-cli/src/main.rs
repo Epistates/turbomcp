@@ -23,7 +23,7 @@ fn read_limited(input: impl std::io::Read, max_bytes: u64) -> Result<String> {
     input.take(max_bytes + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(
         bytes.len() as u64 <= max_bytes,
-        "input exceeds {max_bytes} bytes"
+        "input exceeds {max_bytes} byte limit"
     );
     Ok(String::from_utf8(bytes)?)
 }

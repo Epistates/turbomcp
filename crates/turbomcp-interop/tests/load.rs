@@ -20,7 +20,7 @@
 //! Rows also go to `TURBOMCP_LOAD_OUT` (default `target/load/<unix time>.csv`).
 //!
 //! rmcp is left out over HTTP unless `TURBOMCP_LOAD_RMCP_HTTP` is set: its
-//! Streamable HTTP client (3.11) opens a TCP connection for every call, and a
+//! Streamable HTTP client (3.13) opens a TCP connection for every call, and a
 //! tight loop runs macOS out of local ports in under three seconds (16k
 //! sockets in `TIME_WAIT`), which ends the run.
 //!
@@ -128,7 +128,10 @@ async fn load() {
             .to_string_lossy()
             .into_owned()
     });
-    if let Some(dir) = std::path::Path::new(&out_path).parent() {
+    if let Some(dir) = std::path::Path::new(&out_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(dir).expect("output directory");
     }
     let mut out = std::fs::File::create(&out_path).expect("output file");

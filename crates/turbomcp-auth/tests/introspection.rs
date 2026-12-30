@@ -196,6 +196,14 @@ async fn what_is_refused() {
             "empty-client",
             active(json!({ "sub": null, "client_id": "" })),
         ),
+        (
+            "non-string-token-type",
+            active(json!({ "token_type": 123 })),
+        ),
+        (
+            "refresh-token-type",
+            active(json!({ "token_type": "refresh_token" })),
+        ),
     ];
     let v = validator(&url).with_required_issuer(ISSUER);
     for (token, answer) in cases {

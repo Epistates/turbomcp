@@ -23,6 +23,33 @@ pub struct JwtValidator<S> {
     algorithms: Vec<Algorithm>,
     leeway: u64,
     access_token_typ: bool,
+    /// Pre-built `Validation` structs per accepted algorithm so hot-path
+    /// token verification avoids allocating `HashSet`s and cloning `aud`/`iss`/
+    /// required-claim strings on every request.
+    validations: Vec<(Algorithm, Validation)>,
+}
+
+fn build_validations(
+    algorithms: &[Algorithm],
+    audiences: &[String],
+    issuers: &[String],
+    leeway: u64,
+) -> Vec<(Algorithm, Validation)> {
+    algorithms
+        .iter()
+        .copied()
+        .map(|alg| {
+            let mut validation = Validation::new(alg.to_jwt_all());
+            validation.set_audience(audiences);
+            validation.set_issuer(issuers);
+            validation.leeway = leeway;
+            validation.validate_nbf = true;
+            // `exp` is required and validated by default; demand it explicitly so a
+            // token without it is rejected rather than treated as non-expiring.
+            validation.set_required_spec_claims(&["exp", "aud", "iss"]);
+            (alg, validation)
+        })
+        .collect()
 }
 
 impl<S: JwkSource> JwtValidator<S> {
@@ -31,14 +58,29 @@ impl<S: JwkSource> JwtValidator<S> {
     /// Defaults to RS256 with 60s clock-skew leeway.
     #[must_use]
     pub fn new(source: S, audience: impl Into<String>, issuer: impl Into<String>) -> Self {
+        let audiences = vec![audience.into()];
+        let issuers = vec![issuer.into()];
+        let algorithms = vec![Algorithm::RS256];
+        let leeway = 60;
+        let validations = build_validations(&algorithms, &audiences, &issuers, leeway);
         Self {
             source,
-            audiences: vec![audience.into()],
-            issuers: vec![issuer.into()],
-            algorithms: vec![Algorithm::RS256],
-            leeway: 60,
+            audiences,
+            issuers,
+            algorithms,
+            leeway,
             access_token_typ: false,
+            validations,
         }
+    }
+
+    fn rebuild_validations(&mut self) {
+        self.validations = build_validations(
+            &self.algorithms,
+            &self.audiences,
+            &self.issuers,
+            self.leeway,
+        );
     }
 
     /// Accept only tokens typed as access tokens (RFC 9068 §4: `typ` is
@@ -56,6 +98,7 @@ impl<S: JwkSource> JwtValidator<S> {
     #[must_use]
     pub fn with_audience(mut self, audience: impl Into<String>) -> Self {
         self.audiences.push(audience.into());
+        self.rebuild_validations();
         self
     }
 
@@ -65,6 +108,7 @@ impl<S: JwkSource> JwtValidator<S> {
     #[must_use]
     pub fn with_issuer(mut self, issuer: impl Into<String>) -> Self {
         self.issuers.push(issuer.into());
+        self.rebuild_validations();
         self
     }
 
@@ -72,6 +116,7 @@ impl<S: JwkSource> JwtValidator<S> {
     #[must_use]
     pub fn with_algorithms(mut self, algorithms: Vec<Algorithm>) -> Self {
         self.algorithms = algorithms;
+        self.rebuild_validations();
         self
     }
 
@@ -79,6 +124,7 @@ impl<S: JwkSource> JwtValidator<S> {
     #[must_use]
     pub fn with_leeway(mut self, seconds: u64) -> Self {
         self.leeway = seconds;
+        self.rebuild_validations();
         self
     }
 
@@ -88,7 +134,8 @@ impl<S: JwkSource> JwtValidator<S> {
         }
         let header = decode_header(token)
             .map_err(|e| AuthError::InvalidToken(format!("bad header: {e}")))?;
-        let Some(alg) = Algorithm::from_jwt(header.alg).filter(|a| self.algorithms.contains(a))
+        let Some((alg, validation)) = Algorithm::from_jwt(header.alg)
+            .and_then(|a| self.validations.iter().find(|(v_alg, _)| *v_alg == a))
         else {
             return Err(AuthError::InvalidToken(format!(
                 "algorithm {:?} not accepted",
@@ -106,19 +153,10 @@ impl<S: JwkSource> JwtValidator<S> {
         }
         let key = self
             .source
-            .verifying_key_for(header.kid.as_deref(), alg)
+            .verifying_key_for(header.kid.as_deref(), *alg)
             .await?;
 
-        let mut validation = Validation::new(header.alg);
-        validation.set_audience(&self.audiences);
-        validation.set_issuer(&self.issuers);
-        validation.leeway = self.leeway;
-        validation.validate_nbf = true;
-        // `exp` is required and validated by default; demand it explicitly so a
-        // token without it is rejected rather than treated as non-expiring.
-        validation.set_required_spec_claims(&["exp", "aud", "iss"]);
-
-        let data: TokenData<Map<String, Value>> = decode(token, &key.0, &validation)
+        let data: TokenData<Map<String, Value>> = decode(token, &key.0, validation)
             .map_err(|e| AuthError::InvalidToken(format!("verification failed: {e}")))?;
         principal_from_claims(data.claims)
     }

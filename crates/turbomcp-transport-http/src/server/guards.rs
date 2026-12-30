@@ -128,7 +128,10 @@ impl PeerIp {
     ) -> turbomcp_service::NetworkFacts {
         match self.client_ip(trusted) {
             Some(ip) => {
-                let port = self.socket.filter(|s| s.ip() == ip).map(|s| s.port());
+                let port = self
+                    .socket
+                    .filter(|s| s.ip().to_canonical() == ip)
+                    .map(|s| s.port());
                 base.with_peer(ip.to_string(), port)
             }
             None => base,
@@ -153,23 +156,45 @@ impl PeerIp {
     /// list). A line that isn't text makes the whole chain unusable, which
     /// the walk above treats as "stop at the socket".
     pub(super) fn from_parts(parts: &Parts) -> Self {
-        let lines: Option<Vec<&str>> = parts
-            .headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .map(|v| v.to_str().ok())
-            .collect();
+        let mut iter = parts.headers.get_all("x-forwarded-for").iter();
+        let forwarded = match iter.next() {
+            None => None,
+            Some(first) => match first.to_str() {
+                Err(_) => Some("\u{0}".to_owned()),
+                Ok(first) => match iter.next() {
+                    None => Some(first.to_owned()),
+                    Some(second) => match second.to_str() {
+                        Err(_) => Some("\u{0}".to_owned()),
+                        Ok(second) => {
+                            let mut joined = String::with_capacity(first.len() + 1 + second.len());
+                            joined.push_str(first);
+                            joined.push(',');
+                            joined.push_str(second);
+                            for next in iter {
+                                match next.to_str() {
+                                    Ok(s) => {
+                                        joined.push(',');
+                                        joined.push_str(s);
+                                    }
+                                    Err(_) => {
+                                        joined = "\u{0}".to_owned();
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(joined)
+                        }
+                    },
+                },
+            },
+        };
         PeerIp {
             version: parts.version,
             socket: parts
                 .extensions
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ConnectInfo(addr)| *addr),
-            forwarded: match lines {
-                Some(lines) if !lines.is_empty() => Some(lines.join(",")),
-                Some(_) => None,
-                None => Some("\u{0}".to_owned()),
-            },
+            forwarded,
         }
     }
 }
@@ -316,7 +341,22 @@ pub(super) fn check_origin(policy: &OriginPolicy, headers: &HeaderMap) -> Option
 /// and `http://localhost` are one origin. `None` for anything that isn't a
 /// tuple origin (`null`, a `file:` or `data:` URL), which matches nothing.
 pub(super) fn normalized_origin(origin: &str) -> Option<String> {
-    let origin = url::Url::parse(origin).ok()?.origin();
+    let parsed = url::Url::parse(origin).ok()?;
+    // RFC 6454 §6.1: a tuple origin is only `scheme "://" host [ ":" port ]`.
+    // Reject userinfo, paths, backslashes, queries, or fragments that
+    // `Url::parse` would otherwise normalize away.
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let rest = origin.split_once("://")?.1;
+    if rest.contains(['/', '\\', '?', '#', '@']) {
+        return None;
+    }
+    let origin = parsed.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
@@ -413,6 +453,17 @@ mod tests {
             normalized_origin("https://App.Example.com:443"),
             normalized_origin("https://app.example.com")
         );
+        for bad in [
+            "http://localhost:3000/path",
+            "http://localhost:3000/",
+            "http://localhost:3000\\evil",
+            "http://localhost:3000?q=1",
+            "http://localhost:3000#frag",
+            "http://user@localhost:3000",
+            "http://user:pass@localhost:3000",
+        ] {
+            assert_eq!(normalized_origin(bad), None, "{bad}");
+        }
     }
 
     /// Over HTTP/2 the authority is `:authority`, with no `Host` header.
@@ -475,9 +526,17 @@ mod tests {
         let direct = peer("203.0.113.9", None).network(&[], base.clone());
         assert_eq!(direct.peer_address.as_deref(), Some("203.0.113.9"));
         assert_eq!(direct.peer_port, Some(50_000));
-        let proxied = peer("10.0.0.1", Some("203.0.113.7")).network(&[net("10.0.0.1")], base);
+        let proxied =
+            peer("10.0.0.1", Some("203.0.113.7")).network(&[net("10.0.0.1")], base.clone());
         assert_eq!(proxied.peer_address.as_deref(), Some("203.0.113.7"));
         assert_eq!(proxied.peer_port, None, "the port is the proxy's");
+        let mapped = peer("::ffff:203.0.113.9", None).network(&[], base);
+        assert_eq!(mapped.peer_address.as_deref(), Some("203.0.113.9"));
+        assert_eq!(
+            mapped.peer_port,
+            Some(50_000),
+            "canonicalized IPv4-mapped socket still keeps its port"
+        );
     }
 
     #[test]

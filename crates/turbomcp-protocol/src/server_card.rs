@@ -484,9 +484,10 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// `^(https?://[^\s]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}[^\s]*)$`.
+/// `^(https?://[^\s]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}[^\s]*)$` (also rejecting
+/// ASCII control characters).
 fn valid_remote_url(url: &str) -> bool {
-    if url.chars().any(char::is_whitespace) {
+    if url.chars().any(char::is_whitespace) || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
     if let Some(rest) = url
@@ -527,13 +528,20 @@ fn is_version_range(version: &str) -> bool {
 /// An `http://` or `https://` URI with no whitespace or control characters.
 fn looks_like_http_uri(s: &str) -> bool {
     let lower = s.as_bytes();
-    let ok_scheme = lower
+    let rest_len = if lower
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
-        || lower
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"));
-    ok_scheme && !s.bytes().any(|b| b <= 0x20 || b == 0x7f) && s.len() > 8
+    {
+        s.len().saturating_sub(8)
+    } else if lower
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        s.len().saturating_sub(7)
+    } else {
+        return false;
+    };
+    rest_len > 0 && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
 /// A scheme, then something: what `format: uri` asks for.
@@ -548,6 +556,7 @@ fn looks_like_uri(uri: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     }) && !uri.chars().any(char::is_whitespace)
+        && !uri.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 #[cfg(test)]
@@ -652,6 +661,46 @@ mod tests {
         assert_eq!(
             default_url("https://host/mcp/"),
             "https://host/mcp/server-card"
+        );
+    }
+
+    #[test]
+    fn uri_validation_handles_short_http_host_and_control_chars() {
+        card()
+            .with_website_url("http://a")
+            .validate()
+            .expect("http://a is a valid non-empty http URI");
+        assert_eq!(
+            card()
+                .with_website_url("http://")
+                .validate()
+                .unwrap_err()
+                .field,
+            "websiteUrl"
+        );
+        assert_eq!(
+            card()
+                .with_website_url("https://")
+                .validate()
+                .unwrap_err()
+                .field,
+            "websiteUrl"
+        );
+        assert_eq!(
+            card()
+                .with_icon(Icon::new("https://example.com/\0icon.png"))
+                .validate()
+                .unwrap_err()
+                .field,
+            "icons[].src"
+        );
+        assert_eq!(
+            card()
+                .with_remote(Remote::streamable_http("https://example.com/\x1bmcp"))
+                .validate()
+                .unwrap_err()
+                .field,
+            "remotes[].url"
         );
     }
 }

@@ -26,3 +26,23 @@ pub fn render(defs: &[String], src: &str, label: &str) -> String {
     out.push_str("}\n");
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_only_definitions_with_generated_types() {
+        let defs = vec![
+            "JSONRPCMessage".to_owned(),
+            "DroppedUnion".to_owned(),
+            "Tool".to_owned(),
+        ];
+        let src = "pub enum JsonrpcMessage {}\npub struct Tool {}\n";
+        let rendered = render(&defs, src, "MCP test");
+        assert!(rendered.contains("from MCP test."));
+        assert!(rendered.contains("\"JSONRPCMessage\" => JsonrpcMessage,"));
+        assert!(rendered.contains("\"Tool\" => Tool,"));
+        assert!(!rendered.contains("DroppedUnion"));
+    }
+}

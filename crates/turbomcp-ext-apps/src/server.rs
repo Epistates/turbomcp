@@ -63,9 +63,14 @@ fn validate_html(bytes: &[u8]) -> Result<(), AppsError> {
             "malformed HTML5 doctype declaration".to_owned(),
         ));
     }
-    if !after_doctype.contains('>') {
+    let Some(close_idx) = after_doctype.find('>') else {
         return Err(AppsError::InvalidHtml(
             "unterminated HTML5 doctype declaration".to_owned(),
+        ));
+    };
+    if after_doctype[..close_idx].contains('<') {
+        return Err(AppsError::InvalidHtml(
+            "malformed HTML5 doctype declaration".to_owned(),
         ));
     }
     Ok(())
@@ -205,6 +210,12 @@ impl UiResource {
     /// document is empty or is not a valid HTML5 document envelope.
     pub fn validate(&self) -> Result<(), AppsError> {
         wire::validate_ui_uri(&self.uri)?;
+        if let Some(csp) = &self.meta.csp {
+            wire::validate_csp(csp)?;
+        }
+        if let Some(domain) = &self.meta.domain {
+            wire::validate_domain(domain)?;
+        }
         match &self.content {
             UiResourceContent::Html(html) => validate_html(html.as_bytes()),
             UiResourceContent::Blob(blob) => {
@@ -398,9 +409,44 @@ fn supports_apps(context: &RequestContext) -> bool {
         })
 }
 
-fn tool_meta(tool: &neutral::Tool) -> Option<UiToolMeta> {
-    let value = tool.meta.get("ui")?;
-    serde_json::from_value(value.clone()).ok()
+enum ToolVisibilityCheck {
+    AllowModel,
+    HideFromModel,
+}
+
+fn check_model_visibility(
+    tool: &neutral::Tool,
+    override_meta: Option<&UiToolMeta>,
+) -> ToolVisibilityCheck {
+    if let Some(meta) = override_meta {
+        return if meta.allows_model() {
+            ToolVisibilityCheck::AllowModel
+        } else {
+            ToolVisibilityCheck::HideFromModel
+        };
+    }
+    let Some(value) = tool.meta.get("ui") else {
+        return ToolVisibilityCheck::AllowModel;
+    };
+    match serde::Deserialize::deserialize(value) {
+        Ok::<UiToolMeta, _>(meta) => {
+            if meta.allows_model() {
+                ToolVisibilityCheck::AllowModel
+            } else {
+                ToolVisibilityCheck::HideFromModel
+            }
+        }
+        Err(_) => {
+            // Fail closed when `_meta.ui` carries an explicit but malformed
+            // `visibility` field so an app-only tool cannot leak to a client
+            // without Apps support.
+            if value.get("visibility").is_some() {
+                ToolVisibilityCheck::HideFromModel
+            } else {
+                ToolVisibilityCheck::AllowModel
+            }
+        }
+    }
 }
 
 fn stamp_tool(tool: &mut neutral::Tool, meta: &UiToolMeta, legacy_flat: bool) {
@@ -448,20 +494,30 @@ impl Extension for AppsExtension {
         context: &RequestContext,
     ) -> Result<(), McpError> {
         let supported = supports_apps(context);
-        for tool in tools.iter_mut() {
-            if let Some(meta) = self.tool_meta.get(&tool.name) {
-                stamp_tool(tool, meta, supported && self.emit_legacy_resource_uri);
+        if supported {
+            for tool in tools.iter_mut() {
+                if let Some(meta) = self.tool_meta.get(&tool.name) {
+                    stamp_tool(tool, meta, self.emit_legacy_resource_uri);
+                }
             }
+            return Ok(());
         }
-        if !supported {
-            tools.retain(|tool| match tool_meta(tool) {
-                Some(meta) => meta.allows_model(),
-                None => true,
-            });
-            if self.strip_ui_for_unsupported {
-                for tool in tools {
-                    tool.meta.remove("ui");
-                    tool.meta.remove(LEGACY_RESOURCE_URI_META_KEY);
+
+        tools.retain(|tool| {
+            matches!(
+                check_model_visibility(tool, self.tool_meta.get(&tool.name)),
+                ToolVisibilityCheck::AllowModel
+            )
+        });
+        if self.strip_ui_for_unsupported {
+            for tool in tools {
+                tool.meta.remove("ui");
+                tool.meta.remove(LEGACY_RESOURCE_URI_META_KEY);
+            }
+        } else {
+            for tool in tools {
+                if let Some(meta) = self.tool_meta.get(&tool.name) {
+                    stamp_tool(tool, meta, false);
                 }
             }
         }
@@ -476,14 +532,17 @@ impl Extension for AppsExtension {
     ) -> Result<(), McpError> {
         let supported = supports_apps(context);
         if !supported || self.hide_ui_resources {
-            resources.retain(|resource| !resource.uri.starts_with("ui://"));
+            resources.retain(|resource| !wire::is_ui_scheme(&resource.uri));
+            return Ok(());
+        }
+        if self.resources.is_empty() {
             return Ok(());
         }
 
         let mut present = BTreeSet::new();
         for resource in resources.iter_mut() {
-            present.insert(resource.uri.clone());
             if let Some(registered) = self.resources.get(&resource.uri) {
+                present.insert(resource.uri.clone());
                 if !registered.meta.is_empty()
                     && let Ok(value) = serde_json::to_value(&registered.meta)
                 {
@@ -507,7 +566,7 @@ impl Extension for AppsExtension {
         context: &RequestContext,
     ) -> Result<(), McpError> {
         if !supports_apps(context) || self.hide_ui_resources {
-            templates.retain(|template| !template.uri_template.starts_with("ui://"));
+            templates.retain(|template| !wire::is_ui_scheme(&template.uri_template));
         }
         Ok(())
     }
@@ -518,7 +577,7 @@ impl Extension for AppsExtension {
         context: &RequestContext,
     ) -> Option<Result<neutral::ReadResourceResult, McpError>> {
         if !supports_apps(context) {
-            return uri.starts_with("ui://").then(|| {
+            return wire::is_ui_scheme(uri).then(|| {
                 Err(McpError::invalid_params(format!(
                     "client did not declare {EXTENSION_ID} with {MIME_TYPE}"
                 )))
@@ -529,7 +588,7 @@ impl Extension for AppsExtension {
                 resource.read_contents(),
             ])));
         }
-        uri.starts_with("ui://").then(|| {
+        wire::is_ui_scheme(uri).then(|| {
             Err(McpError::invalid_params(format!(
                 "no MCP Apps resource is served at {uri}"
             )))

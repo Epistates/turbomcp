@@ -321,6 +321,21 @@ fn publication_requires_a_marker_and_global_budget_counts_extras() {
 }
 
 #[test]
+fn directory_walk_enforces_byte_limit_before_building_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("big/SKILL.md"),
+        b"---\nname: big\ndescription: Oversized skill\n---\n",
+    );
+    write(&root.join("big/blob.bin"), &vec![0u8; 256]);
+    assert!(matches!(
+        SkillCatalog::from_dir_with_limits(root, 100, 16, SkillLimits::new(10, 64)),
+        Err(CatalogError::SkillLimit { what: "bytes", .. })
+    ));
+}
+
+#[test]
 fn nested_files_count_once_globally_and_against_the_parent() {
     use turbomcp_ext_skills::DirectoryOptions;
     let dir = tempfile::tempdir().unwrap();
@@ -368,6 +383,36 @@ fn sparse_files_are_skipped_outside_skills_and_bounded_inside_them() {
     ));
 }
 
+#[test]
+fn builder_rejects_dot_segment_and_control_char_uris() {
+    let frontmatter = serde_json::json!({
+        "name": "refunds",
+        "description": "Process refunds"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    for bad in [
+        "skill://refunds/../escape.md",
+        "skill://refunds/./file.md",
+        "skill://refunds/bad name.md",
+        "skill://refunds/bad\nname.md",
+    ] {
+        let res = SkillCatalog::builder()
+            .skill(Skill::new("skill://refunds/SKILL.md", frontmatter.clone()))
+            .file(
+                "skill://refunds/SKILL.md",
+                skill_md("refunds", "Process refunds"),
+            )
+            .file(bad, b"x".to_vec())
+            .build();
+        assert!(
+            matches!(res, Err(CatalogError::SkillUri(_))),
+            "expected SkillUri error for {bad:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_marker_does_not_publish_siblings() {
@@ -378,4 +423,27 @@ fn symlinked_marker_does_not_publish_siblings() {
     let catalog = SkillCatalog::from_dir(root).unwrap();
     assert!(catalog.skills().is_empty());
     assert!(!catalog.contains_file("skill://other"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_root_skill_md_does_not_flip_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("SKILL.md");
+    fs::write(
+        &target,
+        b"---\nname: outside\ndescription: Outside file\n---\n",
+    )
+    .unwrap();
+    let root = dir.path().join("skills-root");
+    write(
+        &root.join("refunds/SKILL.md"),
+        b"---\nname: refunds\ndescription: Process refunds\n---\n",
+    );
+    std::os::unix::fs::symlink(&target, root.join("SKILL.md")).unwrap();
+
+    let catalog = SkillCatalog::from_dir(&root).unwrap();
+    assert!(catalog.get("skill://refunds/SKILL.md").is_some());
+    assert!(catalog.get("skill://skills-root/SKILL.md").is_none());
 }

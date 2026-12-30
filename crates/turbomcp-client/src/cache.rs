@@ -290,7 +290,8 @@ mod imp {
             }
         }
 
-        /// Drop every entry.
+        /// Drop every entry and bump all invalidation generations so any
+        /// in-flight response started before `clear` is not stored late.
         pub(crate) fn clear(&self) {
             // An outstanding request must not refill a manually cleared cache.
             for generation in &self.generations {
@@ -522,6 +523,36 @@ mod imp {
             }
             // A resource changed, not the set of them.
             assert!(cache.get(request::RESOURCES_LIST, None).is_some());
+        }
+
+        #[test]
+        fn clear_and_forget_prevent_stale_in_flight_stores() {
+            let cache = ResponseCache::default();
+            let stale = json!({ "tools": [{ "name": "old" }], "ttlMs": 60_000 });
+            let fresh = json!({ "tools": [{ "name": "new" }], "ttlMs": 60_000 });
+
+            let before_clear = cache.requesting(request::TOOLS_LIST);
+            cache.clear();
+            cache.store(request::TOOLS_LIST, None, &stale, before_clear);
+            assert!(cache.get(request::TOOLS_LIST, None).is_none());
+
+            let before_forget = cache.requesting(request::TOOLS_LIST);
+            cache.forget(request::TOOLS_LIST);
+            cache.store(request::TOOLS_LIST, None, &stale, before_forget);
+            assert!(cache.get(request::TOOLS_LIST, None).is_none());
+
+            let after_forget = cache.requesting(request::TOOLS_LIST);
+            cache.store(request::TOOLS_LIST, None, &fresh, after_forget);
+            assert_eq!(cache.get(request::TOOLS_LIST, None), Some(fresh));
+        }
+
+        #[test]
+        fn oversized_entry_is_skipped_without_storing() {
+            let cache = ResponseCache::with_budget(false, 256);
+            let huge = json!({ "ttlMs": 60_000, "text": "x".repeat(512) });
+            cache.store("resources/read", Some("big"), &huge, Requested(None));
+            assert!(cache.get("resources/read", Some("big")).is_none());
+            assert_eq!(cache.entries.entry_count(), 0);
         }
     }
 } // mod imp

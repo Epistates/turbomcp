@@ -2,9 +2,7 @@
 use serde_json::Value;
 use std::collections::HashSet;
 use std::future::Future;
-use std::sync::Arc;
-#[cfg(feature = "schema-validation")]
-use std::sync::Weak;
+use std::sync::{Arc, LazyLock, Weak};
 #[cfg(feature = "schema-validation")]
 use turbomcp_core::McpErrorKind;
 #[cfg(feature = "schema-validation")]
@@ -120,6 +118,120 @@ impl DerivedTools {
     }
 }
 
+/// One `x-mcp-header` annotation: the `{name}` portion of the
+/// `Mcp-Param-{name}` header (lowercased for the case-insensitive comparison
+/// the spec requires) and the `properties` chain locating the argument it
+/// mirrors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderParam {
+    pub(crate) header: String,
+    pub(crate) path: Vec<String>,
+}
+
+/// Extracted `x-mcp-header` metadata for a tool's `inputSchema`, cached
+/// alongside its compiled validator so `tools/call` never walks the schema
+/// tree on the hot path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeaderSchemaMeta {
+    /// Statically reachable `x-mcp-header` annotations (non-empty string
+    /// values under chains of `properties` keys).
+    pub(crate) params: Arc<[HeaderParam]>,
+    /// Top-level optional property names carrying any `x-mcp-header` key,
+    /// stripped when explicitly `null` prior to schema validation.
+    pub(crate) optional_top_level: Arc<[String]>,
+}
+
+static EMPTY_HEADER_META: LazyLock<Arc<HeaderSchemaMeta>> =
+    LazyLock::new(|| Arc::new(HeaderSchemaMeta::default()));
+
+impl HeaderSchemaMeta {
+    /// Extract header mirror metadata from `schema`. Returns a shared empty
+    /// instance without allocating when `schema` declares no `x-mcp-header`
+    /// annotations.
+    pub(crate) fn from_schema(schema: &Value) -> Arc<Self> {
+        let mut params = Vec::new();
+        collect_header_params(schema, &mut Vec::new(), &mut params);
+        let optional_top_level = collect_optional_top_level_headers(schema);
+        if params.is_empty() && optional_top_level.is_empty() {
+            return Arc::clone(&EMPTY_HEADER_META);
+        }
+        Arc::new(Self {
+            params: params.into(),
+            optional_top_level: optional_top_level.into(),
+        })
+    }
+}
+
+/// Collect a tool `inputSchema`'s `x-mcp-header` annotations.
+///
+/// Only *statically reachable* properties count, which the spec defines as a
+/// chain consisting solely of `properties` keys: an annotation under `items`,
+/// a composition keyword (`oneOf`/`anyOf`/`allOf`/`not`), a conditional
+/// (`if`/`then`/`else`), or behind a `$ref` is invalid and is ignored here
+/// rather than half-honored. Recursing only through `properties` is what
+/// enforces that.
+fn collect_header_params(schema: &Value, path: &mut Vec<String>, out: &mut Vec<HeaderParam>) {
+    if path.len() >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
+        return;
+    }
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    for (name, subschema) in properties {
+        path.push(name.clone());
+        if let Some(header) = subschema.get("x-mcp-header").and_then(Value::as_str)
+            && !header.is_empty()
+        {
+            out.push(HeaderParam {
+                header: header.to_ascii_lowercase(),
+                path: path.clone(),
+            });
+        }
+        collect_header_params(subschema, path, out);
+        path.pop();
+    }
+}
+
+/// Top-level optional property names carrying any `x-mcp-header` key.
+fn collect_optional_top_level_headers(schema: &Value) -> Vec<String> {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    properties
+        .iter()
+        .filter(|(name, prop)| {
+            prop.get("x-mcp-header").is_some() && !required.contains(&name.as_str())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Cached per-tool entry returned by [`Validators::prepare_tool`].
+pub(crate) struct PreparedValidator {
+    pub(crate) headers: Arc<HeaderSchemaMeta>,
+    #[cfg(feature = "schema-validation")]
+    validator: Arc<jsonschema::Validator>,
+}
+
+impl PreparedValidator {
+    pub(crate) fn validate(&self, arguments: &Value) -> McpResult<()> {
+        #[cfg(feature = "schema-validation")]
+        {
+            check(&self.validator, arguments)
+        }
+        #[cfg(not(feature = "schema-validation"))]
+        {
+            let _ = arguments;
+            Ok(())
+        }
+    }
+}
+
 /// Cache keyed by the complete schema, not a tool name or a first caller's
 /// catalog. Changed definitions acquire a new validator; errors aren't cached.
 ///
@@ -129,28 +241,40 @@ impl DerivedTools {
 /// validator.
 ///
 /// A tool shared as an `Arc` (every `#[server]` tool, a gateway's while its
-/// catalogue is fresh) skips even that: its input validator is also kept by
-/// the tool's address, beside a `Weak` to it. A held `Weak` keeps the
-/// allocation from being freed or reused, so while the `Weak` upgrades to
-/// this very `Arc` the schema is the one compiled, and a call neither hashes
-/// nor compares it.
+/// catalogue is fresh) skips even that: its input validator and extracted
+/// `x-mcp-header` metadata are also kept by the tool's address, beside a
+/// `Weak` to it. A held `Weak` keeps the allocation from being freed or
+/// reused, so while the `Weak` upgrades to this very `Arc` the schema is the
+/// one compiled, and a call neither hashes nor compares it.
 #[cfg(feature = "schema-validation")]
 pub(crate) struct Validators {
     by_schema: moka::sync::Cache<u64, Arc<BySchema>>,
     by_tool: moka::sync::Cache<usize, Arc<ByTool>>,
 }
 
-/// No-op validator stub when the `schema-validation` feature is disabled.
+/// Header-metadata cache stub when the `schema-validation` feature is disabled.
 #[cfg(not(feature = "schema-validation"))]
-pub(crate) struct Validators;
+pub(crate) struct Validators {
+    by_tool: moka::sync::Cache<usize, Arc<ByToolMeta>>,
+}
 
-/// A compiled validator and the schema it was compiled from.
-#[cfg(feature = "schema-validation")]
-type BySchema = (Value, Arc<jsonschema::Validator>);
+/// Extracted header metadata and the shared tool it belongs to.
+#[cfg(not(feature = "schema-validation"))]
+type ByToolMeta = (Weak<neutral::Tool>, Arc<HeaderSchemaMeta>);
 
-/// A compiled input validator and the shared tool it belongs to.
+/// A compiled validator, extracted header metadata, and the schema they were
+/// derived from.
 #[cfg(feature = "schema-validation")]
-type ByTool = (Weak<neutral::Tool>, Arc<jsonschema::Validator>);
+type BySchema = (Value, Arc<jsonschema::Validator>, Arc<HeaderSchemaMeta>);
+
+/// A compiled input validator, extracted header metadata, and the shared tool
+/// they belong to.
+#[cfg(feature = "schema-validation")]
+type ByTool = (
+    Weak<neutral::Tool>,
+    Arc<jsonschema::Validator>,
+    Arc<HeaderSchemaMeta>,
+);
 
 impl Default for Validators {
     fn default() -> Self {
@@ -160,16 +284,28 @@ impl Default for Validators {
 
 #[cfg(not(feature = "schema-validation"))]
 impl Validators {
-    pub(crate) fn with_capacity(_capacity: u64) -> Self {
-        Self
+    pub(crate) fn with_capacity(capacity: u64) -> Self {
+        Self {
+            by_tool: moka::sync::Cache::new(capacity),
+        }
     }
 
-    pub(crate) fn input_for(
-        &self,
-        _tool: &Arc<neutral::Tool>,
-        _arguments: &Value,
-    ) -> McpResult<()> {
-        Ok(())
+    pub(crate) fn prepare_tool(&self, tool: &Arc<neutral::Tool>) -> McpResult<PreparedValidator> {
+        let key = Arc::as_ptr(tool) as usize;
+        if let Some(entry) = self.by_tool.get(&key)
+            && entry
+                .0
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, tool))
+        {
+            return Ok(PreparedValidator {
+                headers: Arc::clone(&entry.1),
+            });
+        }
+        let headers = HeaderSchemaMeta::from_schema(&tool.input_schema);
+        self.by_tool
+            .insert(key, Arc::new((Arc::downgrade(tool), Arc::clone(&headers))));
+        Ok(PreparedValidator { headers })
     }
 
     pub(crate) fn output(
@@ -190,15 +326,14 @@ impl Validators {
         }
     }
 
-    /// Validate a `tools/call`'s arguments against the tool's `inputSchema`:
-    /// the validator found by the tool's identity while that `Arc` lives, by
-    /// its schema otherwise.
+    /// Look up (or compile) the cached validator and extracted header metadata
+    /// for `tool`.
     ///
     /// A root that can't describe an object is the server's bug (the spec
     /// types `inputSchema` as `type: "object"`): every call would fail, so it
     /// is refused as one, naming the tool, rather than read by the model as
     /// bad arguments.
-    pub(crate) fn input_for(&self, tool: &Arc<neutral::Tool>, arguments: &Value) -> McpResult<()> {
+    pub(crate) fn prepare_tool(&self, tool: &Arc<neutral::Tool>) -> McpResult<PreparedValidator> {
         let key = Arc::as_ptr(tool) as usize;
         if let Some(entry) = self.by_tool.get(&key)
             && entry
@@ -206,7 +341,10 @@ impl Validators {
                 .upgrade()
                 .is_some_and(|live| Arc::ptr_eq(&live, tool))
         {
-            return check(&entry.1, arguments);
+            return Ok(PreparedValidator {
+                validator: Arc::clone(&entry.1),
+                headers: Arc::clone(&entry.2),
+            });
         }
         if !neutral::is_object_root(&tool.input_schema) {
             return Err(McpError::internal(format!(
@@ -214,12 +352,24 @@ impl Validators {
                 tool.name
             )));
         }
-        let validator = self.validator(&tool.input_schema)?;
+        let (validator, headers) = self.validator_with_headers(&tool.input_schema)?;
         self.by_tool.insert(
             key,
-            Arc::new((Arc::downgrade(tool), Arc::clone(&validator))),
+            Arc::new((
+                Arc::downgrade(tool),
+                Arc::clone(&validator),
+                Arc::clone(&headers),
+            )),
         );
-        check(&validator, arguments)
+        Ok(PreparedValidator { headers, validator })
+    }
+
+    /// Validate a `tools/call`'s arguments against the tool's `inputSchema`:
+    /// the validator found by the tool's identity while that `Arc` lives, by
+    /// its schema otherwise.
+    #[cfg(test)]
+    pub(crate) fn input_for(&self, tool: &Arc<neutral::Tool>, arguments: &Value) -> McpResult<()> {
+        self.prepare_tool(tool)?.validate(arguments)
     }
 
     pub(crate) fn output(
@@ -244,11 +394,15 @@ impl Validators {
     }
 
     pub(crate) fn validate(&self, schema: &Value, value: &Value) -> McpResult<()> {
-        check(&*self.validator(schema)?, value)
+        check(&self.validator_with_headers(schema)?.0, value)
     }
 
-    /// The compiled validator for `schema`, from the cache or compiled now.
-    fn validator(&self, schema: &Value) -> McpResult<Arc<jsonschema::Validator>> {
+    /// The compiled validator and extracted header metadata for `schema`, from
+    /// the cache or compiled now.
+    fn validator_with_headers(
+        &self,
+        schema: &Value,
+    ) -> McpResult<(Arc<jsonschema::Validator>, Arc<HeaderSchemaMeta>)> {
         let key = {
             use std::hash::Hasher as _;
             let mut hasher = std::hash::DefaultHasher::new();
@@ -257,12 +411,15 @@ impl Validators {
         };
         Ok(
             match self.by_schema.get(&key).filter(|entry| entry.0 == *schema) {
-                Some(entry) => Arc::clone(&entry.1),
+                Some(entry) => (Arc::clone(&entry.1), Arc::clone(&entry.2)),
                 None => {
                     let v = Arc::new(compile(schema)?);
-                    self.by_schema
-                        .insert(key, Arc::new((schema.clone(), Arc::clone(&v))));
-                    v
+                    let headers = HeaderSchemaMeta::from_schema(schema);
+                    self.by_schema.insert(
+                        key,
+                        Arc::new((schema.clone(), Arc::clone(&v), Arc::clone(&headers))),
+                    );
+                    (v, headers)
                 }
             },
         )
@@ -436,5 +593,51 @@ mod tests {
             .output(Some(&schema), result)
             .unwrap_err();
         assert!(err.to_string().contains("dialect"), "{err}");
+    }
+
+    #[test]
+    fn header_metadata_is_cached_per_tool_and_tracks_rebuilt_definitions() {
+        let v = Validators::default();
+        let plain = Arc::new(neutral::Tool::new(
+            "plain",
+            json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+        ));
+        let p1 = v.prepare_tool(&plain).unwrap();
+        let p2 = v.prepare_tool(&plain).unwrap();
+        assert!(p1.headers.params.is_empty());
+        assert!(p1.headers.optional_top_level.is_empty());
+        assert!(Arc::ptr_eq(&p1.headers, &p2.headers));
+
+        let with_headers = Arc::new(neutral::Tool::new(
+            "hdr",
+            json!({
+                "type": "object",
+                "required": ["req_hdr"],
+                "properties": {
+                    "req_hdr": { "type": "string", "x-mcp-header": "Req" },
+                    "opt_hdr": { "type": "string", "x-mcp-header": "Opt" },
+                    "empty_hdr": { "type": "string", "x-mcp-header": "" },
+                    "nested": {
+                        "type": "object",
+                        "properties": { "zone": { "type": "string", "x-mcp-header": "Zone" } }
+                    },
+                    "plain": { "type": "string" }
+                }
+            }),
+        ));
+        let p3 = v.prepare_tool(&with_headers).unwrap();
+        assert_eq!(p3.headers.params.len(), 3);
+        let opt = &*p3.headers.optional_top_level;
+        assert!(opt.contains(&"opt_hdr".to_owned()));
+        assert!(opt.contains(&"empty_hdr".to_owned()));
+        assert!(!opt.contains(&"req_hdr".to_owned()));
+        assert!(!opt.contains(&"plain".to_owned()));
+
+        // Replacing the Arc under the same address after drop must not reuse stale metadata.
+        drop(with_headers);
+        let replaced = Arc::new(neutral::Tool::new("hdr", json!({ "type": "object" })));
+        let p4 = v.prepare_tool(&replaced).unwrap();
+        assert!(p4.headers.params.is_empty());
+        assert!(p4.headers.optional_top_level.is_empty());
     }
 }

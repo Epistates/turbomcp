@@ -57,3 +57,18 @@ fn frontmatter_verification_binds_the_entry_to_the_served_bytes() {
     };
     assert_eq!(resources.len(), 1);
 }
+
+#[test]
+fn duplicate_manifest_entries_are_rejected() {
+    let entry = SkillResource {
+        uri: "skill://refunds/SKILL.md".into(),
+        digest: digest_of(b"---"),
+        size: 3,
+    };
+    let dup = Skill::new("skill://refunds/SKILL.md", skill().frontmatter)
+        .with_resources(vec![entry.clone(), entry]);
+    assert!(matches!(
+        turbomcp_ext_skills::verify_file(&dup, "skill://refunds/SKILL.md", b"---"),
+        Err(VerifyError::Digest { .. })
+    ));
+}

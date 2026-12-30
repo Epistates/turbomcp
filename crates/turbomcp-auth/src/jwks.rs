@@ -447,7 +447,7 @@ mod http {
             Ok(set)
         }
 
-        async fn key_set(&self, force: bool) -> Result<Arc<CompiledJwks>, AuthError> {
+        async fn key_set(&self, force: bool) -> Result<(Arc<CompiledJwks>, bool), AuthError> {
             // A `kid` is attacker-chosen — it is read from the token header
             // before any signature is verified — so an unconditional refresh on
             // every miss lets an unauthenticated caller drive one upstream
@@ -461,7 +461,7 @@ mod http {
                 self.ttl
             };
             if let Some(set) = self.cached_within(max_age) {
-                return Ok(set);
+                return Ok((set, false));
             }
             // Expired, not forced: while one caller refreshes, the rest go on
             // with the set they have (stale-while-revalidate) rather than
@@ -474,10 +474,10 @@ mod http {
             let stale = (!force).then(|| warm.clone()).flatten();
             let mut last_failure = match (&stale, self.refresh.try_lock()) {
                 (_, Ok(guard)) => guard,
-                (Some(set), Err(_)) => return Ok(Arc::clone(set)),
+                (Some(set), Err(_)) => return Ok((Arc::clone(set), false)),
                 (None, Err(_)) if force => {
                     if let Some(set) = warm {
-                        return Ok(set);
+                        return Ok((set, false));
                     }
                     self.refresh.lock().await
                 }
@@ -486,27 +486,27 @@ mod http {
             // Recheck after joining the in-flight refresh. Only one caller
             // contacts the issuer, including cold-cache and expiry bursts.
             if let Some(set) = self.cached_within(max_age) {
-                return Ok(set);
+                return Ok((set, false));
             }
             if let Some((at, error)) = &*last_failure
                 && at.elapsed() < self.refresh_cooldown
             {
                 if let Some(set) = stale.or_else(|| force.then_some(warm).flatten()) {
-                    return Ok(set);
+                    return Ok((set, false));
                 }
                 return Err(AuthError::Unavailable(error.clone()));
             }
             match self.fetch().await {
                 Ok(set) => {
                     *last_failure = None;
-                    Ok(set)
+                    Ok((set, true))
                 }
                 Err(error) => {
                     *last_failure = Some((Instant::now(), error.to_string()));
                     match stale.or_else(|| force.then_some(warm).flatten()) {
                         Some(set) => {
                             tracing::warn!(%error, "JWKS refresh failed; serving the last good set");
-                            Ok(set)
+                            Ok((set, true))
                         }
                         None => Err(error),
                     }
@@ -522,10 +522,15 @@ mod http {
             alg: Option<Algorithm>,
         ) -> Result<VerifyingKey, AuthError> {
             // Try the cache, then force one refresh on a miss (rotation).
+            // Skip the forced retry if the first lookup already hit upstream,
+            // so `ttl = 0` + `refresh_cooldown = 0` never double-fetches.
             for force in [false, true] {
-                let set = self.key_set(force).await?;
+                let (set, fetched) = self.key_set(force).await?;
                 if let Some(key) = set.select(kid, alg) {
                     return Ok(key);
+                }
+                if fetched {
+                    break;
                 }
             }
             Err(AuthError::KeyUnavailable(format!("no JWK for kid {kid:?}")))

@@ -34,6 +34,66 @@ pub fn decode_secret(secret: &str) -> Option<Vec<u8>> {
     (24..=64).contains(&bytes.len()).then_some(bytes)
 }
 
+/// Format an `i64` into a stack buffer with no heap allocation.
+fn format_i64(value: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut n = value.unsigned_abs();
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+/// Return `true` when `timestamp` is within `tolerance_secs` of `now` without
+/// overflowing on extreme `i64` inputs (e.g. `i64::MIN`).
+pub(crate) fn timestamp_within_tolerance(now: i64, timestamp: i64, tolerance_secs: i64) -> bool {
+    tolerance_secs >= 0 && now.abs_diff(timestamp) <= tolerance_secs.unsigned_abs()
+}
+
+/// Compute the raw HMAC-SHA256 tag for `"{id}.{timestamp}.{body}"`.
+fn compute_mac(secret: &[u8], id: &str, timestamp: i64, body: &[u8]) -> [u8; 32] {
+    let mut ts_buf = [0u8; 20];
+    let ts_bytes = format_i64(timestamp, &mut ts_buf);
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret)
+        .expect("HMAC-SHA256 accepts a key of any length");
+    mac.update(id.as_bytes());
+    mac.update(b".");
+    mac.update(ts_bytes);
+    mac.update(b".");
+    mac.update(body);
+    mac.finalize().into_bytes().into()
+}
+
+/// Verify a candidate header against a pre-validated timestamp and secret.
+fn verify_header(secret: &[u8], id: &str, timestamp: i64, body: &[u8], header: &str) -> bool {
+    let tag = compute_mac(secret, id, timestamp, body);
+    let mut expected = [0u8; 47];
+    expected[..3].copy_from_slice(b"v1,");
+    let encoded_len = BASE64
+        .encode_slice(tag, &mut expected[3..])
+        .expect("44 bytes fits SHA-256 base64");
+    debug_assert_eq!(encoded_len, 44);
+    let expected_slice = &expected[..3 + encoded_len];
+    let mut matched = subtle::Choice::from(0u8);
+    for candidate in header.split(' ') {
+        if candidate.starts_with("v1,") {
+            matched |= candidate.as_bytes().ct_eq(expected_slice);
+        }
+    }
+    matched.into()
+}
+
 /// Sign `body` for one delivery, returning the `webhook-signature` value.
 ///
 /// `timestamp` is Unix seconds; the signature covers
@@ -43,14 +103,8 @@ pub fn decode_secret(secret: &str) -> Option<Vec<u8>> {
 /// If `secret` is not a valid HMAC key (it is not, HMAC accepts any length).
 #[must_use]
 pub fn sign(secret: &[u8], id: &str, timestamp: i64, body: &[u8]) -> String {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret)
-        .expect("HMAC-SHA256 accepts a key of any length");
-    mac.update(id.as_bytes());
-    mac.update(b".");
-    mac.update(timestamp.to_string().as_bytes());
-    mac.update(b".");
-    mac.update(body);
-    format!("v1,{}", BASE64.encode(mac.finalize().into_bytes()))
+    let tag = compute_mac(secret, id, timestamp, body);
+    format!("v1,{}", BASE64.encode(tag))
 }
 
 /// Verify a space-delimited Standard Webhooks signature header.
@@ -67,15 +121,10 @@ pub fn verify(
     now: i64,
     tolerance_secs: i64,
 ) -> bool {
-    if (now - timestamp).abs() > tolerance_secs {
+    if !timestamp_within_tolerance(now, timestamp, tolerance_secs) {
         return false;
     }
-    let expected = sign(secret, id, timestamp, body);
-    let expected = expected.as_bytes();
-    header
-        .split(' ')
-        .filter(|candidate| candidate.starts_with("v1,"))
-        .any(|candidate| candidate.as_bytes().ct_eq(expected).into())
+    verify_header(secret, id, timestamp, body, header)
 }
 
 /// Verify a signature header against several secrets (rotation grace).
@@ -89,9 +138,12 @@ pub fn verify_any(
     now: i64,
     tolerance_secs: i64,
 ) -> bool {
+    if !timestamp_within_tolerance(now, timestamp, tolerance_secs) {
+        return false;
+    }
     secrets
         .iter()
-        .any(|secret| verify(secret, id, timestamp, body, header, now, tolerance_secs))
+        .any(|secret| verify_header(secret, id, timestamp, body, header))
 }
 
 #[cfg(test)]
@@ -142,6 +194,52 @@ mod tests {
             &header,
             1_700_001_000,
             300
+        ));
+    }
+
+    #[test]
+    fn extreme_timestamps_and_negative_tolerance_do_not_overflow_or_bypass() {
+        let secret = decode_secret(&generate_secret()).unwrap();
+        let body = br#"{"eventId":"e"}"#;
+        for ts in [i64::MIN, i64::MIN + 1_700_000_000, i64::MAX] {
+            let sig = sign(&secret, "msg_1", ts, body);
+            assert!(!verify(
+                &secret,
+                "msg_1",
+                ts,
+                body,
+                &sig,
+                1_700_000_000,
+                300
+            ));
+            assert!(!verify_any(
+                std::slice::from_ref(&secret),
+                "msg_1",
+                ts,
+                body,
+                &sig,
+                1_700_000_000,
+                300,
+            ));
+        }
+        let sig = sign(&secret, "msg_1", 1_700_000_000, body);
+        assert!(!verify(
+            &secret,
+            "msg_1",
+            1_700_000_000,
+            body,
+            &sig,
+            1_700_000_000,
+            -1
+        ));
+        assert!(verify(
+            &secret,
+            "msg_1",
+            0,
+            body,
+            &sign(&secret, "msg_1", 0, body),
+            0,
+            0
         ));
     }
 }

@@ -403,3 +403,70 @@ async fn a_generic_servers_tool_is_built_once_per_type() {
     assert!(!std::sync::Arc::ptr_eq(&first, &other));
     assert_eq!(first.name, other.name);
 }
+
+// ---- regression checks for macro parsing & dispatch -------------------------
+
+#[derive(Debug)]
+struct CountingId(u64);
+
+static PARSE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl std::str::FromStr for CountingId {
+    type Err = std::num::ParseIntError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        PARSE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        s.parse::<u64>().map(Self)
+    }
+}
+
+#[derive(Clone)]
+struct SingleParse;
+
+#[server(name = "single-parse", version = "1.0.0")]
+impl SingleParse {
+    #[tool]
+    async fn noop(&self) -> String {
+        "ok".into()
+    }
+
+    #[resource("counted://{id}", priority = 0.5_f64)]
+    async fn counted(&self, id: CountingId) -> McpResult<String> {
+        Ok(format!("id={}", id.0))
+    }
+}
+
+#[tokio::test]
+async fn template_variable_is_parsed_once_and_zero_arg_tool_dispatches() {
+    use std::sync::atomic::Ordering;
+    use turbomcp::WithResources;
+
+    let ctx = turbomcp::ReadResourceContext::new(Default::default());
+    PARSE_COUNT.store(0, Ordering::SeqCst);
+    let res = SingleParse
+        .read_resource(
+            &ctx,
+            turbomcp::neutral::ReadResourceParams::new("counted://42"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        &res.contents[0],
+        turbomcp::neutral::ResourceContents::Text { text, .. } if text == "id=42"
+    ));
+    assert_eq!(
+        PARSE_COUNT.load(Ordering::SeqCst),
+        1,
+        "read_resource must parse each template variable only once"
+    );
+
+    let client =
+        turbomcp::testing::connect(SingleParse.into_server(), ClientBuilder::new("t", "1"))
+            .await
+            .unwrap();
+    let res = client
+        .call_tool("noop")
+        .arguments(Map::new())
+        .await
+        .unwrap();
+    assert_eq!(res.text_content().as_deref(), Some("ok"));
+}

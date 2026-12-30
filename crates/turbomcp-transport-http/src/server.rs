@@ -1058,4 +1058,39 @@ mod tests {
         // (with the default event store) waits to be resumed.
         assert_eq!(state.resumable.sessions_held(), 1);
     }
+
+    #[tokio::test]
+    async fn duplicate_last_event_id_is_rejected() {
+        let dispatcher = VersionDispatcher::new(Empty, MethodRouter::new());
+        let config = HttpConfig::new();
+        let state = HttpState::new(&dispatcher, &config);
+        let app = routes(dispatcher, state, &config);
+
+        let init = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            }
+        });
+        let resp = app.clone().oneshot(post(None, &init)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sid = resp.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let get = axum::http::Request::builder()
+            .method("GET")
+            .uri("/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .header("mcp-session-id", &sid)
+            .header("last-event-id", "stream-a:1")
+            .header("last-event-id", "stream-b:2")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(get).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
 }

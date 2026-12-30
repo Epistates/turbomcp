@@ -450,6 +450,10 @@ impl Transport for WebSocketClientTransport {
     async fn close(self) -> Result<(), WsError> {
         self.link.close().await
     }
+
+    async fn graceful_shutdown(self, deadline: std::time::Instant) -> Result<(), WsError> {
+        self.link.graceful_shutdown(deadline).await
+    }
 }
 
 #[cfg(test)]

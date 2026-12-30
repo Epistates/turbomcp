@@ -154,6 +154,9 @@ pub struct Loaded {
 /// Maximum configuration file size accepted by [`load`] (4 MiB).
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Maximum `envFile` size accepted when loading a stdio server (4 MiB).
+const MAX_ENV_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The enabled servers in the file at `path`, in name order: all of them,
 /// or just those named in `only`.
 pub fn load(path: &Path, only: &[String]) -> Result<Loaded> {
@@ -375,7 +378,7 @@ impl Entry {
 }
 
 /// The variables in the `.env` file at `path`. Errors never quote a line:
-/// the file holds secrets.
+/// the file holds secrets. Bounded to [`MAX_ENV_FILE_BYTES`].
 fn env_file(path: &Path) -> Result<Vec<(String, String)>> {
     let read = |e: dotenvy::Error| match e {
         dotenvy::Error::LineParse(_, at) => {
@@ -386,8 +389,11 @@ fn env_file(path: &Path) -> Result<Vec<(String, String)>> {
         }
         _ => anyhow::anyhow!("`envFile` {} can't be read", path.display()),
     };
-    dotenvy::from_path_iter(path)
-        .map_err(read)?
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("reading `envFile` {}", path.display()))?;
+    let text = crate::read_limited(file, MAX_ENV_FILE_BYTES)
+        .with_context(|| format!("reading `envFile` {}", path.display()))?;
+    dotenvy::from_read_iter(text.as_bytes())
         .map(|item| item.map_err(read))
         .collect()
 }
@@ -806,5 +812,41 @@ mod tests {
         // An error never quotes the text around the variable.
         let open = interpolate("sk-secret ${OPEN").unwrap_err();
         assert!(!format!("{open:#}").contains("sk-secret"), "{open:#}");
+        // Escapes and nested fallbacks.
+        assert_eq!(interpolate("$${LITERAL}").unwrap(), "${LITERAL}");
+        assert_eq!(interpolate("$$${PATH}").unwrap(), format!("${path}"));
+        assert_eq!(
+            interpolate("${TURBOMCP_SURELY_UNSET_VAR:-${TURBOMCP_ALSO_UNSET:-nested}}").unwrap(),
+            "nested"
+        );
+        assert_eq!(
+            interpolate("${TURBOMCP_SURELY_UNSET_VAR:-$${ESCAPED}}").unwrap(),
+            "${ESCAPED}"
+        );
+    }
+
+    #[test]
+    fn oversized_config_and_env_files_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("turbomcp-cli-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big_config = dir.join("big.json");
+        std::fs::write(&big_config, " ".repeat((MAX_CONFIG_BYTES as usize) + 1)).unwrap();
+        let err = load(&big_config, &[]).err().unwrap();
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+
+        let big_env = dir.join("big.env");
+        std::fs::write(
+            &big_env,
+            "SECRET=".to_owned() + &"x".repeat(MAX_ENV_FILE_BYTES as usize),
+        )
+        .unwrap();
+        let err = env_file(&big_env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("limit") && !format!("{err:#}").contains("SECRET"),
+            "{err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -327,6 +327,9 @@ impl IntrospectionValidator {
     }
 
     fn cached_answer(&self, key: &[u8; 32]) -> Option<Result<AuthPrincipal, AuthError>> {
+        if self.cache_ttl.is_zero() {
+            return None;
+        }
         if let Some(cached) = self.cache.get(key) {
             if cached
                 .exp
@@ -336,7 +339,7 @@ impl IntrospectionValidator {
             }
             self.cache.invalidate(key);
         }
-        if !self.cache_ttl.is_zero() && self.rejected.contains_key(key) {
+        if self.rejected.contains_key(key) {
             return Some(Err(AuthError::InvalidToken(
                 "the token was refused recently".into(),
             )));
@@ -550,12 +553,17 @@ impl IntrospectionValidator {
         // and an empty one names nobody, since every token carrying it would
         // be one principal.
         // RFC 7662 §2.1: `token_type_hint` is only a hint; if the server
-        // reports `token_type`, refuse non-Bearer tokens (e.g. refresh tokens).
-        if let Some(token_type) = claims.get("token_type").and_then(Value::as_str)
-            && !token_type.eq_ignore_ascii_case("bearer")
-            && !token_type.eq_ignore_ascii_case("access_token")
-        {
-            return invalid("the token is not a Bearer access token");
+        // reports `token_type`, refuse non-Bearer (or non-string) values so
+        // e.g. refresh tokens or malformed types cannot slip through.
+        if let Some(token_type_val) = claims.get("token_type").filter(|v| !v.is_null()) {
+            let Some(token_type) = token_type_val.as_str() else {
+                return invalid("malformed `token_type` claim");
+            };
+            if !token_type.eq_ignore_ascii_case("bearer")
+                && !token_type.eq_ignore_ascii_case("access_token")
+            {
+                return invalid("the token is not a Bearer access token");
+            }
         }
         let subject = claims
             .get("sub")

@@ -492,7 +492,10 @@ impl Client {
                 Some("completed" | "failed") => {
                     guard.disarm();
                     return match early {
-                        Some(pending) => pending.await,
+                        Some(pending) => match pending.await {
+                            Err(e) if transient(&e) => self.task_result(&task_id, input).await,
+                            outcome => outcome,
+                        },
                         None => self.task_result(&task_id, input).await,
                     };
                 }
@@ -628,27 +631,59 @@ impl Client {
     pub(super) async fn mrtr_rounds(
         &self,
         method: &str,
-        mut original: Map<String, Value>,
+        original: Map<String, Value>,
         facts: Extensions,
         per: &Prepared,
     ) -> ClientResult<(Value, bool)> {
+        self.mrtr_rounds_with_recovery(method, original, facts, per)
+            .await
+            .map_err(|err| err.0)
+    }
+
+    /// [`mrtr_rounds`](Self::mrtr_rounds), returning the kept `original`
+    /// params map alongside an error on `2026-07-28` so callers such as
+    /// `tools/call` can recover `arguments` for a single `HEADER_MISMATCH`
+    /// retry without cloning them up front.
+    pub(super) async fn mrtr_rounds_with_recovery(
+        &self,
+        method: &str,
+        mut original: Map<String, Value>,
+        facts: Extensions,
+        per: &Prepared,
+    ) -> Result<(Value, bool), Box<(ClientError, Option<Map<String, Value>>)>> {
         per.stamp(&mut original);
         // Only `2026-07-28` asks for input by answering `input_required`,
         // so only there can a round need the original again.
         if self.version.is_stateful() {
             let result = self
                 .versioned_request_waiting(method, original, facts, per.wait())
-                .await?;
-            return Ok((self.settle_claimed(method, result).await?, false));
+                .await
+                .map_err(|e| Box::new((e, None)))?;
+            return self
+                .settle_claimed(method, result)
+                .await
+                .map(|v| (v, false))
+                .map_err(|e| Box::new((e, None)));
         }
         let mut params = original.clone();
         let mut state_only_rounds = 0u32;
         for round in 0..MAX_MRTR_ROUNDS {
-            let result = self
+            let result = match self
                 .versioned_request_waiting(method, params, facts.clone(), per.wait())
-                .await?;
-            if !self.result_is_input_required(&result)? {
-                return Ok((self.settle_claimed(method, result).await?, round > 0));
+                .await
+            {
+                Ok(result) => result,
+                Err(e) => return Err(Box::new((e, (round == 0).then_some(original)))),
+            };
+            if !self
+                .result_is_input_required(&result)
+                .map_err(|e| Box::new((e, None)))?
+            {
+                return self
+                    .settle_claimed(method, result)
+                    .await
+                    .map(|v| (v, round > 0))
+                    .map_err(|e| Box::new((e, None)));
             }
 
             // Each retry is the original request plus what *this* round
@@ -670,23 +705,29 @@ impl Client {
                     None => self.handler.clone(),
                 };
                 if !handlers.has_request_handlers() {
-                    return Err(ClientError::InputHandler {
-                        key: String::new(),
-                        method: method.to_owned(),
-                        source: Box::new(turbomcp_core::JsonRpcError {
-                            code: turbomcp_core::codes::METHOD_NOT_FOUND,
-                            message:
-                                "server requires input (MRTR) but the client registered no handler"
-                                    .to_owned(),
-                            data: None,
-                        }),
-                    });
+                    return Err(Box::new((
+                        ClientError::InputHandler {
+                            key: String::new(),
+                            method: method.to_owned(),
+                            source: Box::new(turbomcp_core::JsonRpcError {
+                                code: turbomcp_core::codes::METHOD_NOT_FOUND,
+                                message:
+                                    "server requires input (MRTR) but the client registered no handler"
+                                        .to_owned(),
+                                data: None,
+                            }),
+                        },
+                        None,
+                    )));
                 }
                 if requests.len() > MAX_INPUT_REQUESTS {
-                    return Err(ClientError::Protocol(format!(
-                        "server asked for {} inputs in one round; the client answers at most \
-                         {MAX_INPUT_REQUESTS} at once",
-                        requests.len()
+                    return Err(Box::new((
+                        ClientError::Protocol(format!(
+                            "server asked for {} inputs in one round; the client answers at most \
+                             {MAX_INPUT_REQUESTS} at once",
+                            requests.len()
+                        )),
+                        None,
                     )));
                 }
                 // Answered concurrently: they are independent by construction,
@@ -720,7 +761,8 @@ impl Client {
                         })
                     }
                 }))
-                .await?;
+                .await
+                .map_err(|e| Box::new((e, None)))?;
                 params.insert(
                     "inputResponses".into(),
                     Value::Object(answers.into_iter().collect()),
@@ -738,9 +780,12 @@ impl Client {
                 params.insert("requestState".into(), state.clone());
             }
         }
-        Err(ClientError::MrtrExhausted {
-            rounds: MAX_MRTR_ROUNDS,
-        })
+        Err(Box::new((
+            ClientError::MrtrExhausted {
+                rounds: MAX_MRTR_ROUNDS,
+            },
+            None,
+        )))
     }
 
     /// Hand a result whose `resultType` a client extension claims to that
@@ -883,7 +928,9 @@ impl Client {
                 .as_object_mut()
         {
             for (key, value) in &self.request_meta {
-                meta.entry(key.clone()).or_insert_with(|| value.clone());
+                if !meta.contains_key(key) {
+                    meta.insert(key.clone(), value.clone());
+                }
             }
         }
         facts.extend(&self.wire_facts);

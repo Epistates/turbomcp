@@ -650,6 +650,7 @@ impl Client {
         catalog.previous = std::mem::replace(&mut catalog.facts, staged);
         catalog.generation = generation;
         catalog.listed = Some(generation);
+        catalog.failed = None;
         catalog.epoch += 1;
         Ok(tools)
     }
@@ -830,18 +831,9 @@ impl Client {
             }
             (params, facts, epoch)
         };
-        // Arguments can be large. Only `2026-07-28` may answer a mismatch
-        // that calls for sending them again (below), so only there is a copy
-        // kept.
-        let (first, retry) = if self.version == ProtocolVersion::V2026_07_28 {
-            (arguments.clone(), Some(arguments))
-        } else {
-            (arguments, None)
-        };
-        // What the catalog looked like when this call's mirrors were built.
-        let (params, facts, epoch) = build(self, first);
+        let (params, facts, epoch) = build(self, arguments);
         let v = match self
-            .mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
+            .mrtr_rounds_with_recovery(request::TOOLS_CALL, params, facts, &per)
             .await
         {
             // HeaderMismatch: our mirror headers may be built from a stale
@@ -856,23 +848,30 @@ impl Client {
             // revision that has mirror headers. `-32001` (the RC's number) is
             // implementation-defined: FastMCP answers "Not found" with it, and
             // treating that as a header problem ran the tool a second time.
-            Err(e)
+            // Recover `arguments` from the single copy `mrtr_rounds` kept on
+            // `2026-07-28` so normal calls never clone `arguments` twice.
+            Err(err) => {
+                let (e, original) = *err;
                 if self.version == ProtocolVersion::V2026_07_28
                     && e.rpc_code() == Some(codes::HEADER_MISMATCH)
-                    && let Some(arguments) = retry =>
-            {
-                let code = e.rpc_code().unwrap_or_default();
-                tracing::warn!(
-                    tool = %name,
-                    code,
-                    "HeaderMismatch; refreshing tools/list and retrying once"
-                );
-                self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
-                let (params, facts, _) = build(self, arguments);
-                self.mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
-                    .await?
+                    && let Some(Value::Object(arguments)) =
+                        original.and_then(|mut map| map.remove("arguments"))
+                {
+                    let code = e.rpc_code().unwrap_or_default();
+                    tracing::warn!(
+                        tool = %name,
+                        code,
+                        "HeaderMismatch; refreshing tools/list and retrying once"
+                    );
+                    self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
+                    let (params, facts, _) = build(self, arguments);
+                    self.mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
+                        .await?
+                } else {
+                    return Err(e);
+                }
             }
-            other => other?,
+            Ok((v, _)) => v,
         };
         Ok(v)
     }
@@ -898,7 +897,7 @@ impl Client {
         {
             return Ok(None);
         }
-        let known = |client: &Self| client.tool_facts(name).map(|facts| facts.task_support);
+        let known = |client: &Self| client.tool_task_support(name);
         // Whether this tool takes a task is only knowable from its
         // definition. Learn it once rather than guess: guessing wrong either
         // way is a `-32601` for a tool the server lists.
@@ -1026,20 +1025,20 @@ impl Client {
             if result.is_error {
                 return Ok(());
             }
-            let (Some(facts), epoch) = self.tool_facts_at(name) else {
+            let Some((validator, rechecked, epoch)) = self.output_validator_at(name) else {
                 return Ok(());
             };
-            let Some(validator) = facts.output else {
+            let Some(validator) = validator else {
                 return Ok(());
             };
             let Err(violation) = conforms(name, &validator, result) else {
                 return Ok(());
             };
-            if facts.rechecked {
+            if rechecked {
                 return Err(violation);
             }
             self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
-            let Some(fresh) = self.tool_facts(name).and_then(|facts| facts.output) else {
+            let Some(fresh) = self.output_validator(name) else {
                 // No longer listed, or no longer declaring a schema.
                 return Ok(());
             };
@@ -1069,26 +1068,10 @@ impl Client {
         name: &str,
         arguments: Map<String, Value>,
     ) -> (Map<String, Value>, Extensions, u64) {
-        let mut mirrors = std::collections::BTreeMap::new();
-        let (tool, epoch) = self.tool_facts_at(name);
-        if let Some(facts) = tool {
-            for param in &facts.headers {
-                let mut value: Option<&Value> = None;
-                for (i, segment) in param.path.iter().enumerate() {
-                    value = if i == 0 {
-                        arguments.get(segment)
-                    } else {
-                        value.and_then(|v| v.get(segment))
-                    };
-                }
-                if let Some(rendered) = value.and_then(mcp_headers::render_argument) {
-                    mirrors.insert(param.header.clone(), mcp_headers::encode_value(&rendered));
-                }
-            }
-        }
+        let (mirrors, epoch) = self.tool_header_mirrors_and_epoch(name, &arguments);
 
         let mut params = Map::new();
-        params.insert("name".into(), json!(name));
+        params.insert("name".into(), Value::String(name.to_owned()));
         params.insert("arguments".into(), Value::Object(arguments));
         let mut facts = Extensions::new();
         if !mirrors.is_empty() {

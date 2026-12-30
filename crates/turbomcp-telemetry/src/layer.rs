@@ -132,10 +132,10 @@ where
     fn call(&mut self, mut req: McpRequest) -> Self::Future {
         self.sender.watch(&mut req);
         let target = Target::of(&req.message);
-        let found = matches!(target, Some(Target::Tool(_)))
-            .then(|| semconv::target_found(&mut req.extensions));
         let expects_response = semconv::expects_response(&req.message);
         let (span, named) = self.make_span(&req, target.as_ref());
+        let found = (!span.is_disabled() && matches!(target, Some(Target::Tool(_))))
+            .then(|| semconv::target_found(&mut req.extensions));
         // Enter the span synchronously so work performed inside `inner.call`
         // (before the returned future is polled) inherits it too.
         let fut = {
@@ -202,22 +202,25 @@ where
         // been entered, `tracing-opentelemetry` ignores a recorded
         // `otel.name`.
         if let Some(target) = this.target.as_ref()
+            && !this.span.is_disabled()
             && outcome.names(target, this.found.as_ref())
             && let Some(named) = this.named.take()
         {
             this.span.context().span().update_name(named);
         }
-        if let Some(code) = outcome.status_code {
-            this.span.record(semconv::RPC_STATUS_CODE, code.to_string());
-        }
-        if let Some(error_type) = &outcome.error_type {
-            this.span.record(semconv::ERROR_TYPE, error_type.as_ref());
-            this.span.record("otel.status_code", "ERROR");
-            if *this.record_error_descriptions
-                && let Some(message) = &outcome.message
-            {
-                this.span
-                    .record("otel.status_description", message.as_str());
+        if !this.span.is_disabled() {
+            if let Some(code) = outcome.status_code {
+                this.span.record(semconv::RPC_STATUS_CODE, code.to_string());
+            }
+            if let Some(error_type) = &outcome.error_type {
+                this.span.record(semconv::ERROR_TYPE, error_type.as_ref());
+                this.span.record("otel.status_code", "ERROR");
+                if *this.record_error_descriptions
+                    && let Some(message) = &outcome.message
+                {
+                    this.span
+                        .record("otel.status_description", message.as_str());
+                }
             }
         }
         Poll::Ready(result)
@@ -238,9 +241,6 @@ impl<S> TraceContextService<S> {
             .map_or(std::borrow::Cow::Borrowed("(response)"), |m| {
                 semconv::method_label(m, &self.extra_methods)
             });
-        let named = target
-            .and_then(Target::span_suffix)
-            .map(|suffix| format!("{method} {suffix}"));
         let span = tracing::info_span!(
             "mcp.server",
             otel.name = method.as_ref(),
@@ -266,6 +266,14 @@ impl<S> TraceContextService<S> {
             turbomcp.identity.sub = Empty,
             turbomcp.identity.claims = Empty,
         );
+        // Fast path when no subscriber is listening: skip all formatting,
+        // URI sanitization, HMAC redaction, and `_meta` propagation work.
+        if span.is_disabled() {
+            return (span, None);
+        }
+        let named = target
+            .and_then(Target::span_suffix)
+            .map(|suffix| format!("{method} {suffix}"));
 
         if let JsonRpcMessage::Request(r) = msg {
             span.record(semconv::JSONRPC_REQUEST_ID, semconv::request_id(&r.id));
@@ -352,16 +360,7 @@ impl<S> TraceContextService<S> {
                 }
             }
             if self.policy.record_claim_keys {
-                let mut keys = String::new();
-                for (idx, k) in identity.claim_keys().into_iter().take(32).enumerate() {
-                    if idx > 0 {
-                        keys.push(',');
-                    }
-                    if keys.len().saturating_add(k.len()) > 512 {
-                        break;
-                    }
-                    keys.push_str(k);
-                }
+                let keys = format_claim_keys(identity.claim_keys());
                 if !keys.is_empty() {
                     span.record(semconv::TURBOMCP_IDENTITY_CLAIMS, keys.as_str());
                 }
@@ -370,6 +369,23 @@ impl<S> TraceContextService<S> {
 
         (span, named)
     }
+}
+
+/// Format up to 32 claim keys as a comma-separated list bounded to 512 bytes,
+/// never leaving a trailing comma when truncated.
+fn format_claim_keys<'a>(claim_keys: impl IntoIterator<Item = &'a str>) -> String {
+    let mut keys = String::new();
+    for (idx, k) in claim_keys.into_iter().take(32).enumerate() {
+        let sep = usize::from(idx > 0);
+        if keys.len().saturating_add(sep).saturating_add(k.len()) > 512 {
+            break;
+        }
+        if idx > 0 {
+            keys.push(',');
+        }
+        keys.push_str(k);
+    }
+    keys
 }
 
 /// The `params._meta` object of a request/notification, if present.
@@ -463,5 +479,14 @@ mod tests {
             }
         }
         assert_mcp_service(&TraceContextLayer::new().layer(Dispatcher));
+    }
+
+    #[test]
+    fn format_claim_keys_never_leaves_trailing_comma_when_truncated() {
+        let long_a = "a".repeat(300);
+        let long_b = "b".repeat(300);
+        let out = format_claim_keys([long_a.as_str(), long_b.as_str()]);
+        assert_eq!(out, long_a);
+        assert!(!out.ends_with(','));
     }
 }

@@ -247,9 +247,15 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
     if subscribers.is_empty() {
         return;
     }
-    let base = notification_params(&render::detailed(snapshot));
-    for subscriber in &subscribers {
-        let params = stamp_subscription_id(base.clone(), &subscriber.subscription_id);
+    let mut base = Some(notification_params(&render::detailed(snapshot)));
+    let last = subscribers.len() - 1;
+    for (idx, subscriber) in subscribers.iter().enumerate() {
+        let payload = if idx == last {
+            base.take().expect("last subscriber takes base")
+        } else {
+            base.as_ref().expect("base available before last").clone()
+        };
+        let params = stamp_subscription_id(payload, &subscriber.subscription_id);
         let note: JsonRpcMessage =
             JsonRpcNotification::new(NOTIFICATIONS_TASKS, Some(params)).into();
         // Zero-clone happy path: only if the queue is full do we get `note` back.

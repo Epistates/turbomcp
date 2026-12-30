@@ -39,7 +39,7 @@ fn bench_call_tool(c: &mut Criterion) {
 
 /// The same round trip over Streamable HTTP on loopback, turbomcp only, one
 /// connection kept alive, handshake outside timing. rmcp is left out: its
-/// Streamable HTTP client (3.11) opens a TCP connection for every call, so a
+/// Streamable HTTP client (3.13) opens a TCP connection for every call, so a
 /// benchmark loop runs out of local ports in seconds (see `tests/load.rs`).
 fn bench_call_tool_http(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");

@@ -471,7 +471,7 @@ impl EventStore for InMemoryEventStore {
                     freed += size;
                 }
             }
-            logs.bytes = logs.bytes + size - freed;
+            logs.bytes = logs.bytes.saturating_add(size).saturating_sub(freed);
             self.shed_bytes(logs);
             Ok(())
         })

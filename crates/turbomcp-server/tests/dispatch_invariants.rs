@@ -717,15 +717,18 @@ async fn roots_list_changed_reaches_a_registered_observer() {
 }
 
 /// A tool whose own input schema does not compile.
+#[cfg(feature = "schema-validation")]
 #[derive(Clone)]
 struct BrokenSchema;
 
+#[cfg(feature = "schema-validation")]
 impl McpServerCore for BrokenSchema {
     fn server_info(&self) -> Implementation {
         Implementation::new("broken", "1.0.0")
     }
 }
 
+#[cfg(feature = "schema-validation")]
 impl WithTools for BrokenSchema {
     async fn list_tools(
         &self,
@@ -750,6 +753,7 @@ impl WithTools for BrokenSchema {
 /// A schema that does not compile is the server's bug. Reported as a tool
 /// result, the model would retry different arguments forever and nobody
 /// operating the server would see a JSON-RPC error.
+#[cfg(feature = "schema-validation")]
 #[tokio::test]
 async fn a_tool_schema_that_does_not_compile_is_an_internal_error() {
     let mut svc = VersionDispatcher::new(BrokenSchema, MethodRouter::new().with_tools());

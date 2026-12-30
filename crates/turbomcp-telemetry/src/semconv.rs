@@ -51,7 +51,13 @@ pub(crate) fn sanitize_uri(uri: &str) -> Cow<'_, str> {
     // Cut at the earliest `?` or `#` first.
     let without_qf = uri.split(['?', '#']).next().unwrap_or(uri);
     // Strip `userinfo@` inside an authority (`scheme://userinfo@host...`).
-    if let Some(scheme_end) = without_qf.find("://") {
+    // Only treat `://` as hierarchical when the prefix before it is a valid
+    // RFC 3986 scheme (no `:` or `/`), so a non-hierarchical URI containing
+    // `://` later in its path cannot bypass userinfo stripping.
+    if let Some(scheme_end) = without_qf
+        .find("://")
+        .filter(|&i| !without_qf[..i].contains([':', '/']))
+    {
         let auth_start = scheme_end + 3;
         let rest = &without_qf[auth_start..];
         let auth_end = rest.find('/').unwrap_or(rest.len());
@@ -603,6 +609,26 @@ mod tests {
         assert_eq!(
             RedactionKey::per_process().redact("sub", "alice"),
             RedactionKey::per_process().redact("sub", "alice"),
+        );
+    }
+
+    #[test]
+    fn sanitize_uri_strips_userinfo_query_and_fragment_safely() {
+        assert_eq!(
+            sanitize_uri("https://user:secret@mcp.example.com/path?token=xyz#frag"),
+            "https://mcp.example.com/path"
+        );
+        assert_eq!(
+            sanitize_uri("mailto:alice@example.com/http://other.example?secret=1"),
+            "mailto:example.com/http://other.example"
+        );
+        assert_eq!(
+            sanitize_uri("file:///Users/alice@corp.com/notes.txt"),
+            "file:///Users/alice@corp.com/notes.txt"
+        );
+        assert_eq!(
+            sanitize_uri("https://example.com/a@b/c"),
+            "https://example.com/a@b/c"
         );
     }
 }

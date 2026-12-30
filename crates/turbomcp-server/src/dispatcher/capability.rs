@@ -40,10 +40,7 @@ use super::params::{
     parse_call_tool_params, parse_complete_params, parse_get_prompt_params, parse_list_params,
     parse_read_resource_params,
 };
-use super::{
-    Shared, argument_at, collect_header_params, declares_header_params, error_response_for,
-    ok_value,
-};
+use super::{Shared, argument_at, error_response_for, ok_value};
 use crate::extension;
 use crate::subscriptions::Route;
 
@@ -273,19 +270,33 @@ enum Component<'a> {
 /// Skipped entirely unless the transport reported the mirrors it saw: only
 /// Streamable HTTP has headers, and elsewhere the annotation is inert (the
 /// spec lets non-HTTP transports ignore it).
+#[cfg(any(test, fuzzing))]
 pub(crate) fn check_header_mirrors(
     observed: Option<&ObservedHeaders>,
     params: &neutral::CallToolParams,
     tool: &neutral::Tool,
 ) -> McpResult<()> {
-    // Most tools declare no header parameter: find that out without
-    // allocating.
-    let Some(observed) = observed.filter(|_| declares_header_params(&tool.input_schema, 0)) else {
+    let Some(observed) = observed else {
         return Ok(());
     };
-    let mut declared = Vec::new();
-    collect_header_params(&tool.input_schema, &mut Vec::new(), &mut declared);
-    for param in declared {
+    let headers = crate::catalog::HeaderSchemaMeta::from_schema(&tool.input_schema);
+    check_header_mirrors_with(&headers, Some(observed), params)
+}
+
+fn check_header_mirrors_with(
+    headers: &crate::catalog::HeaderSchemaMeta,
+    observed: Option<&ObservedHeaders>,
+    params: &neutral::CallToolParams,
+) -> McpResult<()> {
+    // Most tools declare no header parameter: short-circuit in O(1) from the
+    // cached metadata without walking the schema.
+    if headers.params.is_empty() {
+        return Ok(());
+    }
+    let Some(observed) = observed else {
+        return Ok(());
+    };
+    for param in headers.params.iter() {
         let header = &param.header;
         let mismatch = |why: &str| {
             Err(McpError::header_mismatch(format!(
@@ -1119,8 +1130,16 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
         );
         return Err(Box::new(ok_value(id, &W::CallTool::from(refusal))));
     }
-    check_header_mirrors(ctx.extensions.get::<ObservedHeaders>(), &params, &tool)
+    let prepared = shared
+        .validators
+        .prepare_tool(&tool)
         .map_err(|e| error_response_for(id.clone(), &W::VERSION, &e))?;
+    check_header_mirrors_with(
+        &prepared.headers,
+        ctx.extensions.get::<ObservedHeaders>(),
+        &params,
+    )
+    .map_err(|e| error_response_for(id.clone(), &W::VERSION, &e))?;
     // The request's own `arguments`, borrowed: the parsed params hold a copy,
     // and cloning it again per call only to validate was waste. Anything but
     // an object (absent, `null`) is validated as the parsed params read it.
@@ -1137,28 +1156,25 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
             &parsed
         }
     };
-    let arguments = match strip_optional_null_header_args(&tool.input_schema, raw_arguments) {
+    let arguments = match strip_optional_null_header_args(&prepared.headers, raw_arguments) {
         Some(cleaned) => {
             stripped = cleaned;
             &stripped
         }
         None => raw_arguments,
     };
-    shared
-        .validators
-        .input_for(&tool, arguments)
-        .map_err(|e| match e.kind() {
-            // Arguments that miss the schema are a tool execution error the
-            // model can read and correct (tools.mdx: "Input validation errors").
-            McpErrorKind::InvalidParams => ok_value(
-                id.clone(),
-                &W::CallTool::from(crate::response::tool_error(&e, e.to_string())),
-            ),
-            // A schema that does not compile is the server's bug. Reported as a
-            // tool result, the model would retry different arguments forever
-            // and the operator would see nothing.
-            _ => error_response_for(id.clone(), &W::VERSION, &e),
-        })?;
+    prepared.validate(arguments).map_err(|e| match e.kind() {
+        // Arguments that miss the schema are a tool execution error the
+        // model can read and correct (tools.mdx: "Input validation errors").
+        McpErrorKind::InvalidParams => ok_value(
+            id.clone(),
+            &W::CallTool::from(crate::response::tool_error(&e, e.to_string())),
+        ),
+        // A schema that does not compile is the server's bug. Reported as a
+        // tool result, the model would retry different arguments forever
+        // and the operator would see nothing.
+        _ => error_response_for(id.clone(), &W::VERSION, &e),
+    })?;
     Ok((params, tool))
 }
 
@@ -1168,29 +1184,28 @@ static EMPTY_ARGUMENTS: std::sync::LazyLock<Value> =
 
 /// Strip `Value::Null` entries for optional top-level `x-mcp-header` properties
 /// so omitted optional header-mirrored arguments do not fail schema validation.
-/// Returns `None` when no stripping is needed (zero allocation on the hot path).
-fn strip_optional_null_header_args(schema: &Value, arguments: &Value) -> Option<Value> {
+/// Returns `None` when no stripping is needed (O(1), zero allocation on the hot path).
+fn strip_optional_null_header_args(
+    headers: &crate::catalog::HeaderSchemaMeta,
+    arguments: &Value,
+) -> Option<Value> {
+    if headers.optional_top_level.is_empty() {
+        return None;
+    }
     let args = arguments.as_object()?;
-    let props = schema.get("properties")?.as_object()?;
-    let required: Vec<&str> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let needs_strip = args.iter().any(|(k, v)| {
-        v.is_null()
-            && !required.contains(&k.as_str())
-            && props.get(k).and_then(|p| p.get("x-mcp-header")).is_some()
-    });
+    let needs_strip = headers
+        .optional_top_level
+        .iter()
+        .any(|key| args.get(key).is_some_and(Value::is_null));
     if !needs_strip {
         return None;
     }
     let mut cleaned = args.clone();
-    cleaned.retain(|k, v| {
-        !(v.is_null()
-            && !required.contains(&k.as_str())
-            && props.get(k).and_then(|p| p.get("x-mcp-header")).is_some())
-    });
+    for key in headers.optional_top_level.iter() {
+        if cleaned.get(key).is_some_and(Value::is_null) {
+            cleaned.remove(key);
+        }
+    }
     Some(Value::Object(cleaned))
 }
 
@@ -1556,5 +1571,26 @@ mod header_mirror_tests {
     fn no_observed_headers_means_no_mirroring_in_effect() {
         let params = neutral::CallToolParams::new("route", Map::new());
         assert!(check_header_mirrors(None, &params, &tool()).is_ok());
+    }
+
+    #[test]
+    fn optional_null_header_args_are_stripped_without_touching_required_ones() {
+        let schema = json!({
+            "type": "object",
+            "required": ["req"],
+            "properties": {
+                "req": { "type": "string", "x-mcp-header": "Req" },
+                "opt": { "type": "string", "x-mcp-header": "Opt" },
+                "other": { "type": "string" }
+            }
+        });
+        let headers = crate::catalog::HeaderSchemaMeta::from_schema(&schema);
+        // No nulls: returns None without cloning.
+        let no_nulls = json!({ "req": "a", "opt": "b", "other": "c" });
+        assert!(strip_optional_null_header_args(&headers, &no_nulls).is_none());
+        // Null optional header is stripped; null required and non-header stay.
+        let with_nulls = json!({ "req": null, "opt": null, "other": null });
+        let cleaned = strip_optional_null_header_args(&headers, &with_nulls).unwrap();
+        assert_eq!(cleaned, json!({ "req": null, "other": null }));
     }
 }

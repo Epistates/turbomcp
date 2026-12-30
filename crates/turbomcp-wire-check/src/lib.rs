@@ -784,4 +784,44 @@ mod tests {
         let bad = rpc_error(1, codes::URL_ELICITATION_REQUIRED, Some(json!({})));
         check(&V1125, &bad, Some("tools/call"));
     }
+
+    #[test]
+    fn older_revisions_index_and_validate_requests_and_results() {
+        for version in [
+            ProtocolVersion::V2024_11_05,
+            ProtocolVersion::V2025_03_26,
+            ProtocolVersion::V2025_06_18,
+        ] {
+            let rev = revision(&version).expect("vendored revision");
+            assert!(
+                rev.requests.contains_key("tools/call"),
+                "{version} must index tools/call"
+            );
+            let call = JsonRpcRequest::new(
+                1,
+                "tools/call",
+                Some(json!({ "name": "echo", "arguments": {} })),
+            );
+            check(&version, &call.into(), None);
+            let ok = json!({ "content": [{ "type": "text", "text": "hi" }] });
+            check(&version, &result(ok), Some("tools/call"));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CallToolRequest")]
+    fn v2025_06_18_invalid_request_params_fail() {
+        let bad = JsonRpcRequest::new(1, "tools/call", Some(json!({ "arguments": {} })));
+        check(&ProtocolVersion::V2025_06_18, &bad.into(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "CallToolResult")]
+    fn v2025_06_18_invalid_result_fails() {
+        check(
+            &ProtocolVersion::V2025_06_18,
+            &result(json!({ "content": "not an array" })),
+            Some("tools/call"),
+        );
+    }
 }

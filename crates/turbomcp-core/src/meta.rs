@@ -197,17 +197,29 @@ pub fn is_reserved_mcp_prefix(key: &str) -> bool {
     let Some((prefix, _)) = key.split_once('/') else {
         return false;
     };
-    let labels: alloc::vec::Vec<&str> = prefix.split('.').collect();
     // Reverse-DNS form: `io.modelcontextprotocol/...`, `org.mcp/...`,
     // `com.modelcontextprotocol.sub/...` (second label is `modelcontextprotocol`
     // or `mcp`), OR domain form: `modelcontextprotocol.io/...`,
     // `sub.mcp.io/...` (penultimate label is `modelcontextprotocol` or `mcp`).
     let is_mcp_label =
         |s: &str| s.eq_ignore_ascii_case("modelcontextprotocol") || s.eq_ignore_ascii_case("mcp");
-    if labels.len() < 2 {
+    let mut labels = prefix.split('.');
+    let Some(first) = labels.next() else {
         return false;
+    };
+    let Some(second) = labels.next() else {
+        return false;
+    };
+    if is_mcp_label(second) {
+        return true;
     }
-    is_mcp_label(labels[1]) || is_mcp_label(labels[labels.len() - 2])
+    let mut penultimate = first;
+    let mut last = second;
+    for label in labels {
+        penultimate = last;
+        last = label;
+    }
+    is_mcp_label(penultimate)
 }
 
 /// Partition a `_meta` map into (framework-consumed, propagated) halves.
@@ -358,6 +370,31 @@ mod tests {
             "com.example/x y",
         ] {
             assert!(!is_prefixed_key(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reserved_mcp_prefix_matches_reverse_dns_and_domain_forms() {
+        for reserved in [
+            "io.modelcontextprotocol/foo",
+            "org.mcp/foo",
+            "com.modelcontextprotocol.sub/foo",
+            "modelcontextprotocol.io/foo",
+            "mcp.io/foo",
+            "sub.mcp.io/foo",
+            "a.b.MCP.io/foo",
+        ] {
+            assert!(is_reserved_mcp_prefix(reserved), "{reserved}");
+        }
+        for allowed in [
+            "bare",
+            "mcp/foo",
+            "io.turbomcp/tags",
+            "a.b.c/foo",
+            "a.b.mcp/foo",
+            "mcp.a.b.c/foo",
+        ] {
+            assert!(!is_reserved_mcp_prefix(allowed), "{allowed}");
         }
     }
 

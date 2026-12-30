@@ -101,7 +101,10 @@ impl Flows {
         struct Recorded(Arc<Mutex<HashSet<String>>>, String);
         impl Drop for Recorded {
             fn drop(&mut self) {
-                self.0.lock().unwrap().insert(std::mem::take(&mut self.1));
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(std::mem::take(&mut self.1));
             }
         }
         let _recorded = Recorded(Arc::clone(&self.cancelled), id);

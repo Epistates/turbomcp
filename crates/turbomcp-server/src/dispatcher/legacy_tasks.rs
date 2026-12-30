@@ -106,7 +106,7 @@ pub(super) async fn task_augmented_call<S: McpServerCore>(
         .params
         .as_ref()
         .and_then(|p| p.get("task"))
-        .map(|t| serde_json::from_value(t.clone()))
+        .map(RawTaskMetadata::deserialize)
     {
         Some(Ok(m)) => m,
         _ => {
@@ -414,8 +414,9 @@ struct RawTaskIdParams {
 }
 
 fn parse_task_id(params: Option<&Value>) -> Result<String, McpError> {
+    use serde::Deserialize as _;
     let params = params.ok_or_else(|| McpError::invalid_params("missing `taskId`"))?;
-    let raw: RawTaskIdParams = serde_json::from_value(params.clone())
+    let raw = RawTaskIdParams::deserialize(params)
         .map_err(|e| McpError::invalid_params(format!("invalid task params: {e}")))?;
     Ok(raw.task_id)
 }

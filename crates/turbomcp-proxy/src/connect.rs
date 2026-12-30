@@ -351,7 +351,9 @@ pub(crate) async fn upstream(
             let process = ServerProcess::new(child)
                 .with_grace(grace)
                 .with_stderr_log(label.clone());
-            let transport = LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec);
+            // Match `connect_child`: a `2025-03-26` stdio server may send batches.
+            let transport =
+                LineTransport::new(BufReader::new(stdout), stdin, DefaultCodec).with_batches();
             // On failure `process` drops, which kills the group.
             let client = client.connect(transport).await.map_err(connect_error)?;
             Ok((client, Some(process)))

@@ -25,21 +25,78 @@ pub(super) struct ToolCatalog {
 }
 
 impl Client {
-    /// What `tools/list` said about `name`, unless the server has since said
-    /// its tools changed: a tool's `outputSchema` or `taskSupport` may be
-    /// different now, and holding a call to the old one refused results the
-    /// server was right to send.
-    pub(super) fn tool_facts(&self, name: &str) -> Option<ToolFacts> {
-        self.tool_facts_at(name).0
+    /// What `tools/list` said about `name`'s `taskSupport`, without cloning
+    /// the whole [`ToolFacts`] entry.
+    pub(super) fn tool_task_support(&self, name: &str) -> Option<Option<neutral::TaskSupport>> {
+        let catalog = self.tools.lock();
+        (catalog.generation == self.conn.tools_generation())
+            .then(|| catalog.facts.get(name).map(|facts| facts.task_support))
+            .flatten()
     }
 
-    /// Snapshot the epoch even on a miss so concurrent retries can share a refresh.
-    pub(super) fn tool_facts_at(&self, name: &str) -> (Option<ToolFacts>, u64) {
+    /// Build `x-mcp-header` mirror values for `name` from `arguments` and
+    /// return the catalog epoch observed under the same lock acquisition.
+    pub(super) fn tool_header_mirrors_and_epoch(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+    ) -> (BTreeMap<String, String>, u64) {
+        let mut mirrors = BTreeMap::new();
         let catalog = self.tools.lock();
-        let facts = (catalog.generation == self.conn.tools_generation())
-            .then(|| catalog.facts.get(name).cloned())
-            .flatten();
-        (facts, catalog.epoch)
+        let generation = self.conn.tools_generation();
+        if catalog.generation == generation
+            && let Some(facts) = catalog.facts.get(name)
+        {
+            for param in &facts.headers {
+                let mut value: Option<&Value> = None;
+                for (i, segment) in param.path.iter().enumerate() {
+                    value = if i == 0 {
+                        arguments.get(segment)
+                    } else {
+                        value.and_then(|v| v.get(segment))
+                    };
+                }
+                if let Some(rendered) = value.and_then(mcp_headers::render_argument) {
+                    mirrors.insert(param.header.clone(), mcp_headers::encode_value(&rendered));
+                }
+            }
+        }
+        (mirrors, catalog.epoch)
+    }
+
+    /// Compiled output validator and `rechecked` flag for `name`, with the
+    /// catalog epoch observed when read. Avoids cloning `headers` or the raw
+    /// `output_schema` JSON tree on every `tools/call`.
+    #[cfg(feature = "schema-validation")]
+    pub(super) fn output_validator_at(
+        &self,
+        name: &str,
+    ) -> Option<(Option<Arc<jsonschema::Validator>>, bool, u64)> {
+        let catalog = self.tools.lock();
+        let generation = self.conn.tools_generation();
+        (catalog.generation == generation)
+            .then(|| {
+                catalog
+                    .facts
+                    .get(name)
+                    .map(|facts| (facts.output.clone(), facts.rechecked, catalog.epoch))
+            })
+            .flatten()
+    }
+
+    /// Compiled output validator for `name` if still current.
+    #[cfg(feature = "schema-validation")]
+    pub(super) fn output_validator(&self, name: &str) -> Option<Arc<jsonschema::Validator>> {
+        let catalog = self.tools.lock();
+        let generation = self.conn.tools_generation();
+        (catalog.generation == generation)
+            .then(|| {
+                catalog
+                    .facts
+                    .get(name)
+                    .and_then(|facts| facts.output.clone())
+            })
+            .flatten()
     }
 
     /// Whether a complete listing finished since the server last said its
@@ -107,9 +164,10 @@ pub(super) struct ToolFacts {
     /// The compiled `outputSchema`, if the tool declares one that compiles.
     #[cfg(feature = "schema-validation")]
     pub(super) output: Option<Arc<jsonschema::Validator>>,
-    /// The schema `output` was compiled from.
+    /// The schema `output` was compiled from (ref-counted so catalog snapshots
+    /// never deep-clone JSON schemas).
     #[cfg(feature = "schema-validation")]
-    pub(super) output_schema: Option<Value>,
+    pub(super) output_schema: Option<Arc<Value>>,
     /// A result broke `output`, and listing again found the same schema:
     /// another violation is the server's, with no listing to try first.
     #[cfg(feature = "schema-validation")]
@@ -128,10 +186,15 @@ impl ToolFacts {
         #[cfg(not(feature = "schema-validation"))]
         let _ = previous;
         #[cfg(feature = "schema-validation")]
-        let unchanged =
-            previous.filter(|p| p.output_schema.is_some() && p.output_schema == tool.output_schema);
+        let unchanged = previous.filter(|p| {
+            p.output_schema
+                .as_deref()
+                .is_some_and(|prev| tool.output_schema.as_ref() == Some(prev))
+        });
         #[cfg(feature = "schema-validation")]
         let rechecked = unchanged.is_some_and(|p| p.rechecked);
+        #[cfg(feature = "schema-validation")]
+        let unchanged_schema = unchanged.and_then(|p| p.output_schema.clone());
         #[cfg(feature = "schema-validation")]
         let unchanged = unchanged.and_then(|p| p.output.clone());
         // A schema that doesn't compile, or is over the budget every compile
@@ -161,11 +224,15 @@ impl ToolFacts {
                 })
                 .ok()
         });
+        #[cfg(feature = "schema-validation")]
+        let output_schema = output
+            .as_ref()
+            .and_then(|_| unchanged_schema.or_else(|| tool.output_schema.clone().map(Arc::new)));
         Self {
             headers,
             task_support: tool.task_support,
             #[cfg(feature = "schema-validation")]
-            output_schema: output.as_ref().and(tool.output_schema.clone()),
+            output_schema,
             #[cfg(feature = "schema-validation")]
             output,
             #[cfg(feature = "schema-validation")]

@@ -61,6 +61,8 @@ use turbomcp_core::{ConnectionId, Identity, JsonRpcMessage, McpRequest, RequestI
 use crate::panic::catch_handler_panic;
 use crate::{McpService, Peer, ProtocolError, Transport};
 
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
 /// Fired once a request's reply is in its connection's outbound queue.
 ///
 /// The serve loop attaches one to every request. On a pipe the queue is the
@@ -71,16 +73,33 @@ use crate::{McpService, Peer, ProtocolError, Transport};
 /// was. Transports whose replies travel apart from other messages (HTTP)
 /// attach none.
 #[derive(Clone, Debug, Default)]
-pub struct ReplyQueued(CancellationToken);
+pub struct ReplyQueued(Arc<ReplyQueuedState>);
+
+#[derive(Debug, Default)]
+struct ReplyQueuedState {
+    done: AtomicBool,
+    notify: tokio::sync::Notify,
+}
 
 impl ReplyQueued {
     /// Resolves once the reply is queued (at once if it already is).
     pub async fn queued(&self) {
-        self.0.cancelled().await;
+        if self.0.done.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.0.done.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        notified.await;
     }
 
     fn mark(&self) {
-        self.0.cancel();
+        if !self.0.done.swap(true, AtomicOrdering::Release) {
+            self.0.notify.notify_waiters();
+        }
     }
 }
 
@@ -458,7 +477,7 @@ where
     // Set when that deadline cut the write short: the stream may end in part
     // of a frame, so nothing more is written to it.
     let mut cut_mid_write = false;
-    let result = loop {
+    let result = 'drive: loop {
         // Flush any buffered reader-synthesized error replies into `tx` when
         // space opens up.
         while let Some(front) = pending_replies.pop_front() {
@@ -472,42 +491,62 @@ where
         // winning, so the reader never ran and the peer's
         // `notifications/cancelled` for that very handler sat unread.
         tokio::select! {
-            // Writes stay ordered: this is the only branch that writes.
+            // Writes stay ordered: this is the only branch that writes. Drain
+            // a small bounded batch of already-ready frames so the transport
+            // writer can coalesce concurrent replies without starving `recv`.
             Some(out) = rx.recv() => {
-                let write = tokio::time::timeout(write_timeout, transport.send(out));
-                tokio::pin!(write);
-                let written = tokio::select! {
-                    biased;
-                    written = &mut write => written,
-                    // Shutdown fired with this write still going (or about to
-                    // start: the select above is unbiased). The write goes on,
-                    // so its reply isn't lost, but `drain_timeout` bounds the
-                    // whole shutdown, so it gets until the drain's deadline.
-                    () = shutdown.cancelled() => {
-                        let deadline = Instant::now() + drain_timeout;
-                        shutdown_deadline = Some(deadline);
-                        match tokio::time::timeout_at(deadline, &mut write).await {
-                            Ok(written) => written,
-                            // Out of time mid-write: a clean end, as it is
-                            // when a write sticks during the drain.
-                            Err(_) => {
-                                cut_mid_write = true;
-                                break Ok(());
+                const WRITE_BATCH: usize = 16;
+                let mut next_out = Some(out);
+                for _ in 0..WRITE_BATCH {
+                    let out = match next_out.take() {
+                        Some(out) => out,
+                        None => match rx.try_recv() {
+                            Ok(next) => next,
+                            Err(_) => break,
+                        },
+                    };
+                    let write = tokio::time::timeout(write_timeout, transport.send(out));
+                    tokio::pin!(write);
+                    let written = tokio::select! {
+                        biased;
+                        written = &mut write => written,
+                        // Shutdown fired with this write still going (or about to
+                        // start: the select above is unbiased). The write goes on,
+                        // so its reply isn't lost, but `drain_timeout` bounds the
+                        // whole shutdown, so it gets until the drain's deadline.
+                        () = shutdown.cancelled() => {
+                            let deadline = Instant::now() + drain_timeout;
+                            shutdown_deadline = Some(deadline);
+                            match tokio::time::timeout_at(deadline, &mut write).await {
+                                Ok(written) => written,
+                                // Out of time mid-write: a clean end, as it is
+                                // when a write sticks during the drain.
+                                Err(_) => {
+                                    cut_mid_write = true;
+                                    break 'drive Ok(());
+                                }
                             }
                         }
+                    };
+                    match written {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => break 'drive Err(ProtocolError::Transport(e.to_string())),
+                        Err(_) => break 'drive Err(ProtocolError::Transport("write deadline exceeded".into())),
                     }
-                };
-                match written {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => break Err(ProtocolError::Transport(e.to_string())),
-                    Err(_) => break Err(ProtocolError::Transport("write deadline exceeded".into())),
-                }
-                if shutdown_deadline.is_some() {
-                    break Ok(());
+                    if shutdown_deadline.is_some() {
+                        break 'drive Ok(());
+                    }
                 }
             }
-            // Reap finished handlers so the JoinSet can't grow unbounded.
-            Some(_joined) = handlers.join_next(), if !handlers.is_empty() => {}
+            // Reap finished handlers in a bounded batch so the JoinSet can't
+            // grow unbounded or steal turns from I/O under bursts.
+            Some(_joined) = handlers.join_next(), if !handlers.is_empty() => {
+                for _ in 0..64 {
+                    if handlers.try_join_next().is_none() {
+                        break;
+                    }
+                }
+            }
             // Call the parked frame once its service is ready, then read on.
             readiness = poll_fn(|cx| match parked.as_mut() {
                 Some(held) => poll_ready_caught(&mut held.service, cx),
@@ -800,5 +839,28 @@ struct MarkOnDrop(ReplyQueued);
 impl Drop for MarkOnDrop {
     fn drop(&mut self) {
         self.0.mark();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReplyQueued;
+
+    #[tokio::test]
+    async fn reply_queued_resolves_before_and_after_wait() {
+        let already = ReplyQueued::default();
+        already.mark();
+        already.queued().await;
+
+        let pending = ReplyQueued::default();
+        let waiter = pending.clone();
+        let task = tokio::spawn(async move { waiter.queued().await });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        pending.mark();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("waiter woken")
+            .unwrap();
     }
 }

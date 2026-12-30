@@ -1472,4 +1472,46 @@ mod vendored {
         let err = drop_undiscriminated_unions(&mut schema).unwrap_err();
         assert!(err.contains("ServerResult"), "{err}");
     }
+
+    #[test]
+    fn flattens_allof_with_rfc6901_escaped_ref_names() {
+        let mut schema = json!({
+            "$defs": {
+                "a/b~c": {
+                    "type": "object",
+                    "properties": { "k": { "type": "string" } }
+                },
+                "Target": {
+                    "allOf": [{ "$ref": "#/$defs/a~1b~0c" }]
+                }
+            }
+        });
+        assert_eq!(flatten_all_of(&mut schema).unwrap(), 1);
+        assert!(schema["$defs"]["Target"]["properties"].get("k").is_some());
+    }
+
+    #[test]
+    fn drop_batches_removes_batch_defs_and_array_union_members() {
+        let mut schema = json!({
+            "definitions": {
+                "JSONRPCBatchRequest": { "type": "array" },
+                "JSONRPCBatchResponse": { "type": "array" },
+                "JSONRPCMessage": {
+                    "anyOf": [
+                        { "$ref": "#/definitions/JSONRPCRequest" },
+                        { "type": "array", "items": {} }
+                    ]
+                }
+            }
+        });
+        assert_eq!(drop_batches(&mut schema), 3);
+        assert!(schema["definitions"].get("JSONRPCBatchRequest").is_none());
+        assert_eq!(
+            schema["definitions"]["JSONRPCMessage"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

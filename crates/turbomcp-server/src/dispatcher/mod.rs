@@ -163,16 +163,6 @@ struct Shared {
 /// [`ServerBuilder::with_roots_changed_handler`](crate::ServerBuilder::with_roots_changed_handler).
 pub type RootsChangedHandler = dyn Fn(&RequestContext) + Send + Sync;
 
-/// One `x-mcp-header` annotation: the `{name}` portion of the
-/// `Mcp-Param-{name}` header (lowercased for the case-insensitive comparison
-/// the spec requires) and the `properties` chain locating the argument it
-/// mirrors.
-#[derive(Clone, Debug)]
-struct HeaderParam {
-    header: String,
-    path: Vec<String>,
-}
-
 /// Per-capability cache defaults (SEP-2549) for the `2026-07-28` wire's
 /// `ttlMs`/`cacheScope` fields — one [`CachePolicy`] per cacheable surface
 /// (the four `*/list`s, `resources/read`, and `server/discover`). The default
@@ -847,15 +837,11 @@ async fn handle<S: McpServerCore>(
             // "Servers SHOULD identify themselves in each result's `_meta`"
             // on the stateless wire, which has no `initialize` result to say
             // it once in.
+            let route = classify_version(req.params.as_ref(), &supported);
             let identity = shared
                 .server_info
                 .as_ref()
-                .filter(|_| {
-                    matches!(
-                        classify_version(req.params.as_ref(), &supported),
-                        VersionRoute::Modern
-                    )
-                })
+                .filter(|_| matches!(route, VersionRoute::Modern))
                 .cloned()
                 .map(|meta| (meta, server.server_info()));
             // Everything the handler sends on the request's behalf (progress,
@@ -881,7 +867,10 @@ async fn handle<S: McpServerCore>(
             let call = {
                 let cancel = cancel.clone();
                 async move {
-                    handle_request(server, &router, &supported, &shared, req, &ext, cancel).await
+                    handle_request(
+                        server, &router, &supported, &shared, req, &ext, cancel, route,
+                    )
+                    .await
                 }
             };
             let dispatch: futures::future::BoxFuture<'static, _> = if abort_on_cancel {
@@ -1110,7 +1099,7 @@ async fn handle_notification<S: McpServerCore>(
             let Some(parsed) = n
                 .params
                 .as_ref()
-                .and_then(|p| serde_json::from_value::<RawCancelledParams>(p.clone()).ok())
+                .and_then(|p| RawCancelledParams::deserialize(p).ok())
             else {
                 tracing::debug!("malformed notifications/cancelled; ignored");
                 return;
@@ -1190,6 +1179,7 @@ fn notification_context(n: &JsonRpcNotification, ext: &Extensions) -> RequestCon
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request<S: McpServerCore>(
     server: S,
     router: &MethodRouter<S>,
@@ -1198,6 +1188,7 @@ async fn handle_request<S: McpServerCore>(
     req: JsonRpcRequest,
     ext: &Extensions,
     cancel: CancellationToken,
+    route: VersionRoute,
 ) -> Result<JsonRpcMessage, ProtocolError> {
     // The fields this path needs; `sealer`/`pending` flow on into
     // `dispatch_capability` via `shared`.
@@ -1208,22 +1199,20 @@ async fn handle_request<S: McpServerCore>(
         ..
     } = shared;
     let id = req.id.clone();
-    let method = req.method.clone();
+    let method = req.method.as_str();
 
     // Extension-owned methods go to the extension that speaks the
     // request's revision, once the client has declared it: per request on the
     // stateless wire, in `initialize` on a session. A revision no extension
     // speaks falls through to the built-ins below (`2025-11-25`'s core
     // `tasks/*`, where the Tasks extension speaks only `2026-07-28`).
-    let route = classify_version(req.params.as_ref(), supported);
-    if matches!(route, VersionRoute::Modern | VersionRoute::Legacy(_))
+    if !shared.extensions.is_empty()
+        && matches!(route, VersionRoute::Modern | VersionRoute::Legacy(_))
         && let Some(version) = version::request_protocol_version(req.params.as_ref())
         && let Some(extension) = shared
             .extensions
             .iter()
-            .find(|e| {
-                e.methods().contains(&method.as_str()) && e.protocol_versions().contains(&version)
-            })
+            .find(|e| e.methods().contains(&method) && e.protocol_versions().contains(&version))
             .cloned()
     {
         let mut ctx = if matches!(route, VersionRoute::Legacy(_)) {
@@ -1263,13 +1252,13 @@ async fn handle_request<S: McpServerCore>(
     // A method the stateless wire removed is unknown *on that wire*, however
     // well we could answer it. Checked before the dispatch table so the two
     // methods that skip version routing (`initialize`, `ping`) are covered too.
-    if REMOVED_IN_STATELESS.contains(&method.as_str())
+    if REMOVED_IN_STATELESS.contains(&method)
         && version::request_protocol_version(req.params.as_ref()).is_some_and(|v| v.is_stateless())
     {
         return Ok(error_response(id, &McpError::method_not_found(method)));
     }
 
-    match method.as_str() {
+    match method {
         // `server/discover` exists only on the stateless wire, so it carries
         // that wire's request envelope (SEP-2575) — including on the very
         // first call, where the client states the version it intends to use
@@ -1348,7 +1337,7 @@ async fn handle_request<S: McpServerCore>(
         | methods::request::PROMPTS_LIST
         | methods::request::PROMPTS_GET
         | methods::request::COMPLETION_COMPLETE => {
-            match classify_version(req.params.as_ref(), supported) {
+            match route {
                 VersionRoute::Modern => {
                     let mut ctx = build_context(&req, ext);
                     ctx.cancellation = cancel;
@@ -1505,7 +1494,7 @@ async fn handle_request<S: McpServerCore>(
         // Legacy resource subscriptions (2025-11-25; the draft subscribes via
         // `subscriptions/listen` instead).
         methods::request::RESOURCES_SUBSCRIBE | methods::request::RESOURCES_UNSUBSCRIBE => {
-            match classify_version(req.params.as_ref(), supported) {
+            match route {
                 VersionRoute::Legacy(revision) => {
                     let version = revision.version();
                     let ctx = match legacy_context(sessions.as_ref(), &req, ext).await? {
@@ -1520,7 +1509,7 @@ async fn handle_request<S: McpServerCore>(
                             &McpError::method_not_found(method),
                         ));
                     }
-                    let uri = match parse_uri_param(req.params.as_ref(), &method) {
+                    let uri = match parse_uri_param(req.params.as_ref(), method) {
                         Ok(uri) => uri,
                         Err(e) => return Ok(error_response_for(id, &version, &e)),
                     };
@@ -1560,7 +1549,7 @@ async fn handle_request<S: McpServerCore>(
         // Legacy per-session log-level opt-in (2025-11-25; the draft replaced
         // the RPC with the per-request `_meta` `logLevel` key).
         methods::request::LOGGING_SET_LEVEL => {
-            match classify_version(req.params.as_ref(), supported) {
+            match route {
                 VersionRoute::Legacy(_) => {
                     if let Err(response) = legacy_context(sessions.as_ref(), &req, ext).await? {
                         return Ok(response);
@@ -1597,7 +1586,7 @@ async fn handle_request<S: McpServerCore>(
         | methods::request::TASKS_GET
         | methods::request::TASKS_CANCEL
         | methods::request::TASKS_RESULT => {
-            match classify_version(req.params.as_ref(), supported) {
+            match route {
                 // `2025-06-18` predates Tasks entirely, so its clients get the
                 // same `-32601` the draft's do (the draft serves Tasks as an
                 // extension instead).
@@ -1623,7 +1612,7 @@ async fn handle_request<S: McpServerCore>(
                     Ok(handle_tasks_method(
                         (store, &shared.task_input),
                         &sid,
-                        method.as_str(),
+                        method,
                         &req,
                         ext,
                         id,
@@ -1703,55 +1692,6 @@ fn classify_version(params: Option<&Value>, supported: &[ProtocolVersion]) -> Ve
         // omitted a required field, not an un-negotiated legacy one.
         None => VersionRoute::InvalidEnvelope(meta::keys::PROTOCOL_VERSION),
     }
-}
-
-/// Collect a tool `inputSchema`'s `x-mcp-header` annotations.
-///
-/// Only *statically reachable* properties count, which the spec defines as a
-/// chain consisting solely of `properties` keys: an annotation under `items`,
-/// a composition keyword (`oneOf`/`anyOf`/`allOf`/`not`), a conditional
-/// (`if`/`then`/`else`), or behind a `$ref` is invalid and is ignored here
-/// rather than half-honored. Recursing only through `properties` is what
-/// enforces that.
-fn collect_header_params(schema: &Value, path: &mut Vec<String>, out: &mut Vec<HeaderParam>) {
-    if path.len() >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
-        return;
-    }
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return;
-    };
-    for (name, subschema) in properties {
-        path.push(name.clone());
-        if let Some(header) = subschema.get("x-mcp-header").and_then(Value::as_str)
-            && !header.is_empty()
-        {
-            out.push(HeaderParam {
-                header: header.to_ascii_lowercase(),
-                path: path.clone(),
-            });
-        }
-        collect_header_params(subschema, path, out);
-        path.pop();
-    }
-}
-
-/// Whether `schema` declares any `x-mcp-header` parameter: what
-/// [`collect_header_params`] would find something in, without building
-/// anything.
-fn declares_header_params(schema: &Value, depth: usize) -> bool {
-    if depth >= turbomcp_core::budget::MAX_SCHEMA_DEPTH {
-        return false;
-    }
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return false;
-    };
-    properties.values().any(|subschema| {
-        subschema
-            .get("x-mcp-header")
-            .and_then(Value::as_str)
-            .is_some_and(|header| !header.is_empty())
-            || declares_header_params(subschema, depth + 1)
-    })
 }
 
 /// Read the value a [`HeaderParam`] mirrors out of a call's `arguments`.
