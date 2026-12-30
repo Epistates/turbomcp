@@ -7,6 +7,13 @@ source-compatible for the common case, so simple servers port with little more
 than a version bump. The deltas below are the places where v4 deliberately
 differs.
 
+## Updating from 4.0.0 to 4.0.1
+
+Update the TurboMCP crates together. Supply origins as `scheme://host[:port]`
+without a path or trailing slash. Remove credentials and fragments from
+`--auth-jwks` and client metadata URLs. The CLI now rejects zero timeouts and
+`envFile` inputs over 4 MiB.
+
 ## Crate & imports
 
 The crate name and prelude import are unchanged from v3:

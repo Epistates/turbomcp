@@ -452,7 +452,7 @@ async fn a_polled_stream_closes_its_connection_and_resumes() {
         .split("\n\n")
         .find(|event| event.lines().any(|line| line == "retry: 10"))
         .unwrap_or_else(|| panic!("the close says when to come back: {first:?}"));
-    // SSE parsers (browsers' EventSource, eventsource-stream) surface an
+    // SSE parsers (browsers' EventSource, eventsource-stream2) surface an
     // event only when it has a data line, and its `retry` with it.
     assert!(
         closing.lines().any(|line| line.starts_with("data:")),

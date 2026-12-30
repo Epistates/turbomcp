@@ -14,14 +14,9 @@ use std::path::{Path, PathBuf};
 /// resolves it into bun's global cache, never into this crate; pinning keeps
 /// runs reproducible.
 ///
-/// This is the `alpha` dist-tag, not `latest`. `latest` is still 0.1.16, which
-/// predates the `2026-07-28` freeze entirely and has no requirement set for it
-/// — pinning to it would mean the wire we actually serve as `LATEST` is the one
-/// wire nothing checks. Revisit when a stable 0.2.x ships.
-///
 /// Fixture corrections are hash-pinned in fixtures/corrected-client.mjs.
 /// Review them and both inventories whenever this package pin changes.
-pub const CONFORMANCE_PKG: &str = "@modelcontextprotocol/conformance@0.2.0-alpha.12";
+pub const CONFORMANCE_PKG: &str = "@modelcontextprotocol/conformance@0.2.0";
 
 /// Flags every `bunx` run of [`CONFORMANCE_PKG`] starts with.
 ///

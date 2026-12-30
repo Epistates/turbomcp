@@ -341,6 +341,12 @@ pub(super) fn check_origin(policy: &OriginPolicy, headers: &HeaderMap) -> Option
 /// and `http://localhost` are one origin. `None` for anything that isn't a
 /// tuple origin (`null`, a `file:` or `data:` URL), which matches nothing.
 pub(super) fn normalized_origin(origin: &str) -> Option<String> {
+    if origin
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
     let parsed = url::Url::parse(origin).ok()?;
     // RFC 6454 §6.1: a tuple origin is only `scheme "://" host [ ":" port ]`.
     // Reject userinfo, paths, backslashes, queries, or fragments that
@@ -455,6 +461,8 @@ mod tests {
         );
         for bad in [
             "http://localhost:3000/path",
+            "http://local\thost:3000",
+            " http://localhost:3000",
             "http://localhost:3000/",
             "http://localhost:3000\\evil",
             "http://localhost:3000?q=1",

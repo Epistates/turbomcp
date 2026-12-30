@@ -1,6 +1,6 @@
 # Client fixture corrections v2
 
-The release gate uses the official `@modelcontextprotocol/conformance@0.2.0-alpha.12`
+The release gate uses the official `@modelcontextprotocol/conformance@0.2.0`
 harness with two explicit fixture corrections. It is not an unmodified upstream
 run. `corrected-client.mjs` verifies the bundled source SHA-256 before copying it
 to a temporary directory; each replacement must match exactly once. Dependencies
@@ -8,7 +8,7 @@ come from the pinned package environment; the cache is never modified. Assertion
 tolerances, expected headers, and failure dispositions are unchanged.
 
 Upstream bundle SHA-256:
-`b56fb575e61edaac83c2008af40a6a78b47815c4038a02a9b04cd336d38832a0`.
+`af8cd9b9d02097ffee48ac28e696c39c3934a43e840a3306fd25f79bb882a12e`.
 
 1. Modern HTTP headers: the method inventory expects `server/discover` instead
    of `initialize` and `notifications/initialized`, which the modern revision

@@ -163,21 +163,25 @@ fn front_door(args: &ProxyArgs, requested: SocketAddr) -> Result<()> {
         }
         return Ok(());
     };
-    let jwks_uri: http::Uri = jwks
-        .parse()
-        .with_context(|| format!("--auth-jwks `{jwks}` is not a valid URL"))?;
-    match jwks_uri.scheme_str() {
-        Some(s) if s.eq_ignore_ascii_case("https") => {}
-        Some(s) if s.eq_ignore_ascii_case("http") && (args.insecure || is_loopback_url(jwks)) => {}
-        Some(s) if s.eq_ignore_ascii_case("http") => {
-            bail!(
-                "--auth-jwks `{jwks}` is plain HTTP: whoever is on the path could hand the gateway \
-                 their own keys (use https, or --insecure)"
-            );
-        }
-        _ => bail!(
-            "--auth-jwks `{jwks}` must be an https:// URL (or http:// on loopback / with --insecure)"
+    // Use the same parser as the HTTP client and keep the URL out of errors.
+    let jwks_uri =
+        turbomcp_auth::reqwest::Url::parse(jwks).context("--auth-jwks is not a valid URL")?;
+    if !jwks_uri.username().is_empty()
+        || jwks_uri.password().is_some()
+        || jwks_uri.fragment().is_some()
+    {
+        bail!("--auth-jwks must not contain credentials or a fragment");
+    }
+    match jwks_uri.scheme() {
+        "https" => {}
+        "http" if args.insecure || is_loopback_url(&jwks_uri) => {}
+        "http" => bail!(
+            "--auth-jwks is plain HTTP: whoever is on the path could hand the gateway \
+             their own keys (use https, or --insecure)"
         ),
+        _ => {
+            bail!("--auth-jwks must be an https:// URL (or http:// on loopback / with --insecure)")
+        }
     }
     if let Some(audience) = &args.auth_audience {
         let parsed: http::Uri = audience
@@ -242,17 +246,14 @@ fn authenticator(
 }
 
 /// Whether `url`'s host is a loopback address or `localhost`.
-fn is_loopback_url(url: &str) -> bool {
-    url.parse::<http::Uri>()
-        .ok()
-        .and_then(|u| u.host().map(str::to_owned))
-        .is_some_and(|host| {
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
+fn is_loopback_url(url: &turbomcp_auth::reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
 }
 
 /// A server's name, and how connecting to it went.
@@ -629,6 +630,15 @@ mod tests {
         assert!(front_door(&with_jwks("http://127.0.0.1:8080/jwks", false), addr).is_ok());
         assert!(front_door(&with_jwks("http://issuer.example/jwks", false), addr).is_err());
         assert!(front_door(&with_jwks("http://issuer.example/jwks", true), addr).is_ok());
+        for bad in [
+            "https://user:secret@issuer.example/keys",
+            "https://issuer.example/keys#secret",
+            "http://issuer.example/keys?token=secret",
+            "invalid secret",
+        ] {
+            let error = front_door(&with_jwks(bad, false), addr).unwrap_err();
+            assert!(!format!("{error:#}").contains("secret"));
+        }
         assert!(front_door(&with_jwks("file:///etc/passwd", true), addr).is_err());
         assert!(front_door(&with_jwks("ftp://issuer.example/jwks", false), addr).is_err());
     }

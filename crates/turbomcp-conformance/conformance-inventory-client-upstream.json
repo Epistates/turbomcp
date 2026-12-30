@@ -1,5 +1,5 @@
 {
-  "package": "@modelcontextprotocol/conformance@0.2.0-alpha.12",
+  "package": "@modelcontextprotocol/conformance@0.2.0",
   "passed": [
     "2025-11-25::auth/basic-cimd::authorization-request",
     "2025-11-25::auth/basic-cimd::authorization-server-metadata",

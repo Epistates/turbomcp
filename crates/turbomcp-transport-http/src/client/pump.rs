@@ -49,12 +49,11 @@ impl std::error::Error for EventTooLarge {}
 /// Whether a stream failed because its connection dropped, so resuming from
 /// the last event seen is worth it. An event too large, or one that isn't
 /// UTF-8 or SSE, comes back the same on every replay.
-fn connection_dropped(error: &eventsource_stream::EventStreamError<std::io::Error>) -> bool {
-    matches!(
-        error,
-        eventsource_stream::EventStreamError::Transport(io)
-            if !io.get_ref().is_some_and(|inner| inner.is::<EventTooLarge>())
-    )
+fn connection_dropped(error: &eventsource_stream2::EventStreamError<std::io::Error>) -> bool {
+    error.as_transport().is_some_and(|io| {
+        !io.get_ref()
+            .is_some_and(|inner| inner.is::<EventTooLarge>())
+    })
 }
 
 /// Cap each SSE event at `max_bytes`: the count restarts at every blank line
@@ -64,16 +63,21 @@ pub(super) fn bounded_events(
     stream: impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>>,
     max_bytes: usize,
 ) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+    // The SSE parser handles a BOM in its first chunk. Reassemble only
+    // a possible split prefix so HTTP chunk boundaries cannot hide field 1.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let mut prefix_len = 0;
+    let mut started = false;
     let mut size = 0usize;
     let mut line_has_data = false;
     let mut prev_cr = false;
     stream.map(move |chunk| {
-        let chunk = chunk?;
+        let mut chunk = chunk?;
         for &b in &chunk {
-            size += 1;
-            if size > max_bytes {
+            if size >= max_bytes {
                 return Err(std::io::Error::other(EventTooLarge));
             }
+            size += 1;
             if b == b'\n' {
                 if !prev_cr {
                     if !line_has_data {
@@ -94,8 +98,51 @@ pub(super) fn bounded_events(
                 prev_cr = false;
             }
         }
+        if !started && !chunk.is_empty() {
+            if prefix_len + chunk.len() < BOM.len() && BOM[prefix_len..].starts_with(&chunk) {
+                prefix_len += chunk.len();
+                return Ok(bytes::Bytes::new());
+            }
+            if prefix_len != 0 {
+                let mut first = bytes::BytesMut::with_capacity(prefix_len + chunk.len());
+                first.extend_from_slice(&BOM[..prefix_len]);
+                first.extend_from_slice(&chunk);
+                chunk = first.freeze();
+            }
+            started = true;
+        }
         Ok(chunk)
     })
+}
+
+#[tokio::test]
+async fn sse_bom_is_safe_across_chunk_boundaries_and_counts_toward_the_limit() {
+    let input = b"\xef\xbb\xbfdata: first\n\ndata: second\n\n";
+    for split in 0..=input.len() {
+        let chunks = [&input[..split], &[][..], &input[split..]];
+        let stream = futures::stream::iter(chunks.map(|s| Ok(bytes::Bytes::from_static(s))));
+        let mut events = bounded_events(stream, 16).eventsource();
+        for data in ["first", "second"] {
+            assert_eq!(events.next().await.unwrap().unwrap().data, data);
+        }
+        assert!(events.next().await.is_none());
+    }
+    let stream = futures::stream::iter(input.chunks(1).map(|s| Ok(bytes::Bytes::from_static(s))));
+    let error = bounded_events(stream, 15)
+        .eventsource()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(!connection_dropped(&error));
+    assert!(
+        error
+            .as_transport()
+            .unwrap()
+            .get_ref()
+            .unwrap()
+            .is::<EventTooLarge>()
+    );
 }
 
 /// Entry point for `fuzz/`: peer bytes, split into chunks as the network

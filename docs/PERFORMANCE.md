@@ -192,7 +192,7 @@ The longer historical measurements below use their original dependencies.
 | Memory | 128 GB |
 | OS | macOS (Darwin 27.2.0, arm64) |
 | Toolchain | rustc 1.100.1, release profile |
-| rmcp | 3.11.0 at measurement time. The interop suite now uses 3.13.0. |
+| rmcp | 3.11.0 at measurement time. The interop suite now uses 3.17.1. |
 | tokio | 1.54.1 |
 
 The sweep shared the machine with other work. Each SDK drives both ends of the

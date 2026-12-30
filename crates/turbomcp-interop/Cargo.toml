@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-interop"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Cross-SDK interop tests and benchmarks: turbomcp ↔ rmcp (the official Rust MCP SDK)."
@@ -21,7 +21,7 @@ turbomcp-core = { path = "../turbomcp-core", features = ["std"] }
 # released SDK, not a local checkout. rmcp 3.x serves both 2025-11-25 and the
 # frozen 2026-07-28, so the suite runs both revisions in both directions.
 # Keep the optional chrono compatibility layer out of the test graph.
-rmcp = { version = "3.13", default-features = false, features = [
+rmcp = { version = "3.17.1", default-features = false, features = [
     "base64",
     "client",
     "server",

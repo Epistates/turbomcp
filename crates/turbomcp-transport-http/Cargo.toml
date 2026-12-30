@@ -1,6 +1,6 @@
 [package]
 name = "turbomcp-transport-http"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Nicholas Paterno <nick@epistates.com>"]
@@ -19,7 +19,7 @@ http-server = ["dep:axum", "dep:http-body", "dep:http-body-util", "dep:hyper", "
 # `HttpClientTransport` for `turbomcp-client`'s `Client`.
 http-client = [
     "dep:reqwest",
-    "dep:eventsource-stream",
+    "dep:eventsource-stream2",
     "dep:turbomcp-protocol",
     "dep:tokio-util",
     "dep:async-trait",
@@ -36,7 +36,7 @@ oauth = ["http-client", "dep:turbomcp-auth", "turbomcp-auth/oauth-client", "dep:
 # `websocket-server` is a route on the HTTP endpoint
 # (`HttpConfig::with_websocket`), and needs nothing axum's `ws` doesn't already
 # compile; `websocket-client` is `WebSocketClientTransport` (`wss://` included)
-# without pulling in `reqwest` or `eventsource-stream`.
+# without pulling in `reqwest` or `eventsource-stream2`.
 websocket-server = ["http-server", "axum/ws"]
 websocket-client = [
     "dep:tokio-tungstenite",
@@ -78,7 +78,7 @@ turbomcp-protocol = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 turbomcp-auth = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-eventsource-stream = { workspace = true, optional = true }
+eventsource-stream2 = { workspace = true, optional = true }
 tokio-util = { workspace = true, features = ["rt"], optional = true }
 async-trait = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }

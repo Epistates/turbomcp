@@ -1,5 +1,5 @@
 {
-  "package": "@modelcontextprotocol/conformance@0.2.0-alpha.12",
+  "package": "@modelcontextprotocol/conformance@0.2.0",
   "passed": [
     "2025-11-25::completion-complete::completion-complete",
     "2025-11-25::completion-complete::wire-schema-valid",

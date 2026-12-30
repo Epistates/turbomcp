@@ -471,19 +471,24 @@ where
                             max: self.max_line_bytes,
                         });
                     }
-                    let decoded = match available[..newline].trim_ascii() {
-                        [] => None,
-                        trimmed if self.batches => {
-                            match turbomcp_core::codec::decode_batch(&self.codec, trimmed) {
-                                Some(members) => {
-                                    self.batched.extend(members);
-                                    None
-                                }
-                                None => Some(decode_message(&self.codec, trimmed)),
-                            }
+                    let line = &available[..newline];
+                    // Only a negotiated batch needs to outlive this read. Keep
+                    // its bytes for lazy delivery, just as for a fragmented line.
+                    if self.batches
+                        && let Some(spans) = batch_spans(
+                            line,
+                            self.batch_version.as_ref().map(ProtocolVersion::as_str),
+                        )
+                    {
+                        if spans.is_ok() {
+                            self.buf.extend_from_slice(line);
                         }
-                        trimmed => Some(decode_message(&self.codec, trimmed)),
-                    };
+                        self.reader.consume(newline + 1);
+                        self.batched = spans.map_err(StdioError::InvalidFrame)?;
+                        continue;
+                    }
+                    let line = line.trim_ascii();
+                    let decoded = (!line.is_empty()).then(|| decode_message(&self.codec, line));
                     self.reader.consume(newline + 1);
                     match decoded {
                         None => continue,

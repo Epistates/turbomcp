@@ -480,17 +480,18 @@ fn applies(strategy: &RegistrationStrategy, as_meta: &AuthorizationServerMetadat
 /// a URL it can't fetch as HTTPS isn't a client identity at all.
 fn require_metadata_document_url(url: &str) -> Result<(), OAuthClientError> {
     let parsed = url::Url::parse(url)
-        .map_err(|_| OAuthClientError::Registration(format!("invalid client_id_url: {url:?}")))?;
+        .map_err(|_| OAuthClientError::Registration("invalid client_id_url".into()))?;
     if parsed.scheme() != "https"
         || matches!(parsed.path(), "" | "/")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
     {
-        return Err(OAuthClientError::Registration(format!(
+        return Err(OAuthClientError::Registration(
             "client_id_url must be an https URL with a path component and no credentials or \
-             fragment (e.g. https://example.com/client.json), got {url:?}"
-        )));
+             fragment"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -511,7 +512,8 @@ mod metadata_document_tests {
             "http://localhost/client.json",
             "not a url",
         ] {
-            assert!(require_metadata_document_url(bad).is_err(), "{bad}");
+            let error = require_metadata_document_url(bad).unwrap_err();
+            assert!(!error.to_string().contains(bad));
         }
     }
 }

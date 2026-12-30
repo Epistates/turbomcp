@@ -281,7 +281,6 @@ mod http {
     impl core::fmt::Debug for HttpJwks {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_struct("HttpJwks")
-                .field("jwks_uri", &self.jwks_uri)
                 .field("ttl", &self.ttl)
                 .field("refresh_cooldown", &self.refresh_cooldown)
                 .field(
@@ -290,6 +289,15 @@ mod http {
                 )
                 .finish_non_exhaustive()
         }
+    }
+
+    #[test]
+    fn debug_does_not_expose_the_jwks_url() {
+        let source = HttpJwks::new(
+            "https://example.org/keys?token=secret",
+            Duration::from_secs(1),
+        );
+        assert!(!format!("{source:?}").contains("secret"));
     }
 
     struct Cached {

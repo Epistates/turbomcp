@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["mcp==2.3.0"]
+# dependencies = ["mcp==2.4.1"]
 # ///
 """A Python SDK MCP client: connects to argv[1] over Streamable HTTP in
 argv[2]'s era (`legacy` or `modern`), lists the tools, calls `add(2, 3)`,

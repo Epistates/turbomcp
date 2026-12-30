@@ -68,10 +68,10 @@ const_is_empty = "allow"
 # for every `tokio = { workspace = true }` member, so listing them here leaked
 # `process`, `signal` and `net` into crates that need none of them. Each crate
 # opts into what it uses.
-tokio = { version = "1.54" }
+tokio = { version = "1.55" }
 tokio-util = { version = "0.7.20" }
 futures = "0.3.34"
-pin-project-lite = "0.2.18"
+pin-project-lite = "0.2.19"
 
 # URI template (RFC 6570) matching for #[resource("…/{var}")] — the pattern core
 regex = "1.13"
@@ -82,24 +82,24 @@ percent-encoding = "2.3"
 # 2.5e-308 gain 1 ulp on decode — wire fidelity is worth the small parse cost).
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
-sonic-rs = "0.5.12"   # High-performance JSON (core `simd` codec)
+sonic-rs = "0.5.13"   # High-performance JSON (core `simd` codec)
 # YAML, for tests that read the OpenTelemetry semantic-convention models.
-serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
 
 # Schema validation and generation
 schemars = { version = "1.2.3" }
-jsonschema = { version = "0.65", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 
 # HTTP/WebSocket/Network
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "brotli", "gzip", "form", "query"] }
-eventsource-stream = "0.2.3"
+reqwest = { version = "0.13.6", default-features = false, features = ["json", "stream", "rustls", "http2", "brotli", "gzip", "form", "query"] }
+eventsource-stream2 = "0.4.0"
 axum = { version = "0.8.9", features = ["tracing"] }
 # The HTTP transport's accept loop (header-read timeout, connection cap): the
 # hyper stack axum already builds on.
-hyper = { version = "1.12", default-features = false }
-hyper-util = { version = "0.1.21", default-features = false }
+hyper = { version = "1.13", default-features = false }
+hyper-util = { version = "0.1.23", default-features = false }
 # The header types axum and reqwest share, for the HTTP transport's names.
-http = "1.5"
+http = "1.6"
 mime = "0.3.18"
 tower = { version = "0.5.3", features = ["util"] }
 # Only CORS is used; compression/trace/timeout/limit pulled brotli, flate2 and
@@ -109,20 +109,20 @@ tower-http = { version = "0.7.1", default-features = false, features = ["cors"] 
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 
 # Error handling and diagnostics
-thiserror = "2.0.21"
-async-trait = "0.1.92"
-anyhow = "1.0.104"
+thiserror = "2.0.27"
+async-trait = "0.1.95"
+anyhow = "1.0.105"
 clap = { version = "4.6", features = ["derive", "env"] }
 # The CLI's mcpServers files: VS Code writes JSONC, and its `envFile` is a
 # `.env` file.
-jsonc-parser = { version = "0.34.2", features = ["serde"] }
+jsonc-parser = { version = "0.35.0", features = ["serde"] }
 dotenvy = "0.15.7"
 # A stdio upstream's command on Windows, found through `PATHEXT` (`npx` is
 # `npx.cmd`), which `std::process::Command` doesn't consult.
 which = "8.0.7"
 
 # Observability and monitoring
-tracing = "0.1.44"
+tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std", "ansi"] }
 log = "0.4.35"
 tracing-opentelemetry = "0.34.0"
@@ -153,7 +153,7 @@ serde_path_to_error = "0.1.20"
 # OS randomness for keys (uuid already links it).
 getrandom = "0.4"
 base64 = "0.23.1"
-uuid = { version = "1.29", features = ["v4"] }
+uuid = { version = "1.30", features = ["v4"] }
 jsonwebtoken = { version = "12.0", features = ["aws_lc_rs", "use_pem"] }
 
 # Time and date handling (RFC 3339 timestamps on task records)
@@ -189,21 +189,21 @@ insta = { version = "1.49", features = ["json", "redactions"] }
 # no_std/WASM foundation portable (their `default = ["std"]` is opt-in per
 # crate), which also keeps core's sonic-rs `simd` codec out of the SDK's default
 # build; the facade's `simd` feature is the opt-in.
-turbomcp-core = { version = "=4.0.0", path = "crates/turbomcp-core", default-features = false }
-turbomcp-protocol = { version = "=4.0.0", path = "crates/turbomcp-protocol", default-features = false }
-turbomcp-service = { version = "=4.0.0", path = "crates/turbomcp-service", default-features = false }
-turbomcp-server = { version = "=4.0.0", path = "crates/turbomcp-server", default-features = false }
-turbomcp-client = { version = "=4.0.0", path = "crates/turbomcp-client", default-features = false }
-turbomcp-transport-http = { version = "=4.0.0", path = "crates/turbomcp-transport-http", default-features = false }
-turbomcp-macros = { version = "=4.0.0", path = "crates/turbomcp-macros", default-features = false }
-turbomcp-auth = { version = "=4.0.0", path = "crates/turbomcp-auth", default-features = false }
-turbomcp-telemetry = { version = "=4.0.0", path = "crates/turbomcp-telemetry", default-features = false }
-turbomcp-ext-tasks = { version = "=4.0.0", path = "crates/turbomcp-ext-tasks", default-features = false }
-turbomcp-ext-skills = { version = "=4.0.0", path = "crates/turbomcp-ext-skills", default-features = false }
-turbomcp-ext-apps = { version = "=4.0.0", path = "crates/turbomcp-ext-apps", default-features = false }
-turbomcp-ext-events = { version = "=4.0.0", path = "crates/turbomcp-ext-events", default-features = false }
-turbomcp-proxy = { version = "=4.0.0", path = "crates/turbomcp-proxy", default-features = false }
-turbomcp = { version = "=4.0.0", path = "crates/turbomcp", default-features = false }
+turbomcp-core = { version = "=4.0.1", path = "crates/turbomcp-core", default-features = false }
+turbomcp-protocol = { version = "=4.0.1", path = "crates/turbomcp-protocol", default-features = false }
+turbomcp-service = { version = "=4.0.1", path = "crates/turbomcp-service", default-features = false }
+turbomcp-server = { version = "=4.0.1", path = "crates/turbomcp-server", default-features = false }
+turbomcp-client = { version = "=4.0.1", path = "crates/turbomcp-client", default-features = false }
+turbomcp-transport-http = { version = "=4.0.1", path = "crates/turbomcp-transport-http", default-features = false }
+turbomcp-macros = { version = "=4.0.1", path = "crates/turbomcp-macros", default-features = false }
+turbomcp-auth = { version = "=4.0.1", path = "crates/turbomcp-auth", default-features = false }
+turbomcp-telemetry = { version = "=4.0.1", path = "crates/turbomcp-telemetry", default-features = false }
+turbomcp-ext-tasks = { version = "=4.0.1", path = "crates/turbomcp-ext-tasks", default-features = false }
+turbomcp-ext-skills = { version = "=4.0.1", path = "crates/turbomcp-ext-skills", default-features = false }
+turbomcp-ext-apps = { version = "=4.0.1", path = "crates/turbomcp-ext-apps", default-features = false }
+turbomcp-ext-events = { version = "=4.0.1", path = "crates/turbomcp-ext-events", default-features = false }
+turbomcp-proxy = { version = "=4.0.1", path = "crates/turbomcp-proxy", default-features = false }
+turbomcp = { version = "=4.0.1", path = "crates/turbomcp", default-features = false }
 
 [profile.dev]
 opt-level = 1

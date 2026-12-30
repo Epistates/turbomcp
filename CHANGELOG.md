@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-30
+
+Upgrade all TurboMCP crates together. The supported MCP revisions and minimum
+Rust version (1.95) are unchanged.
+
+### Security
+
+- Replaced the HTTP client's SSE parser to address
+  [RUSTSEC-2026-0733](https://rustsec.org/advisories/RUSTSEC-2026-0733.html).
+  A server could cause a panic by starting an event stream with a UTF-8 byte
+  order mark. The client now handles that prefix across network reads.
+- Tightened HTTP origin checks, webhook destination matching and app and skill
+  URI validation. Limited webhook verification caches and CLI `envFile` reads.
+- Rejected malformed token types and unsafe authentication URLs. Kept
+  rejected client metadata URLs and JWKS endpoint secrets out of diagnostics.
+- Updated the Rust dependencies and interop test SDKs, including fixes for
+  `cross-spawn` and `hono` in the TypeScript test environment.
+
+### Fixed
+
+- Fixed races in session storage, event subscriptions, task cancellation and
+  gateway elicitation routing. The gateway now handles negotiated stdio batches.
+- Preserved schema key order across feature combinations and checked older
+  wire revisions against their method schemas.
+
+### Performance
+
+- Reduced copying in stdio, tool calls and schema handling. Reused validation
+  and header metadata during dispatch. Added per-case dispatch and codec
+  instruction counts to CI.
+
 ## [4.0.0] - 2026-12-23
 
 The first stable v4 release serves three MCP revisions and connects to five.

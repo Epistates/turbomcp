@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["mcp==2.3.0", "uvicorn"]
+# dependencies = ["mcp==2.4.1", "uvicorn"]
 # ///
 """A Python SDK MCP server with one `add` tool, on Streamable HTTP.
 
