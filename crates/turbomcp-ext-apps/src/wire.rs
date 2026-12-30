@@ -310,6 +310,7 @@ impl UiResourceMeta {
 
 /// Case-insensitive `ui://` scheme check for capability gating and resource
 /// ownership (RFC 3986 schemes are case-insensitive).
+#[cfg(feature = "server")]
 pub(crate) fn is_ui_scheme(uri: &str) -> bool {
     uri.len() >= 5 && uri.as_bytes()[..5].eq_ignore_ascii_case(b"ui://")
 }
@@ -330,6 +331,7 @@ pub(crate) fn validate_ui_uri(uri: &str) -> Result<(), AppsError> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn validate_csp(csp: &UiCsp) -> Result<(), AppsError> {
     for (field, entries) in [
         ("connectDomains", csp.connect_domains.as_slice()),
@@ -360,6 +362,7 @@ pub(crate) fn validate_csp(csp: &UiCsp) -> Result<(), AppsError> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn validate_domain(domain: &str) -> Result<(), AppsError> {
     if domain.is_empty() {
         return Err(AppsError::InvalidDomain {
