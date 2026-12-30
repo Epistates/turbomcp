@@ -160,3 +160,7 @@ fuzz/target/
 
 # Extra git checkouts of this repo (git worktree add .worktrees/<name>).
 .worktrees/
+
+# Dispatch benchmark reporting
+!scripts/instruction_report.py
+!scripts/test_instruction_report.py
