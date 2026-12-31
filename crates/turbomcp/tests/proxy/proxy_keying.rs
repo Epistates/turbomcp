@@ -789,3 +789,159 @@ async fn one_callers_resource_update_never_reaches_another() {
         );
     }
 }
+
+/// Ending a session retires its upstream immediately even when
+/// `with_idle_timeout(Duration::ZERO)` disables the idle sweeper, while
+/// leaving unrelated sessions alive via the O(1) session index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ending_a_session_retires_upstream_without_idle_sweeper() {
+    let farm = Farm::new();
+    let remote = farm
+        .remote(ConnectMode::Stateful)
+        .with_key(UpstreamKey::Session)
+        .with_idle_timeout(Duration::ZERO)
+        .connect()
+        .await
+        .unwrap();
+    let session = |name: &'static str| {
+        let server = remote
+            .clone()
+            .into_server()
+            .with_session_observer(Arc::new(remote.clone()));
+        turbomcp::testing::connect(
+            server,
+            ClientBuilder::new(name, "1.0.0").with_connect_mode(ConnectMode::Stateful),
+        )
+    };
+    let first = session("first").await.unwrap();
+    let second = session("second").await.unwrap();
+    assert_eq!(call(&first, "whoami").await, "1");
+    assert_eq!(call(&second, "whoami").await, "2");
+
+    second.close().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while farm.ended.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ended session leaked upstream with idle sweeper disabled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The other session is untouched.
+    assert_eq!(call(&first, "whoami").await, "1");
+    assert_eq!(farm.ended.load(Ordering::SeqCst), 1);
+
+    first.close().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while farm.ended.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first session leaked upstream after close"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A proxied tool whose name violates SEP-986 length or character rules logs
+/// a `tracing::warn!` once when surfaced downstream.
+#[tokio::test]
+async fn proxied_invalid_tool_name_emits_sep_986_warning() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone)]
+    struct WeirdTools;
+
+    impl McpServerCore for WeirdTools {
+        fn server_info(&self) -> Implementation {
+            Implementation::new("weird", "1.0.0")
+        }
+
+        fn register(&self, router: turbomcp::MethodRouter<Self>) -> turbomcp::MethodRouter<Self> {
+            router.with_tools()
+        }
+    }
+
+    impl WithTools for WeirdTools {
+        async fn list_tools(
+            &self,
+            _ctx: &ListToolsContext,
+            _params: neutral::ListParams,
+        ) -> McpResult<neutral::ListToolsResult> {
+            let schema = json!({ "type": "object" });
+            Ok(neutral::ListToolsResult::new(vec![
+                neutral::Tool::new("good_tool", schema.clone()),
+                neutral::Tool::new("bad tool/name", schema.clone()),
+                neutral::Tool::new("x".repeat(130), schema),
+            ]))
+        }
+
+        async fn call_tool(
+            &self,
+            _ctx: &CallToolContext,
+            _params: neutral::CallToolParams,
+        ) -> McpResult<neutral::CallToolResult> {
+            Ok(neutral::CallToolResult::text("ok"))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct WarnCollector(Arc<Mutex<Vec<String>>>);
+
+    struct MessageVisitor(String);
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCollector {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push(visitor.0);
+            }
+        }
+    }
+
+    let warnings = WarnCollector::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let transport = turbomcp::testing::serve(WeirdTools.into_server());
+    let remote = RemoteServer::over("weird-up", ClientBuilder::new("p", "1"), transport)
+        .await
+        .unwrap();
+    let client =
+        turbomcp::testing::connect(remote.clone().into_server(), ClientBuilder::new("c", "1"))
+            .await
+            .unwrap();
+    let listed = client.list_tools().await.unwrap();
+    assert_eq!(listed.tools.len(), 3);
+
+    let captured = warnings.0.lock().unwrap().clone();
+    assert!(
+        captured
+            .iter()
+            .any(|msg| msg.contains("bad tool/name") && msg.contains("SEP-986")),
+        "expected SEP-986 warning for invalid char tool: {captured:?}"
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|msg| msg.contains("130") && msg.contains("SEP-986")),
+        "expected SEP-986 warning for >128 char tool: {captured:?}"
+    );
+    assert!(
+        !captured.iter().any(|msg| msg.contains("good_tool")),
+        "compliant tool should not warn: {captured:?}"
+    );
+    remote.shutdown().await;
+}

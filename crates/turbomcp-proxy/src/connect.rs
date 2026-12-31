@@ -359,7 +359,11 @@ pub(crate) async fn upstream(
             Ok((client, Some(process)))
         }
         #[cfg(feature = "http-client")]
-        Upstream::Http { url, headers } => {
+        Upstream::Http {
+            url,
+            headers,
+            forwarded_headers: _,
+        } => {
             let config = |e: &dyn std::fmt::Display| ProxyError::Config(format!("{label}: {e}"));
             let mut transport = turbomcp_transport_http::HttpClientTransport::new(url.clone())
                 .map_err(|e| config(&e))?;

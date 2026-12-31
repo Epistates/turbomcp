@@ -109,6 +109,9 @@ struct Shared {
     /// Hashes of the upstream templates already refused and logged, up to
     /// [`MAX_REFUSALS_LOGGED`].
     refused_templates: Mutex<std::collections::HashSet<u64>>,
+    /// Hashes of proxied tool names already warned about for SEP-986
+    /// violations, up to [`MAX_REFUSALS_LOGGED`].
+    warned_tool_names: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl core::fmt::Debug for RemoteServer {
@@ -533,6 +536,7 @@ impl RemoteServerBuilder {
             watched,
             shutdown: turbomcp_core::CancellationToken::new(),
             refused_templates: Mutex::default(),
+            warned_tool_names: Mutex::default(),
             pool: {
                 // The startup connection is the gateway's own: under token
                 // exchange it must never serve a caller.
@@ -1627,9 +1631,34 @@ impl RemoteServer {
     /// downstream server's own policy. Its declared scopes are the
     /// upstream's too, unless the gateway enforces them.
     fn downstream_tool(&self, mut tool: neutral::Tool) -> neutral::Tool {
+        self.warn_if_tool_name_invalid(&tool.name);
         tool.task_support = None;
         self.gateway_meta(&mut tool.meta);
         tool
+    }
+
+    /// Log a warning once per unique proxied tool name that violates SEP-986
+    /// length or character-set rules (or carries advisory boundary punctuation).
+    fn warn_if_tool_name_invalid(&self, name: &str) {
+        let Err(warning) = neutral::validate_tool_name(name) else {
+            return;
+        };
+        let key = std::hash::BuildHasher::hash_one(
+            &std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(),
+            name,
+        );
+        let first = {
+            let mut warned = self.inner.warned_tool_names.lock();
+            warned.len() < MAX_REFUSALS_LOGGED && warned.insert(key)
+        };
+        if first {
+            tracing::warn!(
+                upstream = %self.inner.label,
+                tool = %name,
+                warning = %warning,
+                "proxied tool name violates SEP-986 naming rules"
+            );
+        }
     }
 
     fn downstream_prompt(&self, mut prompt: neutral::Prompt) -> neutral::Prompt {

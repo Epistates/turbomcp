@@ -260,8 +260,7 @@ async fn operate(command: Command) -> Result<()> {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn init_stderr_logging() {
     // stdout is the protocol under `proxy` (and the output otherwise): logs
     // go to stderr.
     tracing_subscriber::fmt()
@@ -271,27 +270,70 @@ async fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-    match run(Cli::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            // Server text can reach the message; a terminal escape in it
-            // must not reach the terminal as one.
-            let hint = e.downcast_ref::<Hint>();
-            let message = e
-                .chain()
-                .skip(usize::from(hint.is_some()))
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(": ");
-            eprintln!("error: {}", ops::shown(&message));
-            if let Some(hint) = hint {
-                eprintln!("hint: {hint}");
-            }
-            // anyhow finds a context value through every layer above it.
-            ExitCode::from(
-                e.downcast_ref::<Failure>()
-                    .map_or(UNCLASSIFIED, |f| f.code()),
-            )
+}
+
+#[cfg(feature = "telemetry")]
+fn init_otlp_logging(endpoint: &str) -> Result<turbomcp::telemetry::TelemetryGuard> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    proxy::validate_otlp_endpoint(endpoint).context(Failure::Usage)?;
+    let config = turbomcp::telemetry::OtlpConfig::new("turbomcp-proxy").with_endpoint(endpoint);
+    let guard = turbomcp::telemetry::init_otlp_providers(config)
+        .context("initializing OTLP telemetry")
+        .context(Failure::Usage)?;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt)
+        .with(guard.tracing_layer())
+        .init();
+    Ok(guard)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    #[cfg(feature = "telemetry")]
+    let _telemetry_guard = if let Command::Proxy(ref args) = cli.command
+        && let Some(ref endpoint) = args.otlp_endpoint
+    {
+        match init_otlp_logging(endpoint) {
+            Ok(guard) => Some(guard),
+            Err(e) => return report_error(e),
         }
+    } else {
+        init_stderr_logging();
+        None
+    };
+    #[cfg(not(feature = "telemetry"))]
+    init_stderr_logging();
+
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => report_error(e),
     }
+}
+
+fn report_error(e: anyhow::Error) -> ExitCode {
+    // Server text can reach the message; a terminal escape in it
+    // must not reach the terminal as one.
+    let hint = e.downcast_ref::<Hint>();
+    let message = e
+        .chain()
+        .skip(usize::from(hint.is_some()))
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
+    eprintln!("error: {}", ops::shown(&message));
+    if let Some(hint) = hint {
+        eprintln!("hint: {hint}");
+    }
+    // anyhow finds a context value through every layer above it.
+    ExitCode::from(
+        e.downcast_ref::<Failure>()
+            .map_or(UNCLASSIFIED, |f| f.code()),
+    )
 }

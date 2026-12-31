@@ -120,3 +120,49 @@ mod gateway {
         let _ = core::mem::size_of::<Option<turbomcp::proxy::RemoteServer>>();
     }
 }
+
+#[cfg(feature = "auth")]
+mod auth_exports {
+    #[test]
+    fn exposes_static_token_helpers() {
+        let token = turbomcp::auth::StaticToken::new("tok", "svc");
+        let validator = turbomcp::auth::StaticTokenValidator::new().with_entry(token);
+        let _auth = turbomcp::auth::StaticBearerAuthenticator::new(validator);
+        let _floor = turbomcp::auth::numeric_date_floor;
+    }
+}
+
+#[cfg(feature = "client-oauth")]
+mod client_oauth_exports {
+    #[test]
+    fn exposes_wif_and_client_assertion_signer() {
+        let _ =
+            core::mem::size_of::<Option<turbomcp::auth::client::WorkloadIdentityAuthorization>>();
+        let _ext_id: &str = turbomcp::auth::client::machine::EXTENSION_ID;
+        fn _assert_traits<
+            A: turbomcp::auth::client::WorkloadAssertionSource,
+            S: turbomcp::auth::client::ClientAssertionSigner,
+        >() {
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+mod client_exports {
+    #[test]
+    fn exposes_cache_config_and_stream_origin() {
+        let _cfg = turbomcp::client::CacheConfig::default();
+        let _origin = turbomcp::client::InboundStreamOrigin::Unassociated;
+    }
+}
+
+#[test]
+fn exposes_elicitation_schema_builder_and_tool_name_validator() {
+    let schema = turbomcp::prelude::ElicitationSchemaBuilder::new()
+        .string("name")
+        .required()
+        .build();
+    assert_eq!(schema["type"], "object");
+    assert!(turbomcp::neutral::validate_tool_name("valid_tool").is_ok());
+    assert!(turbomcp::neutral::validate_tool_name("").is_err());
+}

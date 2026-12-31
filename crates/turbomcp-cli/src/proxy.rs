@@ -3,16 +3,27 @@
 //! all of them) or Streamable HTTP.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use turbomcp::proxy::{OutboundAuth, ProxyError, RemoteServer};
 use turbomcp::{CancellationToken, Composite, Implementation, McpServerCore};
 
 use crate::Failure;
 use crate::config::Server;
+
+/// Outbound network policy for HTTP/WebSocket upstreams.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyNetworkPolicy {
+    /// Restrict to public HTTPS/WSS addresses (SSRF defense).
+    PublicOnly,
+    /// Allow private and loopback endpoints (operator-configured upstreams).
+    #[value(alias = "default")]
+    AllowPrivate,
+}
 
 /// Arguments of `turbomcp proxy`.
 #[derive(Args, Debug)]
@@ -96,6 +107,26 @@ pub struct ProxyArgs {
     #[arg(long = "allow-host", value_name = "HOST", requires = "http")]
     pub allow_hosts: Vec<String>,
 
+    /// Outbound network policy for HTTP/WebSocket upstreams: `public-only`
+    /// (SSRF defense) or `allow-private` (operator-configured endpoints).
+    #[arg(long, value_enum)]
+    pub network_policy: Option<ProxyNetworkPolicy>,
+
+    /// Maximum `--http` requests per second per caller (or per source IP when
+    /// anonymous).
+    #[arg(long, value_name = "RPS", requires = "http")]
+    pub rate_limit: Option<NonZeroU32>,
+
+    /// Export OpenTelemetry traces and metrics over OTLP HTTP/protobuf to this
+    /// collector base URL (requires building `turbomcp-cli` with `--features telemetry`).
+    #[arg(long, value_name = "URL")]
+    pub otlp_endpoint: Option<String>,
+
+    /// Run `CompositeServer::preflight` at startup to fail fast on tool,
+    /// prompt, or resource URI collisions across mounted servers.
+    #[arg(long)]
+    pub preflight: bool,
+
     /// Upstream connections the gateway keeps open per server; past it a call
     /// is refused, not someone else's connection closed.
     #[arg(long, value_name = "N", default_value_t = 1000)]
@@ -119,14 +150,40 @@ pub struct ProxyArgs {
 }
 
 /// Fan-out [`turbomcp::SessionObserver`] so every mounted [`RemoteServer`]
-/// releases its `UpstreamKey::Session` connection when a downstream session ends.
-struct ProxySessionObserver(Vec<RemoteServer>);
+/// releases its `UpstreamKey::Session` connection when a downstream session
+/// ends (and optional telemetry records session duration).
+struct ProxySessionObserver {
+    remotes: Vec<RemoteServer>,
+    #[cfg(feature = "telemetry")]
+    telemetry: Option<turbomcp::telemetry::TelemetryLayer>,
+}
 
 impl turbomcp::SessionObserver for ProxySessionObserver {
     fn session_ended(&self, session: &turbomcp::EndedSession<'_>) {
-        for remote in &self.0 {
+        for remote in &self.remotes {
             remote.session_ended(session);
         }
+        #[cfg(feature = "telemetry")]
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.session_ended(session);
+        }
+    }
+}
+
+/// Validate `--otlp-endpoint` without quoting any embedded credentials in error
+/// messages.
+pub(crate) fn validate_otlp_endpoint(endpoint: &str) -> Result<()> {
+    let parsed = turbomcp_auth::reqwest::Url::parse(endpoint)
+        .context("--otlp-endpoint is not a valid URL")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        bail!("--otlp-endpoint must not contain credentials or a fragment");
+    }
+    if parsed.host_str().is_none() {
+        bail!("--otlp-endpoint must include a host");
+    }
+    match parsed.scheme() {
+        "http" | "https" => Ok(()),
+        _ => bail!("--otlp-endpoint must be an http:// or https:// URL"),
     }
 }
 
@@ -281,6 +338,15 @@ async fn connect(server: Server, args: &ProxyArgs, retry_for: Duration) -> Conne
         if let Some(key) = settings.key {
             remote = remote.with_key(key);
         }
+        match args.network_policy {
+            Some(ProxyNetworkPolicy::PublicOnly) => {
+                remote = remote.with_network_policy(turbomcp::proxy::NetworkPolicy::public_only());
+            }
+            Some(ProxyNetworkPolicy::AllowPrivate) => {
+                remote = remote.with_network_policy(turbomcp::proxy::NetworkPolicy::default());
+            }
+            None => {}
+        }
         let outcome = if retry_for.is_zero() {
             remote.connect().await
         } else {
@@ -376,6 +442,17 @@ pub(crate) fn terminated() -> impl std::future::Future<Output = ()> {
 }
 
 pub async fn run(args: ProxyArgs) -> Result<()> {
+    // Validate `--otlp-endpoint` before binding or spawning anything.
+    if let Some(endpoint) = &args.otlp_endpoint {
+        validate_otlp_endpoint(endpoint).context(Failure::Usage)?;
+        #[cfg(not(feature = "telemetry"))]
+        {
+            return Err(anyhow::anyhow!(
+                "--otlp-endpoint requires building turbomcp-cli with `--features telemetry`"
+            )
+            .context(Failure::Usage));
+        }
+    }
     // Before anything binds or spawns: see `terminated`.
     let terminated = terminated();
     tokio::pin!(terminated);
@@ -527,22 +604,79 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
             }
         }
     }
-    let observer = std::sync::Arc::new(ProxySessionObserver(
-        remotes.iter().map(|(_, r)| r.clone()).collect(),
-    ));
-    let server = turbomcp::Server::new(
-        gateway
-            .into_server()
-            .with_session_observer(observer)
-            .build(),
-    );
-    for (_, remote) in &remotes {
-        remote.forward_changes_to(server.notifier());
+    let composite = gateway.build();
+    if args.preflight
+        && let Err(e) = composite
+            .preflight(turbomcp::RequestContext::default())
+            .await
+    {
+        futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown())).await;
+        return Err(anyhow::Error::new(e)
+            .context("preflight collision check failed")
+            .context(Failure::Usage));
     }
+    #[cfg(feature = "telemetry")]
+    let telemetry = args
+        .otlp_endpoint
+        .as_ref()
+        .map(|_| turbomcp::telemetry::TelemetryLayer::new());
+    let observer = std::sync::Arc::new(ProxySessionObserver {
+        remotes: remotes.iter().map(|(_, r)| r.clone()).collect(),
+        #[cfg(feature = "telemetry")]
+        telemetry: telemetry.clone(),
+    });
+    let builder = turbomcp::ServerBuilder::new(composite).with_session_observer(observer);
     let names: Vec<&str> = remotes.iter().map(|(name, _)| name.as_str()).collect();
     tracing::info!(servers = ?names, "serving");
 
     let shutdown = CancellationToken::new();
+    let result = {
+        #[cfg(feature = "telemetry")]
+        if let Some(telemetry) = telemetry {
+            let server = builder.layer(telemetry);
+            for (_, remote) in &remotes {
+                remote.forward_changes_to(server.notifier());
+            }
+            serve_with_shutdown(server, front, &args, shutdown, &mut terminated).await
+        } else {
+            let server = turbomcp::Server::new(builder.build());
+            for (_, remote) in &remotes {
+                remote.forward_changes_to(server.notifier());
+            }
+            serve_with_shutdown(server, front, &args, shutdown, &mut terminated).await
+        }
+        #[cfg(not(feature = "telemetry"))]
+        {
+            let server = turbomcp::Server::new(builder.build());
+            for (_, remote) in &remotes {
+                remote.forward_changes_to(server.notifier());
+            }
+            serve_with_shutdown(server, front, &args, shutdown, &mut terminated).await
+        }
+    };
+    // Each stdio upstream gets the spec's shutdown, whatever ended serving.
+    futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown())).await;
+    result
+}
+
+/// Bound `--http` front door: listener, bound address, and optional authenticator.
+type HttpFront = (
+    tokio::net::TcpListener,
+    SocketAddr,
+    Option<std::sync::Arc<dyn turbomcp::HttpAuthenticator>>,
+);
+
+async fn serve_with_shutdown<S, T>(
+    server: S,
+    front: Option<HttpFront>,
+    args: &ProxyArgs,
+    shutdown: CancellationToken,
+    terminated: &mut std::pin::Pin<&mut T>,
+) -> Result<()>
+where
+    S: turbomcp::ServerHandle + 'static,
+    T: std::future::Future<Output = ()>,
+{
     let drains = front.is_some();
     let serving = async {
         match front {
@@ -556,24 +690,33 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
                 if let Some(authenticator) = authenticator {
                     config = config.with_authenticator(authenticator);
                 }
+                if let Some(rps) = args.rate_limit {
+                    config = config.with_rate_limiter(std::sync::Arc::new(
+                        turbomcp::GovernorRateLimiter::per_second(rps),
+                    ));
+                }
                 for origin in &args.allow_origins {
                     config = config.with_allowed_origin(origin.clone());
                 }
                 for host in &args.allow_hosts {
                     config = config.with_allowed_host(host.clone());
                 }
-                server
-                    .serve(turbomcp::http::Http::listener(listener).with_config(config))
-                    .await
-                    .context("serving")
+                turbomcp::Serve::serve(
+                    turbomcp::http::Http::listener(listener).with_config(config),
+                    server,
+                )
+                .await
+                .context("serving")
             }
-            None => server.serve(turbomcp::stdio()).await.context("serving"),
+            None => turbomcp::Serve::serve(turbomcp::stdio(), server)
+                .await
+                .context("serving"),
         }
     };
     tokio::pin!(serving);
-    let result = tokio::select! {
+    tokio::select! {
         result = &mut serving => result,
-        () = &mut terminated => {
+        () = &mut *terminated => {
             // In-flight requests get to finish, within the drain window.
             // Over stdio there is nothing to drain.
             shutdown.cancel();
@@ -588,10 +731,7 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
                 }
             }
         }
-    };
-    // Each stdio upstream gets the spec's shutdown, whatever ended serving.
-    futures::future::join_all(remotes.iter().map(|(_, remote)| remote.shutdown())).await;
-    result
+    }
 }
 
 #[cfg(test)]
@@ -641,5 +781,52 @@ mod tests {
         }
         assert!(front_door(&with_jwks("file:///etc/passwd", true), addr).is_err());
         assert!(front_door(&with_jwks("ftp://issuer.example/jwks", false), addr).is_err());
+    }
+
+    #[test]
+    fn proxy_hardening_flags_parse_and_validate() {
+        let args = parse(&[
+            "--network-policy",
+            "public-only",
+            "--rate-limit",
+            "25",
+            "--otlp-endpoint",
+            "http://127.0.0.1:4318",
+            "--preflight",
+        ]);
+        assert_eq!(args.network_policy, Some(ProxyNetworkPolicy::PublicOnly));
+        assert_eq!(args.rate_limit, NonZeroU32::new(25));
+        assert_eq!(args.otlp_endpoint.as_deref(), Some("http://127.0.0.1:4318"));
+        assert!(args.preflight);
+
+        let allow = parse(&["--network-policy", "allow-private"]);
+        assert_eq!(allow.network_policy, Some(ProxyNetworkPolicy::AllowPrivate));
+
+        // Zero rate limit is rejected by NonZeroU32 parsing.
+        assert!(
+            Line::try_parse_from([
+                "turbomcp",
+                "--config",
+                "c.json",
+                "--http",
+                "127.0.0.1:0",
+                "--rate-limit",
+                "0"
+            ])
+            .is_err()
+        );
+
+        // OTLP endpoint validation rejects bad schemes, credentials, and fragments without echoing secrets.
+        assert!(validate_otlp_endpoint("http://127.0.0.1:4318").is_ok());
+        assert!(validate_otlp_endpoint("https://otel.example.com").is_ok());
+        for bad in [
+            "ftp://otel.example.com",
+            "https://user:secret@otel.example.com",
+            "https://otel.example.com#secret",
+            "not-a-url secret",
+        ] {
+            let err = validate_otlp_endpoint(bad).unwrap_err();
+            assert!(!format!("{err:#}").contains("secret"), "{err:#}");
+        }
     }
 }

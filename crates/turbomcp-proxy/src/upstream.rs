@@ -2,6 +2,8 @@
 //! authenticates there.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "http-client")]
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use zeroize::Zeroizing;
@@ -28,7 +30,7 @@ pub enum Upstream {
         /// Its working directory, when not the proxy's.
         cwd: Option<PathBuf>,
     },
-    /// A Streamable HTTP endpoint (feature `http`).
+    /// A Streamable HTTP endpoint (feature `http-client`).
     #[cfg(feature = "http-client")]
     #[non_exhaustive]
     Http {
@@ -37,6 +39,12 @@ pub enum Upstream {
         /// Headers sent with every request (an API key, a tenant), beside
         /// the [`OutboundAuth`] credential.
         headers: BTreeMap<String, String>,
+        /// Opt-in allowlist of lowercased incoming HTTP header names permitted
+        /// to be forwarded upstream (for example correlation or tracing
+        /// headers). Hop-by-hop headers, `Authorization`, `Cookie`,
+        /// `Set-Cookie`, `Host`, `Origin`, and all `Mcp-*` headers are
+        /// unconditionally stripped even if requested.
+        forwarded_headers: BTreeSet<String>,
     },
     /// A WebSocket endpoint (feature `websocket`).
     #[cfg(feature = "websocket-client")]
@@ -69,10 +77,15 @@ impl core::fmt::Debug for Upstream {
                 .finish(),
             #[cfg(feature = "http-client")]
             // Header values are where API keys go: names only.
-            Self::Http { url, headers } => f
+            Self::Http {
+                url,
+                headers,
+                forwarded_headers,
+            } => f
                 .debug_struct("Http")
                 .field("url", url)
                 .field("headers", &headers.keys().collect::<Vec<_>>())
+                .field("forwarded_headers", forwarded_headers)
                 .finish(),
             #[cfg(feature = "websocket-client")]
             Self::WebSocket { url, headers } => f
@@ -107,6 +120,7 @@ impl Upstream {
         Self::Http {
             url: url.into(),
             headers: BTreeMap::new(),
+            forwarded_headers: BTreeSet::new(),
         }
     }
 
@@ -150,6 +164,101 @@ impl Upstream {
             }
         }
         self
+    }
+
+    /// Opt-in allowlist of incoming HTTP header names that may be forwarded to
+    /// an HTTP upstream (ignored for stdio and WebSocket upstreams).
+    ///
+    /// Header names are normalized to lowercase. Hop-by-hop headers
+    /// (`Connection`, `Keep-Alive`, `Proxy-Authenticate`,
+    /// `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailers`,
+    /// `Transfer-Encoding`, `Upgrade`, `Content-Length`), security-sensitive
+    /// headers (`Authorization`, `Cookie`, `Set-Cookie`, `Host`, `Origin`),
+    /// and all `Mcp-*` protocol headers are unconditionally stripped even if
+    /// listed in `allowlist`.
+    #[must_use]
+    #[cfg_attr(not(feature = "http-client"), allow(unused_mut))]
+    pub fn with_forwarded_headers<I, S>(mut self, allowlist: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let _ = &allowlist;
+        #[cfg(feature = "http-client")]
+        if let Self::Http {
+            forwarded_headers, ..
+        } = &mut self
+        {
+            for name in allowlist {
+                let lower = name.into().trim().to_ascii_lowercase();
+                if !lower.is_empty() && !is_stripped_forwarded_header(&lower) {
+                    forwarded_headers.insert(lower);
+                }
+            }
+        }
+        self
+    }
+
+    /// The sanitized allowlist of lowercased header names configured for
+    /// forwarding on an [`Upstream::Http`] endpoint (`None` for stdio and
+    /// WebSocket upstreams).
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
+    #[must_use]
+    pub fn forwarded_headers(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Http {
+                forwarded_headers, ..
+            } => Some(forwarded_headers),
+            _ => None,
+        }
+    }
+
+    /// Filter `incoming` HTTP headers through this upstream's opt-in
+    /// [`with_forwarded_headers`](Self::with_forwarded_headers) allowlist.
+    ///
+    /// Returns an empty map unless this is an [`Upstream::Http`] with
+    /// allowlisted headers. Hop-by-hop headers (including any header named in
+    /// an incoming `Connection` header per RFC 9110 §7.6.1), `Authorization`,
+    /// `Cookie`, `Set-Cookie`, `Host`, `Origin`, and all `Mcp-*` headers are
+    /// unconditionally stripped.
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
+    #[must_use]
+    pub fn filter_forwarded_headers(&self, incoming: &http::HeaderMap) -> http::HeaderMap {
+        let Self::Http {
+            forwarded_headers, ..
+        } = self
+        else {
+            return http::HeaderMap::new();
+        };
+        if forwarded_headers.is_empty() {
+            return http::HeaderMap::new();
+        }
+        // RFC 9110 §7.6.1: every header named in `Connection` is hop-by-hop.
+        let mut connection_nominated = BTreeSet::new();
+        for value in incoming.get_all(http::header::CONNECTION) {
+            if let Ok(s) = value.to_str() {
+                for token in s.split(',') {
+                    let token = token.trim().to_ascii_lowercase();
+                    if !token.is_empty() {
+                        connection_nominated.insert(token);
+                    }
+                }
+            }
+        }
+        let mut out = http::HeaderMap::new();
+        for (name, value) in incoming {
+            let lower = name.as_str();
+            if is_stripped_forwarded_header(lower)
+                || connection_nominated.contains(lower)
+                || !forwarded_headers.contains(lower)
+            {
+                continue;
+            }
+            out.append(name.clone(), value.clone());
+        }
+        out
     }
 
     /// Choose what a stdio upstream inherits of the proxy's environment
@@ -197,6 +306,32 @@ impl Upstream {
             Self::WebSocket { url, .. } => redacted_url(url),
         }
     }
+}
+
+/// Headers that must NEVER be forwarded from an incoming HTTP request to an
+/// upstream, even if listed in [`Upstream::with_forwarded_headers`].
+#[cfg(feature = "http-client")]
+fn is_stripped_forwarded_header(lower_name: &str) -> bool {
+    const ALWAYS_STRIPPED: &[&str] = &[
+        // Hop-by-hop and framing headers (RFC 9110 §7.6.1 + legacy).
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        // Security, credential, and origin-binding headers.
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "host",
+        "origin",
+    ];
+    lower_name.starts_with("mcp-") || ALWAYS_STRIPPED.contains(&lower_name)
 }
 
 /// Convert a `ws://` or `wss://` URL to its `http://` / `https://` equivalent
@@ -399,5 +534,89 @@ mod tests {
             "https://mcp.vendor.example"
         );
         assert_eq!(label("http://127.0.0.1:8080/mcp"), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn forwarded_headers_allowlist_strips_forbidden_and_hop_by_hop_headers() {
+        let upstream = Upstream::http("https://mcp.example/mcp").with_forwarded_headers([
+            "X-Request-Id",
+            "traceparent",
+            "X-Tenant-Id",
+            // Every one of these MUST be stripped unconditionally:
+            "Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "Host",
+            "Origin",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            "Mcp-Method",
+            "Connection",
+            "Keep-Alive",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "Proxy-Connection",
+            "TE",
+            "Trailers",
+            "Transfer-Encoding",
+            "Upgrade",
+            "Content-Length",
+        ]);
+
+        let allowed = upstream.forwarded_headers().unwrap();
+        assert!(allowed.contains("x-request-id"));
+        assert!(allowed.contains("traceparent"));
+        assert!(allowed.contains("x-tenant-id"));
+        assert_eq!(allowed.len(), 3, "unexpected headers kept: {allowed:?}");
+
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert("x-request-id", "req-42".parse().unwrap());
+        incoming.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        incoming.insert("x-tenant-id", "acme".parse().unwrap());
+        incoming.insert("x-unlisted", "drop-me".parse().unwrap());
+        incoming.insert(
+            http::header::AUTHORIZATION,
+            "Bearer secret".parse().unwrap(),
+        );
+        incoming.insert(http::header::COOKIE, "sid=secret".parse().unwrap());
+        incoming.insert(http::header::HOST, "gateway.internal".parse().unwrap());
+        incoming.insert(
+            http::header::ORIGIN,
+            "https://evil.example".parse().unwrap(),
+        );
+        incoming.insert("mcp-session-id", "sess-1".parse().unwrap());
+        // Nominate `x-tenant-id` as hop-by-hop via `Connection` (RFC 9110 §7.6.1).
+        incoming.insert(
+            http::header::CONNECTION,
+            "keep-alive, x-tenant-id".parse().unwrap(),
+        );
+
+        let filtered = upstream.filter_forwarded_headers(&incoming);
+        assert_eq!(
+            filtered.get("x-request-id").and_then(|v| v.to_str().ok()),
+            Some("req-42")
+        );
+        assert!(filtered.contains_key("traceparent"));
+        assert!(!filtered.contains_key("x-tenant-id"));
+        assert!(!filtered.contains_key("x-unlisted"));
+        assert!(!filtered.contains_key(http::header::AUTHORIZATION));
+        assert!(!filtered.contains_key(http::header::COOKIE));
+        assert!(!filtered.contains_key(http::header::HOST));
+        assert!(!filtered.contains_key(http::header::ORIGIN));
+        assert!(!filtered.contains_key("mcp-session-id"));
+        assert!(!filtered.contains_key(http::header::CONNECTION));
+    }
+
+    #[test]
+    fn forwarded_headers_defaults_to_empty_deny_all() {
+        let upstream = Upstream::http("https://mcp.example/mcp");
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert("x-request-id", "req-1".parse().unwrap());
+        assert!(upstream.filter_forwarded_headers(&incoming).is_empty());
     }
 }

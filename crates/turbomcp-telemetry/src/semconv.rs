@@ -161,24 +161,33 @@ pub(crate) fn method_label(method: &str, extra: &[String]) -> Cow<'static, str> 
 
 /// `mcp.protocol.version`: a supported revision by name, `other` for any
 /// other declared version (never the raw string, which the client chose), or
-/// `None` when the message declares none (`initialize` carries it in the
-/// body instead).
+/// `None` when the message declares none.
 pub(crate) fn protocol_version(msg: &JsonRpcMessage) -> Option<&'static str> {
     declared_version(msg).map(|version| version_label(&version))
 }
 
-/// The revision `msg` declares in its `_meta`, if it declares one.
+/// The revision `msg` declares in its `_meta` (or in `params.protocolVersion`
+/// for `initialize`), if it declares one.
 pub(crate) fn declared_version(msg: &JsonRpcMessage) -> Option<ProtocolVersion> {
-    let params = match msg {
-        JsonRpcMessage::Request(r) => r.params.as_ref(),
-        JsonRpcMessage::Notification(n) => n.params.as_ref(),
-        JsonRpcMessage::Response(_) => None,
+    let (method, params) = match msg {
+        JsonRpcMessage::Request(r) => (Some(r.method.as_str()), r.params.as_ref()),
+        JsonRpcMessage::Notification(n) => (Some(n.method.as_str()), n.params.as_ref()),
+        JsonRpcMessage::Response(_) => (None, None),
     };
-    let declared = params?
-        .get("_meta")?
-        .get(meta::keys::PROTOCOL_VERSION)?
-        .as_str()?;
-    Some(ProtocolVersion::from_wire(declared))
+    let params = params?;
+    if let Some(declared) = params
+        .get("_meta")
+        .and_then(|meta| meta.get(meta::keys::PROTOCOL_VERSION))
+        .and_then(Value::as_str)
+    {
+        return Some(ProtocolVersion::from_wire(declared));
+    }
+    if method == Some(request::INITIALIZE)
+        && let Some(declared) = params.get("protocolVersion").and_then(Value::as_str)
+    {
+        return Some(ProtocolVersion::from_wire(declared));
+    }
+    None
 }
 
 /// `mcp.protocol.version` for `version`: its name when supported, else
@@ -268,6 +277,11 @@ fn counts_as_failure(code: i32) -> bool {
             | codes::METHOD_NOT_FOUND
             | codes::INVALID_PARAMS
             | codes::LEGACY_RESOURCE_NOT_FOUND
+            | codes::HEADER_MISMATCH
+            | codes::MISSING_REQUIRED_CLIENT_CAPABILITY
+            | codes::UNSUPPORTED_PROTOCOL_VERSION
+            | codes::NOT_FOUND
+            | codes::FORBIDDEN
     )
 }
 
@@ -388,18 +402,17 @@ impl Outcome {
     /// client's until the server is known to have the target, and a client
     /// that makes names up must not mint a series or an operation per name.
     ///
-    /// A tool is known once the call succeeded or the server reports it
-    /// found it (`found`, which it sets before anything else can fail;
-    /// without one, nothing proves it). Nothing looks a prompt up before its
-    /// handler runs, so only an answer proves its name. A URI is never
-    /// low-cardinality.
+    /// A tool or prompt is known once the call succeeded or the server reports
+    /// it found it (`found`, which it sets before anything else can fail;
+    /// without one, nothing proves it). A URI is never low-cardinality.
     pub(crate) fn names(&self, target: &Target, found: Option<&TargetFound>) -> bool {
         if self.unknown_target {
             return false;
         }
         match target {
-            Target::Tool(_) => self.error_type.is_none() || found.is_some_and(TargetFound::is_set),
-            Target::Prompt(_) => self.error_type.is_none(),
+            Target::Tool(_) | Target::Prompt(_) => {
+                self.error_type.is_none() || found.is_some_and(TargetFound::is_set)
+            }
             Target::Resource(_) => false,
         }
     }
@@ -537,6 +550,11 @@ mod tests {
             codes::METHOD_NOT_FOUND,
             codes::INVALID_PARAMS,
             codes::LEGACY_RESOURCE_NOT_FOUND,
+            codes::HEADER_MISMATCH,
+            codes::MISSING_REQUIRED_CLIENT_CAPABILITY,
+            codes::UNSUPPORTED_PROTOCOL_VERSION,
+            codes::NOT_FOUND,
+            codes::FORBIDDEN,
         ] {
             let o = Outcome::of(&error(code));
             assert_eq!(o.error_type, None, "{code}");
@@ -545,6 +563,51 @@ mod tests {
         let o = Outcome::of(&error(codes::INTERNAL_ERROR));
         assert_eq!(o.error_type.as_deref(), Some("-32603"));
         assert_eq!(o.message.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn initialize_falls_back_to_params_protocol_version() {
+        let init: JsonRpcMessage = JsonRpcRequest::new(
+            1,
+            request::INITIALIZE,
+            Some(json!({ "protocolVersion": "2025-11-25" })),
+        )
+        .into();
+        assert_eq!(declared_version(&init), Some(ProtocolVersion::V2025_11_25));
+        assert_eq!(protocol_version(&init), Some("2025-11-25"));
+
+        // An unknown protocolVersion is bucketed to `other`.
+        let unknown_init: JsonRpcMessage = JsonRpcRequest::new(
+            2,
+            request::INITIALIZE,
+            Some(json!({ "protocolVersion": "2099-01-01" })),
+        )
+        .into();
+        assert_eq!(protocol_version(&unknown_init), Some("other"));
+
+        // `_meta` takes precedence when present.
+        let meta_init: JsonRpcMessage = JsonRpcRequest::new(
+            3,
+            request::INITIALIZE,
+            Some(json!({
+                "protocolVersion": "2025-06-18",
+                "_meta": { meta::keys::PROTOCOL_VERSION: "2025-11-25" }
+            })),
+        )
+        .into();
+        assert_eq!(
+            declared_version(&meta_init),
+            Some(ProtocolVersion::V2025_11_25)
+        );
+
+        // Non-initialize requests do not read `params.protocolVersion`.
+        let other: JsonRpcMessage = JsonRpcRequest::new(
+            4,
+            request::TOOLS_LIST,
+            Some(json!({ "protocolVersion": "2025-11-25" })),
+        )
+        .into();
+        assert_eq!(declared_version(&other), None);
     }
 
     #[test]

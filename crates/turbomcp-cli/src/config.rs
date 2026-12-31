@@ -158,12 +158,14 @@ const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ENV_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The enabled servers in the file at `path`, in name order: all of them,
-/// or just those named in `only`.
+/// or just those named in `only`. Relative `envFile` and `cwd` paths are
+/// resolved against the parent directory of `path`.
 pub fn load(path: &Path, only: &[String]) -> Result<Loaded> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let text = crate::read_limited(file, MAX_CONFIG_BYTES)
         .with_context(|| format!("reading {}", path.display()))?;
-    parse(&text, only).with_context(|| format!("in {}", path.display()))
+    let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    parse_relative_to(&text, only, base_dir).with_context(|| format!("in {}", path.display()))
 }
 
 /// The enabled servers in `text` (see [`load`]).
@@ -171,7 +173,14 @@ pub fn load(path: &Path, only: &[String]) -> Result<Loaded> {
 /// # Errors
 /// When `text` isn't a server list, or a server named in `only` is missing,
 /// disabled, or unusable. Any other unusable entry is skipped instead.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse(text: &str, only: &[String]) -> Result<Loaded> {
+    parse_relative_to(text, only, None)
+}
+
+/// Like [`parse`], resolving relative `envFile` and `cwd` paths against
+/// `base_dir` (typically the parent directory of `--config`).
+pub fn parse_relative_to(text: &str, only: &[String], base_dir: Option<&Path>) -> Result<Loaded> {
     // JSON with comments and trailing commas (VS Code's JSONC), and nothing
     // looser: a file another host reads as JSON should mean the same here.
     let jsonc = jsonc_parser::ParseOptions {
@@ -212,7 +221,7 @@ pub fn parse(text: &str, only: &[String]) -> Result<Loaded> {
             }
             continue;
         }
-        match into_server(&name, value) {
+        match into_server(&name, value, base_dir) {
             Ok(server) => loaded.servers.push(server),
             Err(e) if chosen => return Err(e).with_context(|| format!("server `{name}`")),
             Err(e) => loaded.skipped.push((name, e)),
@@ -221,10 +230,10 @@ pub fn parse(text: &str, only: &[String]) -> Result<Loaded> {
     Ok(loaded)
 }
 
-fn into_server(name: &str, value: Value) -> Result<Server> {
+fn into_server(name: &str, value: Value, base_dir: Option<&Path>) -> Result<Server> {
     let entry: Entry = serde_json::from_value(value).context("not a server entry")?;
     let settings = entry.settings()?;
-    let upstream = entry.into_upstream()?;
+    let upstream = entry.into_upstream(base_dir)?;
     if matches!(upstream, Upstream::Stdio { .. }) && !matches!(settings.auth, OutboundAuth::None) {
         bail!("`auth` is for HTTP and WebSocket servers; a command gets credentials from `env`");
     }
@@ -233,6 +242,19 @@ fn into_server(name: &str, value: Value) -> Result<Server> {
         upstream,
         settings,
     })
+}
+
+/// Resolve `raw` against `base_dir` when `raw` is relative and `base_dir` is
+/// non-empty; absolute paths are returned unchanged.
+fn resolve_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_relative()
+        && let Some(dir) = base_dir
+        && !dir.as_os_str().is_empty()
+    {
+        return dir.join(path);
+    }
+    path
 }
 
 impl Entry {
@@ -291,7 +313,7 @@ impl Entry {
         }
     }
 
-    fn into_upstream(self) -> Result<Upstream> {
+    fn into_upstream(self, base_dir: Option<&Path>) -> Result<Upstream> {
         let kind = self.kind.as_deref().map(str::to_ascii_lowercase);
         match (self.command, self.url) {
             (Some(_), Some(_)) => bail!("has both a `command` and a `url`"),
@@ -320,7 +342,8 @@ impl Entry {
                 let mut upstream =
                     Upstream::stdio(interpolate(&command)?, args).with_inherited_env(inherit);
                 if let Some(path) = &self.env_file {
-                    for (key, value) in env_file(&PathBuf::from(interpolate(path)?))? {
+                    let resolved = resolve_path(&interpolate(path)?, base_dir);
+                    for (key, value) in env_file(&resolved)? {
                         upstream = upstream.with_env(key, value);
                     }
                 }
@@ -328,7 +351,7 @@ impl Entry {
                     upstream = upstream.with_env(key, interpolate(value)?);
                 }
                 if let Some(cwd) = &self.cwd {
-                    upstream = upstream.with_cwd(PathBuf::from(interpolate(cwd)?));
+                    upstream = upstream.with_cwd(resolve_path(&interpolate(cwd)?, base_dir));
                 }
                 Ok(upstream)
             }
@@ -631,6 +654,44 @@ mod tests {
             error.contains("envFile") && !error.contains("SECRET"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn relative_env_file_and_cwd_resolve_against_config_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("turbomcp-cli-rel-config-{}", std::process::id()));
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let env_path = nested.join(".env");
+        std::fs::write(&env_path, "FROM_RELATIVE_ENV=ok-value\n").unwrap();
+        let cfg_path = dir.join("servers.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "mcpServers": {
+                    "rel": {
+                        "command": "npx",
+                        "envFile": "nested/.env",
+                        "cwd": "nested"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load(&cfg_path, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(loaded.skipped.is_empty(), "{:?}", loaded.skipped);
+        assert_eq!(loaded.servers.len(), 1);
+        let Upstream::Stdio { env, cwd, .. } = &loaded.servers[0].upstream else {
+            panic!("expected stdio upstream");
+        };
+        assert_eq!(
+            env.get("FROM_RELATIVE_ENV").map(String::as_str),
+            Some("ok-value")
+        );
+        assert_eq!(cwd.as_deref(), Some(nested.as_path()));
     }
 
     #[test]
