@@ -2903,6 +2903,7 @@ dependencies = [
 name = "turbomcp-auth"
 version = "4.0.1"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "futures",
  "getrandom 0.4.4",

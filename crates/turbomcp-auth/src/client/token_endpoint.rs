@@ -374,6 +374,13 @@ pub(crate) struct TokenResponse {
     pub(crate) scope: Option<String>,
 }
 
+/// DPoP proof signer and origin nonce cache attached to one token request.
+#[derive(Clone, Copy)]
+pub(crate) struct DpopRequestContext<'a> {
+    pub(crate) signer: &'a dyn super::dpop::DpopSigner,
+    pub(crate) nonces: &'a super::dpop::DpopNonceStore,
+}
+
 impl TokenResponse {
     /// The token set it grants; `requested` stands for the scopes when the
     /// server didn't say which it granted (RFC 6749 §5.1: it need not when
@@ -381,21 +388,57 @@ impl TokenResponse {
     ///
     /// # Errors
     /// [`OAuthClientError::UnsupportedTokenType`] when the access token isn't
-    /// a `Bearer` token (RFC 6750): this client presents tokens no other way,
-    /// and a DPoP-bound token sent as a bearer is only refused by the server.
+    /// a `Bearer` token (RFC 6750).
+    #[cfg(test)]
     pub(crate) fn into_token_set(self, requested: &[String]) -> Result<TokenSet, OAuthClientError> {
+        self.into_token_set_for_dpop(requested, None, false)
+    }
+
+    /// Convert the token response into a [`TokenSet`], enforcing RFC 9449
+    /// `token_type` consistency against whether a DPoP proof was sent
+    /// (`dpop_jkt`) and whether DPoP is required (`dpop_required`).
+    pub(crate) fn into_token_set_for_dpop(
+        self,
+        requested: &[String],
+        dpop_jkt: Option<&str>,
+        dpop_required: bool,
+    ) -> Result<TokenSet, OAuthClientError> {
         if self.access_token.trim().is_empty() {
             return Err(OAuthClientError::TokenExchange(
                 "the authorization server returned an empty access_token".into(),
             ));
         }
-        if let Some(token_type) = &self.token_type
-            && !token_type.eq_ignore_ascii_case("bearer")
-        {
-            return Err(OAuthClientError::UnsupportedTokenType(
-                turbomcp_core::budget::shortened(token_type, 64).into_owned(),
-            ));
-        }
+        let bound_jkt = match self.token_type.as_deref() {
+            Some(token_type) if token_type.eq_ignore_ascii_case("dpop") => {
+                let Some(jkt) = dpop_jkt else {
+                    return Err(OAuthClientError::UnsupportedTokenType(
+                        turbomcp_core::budget::shortened(token_type, 64).into_owned(),
+                    ));
+                };
+                Some(jkt.to_owned())
+            }
+            None => {
+                if dpop_required {
+                    return Err(OAuthClientError::UnsupportedTokenType(
+                        "Bearer (DPoP-bound token required)".into(),
+                    ));
+                }
+                None
+            }
+            Some(token_type) if token_type.eq_ignore_ascii_case("bearer") => {
+                if dpop_required {
+                    return Err(OAuthClientError::UnsupportedTokenType(
+                        "Bearer (DPoP-bound token required)".into(),
+                    ));
+                }
+                None
+            }
+            Some(token_type) => {
+                return Err(OAuthClientError::UnsupportedTokenType(
+                    turbomcp_core::budget::shortened(token_type, 64).into_owned(),
+                ));
+            }
+        };
         let expires_at_epoch_secs = self.expires_in.map(|ttl| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -410,6 +453,7 @@ impl TokenResponse {
             scopes: self
                 .scope
                 .map_or_else(|| requested.to_vec(), |s| split_scopes(&s)),
+            dpop_jkt: bound_jkt,
         })
     }
 }
@@ -423,6 +467,7 @@ struct TokenError {
 
 /// POST `form` to `endpoint`, authenticated as `credentials`, and parse the
 /// JSON answer (or the RFC 6749 §5.2 error).
+#[cfg(test)]
 pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     network: &crate::NetworkPolicy,
@@ -432,103 +477,194 @@ pub(crate) async fn post_form<T: serde::de::DeserializeOwned>(
     auth: TokenEndpointAuth<'_>,
     form: Vec<(&str, &str)>,
 ) -> Result<T, OAuthClientError> {
-    post_form_optional_client(http, network, endpoint, what, Some(credentials), auth, form).await
+    post_form_optional_client_with_dpop(
+        http,
+        network,
+        endpoint,
+        what,
+        Some(credentials),
+        auth,
+        form,
+        None,
+    )
+    .await
+}
+
+/// POST `form` to `endpoint`, authenticated as `credentials`, optionally
+/// attaching a DPoP proof and retrying once on `use_dpop_nonce` (RFC 9449 §8).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_form_with_dpop<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    network: &crate::NetworkPolicy,
+    endpoint: &str,
+    what: &str,
+    credentials: &ClientCredentials,
+    auth: TokenEndpointAuth<'_>,
+    form: Vec<(&str, &str)>,
+    dpop: Option<DpopRequestContext<'_>>,
+) -> Result<T, OAuthClientError> {
+    post_form_optional_client_with_dpop(
+        http,
+        network,
+        endpoint,
+        what,
+        Some(credentials),
+        auth,
+        form,
+        dpop,
+    )
+    .await
 }
 
 /// POST `form` to `endpoint` with optional client authentication (for grants
 /// like RFC 7523 §2.1 `jwt-bearer` where the assertion itself may authenticate
-/// the workload without a separate `client_id`).
-pub(crate) async fn post_form_optional_client<T: serde::de::DeserializeOwned>(
+/// the workload without a separate `client_id`), optionally attaching a DPoP
+/// proof and retrying once on `use_dpop_nonce` (RFC 9449 §8).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_form_optional_client_with_dpop<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     network: &crate::NetworkPolicy,
     endpoint: &str,
     what: &str,
     credentials: Option<&ClientCredentials>,
     auth: TokenEndpointAuth<'_>,
-    mut form: Vec<(&str, &str)>,
+    form: Vec<(&str, &str)>,
+    dpop: Option<DpopRequestContext<'_>>,
 ) -> Result<T, OAuthClientError> {
     require_secure_url(endpoint, what)?;
     network
         .validate_url(endpoint)
         .map_err(OAuthClientError::Discovery)?;
-    let mut request = http.post(endpoint).header("accept", "application/json");
-    let assertion: Zeroizing<String>;
-    if let Some(credentials) = credentials {
-        if credentials.client_id.trim().is_empty() {
-            return Err(OAuthClientError::Registration(
-                "client_id must not be empty".into(),
-            ));
-        }
-        let secret = credentials.client_secret.as_ref().filter(|s| !s.is_empty());
-        match (secret, auth) {
-            (_, TokenEndpointAuth::PrivateKeyJwt(signer, audience)) => {
-                assertion = signer
-                    .sign_assertion(&credentials.client_id, audience)
-                    .await?;
-                if assertion.trim().is_empty() {
-                    return Err(OAuthClientError::TokenExchange(
-                        "client assertion signer returned an empty assertion".into(),
-                    ));
-                }
-                form.push(("client_id", &credentials.client_id));
-                form.push(("client_assertion_type", JWT_BEARER_ASSERTION));
-                form.push(("client_assertion", assertion.as_str()));
-            }
-            (Some(secret), TokenEndpointAuth::ClientSecretBasic) => {
-                let encoded_id = crate::network::form_urlencode(&credentials.client_id);
-                let encoded_secret = Zeroizing::new(crate::network::form_urlencode(secret));
-                request = request.basic_auth(encoded_id, Some(encoded_secret.as_str()));
-            }
-            (Some(secret), TokenEndpointAuth::ClientSecretPost) => {
-                form.push(("client_id", &credentials.client_id));
-                form.push(("client_secret", secret.as_str()));
-            }
-            (None, TokenEndpointAuth::ClientSecretBasic | TokenEndpointAuth::ClientSecretPost) => {
-                return Err(OAuthClientError::ClientAuthUnavailable {
-                    method: if matches!(auth, TokenEndpointAuth::ClientSecretBasic) {
-                        ClientAuthMethod::ClientSecretBasic
-                    } else {
-                        ClientAuthMethod::ClientSecretPost
-                    },
-                    requirement: "a client secret",
-                });
-            }
-            (None, _) | (_, TokenEndpointAuth::None) => {
-                form.push(("client_id", &credentials.client_id));
-            }
-        }
+    if let Some(credentials) = credentials
+        && credentials.client_id.trim().is_empty()
+    {
+        return Err(OAuthClientError::Registration(
+            "client_id must not be empty".into(),
+        ));
     }
-    let response = network
-        .send(http, request.form(&form))
-        .await
-        .map_err(OAuthClientError::TokenExchange)?;
-    let status = response.status();
-    // The access and refresh tokens are in here: wiped once parsed.
-    let body = network
-        .secret_body(response)
-        .await
-        .map_err(OAuthClientError::TokenExchange)?;
-    if !status.is_success() {
-        // An OAuth error body on a 4xx is the server's answer; anything else
-        // (a 5xx, an HTML error page) is a failure to get one. Bound both
-        // fields so a misbehaving server cannot bloat logs or error strings.
-        return Err(match serde_json::from_slice::<TokenError>(&body) {
-            Ok(e) if status.is_client_error() => OAuthClientError::TokenRejected {
-                error: turbomcp_core::budget::shortened(&e.error, 128).into_owned(),
-                description: e.error_description.map(|d| {
-                    let bounded = turbomcp_core::budget::shortened(&d, 512);
-                    format!("{what}: {bounded}")
-                }),
-            },
-            Ok(e) => OAuthClientError::TokenExchange(format!(
-                "{what}: {}",
-                turbomcp_core::budget::shortened(&e.error, 128)
-            )),
-            Err(_) => OAuthClientError::TokenExchange(format!("{what}: http status {status}")),
+
+    for attempt in 0..2u8 {
+        let mut request = http.post(endpoint).header("accept", "application/json");
+        let mut attempt_form = form.clone();
+        let assertion: Zeroizing<String>;
+        if let Some(credentials) = credentials {
+            let secret = credentials.client_secret.as_ref().filter(|s| !s.is_empty());
+            match (secret, auth) {
+                (_, TokenEndpointAuth::PrivateKeyJwt(signer, audience)) => {
+                    assertion = signer
+                        .sign_assertion(&credentials.client_id, audience)
+                        .await?;
+                    if assertion.trim().is_empty() {
+                        return Err(OAuthClientError::TokenExchange(
+                            "client assertion signer returned an empty assertion".into(),
+                        ));
+                    }
+                    attempt_form.push(("client_id", &credentials.client_id));
+                    attempt_form.push(("client_assertion_type", JWT_BEARER_ASSERTION));
+                    attempt_form.push(("client_assertion", assertion.as_str()));
+                }
+                (Some(secret), TokenEndpointAuth::ClientSecretBasic) => {
+                    let encoded_id = crate::network::form_urlencode(&credentials.client_id);
+                    let encoded_secret = Zeroizing::new(crate::network::form_urlencode(secret));
+                    request = request.basic_auth(encoded_id, Some(encoded_secret.as_str()));
+                }
+                (Some(secret), TokenEndpointAuth::ClientSecretPost) => {
+                    attempt_form.push(("client_id", &credentials.client_id));
+                    attempt_form.push(("client_secret", secret.as_str()));
+                }
+                (
+                    None,
+                    TokenEndpointAuth::ClientSecretBasic | TokenEndpointAuth::ClientSecretPost,
+                ) => {
+                    return Err(OAuthClientError::ClientAuthUnavailable {
+                        method: if matches!(auth, TokenEndpointAuth::ClientSecretBasic) {
+                            ClientAuthMethod::ClientSecretBasic
+                        } else {
+                            ClientAuthMethod::ClientSecretPost
+                        },
+                        requirement: "a client secret",
+                    });
+                }
+                (None, _) | (_, TokenEndpointAuth::None) => {
+                    attempt_form.push(("client_id", &credentials.client_id));
+                }
+            }
+        }
+        if let Some(dpop_ctx) = dpop {
+            let cached_nonce = dpop_ctx.nonces.get(endpoint);
+            let proof = super::dpop::sign_dpop_proof(
+                dpop_ctx.signer,
+                "POST",
+                endpoint,
+                None,
+                cached_nonce.as_deref(),
+            )
+            .await?;
+            let mut header_value =
+                reqwest::header::HeaderValue::from_str(proof.as_str()).map_err(|_| {
+                    OAuthClientError::TokenExchange("invalid DPoP proof header value".into())
+                })?;
+            header_value.set_sensitive(true);
+            request = request.header("dpop", header_value);
+        }
+        let response = network
+            .send(http, request.form(&attempt_form))
+            .await
+            .map_err(OAuthClientError::TokenExchange)?;
+        let status = response.status();
+        let resp_nonce = response
+            .headers()
+            .get("dpop-nonce")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if let (Some(dpop_ctx), Some(nonce)) = (dpop, resp_nonce.as_deref()) {
+            let _ = dpop_ctx.nonces.set(endpoint, nonce);
+        }
+        // The access and refresh tokens are in here: wiped once parsed.
+        let body = network
+            .secret_body(response)
+            .await
+            .map_err(OAuthClientError::TokenExchange)?;
+        if !status.is_success() {
+            // An OAuth error body on a 4xx is the server's answer; anything else
+            // (a 5xx, an HTML error page) is a failure to get one. Bound both
+            // fields so a misbehaving server cannot bloat logs or error strings.
+            if let Ok(e) = serde_json::from_slice::<TokenError>(&body) {
+                if attempt == 0
+                    && status == reqwest::StatusCode::BAD_REQUEST
+                    && dpop.is_some()
+                    && e.error == "use_dpop_nonce"
+                    && resp_nonce
+                        .as_deref()
+                        .is_some_and(super::dpop::validate_dpop_nonce)
+                {
+                    continue;
+                }
+                if status.is_client_error() {
+                    return Err(OAuthClientError::TokenRejected {
+                        error: turbomcp_core::budget::shortened(&e.error, 128).into_owned(),
+                        description: e.error_description.map(|d| {
+                            let bounded = turbomcp_core::budget::shortened(&d, 512);
+                            format!("{what}: {bounded}")
+                        }),
+                    });
+                }
+                return Err(OAuthClientError::TokenExchange(format!(
+                    "{what}: {}",
+                    turbomcp_core::budget::shortened(&e.error, 128)
+                )));
+            }
+            return Err(OAuthClientError::TokenExchange(format!(
+                "{what}: http status {status}"
+            )));
+        }
+        return serde_json::from_slice(&body).map_err(|e| {
+            OAuthClientError::TokenExchange(format!("{what}: malformed answer: {e}"))
         });
     }
-    serde_json::from_slice(&body)
-        .map_err(|e| OAuthClientError::TokenExchange(format!("{what}: malformed answer: {e}")))
+    Err(OAuthClientError::TokenExchange(format!(
+        "{what}: DPoP nonce retry exhausted"
+    )))
 }
 
 /// Refuse a grant the server says it doesn't support (RFC 8414

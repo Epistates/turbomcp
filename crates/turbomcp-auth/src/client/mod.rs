@@ -2,10 +2,11 @@
 //! client needs to obtain and maintain tokens for a protected MCP server, per
 //! the MCP authorization spec.
 //!
-//! - [`challenge`] — `WWW-Authenticate` Bearer parsing (401/403, step-up)
+//! - [`challenge`] — `WWW-Authenticate` Bearer/DPoP parsing (401/403, step-up, nonces)
 //! - [`discovery`] — RFC 9728 Protected Resource Metadata + RFC 8414/OIDC
 //!   authorization-server metadata, in the spec's mandatory endpoint order,
 //!   with issuer validation and the PKCE MUST-refuse rule
+//! - [`dpop`] — RFC 9449 / SEP-1932 DPoP key pairs, signing, thumbprints, and nonce caching
 //! - [`registration`] — pre-registered / Client ID Metadata Documents /
 //!   RFC 7591 Dynamic Client Registration (with `application_type`)
 //! - [`store`] — the issuer-keyed [`CredentialStore`] (spec §Authorization
@@ -24,6 +25,7 @@
 
 pub mod challenge;
 pub mod discovery;
+pub mod dpop;
 pub mod enterprise;
 pub mod flow;
 pub mod loopback;
@@ -36,8 +38,12 @@ pub mod workload;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub use challenge::{BearerChallenge, parse_bearer_challenge, parse_bearer_challenges};
+pub use challenge::{
+    BearerChallenge, DpopChallenge, parse_bearer_challenge, parse_bearer_challenges,
+    parse_dpop_challenge, parse_dpop_challenges,
+};
 pub use discovery::{AuthorizationServerMetadata, ProtectedResourceMetadata};
+pub use dpop::{DpopAlgorithm, DpopKey, DpopMode, DpopNonceStore, DpopSigner};
 pub use enterprise::{
     AssertionKind, EnterpriseAuthorization, ID_JAG_PROFILE, IdJag, IdentityAssertion,
     IdentityProvider,
@@ -73,6 +79,10 @@ pub struct TokenSet {
     /// The scopes this token set was granted (or requested, when the AS
     /// didn't echo a grant).
     pub scopes: Vec<String>,
+    /// RFC 7638 JWK thumbprint (`jkt`) when this is a DPoP-bound access token
+    /// (`token_type: "DPoP"`, RFC 9449). `None` for bearer tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_jkt: Option<String>,
 }
 
 impl std::fmt::Debug for TokenSet {
@@ -85,11 +95,18 @@ impl std::fmt::Debug for TokenSet {
             )
             .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
             .field("scopes", &self.scopes)
+            .field("dpop_jkt", &self.dpop_jkt)
             .finish()
     }
 }
 
 impl TokenSet {
+    /// Whether this access token is sender-constrained with DPoP (RFC 9449).
+    #[must_use]
+    pub fn is_dpop(&self) -> bool {
+        self.dpop_jkt.is_some()
+    }
+
     /// Whether the access token is expired (or expires within `skew`).
     #[must_use]
     pub fn expires_within(&self, skew: std::time::Duration) -> bool {
@@ -183,9 +200,8 @@ pub enum OAuthClientError {
         requirement: &'static str,
     },
     /// The token endpoint issued an access token of a type this client
-    /// can't present: it sends tokens as `Bearer` (RFC 6750) only. A
-    /// DPoP-bound token (`DPoP`, RFC 9449), sent as a bearer, would only be
-    /// refused by the server.
+    /// can't present (for example, `DPoP` when no DPoP proof was sent,
+    /// `Bearer` when DPoP is required, or an unknown scheme).
     #[error("the authorization server issued a `{0}` token; only Bearer tokens are supported")]
     UnsupportedTokenType(String),
     /// The [`CredentialStore`] couldn't read or write, so the flow stopped
@@ -249,6 +265,7 @@ mod tests {
             refresh_token: Some("rt".to_owned().into()),
             expires_at_epoch_secs: Some(42),
             scopes: vec!["files:read".into()],
+            dpop_jkt: None,
         };
         let value = serde_json::to_value(&tokens).unwrap();
         assert_eq!(

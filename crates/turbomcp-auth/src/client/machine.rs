@@ -22,11 +22,12 @@ use zeroize::Zeroizing;
 
 use super::challenge::BearerChallenge;
 use super::discovery::{discover_with_policy, same_issuer};
+use super::dpop::{DpopClientState, DpopMode, DpopSigner};
 use super::flow::Discovered;
 use super::registration::ClientCredentials;
 use super::token_endpoint::{
-    ClientAssertionSigner, ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form,
-    require_grant,
+    ClientAssertionSigner, ClientAuthMethod, DpopRequestContext, TokenEndpointAuth, TokenResponse,
+    post_form_with_dpop, require_grant,
 };
 use super::{OAuthClientError, TokenSet};
 
@@ -51,6 +52,9 @@ pub struct MachineAuthorization {
     auth_method: Option<ClientAuthMethod>,
     /// Authenticate with a signed assertion rather than the secret.
     assertion_signer: Option<Arc<dyn ClientAssertionSigner>>,
+    /// DPoP mode, optional caller-supplied signer, per-issuer ephemeral keys,
+    /// and origin-keyed AS nonce cache (RFC 9449).
+    dpop: DpopClientState,
 }
 
 impl std::fmt::Debug for MachineAuthorization {
@@ -116,6 +120,7 @@ impl MachineAuthorization {
             network,
             auth_method: None,
             assertion_signer: None,
+            dpop: DpopClientState::default(),
         })
     }
 
@@ -157,6 +162,36 @@ impl MachineAuthorization {
         self.assertion_signer = Some(signer);
         self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
         self
+    }
+
+    /// Control when this flow enables DPoP sender-constraining (default:
+    /// [`DpopMode::Auto`]).
+    #[must_use]
+    pub fn with_dpop_mode(mut self, mode: DpopMode) -> Self {
+        self.dpop = self.dpop.with_mode(mode);
+        self
+    }
+
+    /// Supply a persistent or externally backed [`DpopSigner`] instead of an
+    /// ephemeral in-memory key pair.
+    #[must_use]
+    pub fn with_dpop_signer(mut self, signer: Arc<dyn DpopSigner>) -> Self {
+        self.dpop = self.dpop.with_signer(signer);
+        self
+    }
+
+    /// Resolve the active [`DpopSigner`] for `discovered`, if DPoP applies
+    /// under this flow's configured [`DpopMode`] and server metadata.
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Discovery`] or [`OAuthClientError::TokenExchange`]
+    /// if DPoP is required/configured with an incompatible algorithm or key
+    /// generation fails.
+    pub fn dpop_signer_for(
+        &self,
+        discovered: &Discovered,
+    ) -> Result<Option<Arc<dyn DpopSigner>>, OAuthClientError> {
+        self.dpop.resolve_signer(discovered)
     }
 
     /// Use `method` at the token endpoint instead of deriving one from the
@@ -233,6 +268,12 @@ impl MachineAuthorization {
         }
         self.require_client_authentication(discovered, CLIENT_CREDENTIALS_GRANT)?;
         require_grant(&discovered.server, CLIENT_CREDENTIALS_GRANT)?;
+        let dpop_signer = self.dpop.resolve_signer(discovered)?;
+        let dpop_jkt = dpop_signer.as_ref().map(|signer| signer.thumbprint());
+        let dpop_ctx = dpop_signer.as_deref().map(|signer| DpopRequestContext {
+            signer,
+            nonces: self.dpop.nonces(),
+        });
         let scope = scopes.join(" ");
         let mut form = vec![
             ("grant_type", CLIENT_CREDENTIALS_GRANT),
@@ -241,8 +282,12 @@ impl MachineAuthorization {
         if !scope.is_empty() {
             form.push(("scope", &scope));
         }
-        let response: TokenResponse = self.post_form(discovered, form).await?;
-        response.into_token_set(scopes)
+        let response: TokenResponse = self.post_form(discovered, form, dpop_ctx).await?;
+        response.into_token_set_for_dpop(
+            scopes,
+            dpop_jkt.as_deref(),
+            self.dpop.is_required(discovered),
+        )
     }
 
     /// A token for the MCP server in exchange for `subject_token`, an access
@@ -267,6 +312,12 @@ impl MachineAuthorization {
         }
         self.require_client_authentication(discovered, TOKEN_EXCHANGE_GRANT)?;
         require_grant(&discovered.server, TOKEN_EXCHANGE_GRANT)?;
+        let dpop_signer = self.dpop.resolve_signer(discovered)?;
+        let dpop_jkt = dpop_signer.as_ref().map(|signer| signer.thumbprint());
+        let dpop_ctx = dpop_signer.as_deref().map(|signer| DpopRequestContext {
+            signer,
+            nonces: self.dpop.nonces(),
+        });
         let scope = scopes.join(" ");
         let mut form = vec![
             ("grant_type", TOKEN_EXCHANGE_GRANT),
@@ -278,7 +329,7 @@ impl MachineAuthorization {
         if !scope.is_empty() {
             form.push(("scope", &scope));
         }
-        let response: TokenResponse = self.post_form(discovered, form).await?;
+        let response: TokenResponse = self.post_form(discovered, form, dpop_ctx).await?;
         // RFC 8693 §2.2.1: `issued_token_type` is REQUIRED. A token of
         // another type isn't one to present as a bearer.
         if response.issued_token_type.as_deref() != Some(ACCESS_TOKEN_TYPE) {
@@ -290,7 +341,11 @@ impl MachineAuthorization {
                     .unwrap_or("an untyped token")
             )));
         }
-        response.into_token_set(scopes)
+        response.into_token_set_for_dpop(
+            scopes,
+            dpop_jkt.as_deref(),
+            self.dpop.is_required(discovered),
+        )
     }
 
     fn check_issuer(&self, discovered: &Discovered) -> Result<(), OAuthClientError> {
@@ -324,6 +379,7 @@ impl MachineAuthorization {
         &self,
         discovered: &Discovered,
         form: Vec<(&str, &str)>,
+        dpop: Option<DpopRequestContext<'_>>,
     ) -> Result<T, OAuthClientError> {
         let method = self
             .auth_method
@@ -333,7 +389,7 @@ impl MachineAuthorization {
             .as_deref()
             .map(|signer| (signer, discovered.server.issuer.as_str()));
         let auth = TokenEndpointAuth::resolve(method, &self.credentials, assertion)?;
-        post_form(
+        post_form_with_dpop(
             &self.http,
             &self.network,
             &discovered.server.token_endpoint,
@@ -341,6 +397,7 @@ impl MachineAuthorization {
             &self.credentials,
             auth,
             form,
+            dpop,
         )
         .await
     }

@@ -21,11 +21,12 @@ use zeroize::Zeroizing;
 
 use super::challenge::BearerChallenge;
 use super::discovery::{discover_with_policy, same_issuer};
+use super::dpop::{DpopClientState, DpopMode, DpopSigner};
 use super::flow::Discovered;
 use super::registration::ClientCredentials;
 use super::token_endpoint::{
-    ClientAssertionSigner, ClientAuthMethod, TokenEndpointAuth, TokenResponse,
-    post_form_optional_client, require_grant,
+    ClientAssertionSigner, ClientAuthMethod, DpopRequestContext, TokenEndpointAuth, TokenResponse,
+    post_form_optional_client_with_dpop, require_grant,
 };
 use super::{OAuthClientError, TokenSet};
 
@@ -60,6 +61,7 @@ pub struct WorkloadIdentityAuthorization {
     network: crate::NetworkPolicy,
     auth_method: Option<ClientAuthMethod>,
     assertion_signer: Option<Arc<dyn ClientAssertionSigner>>,
+    dpop: DpopClientState,
     include_resource: bool,
 }
 
@@ -118,6 +120,7 @@ impl WorkloadIdentityAuthorization {
             network,
             auth_method: None,
             assertion_signer: None,
+            dpop: DpopClientState::default(),
             include_resource: true,
         })
     }
@@ -157,6 +160,36 @@ impl WorkloadIdentityAuthorization {
         self.assertion_signer = Some(signer);
         self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
         self
+    }
+
+    /// Control when this flow enables DPoP sender-constraining (default:
+    /// [`DpopMode::Auto`]).
+    #[must_use]
+    pub fn with_dpop_mode(mut self, mode: DpopMode) -> Self {
+        self.dpop = self.dpop.with_mode(mode);
+        self
+    }
+
+    /// Supply a persistent or externally backed [`DpopSigner`] instead of an
+    /// ephemeral in-memory key pair.
+    #[must_use]
+    pub fn with_dpop_signer(mut self, signer: Arc<dyn DpopSigner>) -> Self {
+        self.dpop = self.dpop.with_signer(signer);
+        self
+    }
+
+    /// Resolve the active [`DpopSigner`] for `discovered`, if DPoP applies
+    /// under this flow's configured [`DpopMode`] and server metadata.
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Discovery`] or [`OAuthClientError::TokenExchange`]
+    /// if DPoP is required/configured with an incompatible algorithm or key
+    /// generation fails.
+    pub fn dpop_signer_for(
+        &self,
+        discovered: &Discovered,
+    ) -> Result<Option<Arc<dyn DpopSigner>>, OAuthClientError> {
+        self.dpop.resolve_signer(discovered)
     }
 
     /// Whether to include the RFC 8707 `resource` parameter in the token
@@ -287,7 +320,13 @@ impl WorkloadIdentityAuthorization {
             None => TokenEndpointAuth::None,
         };
 
-        let response: TokenResponse = post_form_optional_client(
+        let dpop_signer = self.dpop.resolve_signer(discovered)?;
+        let dpop_jkt = dpop_signer.as_ref().map(|signer| signer.thumbprint());
+        let dpop_ctx = dpop_signer.as_deref().map(|signer| DpopRequestContext {
+            signer,
+            nonces: self.dpop.nonces(),
+        });
+        let response: TokenResponse = post_form_optional_client_with_dpop(
             &self.http,
             &self.network,
             &discovered.server.token_endpoint,
@@ -295,9 +334,14 @@ impl WorkloadIdentityAuthorization {
             self.credentials.as_ref(),
             auth,
             form,
+            dpop_ctx,
         )
         .await?;
-        response.into_token_set(scopes)
+        response.into_token_set_for_dpop(
+            scopes,
+            dpop_jkt.as_deref(),
+            self.dpop.is_required(discovered),
+        )
     }
 
     /// Run the full flow: discover, request a fresh workload assertion from

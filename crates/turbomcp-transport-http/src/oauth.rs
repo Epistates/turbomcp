@@ -6,11 +6,67 @@
 //! application-owned; concurrent challenges and refreshes are serialized.
 use std::{sync::Arc, time::Duration};
 use turbomcp_auth::client::{
-    BearerChallenge, CallbackParams, ClientCredentials, Discovered, EnterpriseAuthorization,
-    IdentityAssertion, MachineAuthorization, OAuthClient, OAuthClientError, TokenSet,
-    WorkloadAssertionSource, WorkloadIdentityAuthorization, parse_bearer_challenge,
+    BearerChallenge, CallbackParams, ClientCredentials, Discovered, DpopChallenge, DpopNonceStore,
+    DpopSigner, EnterpriseAuthorization, IdentityAssertion, MachineAuthorization, OAuthClient,
+    OAuthClientError, TokenSet, WorkloadAssertionSource, WorkloadIdentityAuthorization,
+    dpop::sign_dpop_proof, parse_bearer_challenge, parse_dpop_challenge,
 };
 use zeroize::Zeroizing;
+
+/// Parse both `Bearer` and `DPoP` challenges from a `WWW-Authenticate` header,
+/// merging any missing fields from `DPoP` into `Bearer` (or projecting a
+/// `DPoP`-only challenge into [`BearerChallenge`]) so discovery and
+/// scope-selection logic handle mixed and `DPoP`-only challenges uniformly.
+fn parse_effective_challenge(
+    header: Option<&str>,
+) -> (Option<BearerChallenge>, Option<DpopChallenge>) {
+    let bearer = header.and_then(parse_bearer_challenge);
+    let dpop = header.and_then(parse_dpop_challenge);
+    let effective = match (bearer, dpop.as_ref()) {
+        (Some(mut b), Some(d)) => {
+            if b.resource_metadata.is_none() {
+                b.resource_metadata.clone_from(&d.resource_metadata);
+            }
+            if b.scope.is_none() {
+                b.scope.clone_from(&d.scope);
+            }
+            if b.error.is_none() {
+                b.error.clone_from(&d.error);
+            }
+            if b.error_description.is_none() {
+                b.error_description.clone_from(&d.error_description);
+            }
+            Some(b)
+        }
+        (Some(b), None) => Some(b),
+        (None, Some(d)) => Some(d.as_bearer_challenge()),
+        (None, None) => None,
+    };
+    (effective, dpop)
+}
+
+/// Build an outbound [`RequestAuthorization`](crate::RequestAuthorization) for
+/// `token`, signing a fresh RFC 9449 proof when `signer` is present. Never
+/// falls back to `Bearer` if DPoP proof signing fails.
+async fn build_request_auth(
+    token: Zeroizing<String>,
+    signer: Option<&dyn DpopSigner>,
+    rs_nonces: &DpopNonceStore,
+    method: &str,
+    url: &str,
+) -> Option<crate::RequestAuthorization> {
+    let Some(signer) = signer else {
+        return Some(crate::RequestAuthorization::bearer(token));
+    };
+    let nonce = rs_nonces.get(url);
+    match sign_dpop_proof(signer, method, url, Some(token.as_str()), nonce.as_deref()).await {
+        Ok(proof) => Some(crate::RequestAuthorization::dpop(token, proof)),
+        Err(error) => {
+            tracing::warn!(%error, "failed to sign DPoP proof; refusing Bearer fallback");
+            None
+        }
+    }
+}
 
 /// Opens the authorization URL and returns the validated application's callback.
 /// The SDK subsequently checks OAuth state, issuer, and PKCE itself.
@@ -24,6 +80,8 @@ struct Authorized {
     discovered: Discovered,
     credentials: ClientCredentials,
     tokens: TokenSet,
+    /// DPoP proof signer bound to `tokens`, when `tokens.is_dpop()`.
+    dpop_signer: Option<Arc<dyn DpopSigner>>,
     /// The `resource_metadata` URL from the challenge that established this
     /// grant, if any. When a subsequent `401` names a different URL, we
     /// re-discover before attempting refresh.
@@ -46,12 +104,14 @@ impl Authorized {
         discovered: Discovered,
         credentials: ClientCredentials,
         tokens: TokenSet,
+        dpop_signer: Option<Arc<dyn DpopSigner>>,
         resource_metadata: Option<String>,
     ) -> Self {
         Self {
             discovered,
             credentials,
             tokens,
+            dpop_signer,
             resource_metadata,
             last_refreshed_access_token: None,
             refresh_dead: false,
@@ -135,6 +195,8 @@ pub struct OAuthSession {
     authorization_timeout: Duration,
     /// Prompts per scope set: how many, and since when.
     prompts: parking_lot::Mutex<std::collections::HashMap<Vec<String>, (u32, std::time::Instant)>>,
+    /// Resource-server `DPoP-Nonce` values cached by origin (RFC 9449 §9).
+    rs_nonces: DpopNonceStore,
 }
 
 impl OAuthSession {
@@ -149,7 +211,30 @@ impl OAuthSession {
             interactive: tokio::sync::Mutex::new(()),
             authorization_timeout: Duration::from_secs(5 * 60),
             prompts: parking_lot::Mutex::default(),
+            rs_nonces: DpopNonceStore::new(),
         }
+    }
+
+    /// Resolve and thumbprint-verify the active DPoP signer for `tokens`.
+    fn resolve_dpop_signer(
+        &self,
+        discovered: &Discovered,
+        tokens: &TokenSet,
+    ) -> Result<Option<Arc<dyn DpopSigner>>, String> {
+        if !tokens.is_dpop() {
+            return Ok(None);
+        }
+        let signer = self
+            .engine
+            .dpop_signer_for(discovered)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "DPoP token has no compatible DPoP signer".to_owned())?;
+        if Some(signer.thumbprint().as_str()) != tokens.dpop_jkt.as_deref() {
+            return Err(
+                "stored DPoP token thumbprint does not match active DPoP signer".to_owned(),
+            );
+        }
+        Ok(Some(signer))
     }
 
     /// The longest the application's [`AuthorizationHandler`] may take to
@@ -197,9 +282,17 @@ impl OAuthSession {
             carried_client,
             &mut unsaved,
         )?;
-        let mut restored = Authorized::new(discovered, credentials, tokens, None);
+        let mut restored = Authorized::new(discovered, credentials, tokens, None, None);
         restored.unsaved = unsaved;
-        if restored.tokens.expires_within(EXPIRY_SKEW) {
+        let needs_refresh = restored.tokens.expires_within(EXPIRY_SKEW)
+            || match self.resolve_dpop_signer(&restored.discovered, &restored.tokens) {
+                Ok(signer) => {
+                    restored.dpop_signer = signer;
+                    false
+                }
+                Err(_) => true,
+            };
+        if needs_refresh {
             if restored.tokens.refresh_token.is_none() {
                 return Ok(false);
             }
@@ -212,7 +305,11 @@ impl OAuthSession {
                 .await?
             {
                 RefreshOutcome::Refreshed { tokens, unsaved } => {
+                    let Ok(signer) = self.resolve_dpop_signer(&restored.discovered, &tokens) else {
+                        return Ok(false);
+                    };
                     restored.tokens = tokens;
+                    restored.dpop_signer = signer;
                     restored.unsaved |= unsaved;
                 }
                 RefreshOutcome::Dead => return Ok(false),
@@ -315,17 +412,23 @@ impl std::fmt::Debug for OAuthSession {
     }
 }
 
-#[async_trait::async_trait]
-impl crate::BearerSource for OAuthSession {
-    async fn bearer(&self) -> Option<zeroize::Zeroizing<String>> {
+impl OAuthSession {
+    /// Return the current live access token together with its bound DPoP signer
+    /// (if sender-constrained), running at most one proactive refresh.
+    async fn resolve_live_credential(
+        &self,
+    ) -> Option<(Zeroizing<String>, Option<Arc<dyn DpopSigner>>)> {
         // Fast snapshot under a short lock — never hold `self.state` across
         // refresh or credential-store network I/O.
-        let (access_token, can_refresh, unsaved, snapshot) = {
+        let (access_token, dpop_signer, can_refresh, unsaved, snapshot) = {
             let state = self.state.lock().await;
             let current = state.as_ref()?;
             let expiring = current.tokens.expires_within(EXPIRY_SKEW);
             if !expiring && !current.unsaved {
-                return Some(current.tokens.access_token.clone());
+                return Some((
+                    current.tokens.access_token.clone(),
+                    current.dpop_signer.clone(),
+                ));
             }
             if expiring && current.refresh_dead {
                 return None;
@@ -334,6 +437,7 @@ impl crate::BearerSource for OAuthSession {
                 expiring && !current.refresh_dead && current.tokens.refresh_token.is_some();
             (
                 current.tokens.access_token.clone(),
+                current.dpop_signer.clone(),
                 can_refresh,
                 current.unsaved,
                 (
@@ -345,6 +449,7 @@ impl crate::BearerSource for OAuthSession {
         };
 
         let mut token_to_return = access_token;
+        let mut signer_to_return = dpop_signer;
         let mut save_after = unsaved.then_some(snapshot);
 
         if can_refresh {
@@ -359,7 +464,10 @@ impl crate::BearerSource for OAuthSession {
                     let state = self.state.lock().await;
                     let current = state.as_ref()?;
                     if !current.tokens.expires_within(EXPIRY_SKEW) {
-                        return Some(current.tokens.access_token.clone());
+                        return Some((
+                            current.tokens.access_token.clone(),
+                            current.dpop_signer.clone(),
+                        ));
                     }
                     if current.refresh_dead {
                         return None;
@@ -383,7 +491,17 @@ impl crate::BearerSource for OAuthSession {
                             tokens: new_tokens,
                             unsaved: new_unsaved,
                         }) => {
+                            let new_signer = match self
+                                .resolve_dpop_signer(&discovered, &new_tokens)
+                            {
+                                Ok(s) => s,
+                                Err(error) => {
+                                    tracing::warn!(%error, "refreshed DPoP token signer mismatch");
+                                    return None;
+                                }
+                            };
                             token_to_return = new_tokens.access_token.clone();
+                            signer_to_return = new_signer.clone();
                             let mut state = self.state.lock().await;
                             if let Some(current) = state.as_mut()
                                 && current.discovered.server.issuer == discovered.server.issuer
@@ -391,6 +509,7 @@ impl crate::BearerSource for OAuthSession {
                                     == tokens.access_token.as_str()
                             {
                                 current.tokens = new_tokens.clone();
+                                current.dpop_signer = new_signer;
                                 current.last_refreshed_access_token = None;
                                 if new_unsaved {
                                     current.unsaved = true;
@@ -428,7 +547,27 @@ impl crate::BearerSource for OAuthSession {
             self.save_unsaved_snapshot(&discovered, &credentials, &tokens)
                 .await;
         }
-        Some(token_to_return)
+        Some((token_to_return, signer_to_return))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::BearerSource for OAuthSession {
+    async fn bearer(&self) -> Option<zeroize::Zeroizing<String>> {
+        self.resolve_live_credential().await.map(|(token, _)| token)
+    }
+
+    async fn authorize_request(
+        &self,
+        method: &str,
+        url: &str,
+    ) -> Option<crate::RequestAuthorization> {
+        let (token, signer) = self.resolve_live_credential().await?;
+        build_request_auth(token, signer.as_deref(), &self.rs_nonces, method, url).await
+    }
+
+    async fn on_dpop_nonce(&self, url: &str, nonce: &str) {
+        let _ = self.rs_nonces.set(url, nonce);
     }
 
     async fn on_challenge(
@@ -437,10 +576,44 @@ impl crate::BearerSource for OAuthSession {
         header: Option<&str>,
         rejected: Option<&str>,
     ) -> Result<bool, String> {
+        self.on_http_challenge(status, header, None, self.engine.resource(), rejected)
+            .await
+    }
+
+    async fn on_http_challenge(
+        &self,
+        status: u16,
+        header: Option<&str>,
+        dpop_nonce: Option<&str>,
+        url: &str,
+        rejected: Option<&str>,
+    ) -> Result<bool, String> {
         if !matches!(status, 401 | 403) {
             return Ok(false);
         }
-        let challenge = header.and_then(parse_bearer_challenge);
+        let nonce_valid = dpop_nonce.is_some_and(|nonce| self.rs_nonces.set(url, nonce));
+        let (challenge, dpop_challenge) = parse_effective_challenge(header);
+        // RFC 9449 §9: retry immediately with the new nonce without acquiring
+        // `self.interactive` or running discovery/refresh.
+        if status == 401
+            && dpop_challenge
+                .as_ref()
+                .is_some_and(DpopChallenge::is_use_dpop_nonce)
+            && self
+                .state
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|a| a.tokens.is_dpop() && a.dpop_signer.is_some())
+        {
+            if !nonce_valid {
+                return Err(
+                    "resource server requested use_dpop_nonce without a valid DPoP-Nonce header"
+                        .into(),
+                );
+            }
+            return Ok(true);
+        }
         let step_up = challenge
             .as_ref()
             .is_some_and(BearerChallenge::is_insufficient_scope);
@@ -515,10 +688,12 @@ impl crate::BearerSource for OAuthSession {
                     .await?
                 {
                     RefreshOutcome::Refreshed { tokens, unsaved } => {
+                        let dpop_signer = self.resolve_dpop_signer(&cur_discovered, &tokens)?;
                         let minted = tokens.access_token.clone();
                         let mut state = self.state.lock().await;
                         if let Some(current) = state.as_mut() {
                             current.tokens = tokens;
+                            current.dpop_signer = dpop_signer;
                             current.last_refreshed_access_token = Some(minted);
                             if unsaved {
                                 current.unsaved = true;
@@ -554,12 +729,14 @@ impl crate::BearerSource for OAuthSession {
                         .await?
                     {
                         RefreshOutcome::Refreshed { tokens, unsaved } => {
+                            let dpop_signer = self.resolve_dpop_signer(&discovered, &tokens)?;
                             let minted = tokens.access_token.clone();
                             let mut state = self.state.lock().await;
                             if let Some(current) = state.as_mut() {
                                 current.discovered = discovered;
                                 current.resource_metadata = challenge_metadata;
                                 current.tokens = tokens;
+                                current.dpop_signer = dpop_signer;
                                 current.last_refreshed_access_token = Some(minted);
                                 if unsaved {
                                     current.unsaved = true;
@@ -632,10 +809,15 @@ impl crate::BearerSource for OAuthSession {
                 discovered.clone(),
                 credentials.clone(),
                 tokens,
+                None,
                 challenge_metadata.clone(),
             );
             restored.unsaved = unsaved;
-            let usable = if !restored.tokens.expires_within(EXPIRY_SKEW) {
+            let signer_match = self.resolve_dpop_signer(&restored.discovered, &restored.tokens);
+            let usable = if !restored.tokens.expires_within(EXPIRY_SKEW)
+                && let Ok(signer) = signer_match
+            {
+                restored.dpop_signer = signer;
                 true
             } else if restored.tokens.refresh_token.is_some() {
                 match self
@@ -647,9 +829,15 @@ impl crate::BearerSource for OAuthSession {
                     .await
                 {
                     Ok(RefreshOutcome::Refreshed { tokens, unsaved }) => {
-                        restored.tokens = tokens;
-                        restored.unsaved |= unsaved;
-                        true
+                        if let Ok(signer) = self.resolve_dpop_signer(&restored.discovered, &tokens)
+                        {
+                            restored.tokens = tokens;
+                            restored.dpop_signer = signer;
+                            restored.unsaved |= unsaved;
+                            true
+                        } else {
+                            false
+                        }
                     }
                     _ => false,
                 }
@@ -685,7 +873,14 @@ impl crate::BearerSource for OAuthSession {
             carried_tokens,
             &mut unsaved,
         )?;
-        let mut authorized = Authorized::new(discovered, credentials, tokens, challenge_metadata);
+        let dpop_signer = self.resolve_dpop_signer(&discovered, &tokens)?;
+        let mut authorized = Authorized::new(
+            discovered,
+            credentials,
+            tokens,
+            dpop_signer,
+            challenge_metadata,
+        );
         authorized.unsaved = unsaved;
         *self.state.lock().await = Some(authorized);
         Ok(true)
@@ -695,19 +890,24 @@ impl crate::BearerSource for OAuthSession {
 /// How close to expiry a token is replaced rather than presented.
 const EXPIRY_SKEW: Duration = Duration::from_secs(30);
 
+type GrantedToken = (TokenSet, Option<Arc<dyn DpopSigner>>, Option<[u8; 32]>);
+
 /// A grant that can be repeated with no user in the loop.
 #[async_trait::async_trait]
 trait Grant: Send + Sync + 'static {
-    /// A fresh token set (together with the basis fingerprint of the exact
-    /// credential that produced it), for `challenge` (and HTTP `status` when
-    /// driven by a challenge) given the `previous` set (whose scopes a step-up
-    /// widens).
+    /// The canonical resource URL this grant authorizes for.
+    fn resource(&self) -> &str;
+
+    /// A fresh token set (together with its bound DPoP signer when
+    /// sender-constrained and the basis fingerprint of the exact credential
+    /// that produced it), for `challenge` (and HTTP `status` when driven by a
+    /// challenge) given the `previous` set (whose scopes a step-up widens).
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
         status: Option<u16>,
         previous: Option<&TokenSet>,
-    ) -> Result<(TokenSet, Option<[u8; 32]>), String>;
+    ) -> Result<GrantedToken, String>;
 
     /// A fingerprint of what the grant is made from (the user token it
     /// exchanges, the assertion it presents), when it is made from something
@@ -735,13 +935,15 @@ fn fingerprint(secret: &str) -> [u8; 32] {
 struct Regranting<G> {
     grant: G,
     state: tokio::sync::Mutex<Granted>,
+    rs_nonces: DpopNonceStore,
 }
 
 /// What [`Regranting`] holds between requests.
 #[derive(Default)]
 struct Granted {
-    /// The token set, and the [basis](Grant::basis) it was granted from.
-    tokens: Option<(TokenSet, Option<[u8; 32]>)>,
+    /// The token set, its bound DPoP signer (if any), and the
+    /// [basis](Grant::basis) it was granted from.
+    tokens: Option<GrantedToken>,
     /// The last grant's failure, while it stands.
     failed: Option<Failed>,
 }
@@ -770,7 +972,7 @@ impl Granted {
     fn record(
         &mut self,
         basis: Option<[u8; 32]>,
-        outcome: Result<(TokenSet, Option<[u8; 32]>), String>,
+        outcome: Result<GrantedToken, String>,
     ) -> Result<(), String> {
         match outcome {
             Ok(granted) => {
@@ -801,29 +1003,52 @@ impl<G: Grant> Regranting<G> {
         Self {
             grant,
             state: tokio::sync::Mutex::new(Granted::default()),
+            rs_nonces: DpopNonceStore::new(),
         }
     }
 
-    async fn bearer(&self) -> Option<Zeroizing<String>> {
+    async fn resolve_live_credential(
+        &self,
+    ) -> Option<(Zeroizing<String>, Option<Arc<dyn DpopSigner>>)> {
         let mut state = self.state.lock().await;
         let basis = self.grant.basis().await;
         let live = state
             .tokens
             .as_ref()
-            .is_some_and(|(t, from)| !t.expires_within(EXPIRY_SKEW) && *from == basis);
+            .is_some_and(|(t, _, from)| !t.expires_within(EXPIRY_SKEW) && *from == basis);
         if !live {
             if state.backing_off(basis).is_some() {
                 state.tokens = None;
                 return None;
             }
-            let previous = state.tokens.as_ref().map(|(t, _)| t);
+            let previous = state.tokens.as_ref().map(|(t, _, _)| t);
             let outcome = self.grant.grant(None, None, previous).await;
             if let Err(e) = state.record(basis, outcome) {
                 tracing::warn!(error = %e, "could not obtain an access token");
                 state.tokens = None;
             }
         }
-        state.tokens.as_ref().map(|(t, _)| t.access_token.clone())
+        state
+            .tokens
+            .as_ref()
+            .map(|(t, signer, _)| (t.access_token.clone(), signer.clone()))
+    }
+
+    async fn bearer(&self) -> Option<Zeroizing<String>> {
+        self.resolve_live_credential().await.map(|(token, _)| token)
+    }
+
+    async fn authorize_request(
+        &self,
+        method: &str,
+        url: &str,
+    ) -> Option<crate::RequestAuthorization> {
+        let (token, signer) = self.resolve_live_credential().await?;
+        build_request_auth(token, signer.as_deref(), &self.rs_nonces, method, url).await
+    }
+
+    async fn on_dpop_nonce(&self, url: &str, nonce: &str) {
+        let _ = self.rs_nonces.set(url, nonce);
     }
 
     async fn on_challenge(
@@ -832,19 +1057,54 @@ impl<G: Grant> Regranting<G> {
         header: Option<&str>,
         rejected: Option<&str>,
     ) -> Result<bool, String> {
+        self.on_http_challenge(status, header, None, self.grant.resource(), rejected)
+            .await
+    }
+
+    async fn on_http_challenge(
+        &self,
+        status: u16,
+        header: Option<&str>,
+        dpop_nonce: Option<&str>,
+        url: &str,
+        rejected: Option<&str>,
+    ) -> Result<bool, String> {
         if !matches!(status, 401 | 403) {
             return Ok(false);
         }
-        let challenge = header.and_then(parse_bearer_challenge);
+        let nonce_valid = dpop_nonce.is_some_and(|nonce| self.rs_nonces.set(url, nonce));
+        let (challenge, dpop_challenge) = parse_effective_challenge(header);
+        if status == 401
+            && dpop_challenge
+                .as_ref()
+                .is_some_and(DpopChallenge::is_use_dpop_nonce)
+            && self
+                .state
+                .lock()
+                .await
+                .tokens
+                .as_ref()
+                .is_some_and(|(t, s, _)| t.is_dpop() && s.is_some())
+        {
+            if !nonce_valid {
+                return Err(
+                    "resource server requested use_dpop_nonce without a valid DPoP-Nonce header"
+                        .into(),
+                );
+            }
+            return Ok(true);
+        }
         if status == 403
-            && challenge.as_ref().and_then(|c| c.error.as_deref()) != Some("insufficient_scope")
+            && !challenge
+                .as_ref()
+                .is_some_and(BearerChallenge::is_insufficient_scope)
         {
             return Ok(false);
         }
         let mut state = self.state.lock().await;
         // Another request already replaced the rejected token, with every
         // scope this challenge names.
-        if let Some((current, _)) = state.tokens.as_ref()
+        if let Some((current, _, _)) = state.tokens.as_ref()
             && Some(current.access_token.as_str()) != rejected
             && !current.expires_within(EXPIRY_SKEW)
             && challenge
@@ -857,7 +1117,7 @@ impl<G: Grant> Regranting<G> {
         if let Some(error) = state.backing_off(basis) {
             return Err(error.to_owned());
         }
-        let previous = state.tokens.as_ref().map(|(t, _)| t);
+        let previous = state.tokens.as_ref().map(|(t, _, _)| t);
         let outcome = self
             .grant
             .grant(challenge.as_ref(), Some(status), previous)
@@ -912,30 +1172,50 @@ impl EnterpriseSession {
 
 #[async_trait::async_trait]
 impl Grant for EnterpriseGrant {
+    fn resource(&self) -> &str {
+        self.engine.resource()
+    }
+
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
         _status: Option<u16>,
         previous: Option<&TokenSet>,
-    ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
+    ) -> Result<(TokenSet, Option<Arc<dyn DpopSigner>>, Option<[u8; 32]>), String> {
         let assertion = self
             .assertions
             .identity_assertion()
             .await
             .ok_or("no identity assertion: the user is not signed in")?;
         let basis = Some(fingerprint(assertion.secret()));
+        let discovered = self
+            .engine
+            .discover(challenge)
+            .await
+            .map_err(|e| e.to_string())?;
+        let dpop_signer = self
+            .engine
+            .dpop_signer_for(&discovered)
+            .map_err(|e| e.to_string())?;
         let challenged = challenge.map(BearerChallenge::scopes).unwrap_or_default();
-        let tokens = match previous {
+        let scopes = match previous {
             Some(prev) if !prev.scopes.is_empty() => {
-                let scopes = OAuthClient::step_up_scopes(&prev.scopes, &challenged);
-                self.engine
-                    .authorize_with_scopes(&assertion, challenge, &scopes)
-                    .await
+                OAuthClient::step_up_scopes(&prev.scopes, &challenged)
             }
-            _ => self.engine.authorize(&assertion, challenge).await,
-        }
-        .map_err(|e| e.to_string())?;
-        Ok((tokens, basis))
+            _ => OAuthClient::select_scopes(challenge, &discovered),
+        };
+        let id_jag = self
+            .engine
+            .request_id_jag(&discovered, &assertion, &scopes)
+            .await
+            .map_err(|e| e.to_string())?;
+        let tokens = self
+            .engine
+            .redeem_id_jag(&discovered, id_jag)
+            .await
+            .map_err(|e| e.to_string())?;
+        let signer = tokens.is_dpop().then_some(dpop_signer).flatten();
+        Ok((tokens, signer, basis))
     }
 
     async fn basis(&self) -> Option<[u8; 32]> {
@@ -950,6 +1230,18 @@ impl crate::BearerSource for EnterpriseSession {
         self.inner.bearer().await
     }
 
+    async fn authorize_request(
+        &self,
+        method: &str,
+        url: &str,
+    ) -> Option<crate::RequestAuthorization> {
+        self.inner.authorize_request(method, url).await
+    }
+
+    async fn on_dpop_nonce(&self, url: &str, nonce: &str) {
+        self.inner.on_dpop_nonce(url, nonce).await;
+    }
+
     async fn on_challenge(
         &self,
         status: u16,
@@ -957,6 +1249,19 @@ impl crate::BearerSource for EnterpriseSession {
         rejected: Option<&str>,
     ) -> Result<bool, String> {
         self.inner.on_challenge(status, header, rejected).await
+    }
+
+    async fn on_http_challenge(
+        &self,
+        status: u16,
+        www_authenticate: Option<&str>,
+        dpop_nonce: Option<&str>,
+        url: &str,
+        rejected: Option<&str>,
+    ) -> Result<bool, String> {
+        self.inner
+            .on_http_challenge(status, www_authenticate, dpop_nonce, url, rejected)
+            .await
     }
 }
 
@@ -1031,12 +1336,16 @@ impl MachineSession {
 
 #[async_trait::async_trait]
 impl Grant for MachineGrant {
+    fn resource(&self) -> &str {
+        self.engine.resource()
+    }
+
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
         status: Option<u16>,
         previous: Option<&TokenSet>,
-    ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
+    ) -> Result<(TokenSet, Option<Arc<dyn DpopSigner>>, Option<[u8; 32]>), String> {
         let discovered = {
             let mut cached = self.discovered.lock().await;
             // Re-discover on any `401` (even when the challenge omits
@@ -1055,6 +1364,10 @@ impl Grant for MachineGrant {
             }
             cached.clone().ok_or("no authorization server discovered")?
         };
+        let dpop_signer = self
+            .engine
+            .dpop_signer_for(&discovered)
+            .map_err(|e| e.to_string())?;
         let challenged = challenge.map(BearerChallenge::scopes).unwrap_or_default();
         let selected = match (&self.scopes, challenged.is_empty()) {
             (Some(configured), true) => configured.clone(),
@@ -1092,7 +1405,10 @@ impl Grant for MachineGrant {
             }
         };
         granted
-            .map(|tokens| (tokens, basis))
+            .map(|tokens| {
+                let signer = tokens.is_dpop().then_some(dpop_signer).flatten();
+                (tokens, signer, basis)
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -1110,6 +1426,18 @@ impl crate::BearerSource for MachineSession {
         self.inner.bearer().await
     }
 
+    async fn authorize_request(
+        &self,
+        method: &str,
+        url: &str,
+    ) -> Option<crate::RequestAuthorization> {
+        self.inner.authorize_request(method, url).await
+    }
+
+    async fn on_dpop_nonce(&self, url: &str, nonce: &str) {
+        self.inner.on_dpop_nonce(url, nonce).await;
+    }
+
     async fn on_challenge(
         &self,
         status: u16,
@@ -1117,6 +1445,19 @@ impl crate::BearerSource for MachineSession {
         rejected: Option<&str>,
     ) -> Result<bool, String> {
         self.inner.on_challenge(status, header, rejected).await
+    }
+
+    async fn on_http_challenge(
+        &self,
+        status: u16,
+        www_authenticate: Option<&str>,
+        dpop_nonce: Option<&str>,
+        url: &str,
+        rejected: Option<&str>,
+    ) -> Result<bool, String> {
+        self.inner
+            .on_http_challenge(status, www_authenticate, dpop_nonce, url, rejected)
+            .await
     }
 }
 
@@ -1175,12 +1516,16 @@ impl WorkloadSession {
 
 #[async_trait::async_trait]
 impl Grant for WorkloadGrant {
+    fn resource(&self) -> &str {
+        self.engine.resource()
+    }
+
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
         status: Option<u16>,
         previous: Option<&TokenSet>,
-    ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
+    ) -> Result<(TokenSet, Option<Arc<dyn DpopSigner>>, Option<[u8; 32]>), String> {
         let discovered = {
             let mut cached = self.discovered.lock().await;
             let rediscover = cached.is_none()
@@ -1196,6 +1541,10 @@ impl Grant for WorkloadGrant {
             }
             cached.clone().ok_or("no authorization server discovered")?
         };
+        let dpop_signer = self
+            .engine
+            .dpop_signer_for(&discovered)
+            .map_err(|e| e.to_string())?;
         let challenged = challenge.map(BearerChallenge::scopes).unwrap_or_default();
         let selected = match (&self.scopes, challenged.is_empty()) {
             (Some(configured), true) => configured.clone(),
@@ -1223,7 +1572,8 @@ impl Grant for WorkloadGrant {
             .exchange_assertion(&discovered, &assertion, &scopes)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((tokens, None))
+        let signer = tokens.is_dpop().then_some(dpop_signer).flatten();
+        Ok((tokens, signer, None))
     }
 }
 
@@ -1233,6 +1583,18 @@ impl crate::BearerSource for WorkloadSession {
         self.inner.bearer().await
     }
 
+    async fn authorize_request(
+        &self,
+        method: &str,
+        url: &str,
+    ) -> Option<crate::RequestAuthorization> {
+        self.inner.authorize_request(method, url).await
+    }
+
+    async fn on_dpop_nonce(&self, url: &str, nonce: &str) {
+        self.inner.on_dpop_nonce(url, nonce).await;
+    }
+
     async fn on_challenge(
         &self,
         status: u16,
@@ -1240,6 +1602,19 @@ impl crate::BearerSource for WorkloadSession {
         rejected: Option<&str>,
     ) -> Result<bool, String> {
         self.inner.on_challenge(status, header, rejected).await
+    }
+
+    async fn on_http_challenge(
+        &self,
+        status: u16,
+        www_authenticate: Option<&str>,
+        dpop_nonce: Option<&str>,
+        url: &str,
+        rejected: Option<&str>,
+    ) -> Result<bool, String> {
+        self.inner
+            .on_http_challenge(status, www_authenticate, dpop_nonce, url, rejected)
+            .await
     }
 }
 
@@ -1258,12 +1633,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Grant for Arc<Down> {
+        fn resource(&self) -> &str {
+            "https://mcp.example/mcp"
+        }
+
         async fn grant(
             &self,
             _: Option<&BearerChallenge>,
             _: Option<u16>,
             _: Option<&TokenSet>,
-        ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
+        ) -> Result<(TokenSet, Option<Arc<dyn DpopSigner>>, Option<[u8; 32]>), String> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             Err("authorization server unavailable".into())
         }
@@ -1307,5 +1686,21 @@ mod tests {
         *down.basis.lock().unwrap() = Some([7; 32]);
         assert!(source.bearer().await.is_none());
         assert_eq!(attempts(), 4, "a new basis waited out the old backoff");
+    }
+
+    #[test]
+    fn mixed_bearer_and_dpop_challenges_merge_missing_fields() {
+        let (effective, dpop) = parse_effective_challenge(Some(
+            r#"Bearer realm="mcp", DPoP resource_metadata="https://m.example/prm", scope="files:write", error="insufficient_scope", error_description="need write""#,
+        ));
+        let eff = effective.expect("effective challenge");
+        assert_eq!(
+            eff.resource_metadata.as_deref(),
+            Some("https://m.example/prm")
+        );
+        assert_eq!(eff.scope.as_deref(), Some("files:write"));
+        assert_eq!(eff.error.as_deref(), Some("insufficient_scope"));
+        assert_eq!(eff.error_description.as_deref(), Some("need write"));
+        assert!(dpop.expect("dpop challenge").is_insufficient_scope());
     }
 }

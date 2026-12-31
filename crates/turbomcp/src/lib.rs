@@ -615,7 +615,7 @@ pub mod client {
         docsrs,
         doc(cfg(any(feature = "http-client", feature = "websocket-client")))
     )]
-    pub use turbomcp_transport_http::{BearerSource, Zeroizing};
+    pub use turbomcp_transport_http::{BearerSource, RequestAuthorization, Zeroizing};
 
     #[cfg(feature = "http-client")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]

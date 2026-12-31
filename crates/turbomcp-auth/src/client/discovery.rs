@@ -20,6 +20,13 @@ pub struct ProtectedResourceMetadata {
     /// The minimal scope set for basic functionality.
     #[serde(default)]
     pub scopes_supported: Option<Vec<String>>,
+    /// DPoP JWS algorithms supported by the resource server (RFC 9449 §7.1).
+    #[serde(default)]
+    pub dpop_signing_alg_values_supported: Option<Vec<String>>,
+    /// Whether the resource server requires DPoP-bound access tokens
+    /// (RFC 9728 §2).
+    #[serde(default)]
+    pub dpop_bound_access_tokens_required: Option<bool>,
 }
 
 /// RFC 8414 / OIDC authorization-server metadata (the subset MCP flows use).
@@ -63,6 +70,10 @@ pub struct AuthorizationServerMetadata {
     /// ([`ID_JAG_PROFILE`](super::ID_JAG_PROFILE)).
     #[serde(default)]
     pub authorization_grant_profiles_supported: Option<Vec<String>>,
+    /// DPoP JWS signing algorithms supported by the authorization server
+    /// (RFC 9449 §5.1).
+    #[serde(default)]
+    pub dpop_signing_alg_values_supported: Option<Vec<String>>,
 }
 
 /// Fetch Protected Resource Metadata: from the challenge's

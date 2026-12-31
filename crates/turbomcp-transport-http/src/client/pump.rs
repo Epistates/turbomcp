@@ -324,8 +324,8 @@ async fn pump_inner(
     let mut req = Some(req);
     let mut attempts = 0;
     let (resp, post_session) = loop {
-        let token = match &shared.bearer {
-            Some(source) => source.bearer().await,
+        let auth = match &shared.bearer {
+            Some(source) => source.authorize_request("POST", &shared.url).await,
             None => None,
         };
         // Never attach `Mcp-Session-Id` on stateless `2026-07-28`, `initialize`,
@@ -345,8 +345,8 @@ async fn pump_inner(
         } else {
             req.take().ok_or("HTTP request cannot be retried")?
         };
-        if let Some(token) = &token {
-            attempt = attempt.bearer_auth(token.as_str());
+        if let Some(auth) = &auth {
+            attempt = apply_request_auth(attempt, auth)?;
         }
         if let Some(sid) = &sent_session {
             attempt = attempt.header(headers::SESSION_ID, sid);
@@ -358,7 +358,11 @@ async fn pump_inner(
             // endpoint URL may carry a credential, so errors are shown without it.
             .map_err(|e| format!("request failed: {}", e.without_url()))?;
         let status = resp.status();
+        let resp_dpop_nonce = dpop_nonce(resp.headers());
         if status.is_success() {
+            if let (Some(source), Some(nonce)) = (&shared.bearer, resp_dpop_nonce.as_deref()) {
+                source.on_dpop_nonce(&shared.url, nonce).await;
+            }
             break (resp, sent_session);
         }
         let www_authenticate = www_authenticate(resp.headers());
@@ -418,10 +422,12 @@ async fn pump_inner(
             && let Some(source) = &shared.bearer
         {
             match source
-                .on_challenge(
+                .on_http_challenge(
                     status.as_u16(),
                     www_authenticate.as_deref(),
-                    token.as_deref().map(String::as_str),
+                    resp_dpop_nonce.as_deref(),
+                    &shared.url,
+                    auth.as_ref().map(|a| a.token.as_str()),
                 )
                 .await
             {
@@ -804,8 +810,8 @@ async fn pump_sse(
         tokio::time::sleep(backoff(resume_failures)).await;
         let mut auth_attempts = 0u8;
         response = loop {
-            let token = match &shared.bearer {
-                Some(source) => source.bearer().await,
+            let auth = match &shared.bearer {
+                Some(source) => source.authorize_request("GET", &shared.url).await,
                 None => None,
             };
             let mut get = shared
@@ -824,8 +830,8 @@ async fn pump_sse(
             if let Some(version) = version {
                 get = get.header(headers::PROTOCOL_VERSION, version);
             }
-            if let Some(token) = &token {
-                get = get.bearer_auth(token.as_str());
+            if let Some(auth) = &auth {
+                get = apply_request_auth(get, auth)?;
             }
             let resp = match tokio::time::timeout(shared.limits.header_timeout, get.send()).await {
                 Ok(Ok(resp)) => resp,
@@ -852,7 +858,11 @@ async fn pump_sse(
                 }
             };
             let status = resp.status();
+            let resp_dpop_nonce = dpop_nonce(resp.headers());
             if status.is_success() {
+                if let (Some(source), Some(nonce)) = (&shared.bearer, resp_dpop_nonce.as_deref()) {
+                    source.on_dpop_nonce(&shared.url, nonce).await;
+                }
                 break resp;
             }
             if status == reqwest::StatusCode::NOT_FOUND && stateful {
@@ -887,16 +897,18 @@ async fn pump_sse(
                 continue;
             }
             if matches!(status.as_u16(), 401 | 403)
-                && auth_attempts < 2
+                && auth_attempts < 3
                 && let Some(source) = &shared.bearer
             {
                 let challenge = www_authenticate(resp.headers());
                 if matches!(
                     source
-                        .on_challenge(
+                        .on_http_challenge(
                             status.as_u16(),
                             challenge.as_deref(),
-                            token.as_deref().map(String::as_str),
+                            resp_dpop_nonce.as_deref(),
+                            &shared.url,
+                            auth.as_ref().map(|a| a.token.as_str()),
                         )
                         .await,
                     Ok(true)
@@ -955,12 +967,18 @@ pub(super) async fn listen(shared: Arc<Shared>) {
         }
 
         // Kept, so a challenge can say which token it refused.
-        let token = match &shared.bearer {
-            Some(source) => source.bearer().await,
+        let auth = match &shared.bearer {
+            Some(source) => source.authorize_request("GET", &shared.url).await,
             None => None,
         };
-        if let Some(token) = &token {
-            req = req.bearer_auth(token.as_str());
+        if let Some(auth) = &auth {
+            match apply_request_auth(req, auth) {
+                Ok(authed) => req = authed,
+                Err(error) => {
+                    tracing::debug!(%error, "standalone sse stream: invalid authorization header");
+                    return;
+                }
+            }
         }
         let outcome = match tokio::time::timeout(shared.limits.header_timeout, req.send()).await {
             Ok(res) => res,
@@ -990,6 +1008,11 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                 tracing::debug!("standalone stream answered without an event stream; retrying");
             }
             Ok(resp) if resp.status().is_success() => {
+                if let (Some(source), Some(nonce)) =
+                    (&shared.bearer, dpop_nonce(resp.headers()).as_deref())
+                {
+                    source.on_dpop_nonce(&shared.url, nonce).await;
+                }
                 // The backoff resets once the stream delivers something: one
                 // that opens and ends at once is as good as a refusal.
                 let mut delivered = false;
@@ -1097,16 +1120,19 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                     && let Some(source) = &shared.bearer
                 {
                     let challenge = www_authenticate(resp.headers());
+                    let resp_dpop_nonce = dpop_nonce(resp.headers());
                     match source
-                        .on_challenge(
+                        .on_http_challenge(
                             status.as_u16(),
                             challenge.as_deref(),
-                            token.as_deref().map(String::as_str),
+                            resp_dpop_nonce.as_deref(),
+                            &shared.url,
+                            auth.as_ref().map(|a| a.token.as_str()),
                         )
                         .await
                     {
-                        Ok(true) if refusals == 0 => {
-                            refusals = 1;
+                        Ok(true) if refusals < 2 => {
+                            refusals = refusals.saturating_add(1);
                             continue;
                         }
                         Ok(_) => {}

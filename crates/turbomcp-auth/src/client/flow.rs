@@ -26,11 +26,12 @@ use super::discovery::{
     discover_authorization_server_with_policy, discover_protected_resource_with_options,
     require_secure_url, same_issuer, same_origin,
 };
+use super::dpop::{DpopClientState, DpopMode, DpopSigner};
 use super::registration::{ClientCredentials, RegistrationStrategy};
 use super::store::{CredentialStore, MemoryCredentialStore};
 use super::token_endpoint::{
-    ClientAssertionSigner, ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form,
-    random_urlsafe,
+    ClientAssertionSigner, ClientAuthMethod, DpopRequestContext, TokenEndpointAuth, TokenResponse,
+    post_form_with_dpop, random_urlsafe,
 };
 use super::{OAuthClientError, TokenSet};
 
@@ -237,6 +238,12 @@ pub struct OAuthClient {
     auth_method: Option<ClientAuthMethod>,
     /// The signer `private_key_jwt` produces client assertions with.
     assertion_signer: Option<Arc<dyn ClientAssertionSigner>>,
+    /// DPoP mode, optional caller-supplied signer, per-issuer ephemeral keys,
+    /// and origin-keyed AS nonce cache (RFC 9449).
+    dpop: DpopClientState,
+    /// Whether `begin` appends RFC 9449 §10 `dpop_jkt` to the authorization
+    /// request URL when DPoP is active.
+    dpop_code_binding: bool,
     /// In-process per-issuer refresh serialization so concurrent tasks sharing
     /// an `OAuthClient` never redeem a rotating refresh token twice, even when
     /// using a custom `CredentialStore` whose `refresh_guard` is the no-op default.
@@ -341,6 +348,8 @@ impl OAuthClient {
             metadata_404_fallback: false,
             auth_method: None,
             assertion_signer: None,
+            dpop: DpopClientState::default(),
+            dpop_code_binding: false,
             refresh_locks: parking_lot::Mutex::new(BTreeMap::new()),
         })
     }
@@ -462,6 +471,45 @@ impl OAuthClient {
         self.assertion_signer = Some(signer);
         self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
         self
+    }
+
+    /// Control when this client enables DPoP sender-constraining (default:
+    /// [`DpopMode::Auto`]).
+    #[must_use]
+    pub fn with_dpop_mode(mut self, mode: DpopMode) -> Self {
+        self.dpop = self.dpop.with_mode(mode);
+        self
+    }
+
+    /// Supply a persistent or externally backed [`DpopSigner`] (for example, a
+    /// reloaded [`DpopKey`](super::DpopKey) or a KMS/HSM signer) instead of an
+    /// ephemeral in-memory key pair.
+    #[must_use]
+    pub fn with_dpop_signer(mut self, signer: Arc<dyn DpopSigner>) -> Self {
+        self.dpop = self.dpop.with_signer(signer);
+        self
+    }
+
+    /// Include RFC 9449 §10 `dpop_jkt` on authorization requests when DPoP is
+    /// active for the discovered server (default: `false`).
+    #[must_use]
+    pub fn with_dpop_code_binding(mut self, bind: bool) -> Self {
+        self.dpop_code_binding = bind;
+        self
+    }
+
+    /// Resolve the active [`DpopSigner`] for `discovered`, if DPoP applies
+    /// under this client's configured [`DpopMode`] and server metadata.
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Discovery`] or [`OAuthClientError::TokenExchange`]
+    /// if DPoP is required/configured with an incompatible algorithm or key
+    /// generation fails.
+    pub fn dpop_signer_for(
+        &self,
+        discovered: &Discovered,
+    ) -> Result<Option<Arc<dyn DpopSigner>>, OAuthClientError> {
+        self.dpop.resolve_signer(discovered)
     }
 
     fn check_expected_issuer(&self, discovered_issuer: &str) -> Result<(), OAuthClientError> {
@@ -790,6 +838,13 @@ impl OAuthClient {
         let state = random_urlsafe(24)?;
         let mut authorize_url = url::Url::parse(&discovered.server.authorization_endpoint)
             .map_err(|e| OAuthClientError::Discovery(format!("authorization_endpoint: {e}")))?;
+        let dpop_jkt = if self.dpop_code_binding {
+            self.dpop
+                .resolve_signer(discovered)?
+                .map(|signer| signer.thumbprint())
+        } else {
+            None
+        };
         {
             let mut q = authorize_url.query_pairs_mut();
             q.append_pair("response_type", "code")
@@ -799,6 +854,9 @@ impl OAuthClient {
                 .append_pair("code_challenge_method", "S256")
                 .append_pair("state", &state)
                 .append_pair("resource", &discovered.resource.resource);
+            if let Some(jkt) = &dpop_jkt {
+                q.append_pair("dpop_jkt", jkt);
+            }
             if !scopes.is_empty() {
                 q.append_pair("scope", &scopes.join(" "));
             }
@@ -968,6 +1026,12 @@ impl OAuthClient {
             pending.redirect_uri.as_str()
         };
         require_secure_url(effective_redirect_uri, "the redirect URI")?;
+        let dpop_signer = self.dpop.resolve_signer(discovered)?;
+        let dpop_jkt = dpop_signer.as_ref().map(|signer| signer.thumbprint());
+        let dpop_ctx = dpop_signer.as_deref().map(|signer| DpopRequestContext {
+            signer,
+            nonces: self.dpop.nonces(),
+        });
         let auth = self.token_auth(&discovered.server, credentials)?;
         let form = vec![
             ("grant_type", "authorization_code"),
@@ -976,7 +1040,7 @@ impl OAuthClient {
             ("code_verifier", pending.pkce_verifier.as_str()),
             ("resource", discovered.resource.resource.as_str()),
         ];
-        let token = post_form::<TokenResponse>(
+        let token = post_form_with_dpop::<TokenResponse>(
             &self.http,
             &self.network,
             &discovered.server.token_endpoint,
@@ -984,13 +1048,18 @@ impl OAuthClient {
             credentials,
             auth,
             form,
+            dpop_ctx,
         )
         .await;
         let token = self
             .unless_client_rejected(token, &discovered.server.issuer)
             .await?;
 
-        let tokens = token.into_token_set(&pending.scopes)?;
+        let tokens = token.into_token_set_for_dpop(
+            &pending.scopes,
+            dpop_jkt.as_deref(),
+            self.dpop.is_required(discovered),
+        )?;
         self.save_tokens(discovered, &tokens).await?;
         Ok(tokens)
     }
@@ -1102,13 +1171,19 @@ impl OAuthClient {
                 .validate_url(endpoint)
                 .map_err(OAuthClientError::Discovery)?;
         }
+        let dpop_signer = self.dpop.resolve_signer(discovered)?;
+        let dpop_jkt = dpop_signer.as_ref().map(|signer| signer.thumbprint());
+        let dpop_ctx = dpop_signer.as_deref().map(|signer| DpopRequestContext {
+            signer,
+            nonces: self.dpop.nonces(),
+        });
         let auth = self.token_auth(&discovered.server, credentials)?;
         let form = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
             ("resource", discovered.resource.resource.as_str()),
         ];
-        let token = post_form::<TokenResponse>(
+        let token = post_form_with_dpop::<TokenResponse>(
             &self.http,
             &self.network,
             &discovered.server.token_endpoint,
@@ -1116,6 +1191,7 @@ impl OAuthClient {
             credentials,
             auth,
             form,
+            dpop_ctx,
         )
         .await;
         let token = self
@@ -1129,7 +1205,11 @@ impl OAuthClient {
             let _ = self.store.refresh_rejected(issuer, &self.resource).await;
         }
         let token = token?;
-        let mut rotated = token.into_token_set(&tokens.scopes)?;
+        let mut rotated = token.into_token_set_for_dpop(
+            &tokens.scopes,
+            dpop_jkt.as_deref(),
+            self.dpop.is_required(discovered),
+        )?;
         // An AS that doesn't rotate the refresh token keeps the old one live.
         if rotated.refresh_token.is_none() {
             rotated.refresh_token = tokens.refresh_token.clone();
@@ -1201,6 +1281,7 @@ mod tests {
             refresh_token: Some("rt-super-secret".to_owned().into()),
             expires_at_epoch_secs: Some(42),
             scopes: vec!["files:read".into()],
+            dpop_jkt: None,
         };
         let dbg = format!("{tokens:?}");
         assert!(!dbg.contains("super-secret"), "token leaked: {dbg}");

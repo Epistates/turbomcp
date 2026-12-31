@@ -91,6 +91,102 @@ pub fn parse_bearer_challenges<'a>(
     lines.into_iter().find_map(parse_bearer_challenge)
 }
 
+/// A parsed `DPoP` challenge from a `WWW-Authenticate` header (RFC 9449 §7.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DpopChallenge {
+    /// `resource_metadata` — URL of the RFC 9728 document.
+    pub resource_metadata: Option<String>,
+    /// `scope` — space-delimited scopes required for the current operation.
+    pub scope: Option<String>,
+    /// `error` — e.g. `use_dpop_nonce`, `invalid_dpop_proof`, `insufficient_scope`.
+    pub error: Option<String>,
+    /// `error_description` — human-readable detail.
+    pub error_description: Option<String>,
+    /// `algs` — space-delimited JWS algorithms accepted by the resource server.
+    pub algs: Vec<String>,
+}
+
+impl DpopChallenge {
+    /// Whether this is a `use_dpop_nonce` challenge (RFC 9449 §9).
+    #[must_use]
+    pub fn is_use_dpop_nonce(&self) -> bool {
+        self.error.as_deref() == Some("use_dpop_nonce")
+    }
+
+    /// Whether this is a runtime `insufficient_scope` (step-up) challenge.
+    #[must_use]
+    pub fn is_insufficient_scope(&self) -> bool {
+        self.error.as_deref() == Some("insufficient_scope")
+    }
+
+    /// The challenged scopes as a list.
+    #[must_use]
+    pub fn scopes(&self) -> Vec<String> {
+        self.scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Project the shared challenge fields into a [`BearerChallenge`] so
+    /// discovery and scope selection handle `DPoP`-only challenges uniformly.
+    #[must_use]
+    pub fn as_bearer_challenge(&self) -> BearerChallenge {
+        BearerChallenge {
+            resource_metadata: self.resource_metadata.clone(),
+            scope: self.scope.clone(),
+            error: self.error.clone(),
+            error_description: self.error_description.clone(),
+        }
+    }
+}
+
+/// Parse the `DPoP` challenge out of a `WWW-Authenticate` header value.
+/// Returns `None` when no `DPoP` challenge is present.
+#[must_use]
+pub fn parse_dpop_challenge(header: &str) -> Option<DpopChallenge> {
+    let mut rest = header;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        if rest.is_empty() {
+            return None;
+        }
+        let scheme_end = rest.find([' ', '\t', ',']).unwrap_or(rest.len());
+        let scheme = &rest[..scheme_end];
+        let (params, remaining) = parse_auth_params(&rest[scheme_end..]);
+        if scheme.eq_ignore_ascii_case("dpop") {
+            let mut challenge = DpopChallenge::default();
+            for (name, value) in params {
+                match name.to_ascii_lowercase().as_str() {
+                    "resource_metadata" => challenge.resource_metadata = Some(value),
+                    "scope" => challenge.scope = Some(value),
+                    "error" => challenge.error = Some(value),
+                    "error_description" => challenge.error_description = Some(value),
+                    "algs" => {
+                        challenge.algs =
+                            value.split_ascii_whitespace().map(str::to_owned).collect();
+                    }
+                    _ => {}
+                }
+            }
+            return Some(challenge);
+        }
+        rest = remaining;
+    }
+}
+
+/// Parse every `WWW-Authenticate` line of a response together for a `DPoP`
+/// challenge.
+#[must_use]
+pub fn parse_dpop_challenges<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Option<DpopChallenge> {
+    lines.into_iter().find_map(parse_dpop_challenge)
+}
+
 /// RFC 9110 §5.6.2 `tchar`.
 fn is_tchar(c: char) -> bool {
     c.is_ascii_alphanumeric()
@@ -252,5 +348,36 @@ mod tests {
     fn quoted_string_escapes() {
         let c = parse_bearer_challenge(r#"Bearer error_description="say \"hi\" now""#).unwrap();
         assert_eq!(c.error_description.as_deref(), Some(r#"say "hi" now"#));
+    }
+
+    #[test]
+    fn parses_dpop_challenges_without_affecting_bearer() {
+        assert_eq!(parse_dpop_challenge("DPoP"), Some(DpopChallenge::default()));
+        assert!(
+            parse_bearer_challenge("DPoP resource_metadata=\"https://m.example/prm\"").is_none()
+        );
+
+        let d = parse_dpop_challenge(
+            "Bearer realm=\"ignored\", DPoP error=\"use_dpop_nonce\", algs=\"ES256 PS256\", resource_metadata=\"https://m.example/prm\"",
+        )
+        .unwrap();
+        assert!(d.is_use_dpop_nonce());
+        assert!(!d.is_insufficient_scope());
+        assert_eq!(d.algs, vec!["ES256", "PS256"]);
+        assert_eq!(
+            d.resource_metadata.as_deref(),
+            Some("https://m.example/prm")
+        );
+
+        let step = parse_dpop_challenges([
+            "Basic realm=\"x\"",
+            "dpop error=\"insufficient_scope\", scope=\"files:read files:write\"",
+        ])
+        .unwrap();
+        assert!(step.is_insufficient_scope());
+        assert_eq!(step.scopes(), vec!["files:read", "files:write"]);
+        let as_bearer = step.as_bearer_challenge();
+        assert!(as_bearer.is_insufficient_scope());
+        assert_eq!(as_bearer.scopes(), vec!["files:read", "files:write"]);
     }
 }

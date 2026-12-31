@@ -38,11 +38,12 @@ use super::challenge::BearerChallenge;
 use super::discovery::{
     AuthorizationServerMetadata, discover_with_policy, require_issuer_url, same_issuer,
 };
+use super::dpop::{DpopClientState, DpopMode, DpopSigner};
 use super::flow::Discovered;
 use super::registration::ClientCredentials;
 use super::token_endpoint::{
-    ClientAssertionSigner, ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form,
-    require_grant,
+    ClientAssertionSigner, ClientAuthMethod, DpopRequestContext, TokenEndpointAuth, TokenResponse,
+    post_form_with_dpop, require_grant,
 };
 
 /// The extension's identifier, declared in the client's capabilities.
@@ -324,6 +325,7 @@ pub struct EnterpriseAuthorization {
     network: crate::NetworkPolicy,
     auth_method: Option<ClientAuthMethod>,
     assertion_signer: Option<Arc<dyn ClientAssertionSigner>>,
+    dpop: DpopClientState,
     require_grant_profile: bool,
 }
 
@@ -396,6 +398,7 @@ impl EnterpriseAuthorization {
             network,
             auth_method: None,
             assertion_signer: None,
+            dpop: DpopClientState::default(),
             require_grant_profile: true,
         })
     }
@@ -437,6 +440,36 @@ impl EnterpriseAuthorization {
         self.assertion_signer = Some(signer);
         self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
         self
+    }
+
+    /// Control when this flow enables DPoP sender-constraining against the
+    /// resource authorization server (default: [`DpopMode::Auto`]).
+    #[must_use]
+    pub fn with_dpop_mode(mut self, mode: DpopMode) -> Self {
+        self.dpop = self.dpop.with_mode(mode);
+        self
+    }
+
+    /// Supply a persistent or externally backed [`DpopSigner`] for redeeming
+    /// ID-JAGs at the resource authorization server.
+    #[must_use]
+    pub fn with_dpop_signer(mut self, signer: Arc<dyn DpopSigner>) -> Self {
+        self.dpop = self.dpop.with_signer(signer);
+        self
+    }
+
+    /// Resolve the active [`DpopSigner`] for `discovered`, if DPoP applies
+    /// under this flow's configured [`DpopMode`] and server metadata.
+    ///
+    /// # Errors
+    /// [`OAuthClientError::Discovery`] or [`OAuthClientError::TokenExchange`]
+    /// if DPoP is required/configured with an incompatible algorithm or key
+    /// generation fails.
+    pub fn dpop_signer_for(
+        &self,
+        discovered: &Discovered,
+    ) -> Result<Option<Arc<dyn DpopSigner>>, OAuthClientError> {
+        self.dpop.resolve_signer(discovered)
     }
 
     fn check_issuer(&self, discovered: &Discovered) -> Result<(), OAuthClientError> {
@@ -608,6 +641,7 @@ impl EnterpriseAuthorization {
                 &self.idp.credentials,
                 auth,
                 form,
+                None,
             )
             .await?;
         validate_id_jag_response(
@@ -679,6 +713,12 @@ impl EnterpriseAuthorization {
         if !id_jag.carries_resource {
             form.push(("resource", discovered.resource.resource.as_str()));
         }
+        let dpop_signer = self.dpop.resolve_signer(discovered)?;
+        let dpop_jkt = dpop_signer.as_ref().map(|signer| signer.thumbprint());
+        let dpop_ctx = dpop_signer.as_deref().map(|signer| DpopRequestContext {
+            signer,
+            nonces: self.dpop.nonces(),
+        });
         let auth = self.token_auth(discovered)?;
         let response: ResourceAsTokenResponse = self
             .post_form(
@@ -687,12 +727,15 @@ impl EnterpriseAuthorization {
                 &self.credentials,
                 auth,
                 form,
+                dpop_ctx,
             )
             .await?;
         validate_resource_as_response(
             response,
             &discovered.resource.resource,
             id_jag.scopes.as_deref().unwrap_or_default(),
+            dpop_jkt.as_deref(),
+            self.dpop.is_required(discovered),
         )
     }
 
@@ -742,8 +785,9 @@ impl EnterpriseAuthorization {
         credentials: &ClientCredentials,
         auth: TokenEndpointAuth<'_>,
         form: Vec<(&str, &str)>,
+        dpop: Option<DpopRequestContext<'_>>,
     ) -> Result<T, OAuthClientError> {
-        post_form(
+        post_form_with_dpop(
             &self.http,
             &self.network,
             endpoint,
@@ -751,6 +795,7 @@ impl EnterpriseAuthorization {
             credentials,
             auth,
             form,
+            dpop,
         )
         .await
     }
@@ -1005,6 +1050,8 @@ fn validate_resource_as_response(
     response: ResourceAsTokenResponse,
     expected_resource: &str,
     fallback_scopes: &[String],
+    dpop_jkt: Option<&str>,
+    dpop_required: bool,
 ) -> Result<TokenSet, OAuthClientError> {
     let invalid = |msg: &str| OAuthClientError::TokenExchange(msg.to_owned());
 
@@ -1049,7 +1096,7 @@ fn validate_resource_as_response(
         expires_in: response.expires_in,
         scope: response.scope,
     };
-    token_response.into_token_set(fallback_scopes)
+    token_response.into_token_set_for_dpop(fallback_scopes, dpop_jkt, dpop_required)
 }
 
 fn parse_scope(scope: &str) -> Option<HashSet<&str>> {

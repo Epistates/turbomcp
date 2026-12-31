@@ -281,6 +281,7 @@ mod tests {
                     refresh_token: Some("rt-super-secret".to_owned().into()),
                     expires_at_epoch_secs: None,
                     scopes: vec!["mcp:read".into()],
+                    dpop_jkt: None,
                 },
             )
             .await

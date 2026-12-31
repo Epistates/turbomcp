@@ -21,6 +21,7 @@ use turbomcp_core::{InvalidFrame, JsonRpcMessage};
 use turbomcp_service::Transport;
 
 use crate::bearer::{BearerSource, cleartext_remote_uri};
+use crate::headers;
 use crate::ws_link::{Frame, Keepalive, Link, Read, WsError};
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -322,11 +323,25 @@ async fn attach_bearer(
     let Some(source) = source else {
         return Ok(());
     };
-    if let Some(token) = source.bearer().await {
-        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+    let uri = request.uri().to_string();
+    let http_url = if let Some(rest) = uri.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = uri.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        uri
+    };
+    if let Some(auth) = source.authorize_request("GET", &http_url).await {
+        let mut value = HeaderValue::from_str(auth.authorization.as_str())
             .map_err(|e| WsError::Socket(Box::new(e)))?;
         value.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, value);
+        if let Some(proof) = auth.dpop_proof {
+            let mut dpop =
+                HeaderValue::from_str(proof.as_str()).map_err(|e| WsError::Socket(Box::new(e)))?;
+            dpop.set_sensitive(true);
+            request.headers_mut().insert(headers::DPOP, dpop);
+        }
     }
     Ok(())
 }

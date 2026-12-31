@@ -40,7 +40,7 @@ use turbomcp_protocol::methods::{notification, request};
 use turbomcp_service::spi::mcp_headers;
 use turbomcp_service::{HttpFailure, ParamHeaders, Transport, TransportFailure, WireVersion};
 
-use crate::bearer::{BearerSource, Zeroizing, cleartext_remote};
+use crate::bearer::{BearerSource, RequestAuthorization, Zeroizing, cleartext_remote};
 use crate::headers;
 
 mod server_card;
@@ -458,14 +458,18 @@ impl Shared {
         self.posts.lock().remove(id);
     }
 
-    /// Attach `Authorization: Bearer …` when a token is available.
-    async fn authorize(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// Attach `Authorization` (and optional `DPoP` proof) when available.
+    async fn authorize(
+        &self,
+        method: &str,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, String> {
         match &self.bearer {
-            Some(source) => match source.bearer().await {
-                Some(token) => req.bearer_auth(token.as_str()),
-                None => req,
+            Some(source) => match source.authorize_request(method, &self.url).await {
+                Some(auth) => apply_request_auth(req, &auth),
+                None => Ok(req),
             },
-            None => req,
+            None => Ok(req),
         }
     }
 }
@@ -1000,6 +1004,33 @@ impl HttpClientTransport {
     }
 }
 
+/// Read the `DPoP-Nonce` header value from a response, if valid UTF-8.
+fn dpop_nonce(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(&headers::DPOP_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Apply `Authorization` and optional `DPoP` headers to `req`, marking both
+/// sensitive so they are scrubbed from debug/tracing output.
+fn apply_request_auth(
+    mut req: reqwest::RequestBuilder,
+    auth: &RequestAuthorization,
+) -> Result<reqwest::RequestBuilder, String> {
+    let mut auth_value = reqwest::header::HeaderValue::from_str(auth.authorization.as_str())
+        .map_err(|_| "invalid Authorization header value".to_owned())?;
+    auth_value.set_sensitive(true);
+    req = req.header(reqwest::header::AUTHORIZATION, auth_value);
+    if let Some(proof) = &auth.dpop_proof {
+        let mut dpop_value = reqwest::header::HeaderValue::from_str(proof.as_str())
+            .map_err(|_| "invalid DPoP proof header value".to_owned())?;
+        dpop_value.set_sensitive(true);
+        req = req.header(headers::DPOP, dpop_value);
+    }
+    Ok(req)
+}
+
 /// Every `WWW-Authenticate` line of a response as one value, joined with
 /// `", "` as RFC 9110 combines a repeated header: a server may send `Basic`
 /// on one line and `Bearer` on the next, and reading only the first missed
@@ -1319,21 +1350,64 @@ impl Transport for HttpClientTransport {
             None
         };
         if let Some(sid) = sid {
-            let mut req = self
-                .shared
-                .http
-                .delete(&self.shared.url)
-                .header(headers::SESSION_ID, sid)
-                .timeout(Duration::from_secs(5));
-            // "the client MUST include the `MCP-Protocol-Version` header on all
-            // subsequent requests" — a strict server refuses the DELETE
-            // without it, and the session outlives the client.
-            if let Some(version) = version {
-                req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
+            // Authenticated too: on a server that requires a bearer or DPoP
+            // token, an unauthenticated DELETE is a 401 and the session leaks.
+            // Retry once if the server responds with a fresh `DPoP-Nonce`.
+            for attempt in 0..2u8 {
+                let mut req = self
+                    .shared
+                    .http
+                    .delete(&self.shared.url)
+                    .header(headers::SESSION_ID, sid.as_str())
+                    .timeout(Duration::from_secs(5));
+                if let Some(version) = &version {
+                    req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
+                }
+                let auth = match &self.shared.bearer {
+                    Some(source) => source.authorize_request("DELETE", &self.shared.url).await,
+                    None => None,
+                };
+                if let Some(auth) = &auth {
+                    match apply_request_auth(req, auth) {
+                        Ok(authed) => req = authed,
+                        Err(_) => break,
+                    }
+                }
+                let Ok(resp) = req.send().await else {
+                    break;
+                };
+                let status = resp.status();
+                let resp_nonce = dpop_nonce(resp.headers());
+                if status.is_success() {
+                    if let (Some(source), Some(nonce)) =
+                        (&self.shared.bearer, resp_nonce.as_deref())
+                    {
+                        source.on_dpop_nonce(&self.shared.url, nonce).await;
+                    }
+                    break;
+                }
+                if attempt == 0
+                    && status.as_u16() == 401
+                    && let Some(source) = &self.shared.bearer
+                {
+                    let challenge = www_authenticate(resp.headers());
+                    if matches!(
+                        source
+                            .on_http_challenge(
+                                status.as_u16(),
+                                challenge.as_deref(),
+                                resp_nonce.as_deref(),
+                                &self.shared.url,
+                                auth.as_ref().map(|a| a.token.as_str()),
+                            )
+                            .await,
+                        Ok(true)
+                    ) {
+                        continue;
+                    }
+                }
+                break;
             }
-            // Authenticated too: on a server that requires a bearer, an
-            // unauthenticated DELETE is a 401 and the session leaks.
-            let _ = self.shared.authorize(req).await.send().await;
         }
         Ok(())
     }

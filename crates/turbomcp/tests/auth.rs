@@ -7,6 +7,9 @@ mod support;
 #[path = "auth/client_oauth_facade.rs"]
 mod client_oauth_facade;
 #[cfg(all(feature = "auth", feature = "http", feature = "client-oauth"))]
+#[path = "auth/dpop_session.rs"]
+mod dpop_session;
+#[cfg(all(feature = "auth", feature = "http", feature = "client-oauth"))]
 #[path = "auth/enterprise_session.rs"]
 mod enterprise_session;
 #[cfg(all(feature = "auth", feature = "http", feature = "client-oauth"))]

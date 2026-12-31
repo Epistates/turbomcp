@@ -3,6 +3,61 @@
 
 pub use zeroize::Zeroizing;
 
+/// Outbound HTTP authorization material produced by [`BearerSource::authorize_request`]:
+/// either a plain `Bearer` header or a sender-constrained `DPoP` header paired
+/// with its fresh proof JWT (RFC 9449).
+///
+/// `Debug` is redacted: neither the token nor the proof is ever rendered.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct RequestAuthorization {
+    /// Complete `Authorization` header value (e.g. `Bearer <tok>` or `DPoP <tok>`).
+    pub authorization: Zeroizing<String>,
+    /// Raw access token value (passed back as `rejected` on `401`/`403`).
+    pub token: Zeroizing<String>,
+    /// Fresh RFC 9449 `DPoP` proof JWT when using the `DPoP` scheme.
+    pub dpop_proof: Option<Zeroizing<String>>,
+}
+
+impl RequestAuthorization {
+    /// Build an RFC 6750 `Bearer` authorization header for `token`.
+    #[must_use]
+    pub fn bearer(token: Zeroizing<String>) -> Self {
+        let authorization = Zeroizing::new(format!("Bearer {}", token.as_str()));
+        Self {
+            authorization,
+            token,
+            dpop_proof: None,
+        }
+    }
+
+    /// Build an RFC 9449 `DPoP` authorization header for `token` paired with
+    /// its fresh `DPoP` proof JWT.
+    #[must_use]
+    pub fn dpop(token: Zeroizing<String>, proof: Zeroizing<String>) -> Self {
+        let authorization = Zeroizing::new(format!("DPoP {}", token.as_str()));
+        Self {
+            authorization,
+            token,
+            dpop_proof: Some(proof),
+        }
+    }
+}
+
+impl std::fmt::Debug for RequestAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = self
+            .authorization
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("");
+        f.debug_struct("RequestAuthorization")
+            .field("scheme", &scheme)
+            .field("has_dpop_proof", &self.dpop_proof.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Supplies the bearer token for each outbound request or WebSocket upgrade.
 ///
 /// Consulted per request rather than captured once, because that is what OAuth
@@ -28,6 +83,35 @@ pub trait BearerSource: Send + Sync + 'static {
         _rejected: Option<&str>,
     ) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// Build the outbound `Authorization` header (and optional `DPoP` proof)
+    /// for one HTTP request (`method`, `url`). The default delegates to
+    /// [`bearer`](Self::bearer) with the `Bearer` scheme.
+    async fn authorize_request(&self, _method: &str, _url: &str) -> Option<RequestAuthorization> {
+        self.bearer().await.map(RequestAuthorization::bearer)
+    }
+
+    /// Record a `DPoP-Nonce` header observed on a response from `url`
+    /// (RFC 9449 §9). The default is a no-op.
+    async fn on_dpop_nonce(&self, _url: &str, _nonce: &str) {}
+
+    /// Handle an HTTP `401`/`403` authorization rejection with full context,
+    /// including any `DPoP-Nonce` header and the target request `url`.
+    /// The default records the nonce (if present) and delegates to
+    /// [`on_challenge`](Self::on_challenge).
+    async fn on_http_challenge(
+        &self,
+        status: u16,
+        www_authenticate: Option<&str>,
+        dpop_nonce: Option<&str>,
+        url: &str,
+        rejected: Option<&str>,
+    ) -> Result<bool, String> {
+        if let Some(nonce) = dpop_nonce {
+            self.on_dpop_nonce(url, nonce).await;
+        }
+        self.on_challenge(status, www_authenticate, rejected).await
     }
 }
 

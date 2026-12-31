@@ -26,8 +26,8 @@ const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_conformance-client");
 const EXTENSIONS_VERSION: &str = "extensions";
 
 /// Minimum passing checks for `--suite extensions` (client credentials basic +
-/// jwt, enterprise-managed-authorization, and wif-jwt-bearer).
-const MIN_PASSING_EXTENSIONS: usize = 40;
+/// jwt, enterprise-managed-authorization, wif-jwt-bearer, dpop, and dpop-nonce).
+const MIN_PASSING_EXTENSIONS: usize = 48;
 
 fn baseline_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("conformance-baseline-client.json")

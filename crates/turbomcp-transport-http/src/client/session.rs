@@ -122,8 +122,8 @@ pub(super) async fn reinitialize(
     let body = serde_json::to_string(handshake).map_err(|e| format!("encode failed: {e}"))?;
     let mut attempts = 0u8;
     let resp = loop {
-        let token = match &shared.bearer {
-            Some(source) => source.bearer().await,
+        let auth = match &shared.bearer {
+            Some(source) => source.authorize_request("POST", &shared.url).await,
             None => None,
         };
         let mut req = shared
@@ -133,28 +133,34 @@ pub(super) async fn reinitialize(
             .header(CONTENT_TYPE, "application/json")
             .timeout(shared.limits.body_timeout)
             .body(body.clone());
-        if let Some(token) = &token {
-            req = req.bearer_auth(token.as_str());
+        if let Some(auth) = &auth {
+            req = apply_request_auth(req, auth)?;
         }
         let resp = req
             .send()
             .await
             .map_err(|e| format!("re-initialize failed: {}", e.without_url()))?;
         let status = resp.status();
+        let resp_nonce = dpop_nonce(resp.headers());
         if status.is_success() {
+            if let (Some(source), Some(nonce)) = (&shared.bearer, resp_nonce.as_deref()) {
+                source.on_dpop_nonce(&shared.url, nonce).await;
+            }
             break resp;
         }
         if matches!(status.as_u16(), 401 | 403)
-            && attempts < 2
+            && attempts < 3
             && let Some(source) = &shared.bearer
         {
             let challenge = www_authenticate(resp.headers());
             if matches!(
                 source
-                    .on_challenge(
+                    .on_http_challenge(
                         status.as_u16(),
                         challenge.as_deref(),
-                        token.as_deref().map(String::as_str),
+                        resp_nonce.as_deref(),
+                        &shared.url,
+                        auth.as_ref().map(|a| a.token.as_str()),
                     )
                     .await,
                 Ok(true)
@@ -215,31 +221,60 @@ pub(super) async fn reinitialize(
         turbomcp_core::JsonRpcNotification::new(notification::INITIALIZED, None),
     ))
     .map_err(|e| format!("encode failed: {e}"))?;
-    let mut req = shared
-        .http
-        .post(&shared.url)
-        .header(ACCEPT, "application/json, text/event-stream")
-        .header(CONTENT_TYPE, "application/json")
-        .header(headers::SESSION_ID, sid.as_str())
-        .timeout(shared.limits.body_timeout)
-        .body(initialized);
-    if let Some(version) = shared.version.get() {
-        req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
-    }
-    if let Some(source) = &shared.bearer
-        && let Some(token) = source.bearer().await
-    {
-        req = req.bearer_auth(token.as_str());
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("initialized notification failed: {}", e.without_url()))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "initialized notification answered {}",
-            resp.status()
-        ));
+    let mut init_attempts = 0u8;
+    loop {
+        let mut req = shared
+            .http
+            .post(&shared.url)
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json")
+            .header(headers::SESSION_ID, sid.as_str())
+            .timeout(shared.limits.body_timeout)
+            .body(initialized.clone());
+        if let Some(version) = shared.version.get() {
+            req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
+        }
+        let auth = match &shared.bearer {
+            Some(source) => source.authorize_request("POST", &shared.url).await,
+            None => None,
+        };
+        if let Some(auth) = &auth {
+            req = apply_request_auth(req, auth)?;
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("initialized notification failed: {}", e.without_url()))?;
+        let status = resp.status();
+        let resp_nonce = dpop_nonce(resp.headers());
+        if status.is_success() {
+            if let (Some(source), Some(nonce)) = (&shared.bearer, resp_nonce.as_deref()) {
+                source.on_dpop_nonce(&shared.url, nonce).await;
+            }
+            break;
+        }
+        if matches!(status.as_u16(), 401 | 403)
+            && init_attempts < 1
+            && let Some(source) = &shared.bearer
+        {
+            let challenge = www_authenticate(resp.headers());
+            if matches!(
+                source
+                    .on_http_challenge(
+                        status.as_u16(),
+                        challenge.as_deref(),
+                        resp_nonce.as_deref(),
+                        &shared.url,
+                        auth.as_ref().map(|a| a.token.as_str()),
+                    )
+                    .await,
+                Ok(true)
+            ) {
+                init_attempts += 1;
+                continue;
+            }
+        }
+        return Err(format!("initialized notification answered {status}"));
     }
     *shared.session.lock() = Some(sid.clone());
     shared
@@ -282,9 +317,17 @@ async fn restore(shared: &Shared, sid: &str, replay: Vec<JsonRpcMessage>) {
         if let Some(version) = shared.version.get() {
             req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
         }
-        let req = shared.authorize(req).await;
+        let Ok(req) = shared.authorize("POST", req).await else {
+            continue;
+        };
         match tokio::time::timeout(shared.limits.header_timeout, req.send()).await {
             Ok(Ok(resp)) => {
+                if resp.status().is_success()
+                    && let (Some(source), Some(nonce)) =
+                        (&shared.bearer, dpop_nonce(resp.headers()).as_deref())
+                {
+                    source.on_dpop_nonce(&shared.url, nonce).await;
+                }
                 let _ = bounded_body(resp, &shared.limits).await;
             }
             Ok(Err(e)) => {

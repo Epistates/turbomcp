@@ -23,3 +23,7 @@ pub const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
 /// The `Mcp-Param-{name}` prefix for `x-mcp-header` tool arguments, lowercase
 /// as HTTP/2 carries header names.
 pub const MCP_PARAM_PREFIX: &str = "mcp-param-";
+/// `DPoP`: RFC 9449 proof-of-possession JWT header.
+pub const DPOP: HeaderName = HeaderName::from_static("dpop");
+/// `DPoP-Nonce`: RFC 9449 server-supplied nonce header.
+pub const DPOP_NONCE: HeaderName = HeaderName::from_static("dpop-nonce");

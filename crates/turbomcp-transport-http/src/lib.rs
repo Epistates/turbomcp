@@ -131,7 +131,7 @@ mod bearer;
     docsrs,
     doc(cfg(any(feature = "http-client", feature = "websocket-client")))
 )]
-pub use bearer::{BearerSource, Zeroizing};
+pub use bearer::{BearerSource, RequestAuthorization, Zeroizing};
 
 #[cfg(any(feature = "websocket-server", feature = "websocket-client"))]
 mod ws_link;
