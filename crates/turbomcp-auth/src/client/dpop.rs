@@ -495,7 +495,7 @@ pub fn access_token_hash(access_token: &str) -> String {
 }
 
 /// Validate a `DPoP-Nonce` header value: non-empty, bounded to
-/// [`MAX_NONCE_LEN`] bytes, printable ASCII only (no control chars, CR/LF,
+/// 4096 bytes, printable ASCII only (no control chars, CR/LF,
 /// NUL, or non-ASCII).
 #[must_use]
 pub fn validate_dpop_nonce(nonce: &str) -> bool {
@@ -589,7 +589,7 @@ pub async fn sign_dpop_proof(
 }
 
 /// Thread-safe, origin-keyed cache of server-supplied `DPoP-Nonce` values
-/// (RFC 9449 §8 and §9), bounded to [`MAX_NONCE_ORIGINS`] distinct origins.
+/// (RFC 9449 §8 and §9), bounded to 64 distinct origins.
 /// `Debug` prints only the entry count, never nonce values.
 #[derive(Clone, Default)]
 pub struct DpopNonceStore {

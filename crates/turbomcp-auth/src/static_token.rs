@@ -286,7 +286,7 @@ impl BearerValidator for StaticTokenValidator {
     }
 }
 
-/// Constant-time static bearer token / API-key [`HttpAuthenticator`] for
+/// Constant-time static bearer token / API-key [`turbomcp_service::HttpAuthenticator`] for
 /// servers that do not require a full OAuth 2.1 authorization server.
 ///
 /// Wire into `HttpConfig::with_authenticator` directly. Validates
@@ -316,7 +316,7 @@ impl core::fmt::Debug for StaticBearerAuthenticator {
 
 #[cfg(feature = "resource-server")]
 impl StaticBearerAuthenticator {
-    /// Wrap a [`StaticTokenValidator`] as an [`HttpAuthenticator`].
+    /// Wrap a [`StaticTokenValidator`] as a [`turbomcp_service::HttpAuthenticator`].
     #[must_use]
     pub fn new(validator: StaticTokenValidator) -> Self {
         Self {
