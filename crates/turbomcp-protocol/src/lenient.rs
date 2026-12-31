@@ -149,6 +149,35 @@ pub(crate) fn number_to_i64(number: &Number) -> Option<i64> {
         .or_else(|| number.as_f64().and_then(whole_i64))
 }
 
+/// Extract an `i64` from a JSON value, accepting integer JSON numbers as well
+/// as exact integral floating-point spellings (e.g. `-32602.0`, `1000.0`,
+/// `1e3`) within IEEE 754's exact integer range (`±2^53`).
+///
+/// Returns `None` for non-numbers, fractional numbers (`1.5`), non-finite
+/// values, or numbers outside `i64`.
+#[must_use]
+pub fn value_as_i64(v: &Value) -> Option<i64> {
+    v.as_number().and_then(number_to_i64)
+}
+
+/// Extract a `u64` from a JSON value, accepting non-negative integer JSON
+/// numbers as well as exact non-negative integral floating-point spellings
+/// (e.g. `500.0`, `60000.0`, `1e3`) within IEEE 754's exact integer range
+/// (`0..=2^53`).
+///
+/// Returns `None` for non-numbers, negative numbers, fractional numbers
+/// (`1.5`), non-finite values, or numbers outside `u64`.
+#[must_use]
+pub fn value_as_u64(v: &Value) -> Option<u64> {
+    let number = v.as_number()?;
+    number.as_u64().or_else(|| {
+        number
+            .as_f64()
+            .and_then(whole_i64)
+            .and_then(|n| u64::try_from(n).ok())
+    })
+}
+
 fn to_i64<E: serde::de::Error>(number: Number) -> Result<i64, E> {
     number_to_i64(&number).ok_or_else(|| E::custom(format_args!("not an integer: {number}")))
 }
@@ -330,5 +359,31 @@ mod tests {
         assert_eq!(any(json!({ "data": null })), Some(Value::Null));
         assert_eq!(any(json!({})), None);
         assert_eq!(any(json!({ "data": [1] })), Some(json!([1])));
+    }
+
+    #[test]
+    fn value_as_i64_and_u64_accept_exact_integral_floats_and_reject_invalid() {
+        assert_eq!(super::value_as_i64(&json!(42)), Some(42));
+        assert_eq!(super::value_as_i64(&json!(-32602.0)), Some(-32602));
+        assert_eq!(super::value_as_i64(&json!(1e3)), Some(1000));
+        assert_eq!(super::value_as_i64(&json!(-0.0)), Some(0));
+        assert_eq!(super::value_as_i64(&json!(i64::MIN)), Some(i64::MIN));
+        assert_eq!(super::value_as_i64(&json!(i64::MAX)), Some(i64::MAX));
+        assert_eq!(super::value_as_i64(&json!(1.5)), None);
+        assert_eq!(super::value_as_i64(&json!(1e300)), None);
+        assert_eq!(super::value_as_i64(&json!("42")), None);
+        assert_eq!(super::value_as_i64(&Value::Null), None);
+
+        assert_eq!(super::value_as_u64(&json!(0)), Some(0));
+        assert_eq!(super::value_as_u64(&json!(-0.0)), Some(0));
+        assert_eq!(super::value_as_u64(&json!(60000.0)), Some(60_000));
+        assert_eq!(super::value_as_u64(&json!(500.0)), Some(500));
+        assert_eq!(super::value_as_u64(&json!(1e3)), Some(1000));
+        assert_eq!(super::value_as_u64(&json!(u64::MAX)), Some(u64::MAX));
+        assert_eq!(super::value_as_u64(&json!(-1)), None);
+        assert_eq!(super::value_as_u64(&json!(-1.0)), None);
+        assert_eq!(super::value_as_u64(&json!(1.5)), None);
+        assert_eq!(super::value_as_u64(&json!(1e300)), None);
+        assert_eq!(super::value_as_u64(&json!("500")), None);
     }
 }

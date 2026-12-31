@@ -127,3 +127,89 @@ fn tasks_extension_results() {
         decode::<ext_tasks::DetailedTask>(&format!(r#"{{"resultType":"complete",{fields}}}"#));
     assert_eq!(detailed.task.poll_interval_ms, Some(500));
 }
+
+#[test]
+fn float_form_error_codes_and_request_ids_decode_under_arbitrary_precision() {
+    assert_eq!(
+        decode::<turbomcp_core::RequestId>("1.0"),
+        turbomcp_core::RequestId::Number(1)
+    );
+    assert_eq!(
+        decode::<turbomcp_core::RequestId>("1e2"),
+        turbomcp_core::RequestId::Number(100)
+    );
+    assert_eq!(
+        decode::<turbomcp_core::RequestId>("-3.0"),
+        turbomcp_core::RequestId::Number(-3)
+    );
+    assert!(serde_json::from_str::<turbomcp_core::RequestId>("1.5").is_err());
+
+    let err = decode::<turbomcp_core::JsonRpcError>(r#"{"code":-32603.0,"message":"boom"}"#);
+    assert_eq!(err.code, turbomcp_core::codes::INTERNAL_ERROR);
+    let sci = decode::<turbomcp_core::JsonRpcError>(r#"{"code":-3.2603e4,"message":"boom"}"#);
+    assert_eq!(sci.code, turbomcp_core::codes::INTERNAL_ERROR);
+
+    let wire_err = decode::<v0728::InternalError>(r#"{"code":-32603.0,"message":"boom"}"#);
+    assert_eq!(
+        *wire_err.code,
+        i64::from(turbomcp_core::codes::INTERNAL_ERROR)
+    );
+    let wire_url = decode::<v1125::UrlElicitationRequiredErrorError>(
+        r#"{"code":-32042.0,"message":"sign in","data":{"elicitations":[]}}"#,
+    );
+    assert_eq!(
+        *wire_url.code,
+        i64::from(turbomcp_core::codes::URL_ELICITATION_REQUIRED)
+    );
+
+    assert_eq!(
+        turbomcp_protocol::lenient::value_as_i64(&serde_json::json!(-32602.0)),
+        Some(i64::from(turbomcp_core::codes::INVALID_PARAMS))
+    );
+    assert_eq!(
+        turbomcp_protocol::lenient::value_as_u64(&serde_json::json!(60000.0)),
+        Some(60_000)
+    );
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn sonic_rs_codec_encodes_valid_json_numbers_under_arbitrary_precision() {
+    use turbomcp_core::codec::{Codec, DefaultCodec, SerdeJsonCodec, SonicRsCodec};
+    use turbomcp_core::{JsonRpcMessage, JsonRpcRequest};
+
+    let msg: JsonRpcMessage = JsonRpcRequest::new(
+        42,
+        "tools/call",
+        Some(serde_json::json!({
+            "name": "quote",
+            "arguments": {
+                "count": 42,
+                "price": 19.95,
+                "ttlMs": 60000,
+                "neg": -7
+            }
+        })),
+    )
+    .into();
+
+    let serde_bytes = SerdeJsonCodec.encode(&msg).expect("serde_json encode");
+    let sonic_bytes = SonicRsCodec.encode(&msg).expect("sonic_rs encode");
+    let default_bytes = DefaultCodec.encode(&msg).expect("default encode");
+
+    let sonic_text = std::str::from_utf8(&sonic_bytes).expect("utf-8");
+    assert!(
+        !sonic_text.contains("$serde_json::private::Number"),
+        "SonicRsCodec leaked serde_json private number wrapper: {sonic_text}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&sonic_bytes).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&serde_bytes).unwrap(),
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&default_bytes).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&serde_bytes).unwrap(),
+    );
+    let back: JsonRpcMessage = SonicRsCodec.decode(&sonic_bytes).expect("sonic_rs decode");
+    assert_eq!(back, msg);
+}

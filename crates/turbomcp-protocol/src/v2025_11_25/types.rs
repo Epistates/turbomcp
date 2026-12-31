@@ -8145,9 +8145,7 @@ pub struct UrlElicitationRequiredErrorError {
 ///`UrlElicitationRequiredErrorErrorCode`
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct UrlElicitationRequiredErrorErrorCode(
-    #[serde(deserialize_with = "crate::lenient::exact_integer")] i64,
-);
+pub struct UrlElicitationRequiredErrorErrorCode(i64);
 impl ::core::ops::Deref for UrlElicitationRequiredErrorErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -8174,7 +8172,7 @@ impl<'de> ::serde::Deserialize<'de> for UrlElicitationRequiredErrorErrorCode {
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }

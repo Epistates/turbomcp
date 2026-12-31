@@ -15,8 +15,11 @@ use serde_json::Value;
 /// A JSON-RPC request/response correlation id: a string or an integer.
 ///
 /// MCP forbids fractional and null ids; this models the two legal shapes.
-/// Implements a custom [`serde::Deserialize`] so integer ids decode identically
-/// even when a downstream crate enables `serde_json/arbitrary_precision`.
+/// Implements a custom [`serde::Deserialize`] so integer ids (including exact
+/// whole floating-point spellings such as `1.0`, `1e2`, or `-3.0` from
+/// dynamic-language peers, while rejecting fractional values like `1.5`,
+/// `NaN`, and infinities) decode identically even when a downstream crate
+/// enables `serde_json/arbitrary_precision`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(untagged)]
 pub enum RequestId {
@@ -26,13 +29,76 @@ pub enum RequestId {
     String(String),
 }
 
-/// Parse an integer string matching the JSON number grammar (`-?[0-9]+`,
-/// rejecting leading `'+'` which `str::parse::<i64>` accepts).
-pub(crate) fn parse_json_i64(s: &str) -> Option<i64> {
-    if s.starts_with('+') {
+/// Convert `v` to `i64` if it is a finite whole number within IEEE 754's
+/// unambiguous safe integer range `[-(2^53 - 1), 2^53 - 1]` (mapping `-0.0`
+/// to `0`). Rejecting `±2^53` prevents `9007199254740993.0` (which rounds to
+/// `2^53` in IEEE 754) from silently aliasing `9007199254740992`.
+pub(crate) fn whole_f64_to_i64(v: f64) -> Option<i64> {
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
+    // `core` has no `f64::fract`; NaN and ±Infinity fail the range check.
+    if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&v) {
         return None;
     }
-    s.parse::<i64>().ok()
+    #[allow(clippy::cast_possible_truncation)] // within ±(2^53 - 1)
+    let n = v as i64;
+    #[allow(clippy::cast_precision_loss)] // within ±(2^53 - 1), exact
+    (n as f64 == v).then_some(n)
+}
+
+/// Whether `s` conforms to the RFC 8259 §6 JSON number grammar
+/// (`-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
+fn is_valid_json_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let start = i;
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Parse an integer string matching the RFC 8259 JSON number grammar,
+/// accepting both exact `i64` decimal integers and exact whole float spellings
+/// (e.g. `1.0`, `1e2`, `-32603.0`, `-3.2603e4`) within `±2^53`.
+pub(crate) fn parse_json_i64(s: &str) -> Option<i64> {
+    if !is_valid_json_number(s) {
+        return None;
+    }
+    s.parse::<i64>()
+        .ok()
+        .or_else(|| s.parse::<f64>().ok().and_then(whole_f64_to_i64))
 }
 
 impl<'de> serde::Deserialize<'de> for RequestId {
@@ -56,6 +122,12 @@ impl<'de> serde::Deserialize<'de> for RequestId {
                 i64::try_from(v)
                     .map(RequestId::Number)
                     .map_err(|_| E::custom("integer request id out of i64 range"))
+            }
+
+            fn visit_f64<E: Error>(self, v: f64) -> Result<Self::Value, E> {
+                whole_f64_to_i64(v)
+                    .map(RequestId::Number)
+                    .ok_or_else(|| E::custom("request id must be a string or integer"))
             }
 
             fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -171,6 +243,76 @@ impl<'de> serde::Deserialize<'de> for JsonRpcVersion {
     }
 }
 
+#[allow(clippy::ref_option)] // `skip_serializing_if` signature
+fn params_absent(params: &Option<Value>) -> bool {
+    matches!(params, None | Some(Value::Null))
+}
+
+#[allow(clippy::ref_option)] // `serialize_with` signature
+fn serialize_object_params<S: serde::Serializer>(
+    params: &Option<Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::Serialize as _;
+    use serde::ser::Error as _;
+    match params {
+        None | Some(Value::Null) => serializer.serialize_none(),
+        Some(v @ Value::Object(_)) => v.serialize(serializer),
+        Some(_) => Err(S::Error::custom("params must be an object")),
+    }
+}
+
+/// Deserialize a JSON-RPC `error.code` (`i32`), accepting exact whole float
+/// spellings (`-32603.0`, `-3.2603e4`) and buffered `serde_json/arbitrary_precision`
+/// numbers while rejecting fractional, non-finite, and out-of-`i32`-range values.
+fn deserialize_error_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<i32, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct ErrorCodeVisitor;
+
+    impl<'de> Visitor<'de> for ErrorCodeVisitor {
+        type Value = i32;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an integer JSON-RPC error code")
+        }
+
+        fn visit_i64<E: Error>(self, v: i64) -> Result<Self::Value, E> {
+            i32::try_from(v).map_err(|_| E::custom("error code out of i32 range"))
+        }
+
+        fn visit_u64<E: Error>(self, v: u64) -> Result<Self::Value, E> {
+            i32::try_from(v).map_err(|_| E::custom("error code out of i32 range"))
+        }
+
+        fn visit_f64<E: Error>(self, v: f64) -> Result<Self::Value, E> {
+            whole_f64_to_i64(v)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| E::custom("error code must be an integer within i32 range"))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let Some(key) = map.next_key::<String>()? else {
+                return Err(A::Error::custom("expected an integer JSON-RPC error code"));
+            };
+            if key != "$serde_json::private::Number" {
+                return Err(A::Error::custom("expected an integer JSON-RPC error code"));
+            }
+            let raw = map.next_value::<String>()?;
+            if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(A::Error::custom("expected an integer JSON-RPC error code"));
+            }
+            parse_json_i64(&raw)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| A::Error::custom("error code must be an integer within i32 range"))
+        }
+    }
+
+    deserializer.deserialize_any(ErrorCodeVisitor)
+}
+
 /// A JSON-RPC request: has an `id` and a `method`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JsonRpcRequest {
@@ -180,8 +322,13 @@ pub struct JsonRpcRequest {
     pub id: RequestId,
     /// Method name (e.g. `"tools/call"`).
     pub method: String,
-    /// Method parameters, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Method parameters, if any. Must be a JSON object when present; `None`
+    /// and `Some(Value::Null)` are omitted on serialization.
+    #[serde(
+        default,
+        skip_serializing_if = "params_absent",
+        serialize_with = "serialize_object_params"
+    )]
     pub params: Option<Value>,
 }
 
@@ -204,8 +351,13 @@ pub struct JsonRpcNotification {
     pub jsonrpc: JsonRpcVersion,
     /// Notification method (e.g. `"notifications/cancelled"`).
     pub method: String,
-    /// Notification parameters, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Notification parameters, if any. Must be a JSON object when present;
+    /// `None` and `Some(Value::Null)` are omitted on serialization.
+    #[serde(
+        default,
+        skip_serializing_if = "params_absent",
+        serialize_with = "serialize_object_params"
+    )]
     pub params: Option<Value>,
 }
 
@@ -224,6 +376,7 @@ impl JsonRpcNotification {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JsonRpcError {
     /// JSON-RPC error code.
+    #[serde(deserialize_with = "deserialize_error_code")]
     pub code: i32,
     /// Human-readable message.
     pub message: String,
@@ -630,11 +783,32 @@ impl InvalidFrame {
         }
     }
 
+    /// A malformed JSON-RPC 2.0 notification (valid JSON, `jsonrpc: "2.0"`,
+    /// no `id`, and a notification method). JSON-RPC 2.0 and MCP forbid
+    /// replying to notifications, so [`response`](Self::response) returns
+    /// `None`.
+    #[must_use]
+    pub fn invalid_notification(detail: impl core::fmt::Display) -> Self {
+        Self {
+            id: None,
+            is_response: false,
+            code: crate::codes::INVALID_REQUEST,
+            message: alloc::format!("Invalid Notification: {detail}"),
+        }
+    }
+
+    /// Whether the frame looked like a malformed notification (`jsonrpc: "2.0"`,
+    /// no `id`, and a notification method). Nothing answers a notification.
+    #[must_use]
+    pub fn is_notification(&self) -> bool {
+        !self.is_response && self.id.is_none() && self.message.starts_with("Invalid Notification:")
+    }
+
     /// The error response this frame is owed, or `None` for a broken
-    /// response (which is never answered).
+    /// response or malformed notification (neither of which is ever answered).
     #[must_use]
     pub fn response(&self) -> Option<JsonRpcResponse> {
-        if self.is_response {
+        if self.is_response || self.is_notification() {
             return None;
         }
         Some(match &self.id {
@@ -1003,5 +1177,147 @@ mod tests {
             },
         );
         assert!(bad.is_error() && bad.result.is_none());
+    }
+
+    #[test]
+    fn request_id_accepts_exact_integral_floats_and_rejects_fractional_or_overflow() {
+        for (raw, expected) in [
+            ("1.0", 1),
+            ("1e2", 100),
+            ("-3.0", -3),
+            ("-0.0", 0),
+            ("9007199254740991.0", 9_007_199_254_740_991),
+            ("9007199254740993", 9_007_199_254_740_993),
+        ] {
+            let id: RequestId = serde_json::from_str(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(id, RequestId::Number(expected), "{raw}");
+        }
+        for bad in [
+            "1.5",
+            "-3.25",
+            "1e300",
+            "9007199254740992.0",
+            "9007199254740993.0",
+            "9007199254740994.0",
+            "null",
+            "true",
+        ] {
+            assert!(serde_json::from_str::<RequestId>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn jsonrpc_error_code_accepts_exact_integral_floats_and_rejects_invalid() {
+        for (raw_code, expected) in [
+            ("-32603", crate::codes::INTERNAL_ERROR),
+            ("-32603.0", crate::codes::INTERNAL_ERROR),
+            ("-3.2603e4", crate::codes::INTERNAL_ERROR),
+            ("-32602.0", crate::codes::INVALID_PARAMS),
+            ("0.0", 0),
+            ("-0.0", 0),
+        ] {
+            let frame = alloc::format!(
+                r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{raw_code},"message":"err"}}}}"#
+            );
+            let JsonRpcMessage::Response(resp) =
+                serde_json::from_str(&frame).unwrap_or_else(|e| panic!("{raw_code}: {e}"))
+            else {
+                panic!("expected response for {raw_code}");
+            };
+            assert_eq!(resp.error.unwrap().code, expected, "{raw_code}");
+        }
+        for bad_code in [
+            "-32603.5",
+            "1.5",
+            "3000000000",
+            "-3000000000.0",
+            "1e20",
+            r#""-32603""#,
+            "null",
+        ] {
+            let frame = alloc::format!(r#"{{"code":{bad_code},"message":"err"}}"#);
+            assert!(
+                serde_json::from_str::<JsonRpcError>(&frame).is_err(),
+                "accepted invalid error code {bad_code}"
+            );
+        }
+    }
+
+    #[test]
+    fn outbound_serialize_rejects_non_object_params_and_omits_null() {
+        let with_null = JsonRpcRequest::new(1, "ping", Some(Value::Null));
+        let v = serde_json::to_value(&with_null).unwrap();
+        assert!(
+            v.get("params").is_none(),
+            "null params must be omitted: {v}"
+        );
+
+        let notif_null = JsonRpcNotification::new("notifications/initialized", Some(Value::Null));
+        let v = serde_json::to_value(&notif_null).unwrap();
+        assert!(
+            v.get("params").is_none(),
+            "null params must be omitted: {v}"
+        );
+
+        let with_obj = JsonRpcRequest::new(1, "tools/call", Some(json!({"name": "x"})));
+        assert_eq!(
+            serde_json::to_value(&with_obj).unwrap()["params"],
+            json!({"name": "x"})
+        );
+
+        for bad in [json!([1, 2]), json!("str"), json!(42), json!(true)] {
+            let req = JsonRpcRequest::new(1, "tools/call", Some(bad.clone()));
+            assert!(
+                serde_json::to_string(&req).is_err(),
+                "serialized non-object request params {bad}"
+            );
+            let notif = JsonRpcNotification::new("notifications/cancelled", Some(bad.clone()));
+            assert!(
+                serde_json::to_string(&notif).is_err(),
+                "serialized non-object notification params {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_notification_suppresses_reply_while_malformed_request_keeps_error() {
+        use crate::codec::{SerdeJsonCodec, decode_message};
+
+        for notif in [
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":[]}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":null}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":"bad"}"#,
+            r#"{"jsonrpc":"2.0","method":"ui/notifications/initialized","params":[]}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{},"params":{}}"#,
+        ] {
+            let refused = decode_message(&SerdeJsonCodec, notif.as_bytes()).unwrap_err();
+            assert_eq!(refused.code, crate::codes::INVALID_REQUEST, "{notif}");
+            assert!(!refused.is_response, "{notif}");
+            assert!(refused.is_notification(), "{notif}");
+            assert!(refused.id.is_none(), "{notif}");
+            assert!(refused.response().is_none(), "{notif}");
+        }
+
+        // Malformed requests without `id` still receive an id-less -32600 reply.
+        for req in [
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":[]}"#,
+            r#"{"jsonrpc":"1.0","method":"notifications/cancelled","params":[]}"#,
+            r#"{"method":"notifications/cancelled","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"notifications/cancelled","params":[]}"#,
+        ] {
+            let refused = decode_message(&SerdeJsonCodec, req.as_bytes()).unwrap_err();
+            assert_eq!(refused.code, crate::codes::INVALID_REQUEST, "{req}");
+            assert!(!refused.is_notification(), "{req}");
+            let reply = refused.response().expect("request owes error reply");
+            assert!(reply.id.is_none(), "{req}");
+            assert_eq!(reply.error.unwrap().code, crate::codes::INVALID_REQUEST);
+        }
+
+        // A malformed notification that erroneously carries a valid `id` echoes it.
+        let with_id = r#"{"jsonrpc":"2.0","id":9,"method":"notifications/cancelled","params":[]}"#;
+        let refused = decode_message(&SerdeJsonCodec, with_id.as_bytes()).unwrap_err();
+        assert!(!refused.is_notification());
+        let reply = refused.response().expect("frame with id owes reply");
+        assert_eq!(reply.id, Some(RequestId::Number(9)));
     }
 }

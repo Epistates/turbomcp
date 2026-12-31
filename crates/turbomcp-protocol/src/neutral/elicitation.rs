@@ -26,6 +26,13 @@ impl ElicitParams {
         }
     }
 
+    /// Start building a conformant form-mode `requestedSchema` with
+    /// [`ElicitationSchemaBuilder`].
+    #[must_use]
+    pub fn builder() -> ElicitationSchemaBuilder {
+        ElicitationSchemaBuilder::new()
+    }
+
     /// Check [`requested_schema`](Self::requested_schema) against the spec's
     /// restricted subset: a flat object whose properties are primitives, plus
     /// the one array form (a string-enum multi-select).
@@ -105,6 +112,330 @@ pub enum ElicitAction {
     Cancel,
 }
 
+/// Ergonomic builder for form-mode elicitation schemas (`requestedSchema`)
+/// conforming to MCP's restricted flat-object JSON Schema subset (SEP-1330 /
+/// SEP-1034).
+///
+/// Field-level modifiers ([`title`](Self::title), [`description`](Self::description),
+/// [`default`](Self::default), [`required`](Self::required),
+/// [`format`](Self::format), [`min_length`](Self::min_length),
+/// [`max_length`](Self::max_length), [`minimum`](Self::minimum),
+/// [`maximum`](Self::maximum), [`min_items`](Self::min_items),
+/// [`max_items`](Self::max_items)) apply to the most recently added property.
+///
+/// ```
+/// use turbomcp_protocol::neutral::ElicitationSchemaBuilder;
+///
+/// let params = ElicitationSchemaBuilder::new()
+///     .string("username")
+///     .title("Username")
+///     .min_length(3)
+///     .required()
+///     .boolean("agree")
+///     .default(false)
+///     .required()
+///     .select_titled("priority", [("low", "Low"), ("high", "High")])
+///     .into_params("Confirm your settings");
+///
+/// params.validate().unwrap();
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElicitationSchemaBuilder {
+    properties: Map<String, Value>,
+    required: Vec<String>,
+    last_property: Option<String>,
+}
+
+impl ElicitationSchemaBuilder {
+    /// Start an empty object form schema.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            properties: Map::new(),
+            required: Vec::new(),
+            last_property: None,
+        }
+    }
+
+    fn push_property(&mut self, name: impl Into<String>, mut schema: Map<String, Value>) {
+        let name = name.into();
+        let value = Value::Object(core::mem::take(&mut schema));
+        self.properties.insert(name.clone(), value);
+        self.last_property = Some(name);
+    }
+
+    fn last_object_mut(&mut self) -> Option<&mut Map<String, Value>> {
+        let key = self.last_property.as_deref()?;
+        self.properties.get_mut(key).and_then(Value::as_object_mut)
+    }
+
+    /// Add a `string` property.
+    #[must_use]
+    pub fn string(mut self, name: impl Into<String>) -> Self {
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("string".into()));
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Add a `number` (floating-point) property.
+    #[must_use]
+    pub fn number(mut self, name: impl Into<String>) -> Self {
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("number".into()));
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Add an `integer` property.
+    #[must_use]
+    pub fn integer(mut self, name: impl Into<String>) -> Self {
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("integer".into()));
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Add a `boolean` property.
+    #[must_use]
+    pub fn boolean(mut self, name: impl Into<String>) -> Self {
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("boolean".into()));
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Add a single-select string `enum` property.
+    #[must_use]
+    pub fn select<I, S>(mut self, name: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("string".into()));
+        obj.insert(
+            "enum".into(),
+            Value::Array(
+                values
+                    .into_iter()
+                    .map(|s| Value::String(s.into()))
+                    .collect(),
+            ),
+        );
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Add a single-select string property with titled options (`oneOf` of
+    /// `{const, title}` entries, SEP-1330; `2025-11-25` onwards).
+    #[must_use]
+    pub fn select_titled<I, V, T>(mut self, name: impl Into<String>, options: I) -> Self
+    where
+        I: IntoIterator<Item = (V, T)>,
+        V: Into<String>,
+        T: Into<String>,
+    {
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("string".into()));
+        obj.insert("oneOf".into(), titled_options(options));
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Add a multi-select string-enum array property (`2025-11-25` onwards).
+    #[must_use]
+    pub fn multi_select<I, S>(mut self, name: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut items = Map::new();
+        items.insert("type".into(), Value::String("string".into()));
+        items.insert(
+            "enum".into(),
+            Value::Array(
+                values
+                    .into_iter()
+                    .map(|s| Value::String(s.into()))
+                    .collect(),
+            ),
+        );
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("array".into()));
+        obj.insert("items".into(), Value::Object(items));
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Add a multi-select string array property with titled options
+    /// (`items.anyOf` of `{const, title}` entries, SEP-1330; `2025-11-25`
+    /// onwards).
+    #[must_use]
+    pub fn multi_select_titled<I, V, T>(mut self, name: impl Into<String>, options: I) -> Self
+    where
+        I: IntoIterator<Item = (V, T)>,
+        V: Into<String>,
+        T: Into<String>,
+    {
+        let mut items = Map::new();
+        items.insert("anyOf".into(), titled_options(options));
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("array".into()));
+        obj.insert("items".into(), Value::Object(items));
+        self.push_property(name, obj);
+        self
+    }
+
+    /// Set the display `title` on the most recently added property.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("title".into(), Value::String(title.into()));
+        }
+        self
+    }
+
+    /// Set the `description` on the most recently added property.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("description".into(), Value::String(description.into()));
+        }
+        self
+    }
+
+    /// Set the `default` value on the most recently added property.
+    #[must_use]
+    pub fn default(mut self, value: impl Into<Value>) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("default".into(), value.into());
+        }
+        self
+    }
+
+    /// Mark the most recently added property as required.
+    #[must_use]
+    pub fn required(mut self) -> Self {
+        if let Some(name) = &self.last_property
+            && !self.required.contains(name)
+        {
+            self.required.push(name.clone());
+        }
+        self
+    }
+
+    /// Set a string `format` hint (e.g. `"email"`, `"uri"`, `"date"`,
+    /// `"date-time"`) on the most recently added property.
+    #[must_use]
+    pub fn format(mut self, format: impl Into<String>) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("format".into(), Value::String(format.into()));
+        }
+        self
+    }
+
+    /// Set `minLength` on the most recently added string property.
+    #[must_use]
+    pub fn min_length(mut self, min: u64) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("minLength".into(), Value::from(min));
+        }
+        self
+    }
+
+    /// Set `maxLength` on the most recently added string property.
+    #[must_use]
+    pub fn max_length(mut self, max: u64) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("maxLength".into(), Value::from(max));
+        }
+        self
+    }
+
+    /// Set `minimum` on the most recently added numeric property (whole numbers
+    /// are emitted as JSON integers).
+    #[must_use]
+    pub fn minimum(mut self, min: f64) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("minimum".into(), numeric_bound(min));
+        }
+        self
+    }
+
+    /// Set `maximum` on the most recently added numeric property (whole numbers
+    /// are emitted as JSON integers).
+    #[must_use]
+    pub fn maximum(mut self, max: f64) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("maximum".into(), numeric_bound(max));
+        }
+        self
+    }
+
+    /// Set `minItems` on the most recently added multi-select array property.
+    #[must_use]
+    pub fn min_items(mut self, min: u64) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("minItems".into(), Value::from(min));
+        }
+        self
+    }
+
+    /// Set `maxItems` on the most recently added multi-select array property.
+    #[must_use]
+    pub fn max_items(mut self, max: u64) -> Self {
+        if let Some(obj) = self.last_object_mut() {
+            obj.insert("maxItems".into(), Value::from(max));
+        }
+        self
+    }
+
+    /// Build the JSON Schema [`Value`] object.
+    #[must_use]
+    pub fn build(self) -> Value {
+        let mut root = Map::new();
+        root.insert("type".into(), Value::String("object".into()));
+        root.insert("properties".into(), Value::Object(self.properties));
+        if !self.required.is_empty() {
+            root.insert(
+                "required".into(),
+                Value::Array(self.required.into_iter().map(Value::String).collect()),
+            );
+        }
+        Value::Object(root)
+    }
+
+    /// Build the schema and wrap it in [`ElicitParams`] with `message`.
+    #[must_use]
+    pub fn into_params(self, message: impl Into<String>) -> ElicitParams {
+        ElicitParams::new(message, self.build())
+    }
+}
+
+fn titled_options<I, V, T>(options: I) -> Value
+where
+    I: IntoIterator<Item = (V, T)>,
+    V: Into<String>,
+    T: Into<String>,
+{
+    Value::Array(
+        options
+            .into_iter()
+            .map(|(value, title)| {
+                let mut entry = Map::new();
+                entry.insert("const".into(), Value::String(value.into()));
+                entry.insert("title".into(), Value::String(title.into()));
+                Value::Object(entry)
+            })
+            .collect(),
+    )
+}
+
+fn numeric_bound(n: f64) -> Value {
+    crate::lenient::whole_i64(n).map_or_else(|| Value::from(n), Value::from)
+}
+
 /// The primitive JSON Schema types a form-mode elicitation may request.
 ///
 /// "Form mode elicitation schemas are limited to flat objects with primitive
@@ -131,12 +462,31 @@ fn validate_requested_schema(schema: &Value, primitives_only: bool) -> Result<()
             turbomcp_core::budget::SchemaBudget
         ));
     }
+    let Some(root) = schema.as_object() else {
+        return Err("requestedSchema must be an object schema (`type: \"object\"`)".into());
+    };
+    // Reject combinators, references, and dynamic-property schemas at the root.
+    for keyword in ["$ref", "allOf", "oneOf", "anyOf", "patternProperties"] {
+        if root.contains_key(keyword) {
+            return Err(alloc::format!(
+                "requestedSchema root uses disallowed schema keyword `{keyword}`"
+            ));
+        }
+    }
+    if root
+        .get("additionalProperties")
+        .is_some_and(Value::is_object)
+    {
+        return Err(
+            "requestedSchema root must not use an object schema for `additionalProperties`".into(),
+        );
+    }
     // The wire type makes both `type` and `properties` required, so this is
     // the schema's own floor rather than an extra rule.
-    if schema.get("type").and_then(Value::as_str) != Some("object") {
+    if root.get("type").and_then(Value::as_str) != Some("object") {
         return Err("requestedSchema must be an object schema (`type: \"object\"`)".into());
     }
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+    let Some(properties) = root.get("properties").and_then(Value::as_object) else {
         return Err("requestedSchema must carry a `properties` object".into());
     };
     for (name, property) in properties {
@@ -155,13 +505,29 @@ fn validate_requested_schema(schema: &Value, primitives_only: bool) -> Result<()
                     "requestedSchema property `{name}` uses disallowed schema keywords (`$ref`, `allOf`, or `properties`)"
                 ));
             }
-            if primitives_only
-                && (property.get("oneOf").is_some() || property.get("anyOf").is_some())
-            {
+            if property.get("anyOf").is_some() {
                 return Err(alloc::format!(
-                    "requestedSchema property `{name}` uses titled options (`oneOf`/`anyOf`), \
-                     which 2025-06-18 forms do not have; use a plain string `enum`"
+                    "requestedSchema property `{name}` uses disallowed `anyOf` on primitive type `{ty}`"
                 ));
+            }
+            if let Some(one_of) = property.get("oneOf") {
+                if primitives_only {
+                    return Err(alloc::format!(
+                        "requestedSchema property `{name}` uses titled options (`oneOf`), \
+                         which 2025-06-18 forms do not have; use a plain string `enum`"
+                    ));
+                }
+                if ty != "string" {
+                    return Err(alloc::format!(
+                        "requestedSchema property `{name}` uses `oneOf` on non-string type `{ty}`"
+                    ));
+                }
+                if !is_titled_const_options(one_of) {
+                    return Err(alloc::format!(
+                        "requestedSchema property `{name}` has invalid `oneOf` options \
+                         (expected a non-empty array of `{{const: string, title: string}}`)"
+                    ));
+                }
             }
             continue;
         }
@@ -174,6 +540,16 @@ fn validate_requested_schema(schema: &Value, primitives_only: bool) -> Result<()
             ));
         }
         if ty == "array" {
+            if property.get("$ref").is_some()
+                || property.get("allOf").is_some()
+                || property.get("oneOf").is_some()
+                || property.get("anyOf").is_some()
+                || property.get("properties").is_some()
+            {
+                return Err(alloc::format!(
+                    "requestedSchema property `{name}` uses disallowed schema keywords on array"
+                ));
+            }
             // SEP-1330 spells a multi-select two ways: a plain string `enum`,
             // or an `anyOf` of `{const, title}` alternatives when the options
             // need display labels. Both are still a closed list of scalars,
@@ -195,25 +571,51 @@ fn validate_requested_schema(schema: &Value, primitives_only: bool) -> Result<()
     Ok(())
 }
 
+/// Whether `value` is a non-empty SEP-1330 array of `{const: string, title: string}`
+/// option objects without disallowed schema keywords.
+fn is_titled_const_options(value: &Value) -> bool {
+    value.as_array().is_some_and(|alts| {
+        !alts.is_empty()
+            && alts.iter().all(|a| {
+                a.as_object().is_some_and(|obj| {
+                    obj.get("const").is_some_and(Value::is_string)
+                        && obj.get("title").is_some_and(Value::is_string)
+                        && obj.get("$ref").is_none()
+                        && obj.get("allOf").is_none()
+                        && obj.get("anyOf").is_none()
+                        && obj.get("oneOf").is_none()
+                        && obj.get("properties").is_none()
+                })
+            })
+    })
+}
+
 /// Whether a multi-select's `items` is a closed list of scalars, in either
 /// shape SEP-1330 defines.
 fn is_enum_items(items: &Value) -> bool {
-    let plain_enum = items.get("type").and_then(Value::as_str) == Some("string")
-        && items
+    let Some(obj) = items.as_object() else {
+        return false;
+    };
+    if obj.contains_key("$ref") || obj.contains_key("allOf") || obj.contains_key("properties") {
+        return false;
+    }
+    let plain_enum = obj.get("type").and_then(Value::as_str) == Some("string")
+        && obj
             .get("enum")
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string));
-    let labelled = items
-        .get("anyOf")
-        .and_then(Value::as_array)
-        .is_some_and(|alts| {
-            !alts.is_empty()
-                && alts.iter().all(|a| {
-                    a.get("const").is_some_and(Value::is_string)
-                        && a.get("title").is_some_and(Value::is_string)
-                })
-        });
+    let labelled = obj.get("anyOf").is_some_and(is_titled_const_options);
     plain_enum || labelled
+}
+
+/// Whether an `ElicitResult.content` entry satisfies the spec's primitive or
+/// string-array value restriction (`string | number | boolean | string[]`).
+fn is_valid_elicit_content_value(value: &Value) -> bool {
+    match value {
+        Value::String(_) | Value::Number(_) | Value::Bool(_) => true,
+        Value::Array(items) => items.iter().all(Value::is_string),
+        Value::Null | Value::Object(_) => false,
+    }
 }
 
 /// What the client answered to an elicitation.
@@ -298,13 +700,21 @@ impl ElicitOutcome {
             Some(Value::Object(content)) => content.clone(),
             Some(_) => return Err(invalid("elicitation `content` must be an object")),
         };
+        let content = if action == ElicitAction::Accept {
+            for (field, val) in &content {
+                if !is_valid_elicit_content_value(val) {
+                    return Err(invalid(&alloc::format!(
+                        "elicitation `content.{field}` must be a string, number, boolean, or array of strings"
+                    )));
+                }
+            }
+            content
+        } else {
+            Map::new()
+        };
         Ok(Self {
             action,
-            content: if action == ElicitAction::Accept {
-                content
-            } else {
-                Map::new()
-            },
+            content,
             meta: obj
                 .get("_meta")
                 .and_then(Value::as_object)

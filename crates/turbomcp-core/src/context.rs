@@ -183,6 +183,7 @@ impl TraceContext {
 }
 
 type ExtensionEntry = (TypeId, Arc<dyn Any + Send + Sync>);
+type LocalEntry = (TypeId, Option<Arc<dyn Any + Send + Sync>>);
 
 /// A type-map for typed facts that travel beside a message: what the transport
 /// knows about a request (who sent it, which connection and session it rode,
@@ -192,31 +193,78 @@ type ExtensionEntry = (TypeId, Arc<dyn Any + Send + Sync>);
 /// had to be stripped from every inbound message first, or a client could
 /// forge them; a Rust type-map has no wire form to forge.
 ///
-/// Empty maps do not allocate. Cloning is cheap and keeps every value: the map
-/// is shared, and copied only when a clone is written to. Values are stored
-/// behind `Arc`, so `T` itself need not be `Clone`.
+/// Empty maps do not allocate. Stored internally as an immutable shared base
+/// layer (populated by [`freeze`](Self::freeze) / [`into_shared`](Self::into_shared))
+/// plus a per-request local overlay, so cloning shared connection facts and
+/// inserting per-request middleware entries never copies or reallocates the
+/// shared layer. Values are stored behind `Arc`, so `T` itself need not be
+/// `Clone`.
 #[derive(Clone, Default)]
 pub struct Extensions {
-    entries: Option<Arc<Vec<ExtensionEntry>>>,
+    /// Immutable shared base layer (connection/session facts). Never cloned
+    /// via `Arc::make_mut` on per-request `insert` or `remove`.
+    shared: Option<Arc<Vec<ExtensionEntry>>>,
+    /// Per-request mutable overlay. Overrides `shared` on type match; `None`
+    /// is a tombstone hiding an entry present in `shared`.
+    local: Vec<LocalEntry>,
 }
 
 impl Extensions {
     /// Create an empty type-map (zero heap allocation).
     #[must_use]
     pub const fn new() -> Self {
-        Self { entries: None }
+        Self {
+            shared: None,
+            local: Vec::new(),
+        }
+    }
+
+    /// Move all current entries into the immutable shared layer so subsequent
+    /// clones and per-request [`insert`](Self::insert)s share these entries
+    /// without copying or reallocating them.
+    pub fn freeze(&mut self) {
+        if self.local.is_empty() {
+            if self.shared.as_ref().is_some_and(|s| s.is_empty()) {
+                self.shared = None;
+            }
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.len());
+        if let Some(shared) = &self.shared {
+            for (id, val) in shared.iter() {
+                if !self.local.iter().any(|(k, _)| k == id) {
+                    merged.push((*id, Arc::clone(val)));
+                }
+            }
+        }
+        for (id, slot) in self.local.drain(..) {
+            if let Some(val) = slot {
+                merged.push((id, val));
+            }
+        }
+        self.shared = if merged.is_empty() {
+            None
+        } else {
+            Some(Arc::new(merged))
+        };
+    }
+
+    /// Builder form of [`freeze`](Self::freeze): returns an `Extensions` whose
+    /// entries live in the immutable shared layer.
+    #[must_use]
+    pub fn into_shared(mut self) -> Self {
+        self.freeze();
+        self
     }
 
     /// Insert a value, replacing any previous value of the same type.
     pub fn insert<T: Any + Send + Sync>(&mut self, val: T) {
         let id = TypeId::of::<T>();
-        let entries = self.entries.get_or_insert_with(|| Arc::new(Vec::new()));
-        let entries = Arc::make_mut(entries);
         let boxed: Arc<dyn Any + Send + Sync> = Arc::new(val);
-        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == id) {
-            *slot = boxed;
+        if let Some((_, slot)) = self.local.iter_mut().find(|(k, _)| *k == id) {
+            *slot = Some(boxed);
         } else {
-            entries.push((id, boxed));
+            self.local.push((id, Some(boxed)));
         }
     }
 
@@ -231,7 +279,10 @@ impl Extensions {
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
         let id = TypeId::of::<T>();
-        self.entries
+        if let Some((_, slot)) = self.local.iter().find(|(k, _)| *k == id) {
+            return slot.as_deref().and_then(|b| b.downcast_ref::<T>());
+        }
+        self.shared
             .as_ref()?
             .iter()
             .find(|(k, _)| *k == id)
@@ -241,50 +292,74 @@ impl Extensions {
     /// Remove the value of type `T`, returning whether there was one.
     pub fn remove<T: Any + Send + Sync>(&mut self) -> bool {
         let id = TypeId::of::<T>();
-        let Some(entries) = &mut self.entries else {
-            return false;
-        };
-        let Some(pos) = entries.iter().position(|(k, _)| *k == id) else {
-            return false;
-        };
-        Arc::make_mut(entries).swap_remove(pos);
-        true
+        let in_shared = self
+            .shared
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|(k, _)| *k == id));
+        if let Some(pos) = self.local.iter().position(|(k, _)| *k == id) {
+            let was_present = self.local[pos].1.is_some();
+            if in_shared {
+                self.local[pos].1 = None;
+            } else {
+                self.local.swap_remove(pos);
+            }
+            return was_present;
+        }
+        if in_shared {
+            self.local.push((id, None));
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether a value of type `T` is present.
     #[must_use]
     pub fn contains<T: Any + Send + Sync>(&self) -> bool {
         let id = TypeId::of::<T>();
-        self.entries
+        if let Some((_, slot)) = self.local.iter().find(|(k, _)| *k == id) {
+            return slot.is_some();
+        }
+        self.shared
             .as_ref()
             .is_some_and(|m| m.iter().any(|(k, _)| *k == id))
     }
 
+    fn insert_arc(&mut self, key: TypeId, value: Arc<dyn Any + Send + Sync>) {
+        if let Some((_, slot)) = self.local.iter_mut().find(|(k, _)| *k == key) {
+            *slot = Some(value);
+        } else {
+            self.local.push((key, Some(value)));
+        }
+    }
+
     /// Copy every value from `other` in, replacing values of the same type.
     pub fn extend(&mut self, other: &Self) {
-        let Some(other_entries) = &other.entries else {
-            return;
-        };
-        if other_entries.is_empty() {
+        if other.is_empty() {
             return;
         }
-        let Some(self_entries) = &mut self.entries else {
-            self.entries = Some(Arc::clone(other_entries));
-            return;
-        };
-        if Arc::ptr_eq(self_entries, other_entries) {
+        if self.shared.is_none() && self.local.is_empty() {
+            self.shared = other.shared.clone();
+            self.local = other.local.clone();
             return;
         }
-        if self_entries.is_empty() {
-            *self_entries = Arc::clone(other_entries);
+        if self.local.is_empty()
+            && other.local.is_empty()
+            && let (Some(a), Some(b)) = (&self.shared, &other.shared)
+            && Arc::ptr_eq(a, b)
+        {
             return;
         }
-        let entries = Arc::make_mut(self_entries);
-        for (key, value) in other_entries.iter() {
-            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
-                *slot = Arc::clone(value);
-            } else {
-                entries.push((*key, Arc::clone(value)));
+        if let Some(other_shared) = &other.shared {
+            for (key, value) in other_shared.iter() {
+                if !other.local.iter().any(|(k, _)| k == key) {
+                    self.insert_arc(*key, Arc::clone(value));
+                }
+            }
+        }
+        for (key, slot) in &other.local {
+            if let Some(value) = slot {
+                self.insert_arc(*key, Arc::clone(value));
             }
         }
     }
@@ -292,7 +367,19 @@ impl Extensions {
     /// Number of stored values.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.as_ref().map_or(0, |m| m.len())
+        let Some(shared) = &self.shared else {
+            return self.local.len();
+        };
+        let mut count = shared.len();
+        for (id, slot) in &self.local {
+            let in_shared = shared.iter().any(|(k, _)| k == id);
+            match (in_shared, slot.is_some()) {
+                (true, false) => count -= 1,
+                (false, true) => count += 1,
+                (true, true) | (false, false) => {}
+            }
+        }
+        count
     }
 
     /// Whether the map is empty.
@@ -517,6 +604,72 @@ mod tests {
         let mut merged = Extensions::new().with(Session("s-2"));
         merged.extend(&original);
         assert_eq!(merged.get::<Session>(), Some(&Session("s-1")));
+    }
+
+    #[test]
+    fn shared_layer_is_never_cloned_or_reallocated_on_per_request_insert_or_remove() {
+        #[derive(Debug, PartialEq)]
+        struct Conn(u64);
+        #[derive(Debug, PartialEq)]
+        struct Session(&'static str);
+        #[derive(Debug, PartialEq)]
+        struct RequestTag(u32);
+
+        let base = Extensions::new()
+            .with(Conn(1))
+            .with(Session("s-1"))
+            .into_shared();
+        let base_arc = base.shared.as_ref().expect("frozen into shared layer");
+        let base_conn_ptr: *const Conn = base.get::<Conn>().unwrap();
+
+        let mut req = base.clone();
+        assert_eq!(req.local.capacity(), 0, "clone allocates no local buffer");
+        assert!(Arc::ptr_eq(base_arc, req.shared.as_ref().unwrap()));
+        assert_eq!(Arc::strong_count(base_arc), 2);
+
+        // Per-request insert never clones or reallocates the shared layer.
+        req.insert(RequestTag(99));
+        assert!(Arc::ptr_eq(base_arc, req.shared.as_ref().unwrap()));
+        assert_eq!(Arc::strong_count(base_arc), 2);
+        assert!(core::ptr::eq(base_conn_ptr, req.get::<Conn>().unwrap()));
+        assert_eq!(req.get::<RequestTag>(), Some(&RequestTag(99)));
+        assert_eq!(req.len(), 3);
+        assert!(base.get::<RequestTag>().is_none());
+
+        // Overriding a shared entry shadows it in local without touching shared.
+        req.insert(Conn(2));
+        assert!(Arc::ptr_eq(base_arc, req.shared.as_ref().unwrap()));
+        assert_eq!(req.get::<Conn>(), Some(&Conn(2)));
+        assert_eq!(base.get::<Conn>(), Some(&Conn(1)));
+        assert_eq!(req.len(), 3);
+
+        // Removing a shared entry tombstones locally without touching shared.
+        assert!(req.remove::<Session>());
+        assert!(!req.remove::<Session>());
+        assert!(Arc::ptr_eq(base_arc, req.shared.as_ref().unwrap()));
+        assert!(!req.contains::<Session>());
+        assert_eq!(req.get::<Session>(), None);
+        assert_eq!(req.len(), 2);
+        assert_eq!(base.get::<Session>(), Some(&Session("s-1")));
+
+        // Extending from an Extensions with tombstones skips removed entries.
+        let mut target = Extensions::new().with(Session("keep"));
+        target.extend(&req);
+        assert_eq!(target.get::<Session>(), Some(&Session("keep")));
+        assert_eq!(target.get::<Conn>(), Some(&Conn(2)));
+        assert_eq!(target.get::<RequestTag>(), Some(&RequestTag(99)));
+        assert_eq!(target.len(), 3);
+
+        // Re-inserting a tombstoned key and freezing produces a clean shared layer.
+        req.insert(Session("s-2"));
+        assert_eq!(req.get::<Session>(), Some(&Session("s-2")));
+        assert_eq!(req.len(), 3);
+        req.freeze();
+        assert!(req.local.is_empty());
+        assert_eq!(req.len(), 3);
+        assert_eq!(req.get::<Conn>(), Some(&Conn(2)));
+        assert_eq!(req.get::<Session>(), Some(&Session("s-2")));
+        assert_eq!(req.get::<RequestTag>(), Some(&RequestTag(99)));
     }
 
     #[test]

@@ -21,9 +21,12 @@
 
 use quote::ToTokens;
 use syn::visit_mut::{self, VisitMut};
-use syn::{Field, LitStr, parse_quote};
+use syn::{Attribute, ExprCall, Field, ItemEnum, ItemImpl, ItemStruct, LitStr, parse_quote};
 
-/// Add the decoders to every matching field in `file`; returns how many.
+/// Add the decoders to every matching field in `file` (on types deriving
+/// `serde::Deserialize`) and rewrite manual `<i64>::deserialize(deserializer)`
+/// calls inside generated `Deserialize` impls to `crate::lenient::integer`;
+/// returns how many sites were rewritten.
 pub fn apply(file: &mut syn::File) -> usize {
     let mut pass = Lenient(0);
     pass.visit_file_mut(file);
@@ -33,6 +36,31 @@ pub fn apply(file: &mut syn::File) -> usize {
 struct Lenient(usize);
 
 impl VisitMut for Lenient {
+    fn visit_item_struct_mut(&mut self, item: &mut ItemStruct) {
+        if derives_deserialize(&item.attrs) {
+            visit_mut::visit_item_struct_mut(self, item);
+        }
+    }
+
+    fn visit_item_enum_mut(&mut self, item: &mut ItemEnum) {
+        if derives_deserialize(&item.attrs) {
+            visit_mut::visit_item_enum_mut(self, item);
+        }
+    }
+
+    fn visit_item_impl_mut(&mut self, item: &mut ItemImpl) {
+        let is_deserialize_impl = item.trait_.as_ref().is_some_and(|(path, _)| {
+            path.segments
+                .last()
+                .is_some_and(|seg| seg.ident == "Deserialize")
+        });
+        if is_deserialize_impl {
+            let mut rewriter = ManualErrorCodeRewriter(0);
+            rewriter.visit_item_impl_mut(item);
+            self.0 += rewriter.0;
+        }
+    }
+
     fn visit_field_mut(&mut self, field: &mut Field) {
         if let Some((key, name)) = codec(field) {
             let path = format!("crate::lenient::{name}");
@@ -55,6 +83,51 @@ impl VisitMut for Lenient {
         }
         visit_mut::visit_field_mut(self, field);
     }
+}
+
+/// Rewrites `<i64>::deserialize(deserializer)` inside manual `impl Deserialize`
+/// blocks (such as generated `*ErrorCode` newtypes) to
+/// `crate::lenient::integer(deserializer)` so float-form JSON-RPC error codes
+/// (`-32603.0`, `-3.2603e4`) and buffered `arbitrary_precision` numbers decode.
+struct ManualErrorCodeRewriter(usize);
+
+impl VisitMut for ManualErrorCodeRewriter {
+    fn visit_expr_call_mut(&mut self, call: &mut ExprCall) {
+        visit_mut::visit_expr_call_mut(self, call);
+        let func: String = call
+            .func
+            .to_token_stream()
+            .to_string()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if (func == "<i64>::deserialize" || func == "i64::deserialize") && call.args.len() == 1 {
+            call.func = parse_quote!(crate::lenient::integer);
+            self.0 += 1;
+        }
+    }
+}
+
+/// Whether `attrs` includes a `#[derive(...)]` naming `Deserialize`.
+fn derives_deserialize(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .filter(|a| a.path().is_ident("derive"))
+        .any(|attr| {
+            let mut found = false;
+            let _ = attr.parse_nested_meta(|meta| {
+                if meta
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "Deserialize")
+                {
+                    found = true;
+                }
+                Ok(())
+            });
+            found
+        })
 }
 
 /// The serde attribute (`with` for a module of both directions,
@@ -152,6 +225,7 @@ mod tests {
     fn floats_and_any_values_get_their_decoders() {
         let out = applied(
             r#"
+            #[derive(::serde::Deserialize, ::serde::Serialize)]
             pub struct A {
                 pub progress: f64,
                 #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -167,6 +241,7 @@ mod tests {
                 #[serde(deserialize_with = "::std::option::Option::deserialize")]
                 pub retained: ::std::option::Option<i64>,
             }
+            #[derive(::serde::Deserialize, ::serde::Serialize)]
             pub enum V { Number(f64), Integer(i64) }
             "#,
         );
@@ -200,6 +275,7 @@ mod tests {
     fn preserves_custom_default_and_leaves_plain_u64_untouched() {
         let out = applied(
             r#"
+            #[derive(::serde::Deserialize)]
             pub struct B {
                 #[serde(default = "custom_float")]
                 pub score: ::std::option::Option<f64>,
@@ -212,5 +288,37 @@ mod tests {
         assert!(out.contains("#[serde(with = \"crate::lenient::option_float\")]"));
         assert!(!out.contains("default, with"));
         assert!(!out.contains("ttl_ms"));
+    }
+
+    #[test]
+    fn manual_deserialize_error_codes_rewrite_body_without_dead_field_attr() {
+        let out = applied(
+            r#"
+            #[derive(::serde::Serialize, Clone, Debug)]
+            #[serde(transparent)]
+            pub struct InternalErrorCode(i64);
+            impl<'de> ::serde::Deserialize<'de> for InternalErrorCode {
+                fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+                where
+                    D: ::serde::Deserializer<'de>,
+                {
+                    Self::try_from(<i64>::deserialize(deserializer)?)
+                        .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
+                }
+            }
+            "#,
+        );
+        assert!(
+            out.contains("pub struct InternalErrorCode(i64);"),
+            "must not emit dead deserialize_with on manual-Deserialize struct:\n{out}"
+        );
+        assert!(
+            !out.contains("deserialize_with"),
+            "unexpected dead field attribute:\n{out}"
+        );
+        assert!(
+            out.contains("Self::try_from(crate::lenient::integer(deserializer)?)"),
+            "manual impl Deserialize must use crate::lenient::integer:\n{out}"
+        );
     }
 }
