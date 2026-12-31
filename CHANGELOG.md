@@ -7,6 +7,130 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-31
+
+Upgrade all TurboMCP crates together. The supported MCP revisions and minimum
+Rust version (1.95) are unchanged.
+
+### Upgrading from 4.0.1
+
+- Non-loopback HTTP binds without an authenticator now refuse to start by
+  default. Attach an `HttpAuthenticator` or opt in explicitly with
+  `HttpConfig::with_unauthenticated_remote_allowed(true)`
+  (`--proxy-allow-unauthenticated-remote` in `turbomcp-cli`).
+- Duplicate `MCP-Protocol-Version`, `Mcp-Session-Id` and `Last-Event-ID` HTTP
+  headers are unconditionally rejected with `HEADER_MISMATCH`.
+- OAuth 2.1 cross-origin authorization callbacks enforce RFC 9207 `iss` by
+  default (`OAuthClient::with_allow_missing_response_issuer(true)` opts out).
+- Directory Skills catalogs exclude hidden dotfiles by default (opt in with
+  `SkillCatalog::from_dir_with_policy` and
+  `DirectoryPolicy::default().with_include_hidden(true)`). `SkillRef::new` is
+  deprecated in favor of `SkillRef::for_server` with a host-assigned
+  `server_id`. `turbomcp-ext-apps` blocks direct `tools/call` on app-only
+  tools for non-Apps clients.
+- Events webhook subscriptions enforce a 30-second minimum TTL (configurable
+  via `WebhookLimits` and `EventsExtensionBuilder::with_webhook_limits`).
+  `WebhookConfig::allow_no_expiry` is deprecated and ignored by the in-memory
+  webhook service.
+
+### Added
+
+- **RFC 9449 / SEP-1932 DPoP client support** (`turbomcp-auth`,
+  `turbomcp-transport-http`): `DpopAlgorithm` (ES256, ES384 and EdDSA via
+  `aws-lc-rs`), `DpopKey`, `DpopSigner`, `DpopMode`, `DpopNonceStore`,
+  `DpopChallenge`, PRM/AS metadata discovery, automatic `400 use_dpop_nonce`
+  and `401 invalid_dpop_proof` retry, and `DPoP` proof headers across
+  `OAuthClient`, `MachineAuthorization`, `EnterpriseAuthorization`,
+  `WorkloadIdentityAuthorization` and HTTP/WebSocket `OAuthSession` /
+  `Regranting<G>` sessions. Passes 61/61 scenarios on the official MCP client
+  extensions conformance suite with zero baseline exclusions.
+- **Workload Identity Federation (SEP-1933)**:
+  `WorkloadIdentityAuthorization`, `WorkloadAssertionSource`,
+  `WorkloadSession`, async `ClientAssertionSigner`, optional RFC 10070
+  explicit `typ`, and `machine::EXTENSION_ID` (SEP-1046).
+- **Constant-time static bearer auth**: `StaticTokenValidator` and
+  `StaticBearerAuthenticator` (SHA-256 + `subtle::ConstantTimeEq`,
+  `Zeroizing` storage and redacted `Debug`).
+- **Unix domain socket Streamable HTTP transport**: `Http::bind_unix` /
+  `unix_listener` (`0600` default mode, stale-socket probe, Linux abstract
+  `@name` and peer credentials) and `HttpClientConfig::unix_socket` /
+  `HttpClientTransport::unix_socket`.
+- **Direct concurrent HTTP request execution**: `DirectRequest` /
+  `ClientTransport` seam and `HttpDirectRequester`, wired into `connect_http`
+  and `connect_http_transport`.
+- **Proxy, macros, client, extensions and protocol**: `Upstream::WebSocket`,
+  `RemoteServer::shutdown`, CLI WebSocket upstream and gateway flags,
+  `#[tool(boxed)]`, `#[tool(visibility(app))]` without UI, `CacheConfig` with
+  `serve_stale_on_error`, `InboundStreamOrigin` on `HandlerContext`,
+  `SubscriptionEnd::ServerCancelled`,
+  `ServerProcess::with_process_tree_cleanup`, `ElicitationSchemaBuilder`,
+  runtime SEP-986 `validate_tool_name`, `SkillCatalog::reload()`,
+  `SkillCatalog::from_dir_with_policy()`, `DirectoryPolicy`,
+  `listed_resources()`, `Skill::validate()`, `SkillResource::verify()`,
+  `SkillRef::for_server`, `UiToolMeta::app_only()`, `read_ui_resource()`,
+  `WebhookLimits`, `EventsExtensionBuilder::with_webhook_limits`,
+  `SessionBackend::admit`, and
+  `Extension::{requires_client_declaration, authorize_tool_call}`.
+
+### Security
+
+- Hardened OAuth 2.1, CIMD (SEP-991 raw URL validation before WHATWG parsing),
+  RFC 9207 cross-origin `iss` checks, `PendingAuthorization`
+  endpoint/client/redirect binding, Enterprise-Managed Authorization / ID-JAG
+  (SEP-990 / RFC 10070 expiry checks, `redeem_id_jag` single-use redemption
+  and step-up scopes), and cloud-metadata hostname blocking under
+  `NetworkPolicy::public_only`.
+- Enforced offline, budgeted JSON Schema compilation across server catalog,
+  MRTR elicitation, client handler validation, `turbomcp-ext-events` and
+  `turbomcp-wire-check`, plus a uniform 128-level nesting depth cap across
+  `SerdeJsonCodec` and `SonicRsCodec`.
+- Replaced Skills directory traversal with TOCTOU-free, symlink-proof and
+  FIFO-safe walks (`openat` with `O_NOFOLLOW`/`O_NONBLOCK` and post-open
+  `fstat`), added percent-decoded dot-segment checks for `skill:` and `ui://`
+  URIs, enforced `io.turbomcp/scopes` on non-macro resources and prompts, and
+  rejected forged `Composite` pagination cursors.
+- Hardened Events webhooks with pre-parse HMAC verification, a 256 KiB body
+  cap, SSRF-validating DNS resolution on a pooled `reqwest::Client`, bounded
+  per-host verification rate limiting, `EventHooks::authorize()` on subscribe
+  and refresh, and zeroized webhook secrets.
+- Added duplicate HTTP header smuggling rejection, non-loopback
+  unauthenticated bind protection, upfront `Content-Length` pre-checks and
+  sanitized non-JSON error snippets.
+
+### Fixed
+
+- Replaced `eventsource-stream2` with a zero-dependency WHATWG §9.2.6 SSE
+  decoder supporting split BOMs, lone-CR/CRLF/LF framing, explicit empty
+  `id:` reset, retry-only cursor preservation and fused byte-limit accounting.
+- Fixed `OAuthSession` authorization-server migration refresh loops,
+  serialized expiring `bearer()` callers on single-flight refresh, preserved
+  `EnterpriseGrant` step-up scopes, and rediscovered `MachineGrant` on `401`.
+- Fixed a `Client::run` cancellation race with a pre-cancelled
+  `CancellationToken`, rejected server-to-client requests on stateless
+  `2026-07-28`, suppressed error replies for malformed JSON-RPC notifications,
+  accepted exact integral float-form error codes, IDs and TTLs, fixed
+  `SonicRsCodec::encode` under `serde_json/arbitrary_precision`, and synced
+  protocol schemas to upstream `b01915d4` (SEP-3415 error codes).
+- Hardened session lifecycle and cleanup (`404` on pre-header
+  `UnknownSession`, cooperative `DELETE` grace period, periodic idle session
+  sweep and session-termination vs client-cancel distinction), streaming
+  constant-memory oversized JSON-RPC response ID extraction on stdio,
+  `Extension` panic containment, and `TasksExtension` listener-scoped
+  catch-up status.
+- Expanded verification coverage to 100% pass across official MCP conformance
+  (server, client core and client extensions), bidirectional `rmcp` flow
+  tests and 20 fuzz targets.
+
+### Performance
+
+- Reduced hot-path allocations and lock contention via two-layer immutable
+  `Extensions` overlays, lock-free HTTP `VersionSlot` and `AtomicUsize`-guarded
+  `FailureMap`, `now_or_never` send fast paths, vectored stdio writes, a
+  16-way sharded `InFlightRegistry`, debounced read-locked session touch,
+  `O(1)` proxy pool session retirement, a 250 ms coarse `Client` actor
+  deadline sweep, 8-frame outbound batch draining and parallel `drive_task`
+  `inputRequests`.
+
 ## [4.0.1] - 2026-12-30
 
 Upgrade all TurboMCP crates together. The supported MCP revisions and minimum

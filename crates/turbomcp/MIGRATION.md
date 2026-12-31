@@ -7,6 +7,30 @@ source-compatible for the common case, so simple servers port with little more
 than a version bump. The deltas below are the places where v4 deliberately
 differs.
 
+## Updating from 4.0.1 to 4.1.0
+
+This is a backward-compatible minor release on `4.x` (MSRV 1.95 unchanged).
+Upgrade all TurboMCP crates together. Review these tightened defaults and
+deprecations:
+
+- Non-loopback HTTP binds without an authenticator now refuse to start unless
+  you opt in with `HttpConfig::with_unauthenticated_remote_allowed(true)`
+  (`--proxy-allow-unauthenticated-remote` in `turbomcp-cli`).
+- Duplicate `MCP-Protocol-Version`, `Mcp-Session-Id` and `Last-Event-ID` HTTP
+  headers are unconditionally rejected with `HEADER_MISMATCH`.
+- OAuth 2.1 cross-origin authorization callbacks enforce RFC 9207 `iss` by
+  default (`OAuthClient::with_allow_missing_response_issuer(true)` opts out).
+- Directory Skills catalogs exclude hidden dotfiles by default (use
+  `SkillCatalog::from_dir_with_policy` with
+  `DirectoryPolicy::default().with_include_hidden(true)` to opt in).
+  `SkillRef::new` is deprecated in favor of `SkillRef::for_server` with a
+  host-assigned `server_id`. `turbomcp-ext-apps` blocks direct `tools/call` on
+  app-only tools for non-Apps clients.
+- Events webhook subscriptions enforce a 30-second minimum TTL (configurable
+  via `WebhookLimits` and `EventsExtensionBuilder::with_webhook_limits`).
+  `WebhookConfig::allow_no_expiry` is deprecated and ignored by the in-memory
+  webhook service.
+
 ## Updating from 4.0.0 to 4.0.1
 
 Update the TurboMCP crates together. Supply origins as `scheme://host[:port]`

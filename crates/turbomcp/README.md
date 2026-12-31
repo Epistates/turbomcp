@@ -11,7 +11,7 @@ parts you'd otherwise build yourself are already here: OAuth, OpenTelemetry,
 `tower` middleware, composition, per-caller visibility and a gateway. The
 client half ships too.
 
-> **TurboMCP 4.0.1 is stable.** Edition 2024, MSRV 1.95. Both halves pass the official MCP
+> **TurboMCP 4.1.0 is stable.** Edition 2024, MSRV 1.95. Both halves pass the official MCP
 > conformance suite with zero failures, and interoperate in both directions
 > with the official Rust, TypeScript, Python and Go SDKs.
 
@@ -95,7 +95,7 @@ covers limits and security contracts.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.1"
+turbomcp = "4.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

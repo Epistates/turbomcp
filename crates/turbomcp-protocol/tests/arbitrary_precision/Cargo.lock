@@ -471,7 +471,7 @@ checksum = "f1b0e6cc85e09a969a643b77cf4e7a3f6a3b0de70d160f1ca3e41a3ab60961ab"
 
 [[package]]
 name = "turbomcp-core"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "bytes",
  "serde",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "serde",
  "serde_json",

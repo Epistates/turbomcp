@@ -165,7 +165,7 @@ Add TurboMCP to your project with `cargo add turbomcp` or edit `Cargo.toml`.
 
 ```toml
 [dependencies]
-turbomcp = "4.0.1"
+turbomcp = "4.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -182,7 +182,7 @@ Then:
 
 ## Status
 
-The current stable release is [4.0.1](CHANGELOG.md#401---2026-12-30). [`MIGRATION.md`](crates/turbomcp/MIGRATION.md) covers moving from v3, where
+The current stable release is [4.1.0](CHANGELOG.md#410---2026-12-31). [`MIGRATION.md`](crates/turbomcp/MIGRATION.md) covers moving from v3, where
 the common macro surface stays source-compatible. Edition 2024, MSRV 1.95.
 
 Found something broken or awkward? Please
