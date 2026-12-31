@@ -16,7 +16,7 @@ fn validator() -> jsonschema::Validator {
             .unwrap();
     let mut root = schema.clone();
     root["$ref"] = Value::String("#/$defs/ServerCard".into());
-    jsonschema::validator_for(&root).unwrap()
+    jsonschema::options().offline().build(&root).unwrap()
 }
 
 fn examples(kind: &str) -> Vec<(String, Value)> {

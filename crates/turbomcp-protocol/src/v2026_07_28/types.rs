@@ -2465,9 +2465,7 @@ pub struct HeaderMismatchErrorError {
 ///`HeaderMismatchErrorErrorCode`
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct HeaderMismatchErrorErrorCode(
-    #[serde(deserialize_with = "crate::lenient::exact_integer")] i64,
-);
+pub struct HeaderMismatchErrorErrorCode(i64);
 impl ::core::ops::Deref for HeaderMismatchErrorErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -2494,7 +2492,7 @@ impl<'de> ::serde::Deserialize<'de> for HeaderMismatchErrorErrorCode {
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
@@ -2972,7 +2970,7 @@ pub struct InternalError {
 ///The error type that occurred.
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct InternalErrorCode(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64);
+pub struct InternalErrorCode(i64);
 impl ::core::ops::Deref for InternalErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -2999,7 +2997,7 @@ impl<'de> ::serde::Deserialize<'de> for InternalErrorCode {
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
@@ -3011,7 +3009,6 @@ impl<'de> ::serde::Deserialize<'de> for InternalErrorCode {
 /// - **Prompts**: Unknown prompt name or missing required arguments
 /// - **Pagination**: Invalid or expired cursor values
 /// - **Logging** (deprecated): Invalid log level
-/// - **Elicitation**: Server requests an elicitation mode not declared in client capabilities
 /// - **Sampling** (deprecated): Missing tool result or tool results mixed with other content
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct InvalidParamsError {
@@ -3027,7 +3024,7 @@ pub struct InvalidParamsError {
 ///The error type that occurred.
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct InvalidParamsErrorCode(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64);
+pub struct InvalidParamsErrorCode(i64);
 impl ::core::ops::Deref for InvalidParamsErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -3054,7 +3051,7 @@ impl<'de> ::serde::Deserialize<'de> for InvalidParamsErrorCode {
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
@@ -3073,9 +3070,7 @@ pub struct InvalidRequestError {
 ///The error type that occurred.
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct InvalidRequestErrorCode(
-    #[serde(deserialize_with = "crate::lenient::exact_integer")] i64,
-);
+pub struct InvalidRequestErrorCode(i64);
 impl ::core::ops::Deref for InvalidRequestErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -3102,7 +3097,7 @@ impl<'de> ::serde::Deserialize<'de> for InvalidRequestErrorCode {
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
@@ -4951,9 +4946,7 @@ pub struct MethodNotFoundError {
 ///The error type that occurred.
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct MethodNotFoundErrorCode(
-    #[serde(deserialize_with = "crate::lenient::exact_integer")] i64,
-);
+pub struct MethodNotFoundErrorCode(i64);
 impl ::core::ops::Deref for MethodNotFoundErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -4980,7 +4973,7 @@ impl<'de> ::serde::Deserialize<'de> for MethodNotFoundErrorCode {
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
@@ -5005,9 +4998,7 @@ pub struct MissingRequiredClientCapabilityErrorError {
 ///`MissingRequiredClientCapabilityErrorErrorCode`
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct MissingRequiredClientCapabilityErrorErrorCode(
-    #[serde(deserialize_with = "crate::lenient::exact_integer")] i64,
-);
+pub struct MissingRequiredClientCapabilityErrorErrorCode(i64);
 impl ::core::ops::Deref for MissingRequiredClientCapabilityErrorErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -5034,7 +5025,7 @@ impl<'de> ::serde::Deserialize<'de> for MissingRequiredClientCapabilityErrorErro
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
@@ -5379,7 +5370,7 @@ pub struct ParseError {
 ///The error type that occurred.
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct ParseErrorCode(#[serde(deserialize_with = "crate::lenient::exact_integer")] i64);
+pub struct ParseErrorCode(i64);
 impl ::core::ops::Deref for ParseErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -5406,7 +5397,7 @@ impl<'de> ::serde::Deserialize<'de> for ParseErrorCode {
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
@@ -8343,9 +8334,7 @@ pub struct UnsupportedProtocolVersionErrorError {
 ///`UnsupportedProtocolVersionErrorErrorCode`
 #[derive(::serde::Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct UnsupportedProtocolVersionErrorErrorCode(
-    #[serde(deserialize_with = "crate::lenient::exact_integer")] i64,
-);
+pub struct UnsupportedProtocolVersionErrorErrorCode(i64);
 impl ::core::ops::Deref for UnsupportedProtocolVersionErrorErrorCode {
     type Target = i64;
     fn deref(&self) -> &i64 {
@@ -8372,7 +8361,7 @@ impl<'de> ::serde::Deserialize<'de> for UnsupportedProtocolVersionErrorErrorCode
     where
         D: ::serde::Deserializer<'de>,
     {
-        Self::try_from(<i64>::deserialize(deserializer)?)
+        Self::try_from(crate::lenient::integer(deserializer)?)
             .map_err(|e| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }

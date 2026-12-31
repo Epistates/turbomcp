@@ -193,6 +193,91 @@ impl Tool {
     }
 }
 
+/// Maximum tool name length permitted by SEP-986 (`server/tools`).
+pub const MAX_TOOL_NAME_LEN: usize = 128;
+
+/// Issue reported by [`validate_tool_name`] when a tool name falls outside
+/// SEP-986's naming rules (1–128 characters drawn from `[A-Za-z0-9_.-]`) or
+/// carries leading/trailing punctuation discouraged for client portability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ToolNameWarning {
+    /// The tool name is empty (must be 1–128 characters).
+    Empty,
+    /// The tool name exceeds 128 characters.
+    TooLong {
+        /// The actual character count.
+        len: usize,
+    },
+    /// The tool name contains a character outside `[A-Za-z0-9_.-]`.
+    InvalidChar {
+        /// The first disallowed character encountered.
+        ch: char,
+    },
+    /// The tool name starts or ends with `-` or `.`. Permitted by the
+    /// character set, but advisory because some clients mishandle boundary
+    /// punctuation.
+    BoundaryPunctuation,
+}
+
+impl ToolNameWarning {
+    /// Whether this finding is advisory only (the name still satisfies
+    /// SEP-986's length and character-set rules).
+    #[must_use]
+    pub const fn is_advisory(&self) -> bool {
+        matches!(self, Self::BoundaryPunctuation)
+    }
+}
+
+impl core::fmt::Display for ToolNameWarning {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("tool name must not be empty"),
+            Self::TooLong { len } => write!(
+                f,
+                "tool name is {len} characters; SEP-986 allows at most {MAX_TOOL_NAME_LEN}"
+            ),
+            Self::InvalidChar { ch } => write!(
+                f,
+                "tool name contains `{ch}`, which is outside SEP-986's allowed `[A-Za-z0-9_.-]` character set"
+            ),
+            Self::BoundaryPunctuation => f.write_str(
+                "tool name starts or ends with `-` or `.`, which some MCP clients mishandle",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ToolNameWarning {}
+
+/// Validate a tool's wire name against SEP-986 (`server/tools`): 1–128
+/// characters drawn from `[A-Za-z0-9_.-]`, plus an advisory
+/// [`ToolNameWarning::BoundaryPunctuation`] warning when the name begins or
+/// ends with `-` or `.`.
+///
+/// # Errors
+/// Returns the first [`ToolNameWarning`] describing why the name violates
+/// SEP-986 or triggers an interoperability advisory.
+pub fn validate_tool_name(name: &str) -> Result<(), ToolNameWarning> {
+    let len = name.chars().count();
+    if len == 0 {
+        return Err(ToolNameWarning::Empty);
+    }
+    if len > MAX_TOOL_NAME_LEN {
+        return Err(ToolNameWarning::TooLong { len });
+    }
+    if let Some(ch) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    {
+        return Err(ToolNameWarning::InvalidChar { ch });
+    }
+    if name.starts_with(['-', '.']) || name.ends_with(['-', '.']) {
+        return Err(ToolNameWarning::BoundaryPunctuation);
+    }
+    Ok(())
+}
+
 /// Whether a tool `inputSchema` describes an object at its root, as every
 /// revision requires (`inputSchema: { type: "object", … }`).
 ///

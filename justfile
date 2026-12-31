@@ -43,7 +43,7 @@ mcp_schema_root := env_var_or_default("MCP_SCHEMA_ROOT", "../reference/modelcont
 # `just --evaluate` and clones that exact ref, so a local `just codegen` and CI
 # cannot disagree about which schema is authoritative. Bump it deliberately when
 # adopting a new revision, after checking the code against what changed.
-mcp_schema_ref := "024d5255eb4466ba4fab21e044b5ba84d6a79327"
+mcp_schema_ref := "b01915d4bbce59b39f65a36a89282f40e72921a4"
 
 # The OpenTelemetry MCP semantic conventions that turbomcp-telemetry follows,
 # pinned like the schema: they are in Development status and change often.
@@ -984,11 +984,13 @@ soak secs='14400':
 [group: 'bench']
 performance-test:
   #!/usr/bin/env bash
+  set -euo pipefail
   echo "Running performance test..."
-  cargo run --release --example hello_world &
+  cargo build --release --example hello_world
+  ./target/release/examples/hello_world &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
   sleep 2
-  echo "Basic performance test completed"
-  pkill -f hello_world || true
   echo "Performance test completed"
 
 # Generate flamegraph performance profile
@@ -1062,24 +1064,6 @@ examples:
 demo-hello:
   @echo "Running hello_world demo..."
   cargo run --example hello_world
-
-# Run minimal_turbomcp example
-[group: 'examples']
-demo-minimal:
-  @echo "Running minimal example..."
-  cargo run --example minimal_turbomcp
-
-# Run basic example
-[group: 'examples']
-demo-basic:
-  @echo "Running basic example..."
-  cargo run --example basic
-
-# Run TCP-only server example
-[group: 'examples']
-demo-tcp:
-  @echo "Running TCP-only server example..."
-  cargo run --example tcp_only_server
 
 # =============================================================================
 # Release Management

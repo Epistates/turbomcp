@@ -1757,3 +1757,283 @@ fn text_content_handles_zero_one_and_many_blocks() {
         Some("a\nb\nc")
     );
 }
+
+#[test]
+fn elicitation_schema_rejects_root_combinators_and_invalid_primitive_choices() {
+    for (label, schema) in [
+        (
+            "root $ref",
+            json!({ "type": "object", "properties": {}, "$ref": "#/$defs/X" }),
+        ),
+        (
+            "root allOf",
+            json!({ "type": "object", "properties": {}, "allOf": [] }),
+        ),
+        (
+            "root oneOf",
+            json!({ "type": "object", "properties": {}, "oneOf": [] }),
+        ),
+        (
+            "root anyOf",
+            json!({ "type": "object", "properties": {}, "anyOf": [] }),
+        ),
+        (
+            "root patternProperties",
+            json!({ "type": "object", "properties": {}, "patternProperties": { "^x": { "type": "string" } } }),
+        ),
+        (
+            "root object additionalProperties",
+            json!({ "type": "object", "properties": {}, "additionalProperties": { "type": "string" } }),
+        ),
+        (
+            "string oneOf with $ref entry",
+            json!({ "type": "object", "properties": {
+                "s": { "type": "string", "oneOf": [{ "$ref": "https://evil.example/x" }] }
+            }}),
+        ),
+        (
+            "string oneOf missing title",
+            json!({ "type": "object", "properties": {
+                "s": { "type": "string", "oneOf": [{ "const": "a" }] }
+            }}),
+        ),
+        (
+            "string oneOf empty",
+            json!({ "type": "object", "properties": {
+                "s": { "type": "string", "oneOf": [] }
+            }}),
+        ),
+        (
+            "string oneOf non-string const",
+            json!({ "type": "object", "properties": {
+                "s": { "type": "string", "oneOf": [{ "const": 1, "title": "One" }] }
+            }}),
+        ),
+        (
+            "oneOf on non-string primitive",
+            json!({ "type": "object", "properties": {
+                "n": { "type": "integer", "oneOf": [{ "const": "1", "title": "One" }] }
+            }}),
+        ),
+        (
+            "anyOf on boolean primitive",
+            json!({ "type": "object", "properties": {
+                "b": { "type": "boolean", "anyOf": [{ "type": "object" }] }
+            }}),
+        ),
+        (
+            "anyOf on string primitive",
+            json!({ "type": "object", "properties": {
+                "s": { "type": "string", "anyOf": [{ "const": "a", "title": "A" }] }
+            }}),
+        ),
+        (
+            "array with disallowed $ref",
+            json!({ "type": "object", "properties": {
+                "a": {
+                    "type": "array",
+                    "$ref": "#/$defs/X",
+                    "items": { "type": "string", "enum": ["a"] }
+                }
+            }}),
+        ),
+        (
+            "array items anyOf with $ref inside option",
+            json!({ "type": "object", "properties": {
+                "a": {
+                    "type": "array",
+                    "items": { "anyOf": [{ "const": "a", "title": "A", "$ref": "#/$defs/X" }] }
+                }
+            }}),
+        ),
+    ] {
+        assert!(
+            ElicitParams::new("?", schema).validate().is_err(),
+            "{label} must be rejected"
+        );
+    }
+
+    // Boolean additionalProperties at root stays allowed.
+    ElicitParams::new(
+        "?",
+        json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+    )
+    .validate()
+    .expect("boolean additionalProperties is allowed");
+}
+
+#[test]
+fn elicit_outcome_from_wire_enforces_primitive_or_string_array_content() {
+    let ok = ElicitOutcome::from_wire(&json!({
+        "action": "accept",
+        "content": {
+            "name": "Ada",
+            "age": 36,
+            "score": 9.5,
+            "agree": true,
+            "tags": ["rust", "mcp"],
+            "empty_tags": []
+        }
+    }))
+    .expect("valid content entries");
+    assert_eq!(ok.content["name"], json!("Ada"));
+
+    for (label, bad_content) in [
+        ("nested object", json!({ "nested": { "a": 1 } })),
+        ("null entry", json!({ "x": null })),
+        ("number array", json!({ "nums": [1, 2] })),
+        ("mixed array", json!({ "tags": ["ok", 2] })),
+        ("nested array", json!({ "tags": [["a"]] })),
+    ] {
+        assert!(
+            ElicitOutcome::from_wire(&json!({
+                "action": "accept",
+                "content": bad_content
+            }))
+            .is_err(),
+            "{label} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn elicitation_schema_builder_produces_valid_schemas() {
+    let params = ElicitParams::builder()
+        .string("username")
+        .title("Username")
+        .description("Your handle")
+        .format("email")
+        .min_length(3)
+        .max_length(64)
+        .default("ada@example.com")
+        .required()
+        .integer("age")
+        .minimum(0.0)
+        .maximum(150.0)
+        .default(30_i64)
+        .number("ratio")
+        .minimum(0.5)
+        .maximum(1.5)
+        .boolean("agree")
+        .default(false)
+        .required()
+        .select("color", ["red", "green"])
+        .select_titled("priority", [("low", "Low"), ("high", "High")])
+        .multi_select("tags", ["rust", "wasm"])
+        .min_items(1)
+        .max_items(2)
+        .multi_select_titled("roles", [("admin", "Admin"), ("dev", "Developer")])
+        .into_params("Profile");
+
+    params
+        .validate_for(&ProtocolVersion::V2026_07_28)
+        .expect("builder schema is valid for 2026-07-28");
+    params
+        .validate_for(&ProtocolVersion::V2025_11_25)
+        .expect("builder schema is valid for 2025-11-25");
+
+    let schema = &params.requested_schema;
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], json!(["username", "agree"]));
+    assert_eq!(schema["properties"]["username"]["minLength"], json!(3));
+    assert_eq!(schema["properties"]["username"]["format"], json!("email"));
+    assert_eq!(schema["properties"]["age"]["minimum"], json!(0));
+    assert_eq!(schema["properties"]["age"]["maximum"], json!(150));
+    assert_eq!(schema["properties"]["ratio"]["minimum"], json!(0.5));
+    assert_eq!(
+        schema["properties"]["priority"]["oneOf"],
+        json!([
+            { "const": "low", "title": "Low" },
+            { "const": "high", "title": "High" }
+        ])
+    );
+    assert_eq!(
+        schema["properties"]["roles"]["items"]["anyOf"],
+        json!([
+            { "const": "admin", "title": "Admin" },
+            { "const": "dev", "title": "Developer" }
+        ])
+    );
+
+    // Primitives-only builder output also validates on 2025-06-18.
+    let legacy_params = ElicitationSchemaBuilder::new()
+        .string("name")
+        .required()
+        .select("size", ["s", "m", "l"])
+        .boolean("ok")
+        .into_params("Legacy");
+    legacy_params
+        .validate_for(&ProtocolVersion::V2025_06_18)
+        .expect("primitives-only builder output valid on 2025-06-18");
+}
+
+#[test]
+fn validate_tool_name_enforces_sep_986_and_boundary_advisory() {
+    for good in [
+        "a",
+        "getUser",
+        "DATA_EXPORT_v2",
+        "admin.tools.list",
+        "my-tool_1.0",
+        "_internal",
+        &"x".repeat(MAX_TOOL_NAME_LEN),
+    ] {
+        assert_eq!(validate_tool_name(good), Ok(()), "{good}");
+    }
+
+    assert_eq!(validate_tool_name(""), Err(ToolNameWarning::Empty));
+    assert!(!ToolNameWarning::Empty.is_advisory());
+
+    let too_long = "x".repeat(MAX_TOOL_NAME_LEN + 1);
+    assert_eq!(
+        validate_tool_name(&too_long),
+        Err(ToolNameWarning::TooLong { len: 129 })
+    );
+    assert!(!ToolNameWarning::TooLong { len: 129 }.is_advisory());
+
+    for (bad, ch) in [("bad name", ' '), ("ns/tool", '/'), ("café", 'é')] {
+        let err = validate_tool_name(bad).unwrap_err();
+        assert_eq!(err, ToolNameWarning::InvalidChar { ch }, "{bad}");
+        assert!(!err.is_advisory());
+    }
+
+    for advisory in ["-tool", "tool-", ".tool", "tool.", "-"] {
+        let err = validate_tool_name(advisory).unwrap_err();
+        assert_eq!(err, ToolNameWarning::BoundaryPunctuation, "{advisory}");
+        assert!(err.is_advisory());
+    }
+}
+
+#[test]
+fn generated_error_code_newtypes_accept_float_form_integers() {
+    let internal: v0728::InternalError =
+        serde_json::from_str(r#"{"code":-32603.0,"message":"boom"}"#).unwrap();
+    assert_eq!(
+        *internal.code,
+        i64::from(turbomcp_core::codes::INTERNAL_ERROR)
+    );
+
+    let sci: v0728::InternalError =
+        serde_json::from_str(r#"{"code":-3.2603e4,"message":"boom"}"#).unwrap();
+    assert_eq!(*sci.code, i64::from(turbomcp_core::codes::INTERNAL_ERROR));
+
+    let invalid_params: v0728::InvalidParamsError =
+        serde_json::from_str(r#"{"code":-32602.0,"message":"bad"}"#).unwrap();
+    assert_eq!(
+        *invalid_params.code,
+        i64::from(turbomcp_core::codes::INVALID_PARAMS)
+    );
+
+    let url_elicit: legacy::UrlElicitationRequiredErrorError =
+        serde_json::from_str(r#"{"code":-32042.0,"message":"sign in","data":{"elicitations":[]}}"#)
+            .unwrap();
+    assert_eq!(
+        *url_elicit.code,
+        i64::from(turbomcp_core::codes::URL_ELICITATION_REQUIRED)
+    );
+
+    assert!(
+        serde_json::from_str::<v0728::InternalError>(r#"{"code":-32603.5,"message":"boom"}"#)
+            .is_err()
+    );
+}

@@ -20,10 +20,9 @@
 //! [`serde::Serialize`] value they are given. The per-version typed modules and
 //! the [`JsonRpcMessage`] envelope sit above this layer.
 //!
-//! The two decode the same frames, with one exception: how deep a frame may
-//! nest. `serde_json` refuses the 128th nested array or object, and `sonic-rs`
-//! the 255th, so a frame nested 128 to 254 deep decodes only under
-//! `SonicRsCodec`. Both limits keep a decode well within a worker's stack.
+//! Both codecs enforce the same maximum JSON nesting depth (128: the 127th
+//! nested array or object is accepted, the 128th is rejected), so frames behave
+//! identically across portable (`serde_json`) and SIMD (`sonic-rs`) builds.
 
 use alloc::string::{String, ToString};
 
@@ -105,7 +104,11 @@ fn decode_message_no_bom<C: Codec>(
             // Single streaming pass over the rejected frame: zero DOM
             // allocation, classifies valid-JSON-but-invalid-message (`-32600`)
             // vs unparseable JSON (`-32700`), extracts a unique string/int `id`
-            // (dropping `id` if repeated), and detects response-shaped frames.
+            // (dropping `id` if repeated), and detects response- and
+            // notification-shaped frames.
+            Ok(classified) if classified.is_notification => {
+                Err(InvalidFrame::invalid_notification(first))
+            }
             Ok(classified) => Err(InvalidFrame {
                 id: classified.id,
                 is_response: classified.is_response,
@@ -206,12 +209,23 @@ pub fn batch_spans(
     }
 }
 
+/// Whether `method` names an MCP or extension notification.
+fn is_notification_method(method: &str) -> bool {
+    if let Some(rest) = method.strip_prefix("notifications/") {
+        return !rest.is_empty();
+    }
+    method
+        .split_once("/notifications/")
+        .is_some_and(|(prefix, rest)| !prefix.is_empty() && !rest.is_empty())
+}
+
 /// Lightweight single-pass classifier for a frame that failed
 /// [`JsonRpcMessage`] decoding. Skips all nested values with `ValidatedIgnored` so
 /// malformed frames never allocate a `serde_json::Value` DOM.
 struct ClassifiedFrame {
     id: Option<crate::RequestId>,
     is_response: bool,
+    is_notification: bool,
 }
 
 impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
@@ -219,9 +233,66 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
         use crate::jsonrpc::ValidatedIgnored;
         use serde::de::{MapAccess, SeqAccess, Visitor};
 
+        /// Reads a JSON string if the value is one; any other JSON value is
+        /// validated without allocating a DOM.
+        struct MaybeString(Option<String>);
+
+        impl<'de> serde::Deserialize<'de> for MaybeString {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct S;
+                impl<'de> Visitor<'de> for S {
+                    type Value = MaybeString;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("any valid JSON value")
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(MaybeString(None))
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(MaybeString(None))
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(MaybeString(None))
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(MaybeString(None))
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(MaybeString(None))
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(MaybeString(None))
+                    }
+                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(MaybeString(Some(v.into())))
+                    }
+                    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(MaybeString(Some(v)))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<ValidatedIgnored>()?.is_some() {}
+                        Ok(MaybeString(None))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while let Some(ValidatedIgnored) = map.next_key::<ValidatedIgnored>()? {
+                            let _ = map.next_value::<ValidatedIgnored>()?;
+                        }
+                        Ok(MaybeString(None))
+                    }
+                }
+                deserializer.deserialize_any(S)
+            }
+        }
+
         /// Reads an `id` only if it is a valid `RequestId`; any other JSON
-        /// value (null, float, bool, array, object) is validated without
-        /// allocating a DOM.
+        /// value (null, fractional float, bool, array, object) is validated
+        /// without allocating a DOM.
         struct MaybeRequestId(Option<crate::RequestId>);
 
         impl<'de> serde::Deserialize<'de> for MaybeRequestId {
@@ -240,8 +311,10 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                             i64::try_from(v).ok().map(crate::RequestId::Number),
                         ))
                     }
-                    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
-                        Ok(MaybeRequestId(None))
+                    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                        Ok(MaybeRequestId(
+                            crate::jsonrpc::whole_f64_to_i64(v).map(crate::RequestId::Number),
+                        ))
                     }
                     fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
                         Ok(MaybeRequestId(None))
@@ -298,69 +371,6 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                             }
                         }
 
-                        struct MaybeString(Option<String>);
-                        impl<'de> serde::Deserialize<'de> for MaybeString {
-                            fn deserialize<D: serde::Deserializer<'de>>(
-                                deserializer: D,
-                            ) -> Result<Self, D::Error> {
-                                struct S;
-                                impl<'de> Visitor<'de> for S {
-                                    type Value = MaybeString;
-                                    fn expecting(
-                                        &self,
-                                        f: &mut core::fmt::Formatter<'_>,
-                                    ) -> core::fmt::Result {
-                                        f.write_str("any valid JSON value")
-                                    }
-                                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(None))
-                                    }
-                                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(None))
-                                    }
-                                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(None))
-                                    }
-                                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(None))
-                                    }
-                                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(None))
-                                    }
-                                    fn visit_none<E>(self) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(None))
-                                    }
-                                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(Some(v.into())))
-                                    }
-                                    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                                        Ok(MaybeString(Some(v)))
-                                    }
-                                    fn visit_seq<A: SeqAccess<'de>>(
-                                        self,
-                                        mut seq: A,
-                                    ) -> Result<Self::Value, A::Error>
-                                    {
-                                        while seq.next_element::<ValidatedIgnored>()?.is_some() {}
-                                        Ok(MaybeString(None))
-                                    }
-                                    fn visit_map<A: MapAccess<'de>>(
-                                        self,
-                                        mut map: A,
-                                    ) -> Result<Self::Value, A::Error>
-                                    {
-                                        while let Some(ValidatedIgnored) =
-                                            map.next_key::<ValidatedIgnored>()?
-                                        {
-                                            let _ = map.next_value::<ValidatedIgnored>()?;
-                                        }
-                                        Ok(MaybeString(None))
-                                    }
-                                }
-                                deserializer.deserialize_any(S)
-                            }
-                        }
-
                         let mut arb_num: Option<String> = None;
                         let mut count = 0usize;
                         while let Some(k) = map.next_key::<ArbNumKey>()? {
@@ -382,6 +392,12 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
             }
         }
 
+        const NON_OBJECT: ClassifiedFrame = ClassifiedFrame {
+            id: None,
+            is_response: false,
+            is_notification: false,
+        };
+
         struct FrameVisitor;
         impl<'de> Visitor<'de> for FrameVisitor {
             type Value = ClassifiedFrame;
@@ -389,56 +405,33 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                 f.write_str("any JSON value")
             }
             fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<ValidatedIgnored>()?.is_some() {}
-                Ok(ClassifiedFrame {
-                    id: None,
-                    is_response: false,
-                })
+                Ok(NON_OBJECT)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 enum FrameKey {
+                    JsonRpc,
                     Id,
                     Method,
                     ResultOrError,
@@ -459,6 +452,7 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                             }
                             fn visit_str<E>(self, key: &str) -> Result<Self::Value, E> {
                                 Ok(match key {
+                                    "jsonrpc" => FrameKey::JsonRpc,
                                     "id" => FrameKey::Id,
                                     "method" => FrameKey::Method,
                                     "result" | "error" => FrameKey::ResultOrError,
@@ -470,12 +464,21 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                     }
                 }
 
+                let mut jsonrpc_count = 0u8;
+                let mut jsonrpc_v2 = false;
                 let mut id: Option<crate::RequestId> = None;
                 let mut id_count = 0u8;
-                let mut has_method = false;
+                let mut method_count = 0u8;
+                let mut is_notif_method = false;
                 let mut has_result_or_error = false;
                 while let Some(key) = map.next_key::<FrameKey>()? {
                     match key {
+                        FrameKey::JsonRpc => {
+                            jsonrpc_count = jsonrpc_count.saturating_add(1);
+                            let version = map.next_value::<MaybeString>()?.0;
+                            jsonrpc_v2 = jsonrpc_count == 1
+                                && version.as_deref() == Some(crate::JsonRpcVersion::V2.as_str());
+                        }
                         FrameKey::Id => {
                             id_count = id_count.saturating_add(1);
                             let parsed = map.next_value::<MaybeRequestId>()?.0;
@@ -486,8 +489,10 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                             }
                         }
                         FrameKey::Method => {
-                            has_method = true;
-                            map.next_value::<ValidatedIgnored>()?;
+                            method_count = method_count.saturating_add(1);
+                            let method = map.next_value::<MaybeString>()?.0;
+                            is_notif_method = method_count == 1
+                                && method.as_deref().is_some_and(is_notification_method);
                         }
                         FrameKey::ResultOrError => {
                             has_result_or_error = true;
@@ -498,9 +503,14 @@ impl<'de> serde::Deserialize<'de> for ClassifiedFrame {
                         }
                     }
                 }
+                let has_method = method_count > 0;
                 Ok(ClassifiedFrame {
                     id: if id_count == 1 { id } else { None },
                     is_response: !has_method && has_result_or_error,
+                    is_notification: jsonrpc_v2
+                        && id_count == 0
+                        && is_notif_method
+                        && !has_result_or_error,
                 })
             }
         }
@@ -526,6 +536,523 @@ impl Codec for SerdeJsonCodec {
     }
 }
 
+/// Maximum JSON container nesting depth enforced uniformly across codecs
+/// (matching `serde_json`'s default: 127 nested arrays/objects succeed, the
+/// 128th fails).
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const MAX_NESTING_DEPTH: u8 = 128;
+
+/// Probe once whether `sonic-rs` serializes `serde_json::Number` as raw JSON
+/// numbers. When `serde_json/arbitrary_precision` is unified into the build,
+/// `serde_json::Number` serializes as a single-field struct
+/// `"$serde_json::private::Number"` that `sonic-rs` encodes as a JSON object;
+/// in that configuration `SonicRsCodec::encode` falls back to `SerdeJsonCodec`.
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn sonic_encodes_serde_numbers() -> bool {
+    static COMPATIBLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPATIBLE.get_or_init(|| sonic_rs::to_vec(&serde_json::json!(1)).is_ok_and(|b| b == b"1"))
+}
+
+/// Zero-copy `serde::Deserializer` wrapper enforcing `serde_json`'s 128-level
+/// container nesting cap on `sonic-rs` without an extra scan over the input.
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod depth_limit {
+    use core::fmt;
+    use serde::de::{
+        self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess,
+        Visitor,
+    };
+
+    pub(super) struct DepthLimitedDeserializer<D> {
+        de: D,
+        remaining: u8,
+    }
+
+    impl<D> DepthLimitedDeserializer<D> {
+        pub(super) const fn new(de: D, remaining: u8) -> Self {
+            Self { de, remaining }
+        }
+    }
+
+    fn dec_depth<E: de::Error>(remaining: u8) -> Result<u8, E> {
+        remaining
+            .checked_sub(1)
+            .filter(|&r| r > 0)
+            .ok_or_else(|| E::custom("recursion limit exceeded"))
+    }
+
+    struct DepthVisitor<V> {
+        inner: V,
+        remaining: u8,
+    }
+
+    struct DepthSeqAccess<A> {
+        inner: A,
+        remaining: u8,
+    }
+
+    struct DepthMapAccess<A> {
+        inner: A,
+        remaining: u8,
+    }
+
+    struct DepthSeed<T> {
+        inner: T,
+        remaining: u8,
+    }
+
+    struct DepthEnumAccess<A> {
+        inner: A,
+        remaining: u8,
+    }
+
+    struct DepthVariantAccess<A> {
+        inner: A,
+        remaining: u8,
+    }
+
+    impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthSeed<T> {
+        type Value = T::Value;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            self.inner
+                .deserialize(DepthLimitedDeserializer::new(deserializer, self.remaining))
+        }
+    }
+
+    impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthSeqAccess<A> {
+        type Error = A::Error;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            self.inner.next_element_seed(DepthSeed {
+                inner: seed,
+                remaining: self.remaining,
+            })
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.inner.size_hint()
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for DepthMapAccess<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            self.inner.next_key_seed(DepthSeed {
+                inner: seed,
+                remaining: self.remaining,
+            })
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.inner.next_value_seed(DepthSeed {
+                inner: seed,
+                remaining: self.remaining,
+            })
+        }
+
+        fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(
+            &mut self,
+            kseed: K,
+            vseed: V,
+        ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
+            self.inner.next_entry_seed(
+                DepthSeed {
+                    inner: kseed,
+                    remaining: self.remaining,
+                },
+                DepthSeed {
+                    inner: vseed,
+                    remaining: self.remaining,
+                },
+            )
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.inner.size_hint()
+        }
+    }
+
+    impl<'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthEnumAccess<A> {
+        type Error = A::Error;
+        type Variant = DepthVariantAccess<A::Variant>;
+
+        fn variant_seed<V: DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            let (value, variant) = self.inner.variant_seed(DepthSeed {
+                inner: seed,
+                remaining: self.remaining,
+            })?;
+            Ok((
+                value,
+                DepthVariantAccess {
+                    inner: variant,
+                    remaining: self.remaining,
+                },
+            ))
+        }
+    }
+
+    impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthVariantAccess<A> {
+        type Error = A::Error;
+
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            self.inner.unit_variant()
+        }
+
+        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+            self,
+            seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            let next = dec_depth(self.remaining)?;
+            self.inner.newtype_variant_seed(DepthSeed {
+                inner: seed,
+                remaining: next,
+            })
+        }
+
+        fn tuple_variant<V: Visitor<'de>>(
+            self,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            let next = dec_depth(self.remaining)?;
+            self.inner.tuple_variant(
+                len,
+                DepthVisitor {
+                    inner: visitor,
+                    remaining: next,
+                },
+            )
+        }
+
+        fn struct_variant<V: Visitor<'de>>(
+            self,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            let next = dec_depth(self.remaining)?;
+            self.inner.struct_variant(
+                fields,
+                DepthVisitor {
+                    inner: visitor,
+                    remaining: next,
+                },
+            )
+        }
+    }
+
+    impl<'de, V: Visitor<'de>> Visitor<'de> for DepthVisitor<V> {
+        type Value = V::Value;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.expecting(formatter)
+        }
+
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            self.inner.visit_bool(v)
+        }
+        fn visit_i8<E: de::Error>(self, v: i8) -> Result<Self::Value, E> {
+            self.inner.visit_i8(v)
+        }
+        fn visit_i16<E: de::Error>(self, v: i16) -> Result<Self::Value, E> {
+            self.inner.visit_i16(v)
+        }
+        fn visit_i32<E: de::Error>(self, v: i32) -> Result<Self::Value, E> {
+            self.inner.visit_i32(v)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            self.inner.visit_i64(v)
+        }
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            self.inner.visit_i128(v)
+        }
+        fn visit_u8<E: de::Error>(self, v: u8) -> Result<Self::Value, E> {
+            self.inner.visit_u8(v)
+        }
+        fn visit_u16<E: de::Error>(self, v: u16) -> Result<Self::Value, E> {
+            self.inner.visit_u16(v)
+        }
+        fn visit_u32<E: de::Error>(self, v: u32) -> Result<Self::Value, E> {
+            self.inner.visit_u32(v)
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            self.inner.visit_u64(v)
+        }
+        fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+            self.inner.visit_u128(v)
+        }
+        fn visit_f32<E: de::Error>(self, v: f32) -> Result<Self::Value, E> {
+            self.inner.visit_f32(v)
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            self.inner.visit_f64(v)
+        }
+        fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> {
+            self.inner.visit_char(v)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            self.inner.visit_str(v)
+        }
+        fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            self.inner.visit_borrowed_str(v)
+        }
+        fn visit_string<E: de::Error>(self, v: alloc::string::String) -> Result<Self::Value, E> {
+            self.inner.visit_string(v)
+        }
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            self.inner.visit_bytes(v)
+        }
+        fn visit_borrowed_bytes<E: de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+            self.inner.visit_borrowed_bytes(v)
+        }
+        fn visit_byte_buf<E: de::Error>(self, v: alloc::vec::Vec<u8>) -> Result<Self::Value, E> {
+            self.inner.visit_byte_buf(v)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            self.inner.visit_none()
+        }
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            self.inner
+                .visit_some(DepthLimitedDeserializer::new(deserializer, self.remaining))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            self.inner.visit_unit()
+        }
+        fn visit_newtype_struct<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            self.inner
+                .visit_newtype_struct(DepthLimitedDeserializer::new(deserializer, self.remaining))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            let next = dec_depth(self.remaining)?;
+            self.inner.visit_seq(DepthSeqAccess {
+                inner: seq,
+                remaining: next,
+            })
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let next = dec_depth(self.remaining)?;
+            self.inner.visit_map(DepthMapAccess {
+                inner: map,
+                remaining: next,
+            })
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            self.inner.visit_enum(DepthEnumAccess {
+                inner: data,
+                remaining: self.remaining,
+            })
+        }
+    }
+
+    impl<'de, D: Deserializer<'de>> Deserializer<'de> for DepthLimitedDeserializer<D> {
+        type Error = D::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_any(DepthVisitor {
+                inner: visitor,
+                remaining: self.remaining,
+            })
+        }
+        fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_bool(visitor)
+        }
+        fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_i8(visitor)
+        }
+        fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_i16(visitor)
+        }
+        fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_i32(visitor)
+        }
+        fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_i64(visitor)
+        }
+        fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_i128(visitor)
+        }
+        fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_u8(visitor)
+        }
+        fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_u16(visitor)
+        }
+        fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_u32(visitor)
+        }
+        fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_u64(visitor)
+        }
+        fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_u128(visitor)
+        }
+        fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_f32(visitor)
+        }
+        fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_f64(visitor)
+        }
+        fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_char(visitor)
+        }
+        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_str(visitor)
+        }
+        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_string(visitor)
+        }
+        fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_bytes(visitor)
+        }
+        fn deserialize_byte_buf<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_byte_buf(visitor)
+        }
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_option(DepthVisitor {
+                inner: visitor,
+                remaining: self.remaining,
+            })
+        }
+        fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_unit(visitor)
+        }
+        fn deserialize_unit_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_unit_struct(name, visitor)
+        }
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_newtype_struct(
+                name,
+                DepthVisitor {
+                    inner: visitor,
+                    remaining: self.remaining,
+                },
+            )
+        }
+        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_seq(DepthVisitor {
+                inner: visitor,
+                remaining: self.remaining,
+            })
+        }
+        fn deserialize_tuple<V: Visitor<'de>>(
+            self,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_tuple(
+                len,
+                DepthVisitor {
+                    inner: visitor,
+                    remaining: self.remaining,
+                },
+            )
+        }
+        fn deserialize_tuple_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_tuple_struct(
+                name,
+                len,
+                DepthVisitor {
+                    inner: visitor,
+                    remaining: self.remaining,
+                },
+            )
+        }
+        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_map(DepthVisitor {
+                inner: visitor,
+                remaining: self.remaining,
+            })
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_struct(
+                name,
+                fields,
+                DepthVisitor {
+                    inner: visitor,
+                    remaining: self.remaining,
+                },
+            )
+        }
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_enum(
+                name,
+                variants,
+                DepthVisitor {
+                    inner: visitor,
+                    remaining: self.remaining,
+                },
+            )
+        }
+        fn deserialize_identifier<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.deserialize_identifier(visitor)
+        }
+        fn deserialize_ignored_any<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            // Walk ignored values through `ValidatedIgnored` so ignored keys
+            // still obey the 128-level nesting limit rather than `sonic-rs`'s
+            // internal skip limit.
+            <crate::jsonrpc::ValidatedIgnored as serde::Deserialize>::deserialize(self)?;
+            visitor.visit_unit()
+        }
+        fn is_human_readable(&self) -> bool {
+            self.de.is_human_readable()
+        }
+    }
+}
+
 /// SIMD-accelerated JSON codec (`sonic-rs`). Native `x86_64`/`aarch64` only;
 /// gated behind the `simd` feature.
 #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -536,13 +1063,24 @@ pub struct SonicRsCodec;
 #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl Codec for SonicRsCodec {
     fn encode<T: Serialize>(&self, value: &T) -> Result<Bytes, CodecError> {
+        if !sonic_encodes_serde_numbers() {
+            return SerdeJsonCodec.encode(value);
+        }
         sonic_rs::to_vec(value)
             .map(Bytes::from)
             .map_err(|e| CodecError::Encode(e.to_string()))
     }
 
     fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T, CodecError> {
-        sonic_rs::from_slice(bytes).map_err(|e| CodecError::Decode(e.to_string()))
+        let text = core::str::from_utf8(bytes).map_err(|e| CodecError::Decode(e.to_string()))?;
+        let mut de = sonic_rs::Deserializer::from_str(text);
+        let value = T::deserialize(depth_limit::DepthLimitedDeserializer::new(
+            &mut de,
+            MAX_NESTING_DEPTH,
+        ))
+        .map_err(|e| CodecError::Decode(e.to_string()))?;
+        de.end().map_err(|e| CodecError::Decode(e.to_string()))?;
+        Ok(value)
     }
 }
 
@@ -1095,28 +1633,33 @@ mod tests {
         }
     }
 
-    /// The two codecs' nesting limits differ on purpose (module docs): pinned
-    /// here so neither can drift unnoticed. `serde_json` refuses the 128th
-    /// nested array or object, `sonic-rs` the 255th.
+    /// Both codecs enforce the exact same nesting limit (128): 127 nested
+    /// arrays or objects succeed, and the 128th fails on every backend.
     #[test]
     fn nesting_limits_are_pinned() {
-        fn nested(depth: usize) -> alloc::string::String {
+        fn nested_arrays(depth: usize) -> alloc::string::String {
             "[".repeat(depth) + &"]".repeat(depth)
         }
-        fn accepts<C: Codec>(codec: &C, depth: usize) -> bool {
-            codec
-                .decode::<serde_json::Value>(nested(depth).as_bytes())
-                .is_ok()
+        fn nested_objects(depth: usize) -> alloc::string::String {
+            r#"{"a":"#.repeat(depth) + "1" + &"}".repeat(depth)
         }
-        assert!(accepts(&SerdeJsonCodec, 127));
-        assert!(!accepts(&SerdeJsonCodec, 128));
-        #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            assert!(accepts(&SonicRsCodec, 254));
-            assert!(!accepts(&SonicRsCodec, 255));
+        fn accepts<C: Codec>(codec: &C, input: &str) -> bool {
+            codec.decode::<serde_json::Value>(input.as_bytes()).is_ok()
         }
-        // Far past either limit, both refuse without exhausting the stack.
-        assert!(!accepts(&DefaultCodec, 100_000));
+        for (ok, fail) in [
+            (nested_arrays(127), nested_arrays(128)),
+            (nested_objects(127), nested_objects(128)),
+        ] {
+            assert!(accepts(&SerdeJsonCodec, &ok));
+            assert!(!accepts(&SerdeJsonCodec, &fail));
+            #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                assert!(accepts(&SonicRsCodec, &ok));
+                assert!(!accepts(&SonicRsCodec, &fail));
+            }
+        }
+        // Far past the limit, both refuse without exhausting the stack.
+        assert!(!accepts(&DefaultCodec, &nested_arrays(100_000)));
     }
 
     /// RUSTSEC-2026-0650: before `serde_json` 1.0.157, each nested raw-value

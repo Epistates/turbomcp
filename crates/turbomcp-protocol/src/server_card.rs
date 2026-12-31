@@ -210,14 +210,34 @@ impl ServerCard {
                 );
             }
         }
-        if self.icons.iter().any(|i| !looks_like_uri(&i.src)) {
-            return fail("icons[].src", "must be a URI");
-        }
-        if self.remotes.iter().any(|r| !valid_remote_url(&r.url)) {
+        if self.icons.iter().any(|i| !looks_like_icon_uri(&i.src)) {
             return fail(
-                "remotes[].url",
-                "must start with http://, https:// or a {variable}, with no whitespace",
+                "icons[].src",
+                "must be an https://, http://, or data: URI with a non-empty payload and no whitespace or control characters",
             );
+        }
+        for remote in &self.remotes {
+            if !valid_remote_url(&remote.url) {
+                return fail(
+                    "remotes[].url",
+                    "must start with http://, https:// or a {variable}, with no whitespace",
+                );
+            }
+            for header in &remote.headers {
+                if !is_http_token(&header.name) {
+                    return fail(
+                        "remotes[].headers[].name",
+                        "must be a valid RFC 9110 HTTP token",
+                    );
+                }
+                validate_input_control_chars(&header.input, "remotes[].headers[]")?;
+                for input in header.variables.values() {
+                    validate_input_control_chars(input, "remotes[].headers[].variables[]")?;
+                }
+            }
+            for input in remote.variables.values() {
+                validate_input_control_chars(input, "remotes[].variables[]")?;
+            }
         }
         Ok(())
     }
@@ -541,22 +561,76 @@ fn looks_like_http_uri(s: &str) -> bool {
     } else {
         return false;
     };
-    rest_len > 0 && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    rest_len > 0 && !s.chars().any(char::is_whitespace) && !has_control_chars(s)
 }
 
-/// A scheme, then something: what `format: uri` asks for.
-fn looks_like_uri(uri: &str) -> bool {
-    uri.split_once(':').is_some_and(|(scheme, rest)| {
-        !rest.is_empty()
-            && scheme
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    }) && !uri.chars().any(char::is_whitespace)
-        && !uri.bytes().any(|b| b < 0x20 || b == 0x7f)
+/// An `https://`, `http://`, or `data:` URI with a non-empty payload and no
+/// whitespace or ASCII control characters. Rejects unsafe schemes such as
+/// `javascript:`, `file:`, `ftp:`, and `ws:`.
+fn looks_like_icon_uri(uri: &str) -> bool {
+    if uri.chars().any(char::is_whitespace) || has_control_chars(uri) {
+        return false;
+    }
+    if looks_like_http_uri(uri) {
+        return true;
+    }
+    if uri
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+    {
+        // RFC 2397: `data:[<mediatype>][;base64],<data>` with a non-empty payload.
+        return uri[5..]
+            .split_once(',')
+            .is_some_and(|(_, payload)| !payload.is_empty());
+    }
+    false
+}
+
+/// Whether `s` contains any ASCII control character (`0x00..=0x1F` or `0x7F`).
+fn has_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// RFC 9110 §5.6.2 HTTP token syntax: `1*tchar`.
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn validate_input_control_chars(input: &Input, field: &'static str) -> Result<(), ServerCardError> {
+    if input.value.as_deref().is_some_and(has_control_chars) {
+        return Err(ServerCardError {
+            field,
+            problem: "value must not contain ASCII control characters".into(),
+        });
+    }
+    if input.default.as_deref().is_some_and(has_control_chars) {
+        return Err(ServerCardError {
+            field,
+            problem: "default must not contain ASCII control characters".into(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -702,5 +776,120 @@ mod tests {
                 .field,
             "remotes[].url"
         );
+    }
+
+    #[test]
+    fn icon_uri_allows_http_https_data_and_rejects_unsafe_schemes() {
+        for good in [
+            "https://example.com/icon.png",
+            "http://example.com/icon.png",
+            "HTTPS://EXAMPLE.COM/icon.svg",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "DATA:image/svg+xml;base64,PHN2Zz4=",
+        ] {
+            card()
+                .with_icon(Icon::new(good))
+                .validate()
+                .unwrap_or_else(|e| panic!("rejected valid icon {good}: {e}"));
+        }
+
+        for bad in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "file:///etc/passwd",
+            "ftp://evil.example/icon.png",
+            "ws://evil.example/ws",
+            "wss://evil.example/ws",
+            "vbscript:msgbox(1)",
+            "data:",
+            "data:image/png;base64,",
+            "data:no-comma-payload",
+            "data:image/png;base64,abc def",
+            "https://example.com/a b.png",
+            "/relative/icon.png",
+        ] {
+            let err = card()
+                .with_icon(Icon::new(bad))
+                .validate()
+                .expect_err(&alloc::format!("accepted unsafe icon {bad}"));
+            assert_eq!(err.field, "icons[].src", "{bad}");
+        }
+    }
+
+    #[test]
+    fn remote_headers_and_input_control_chars_are_validated() {
+        // Valid RFC 9110 header tokens.
+        for name in ["Authorization", "X-Api-Key", "X_Custom.Header!#$%&'*+^`|~"] {
+            card()
+                .with_remote(
+                    Remote::streamable_http("https://example.com/mcp")
+                        .with_header(KeyValueInput::new(name, Input::new("ok").with_default("v"))),
+                )
+                .validate()
+                .unwrap_or_else(|e| panic!("rejected valid header {name}: {e}"));
+        }
+
+        // Invalid header names (empty, whitespace, delimiter, CRLF, non-ASCII).
+        for bad_name in [
+            "",
+            "Bad Header",
+            "X-Test:Injected",
+            "X-Test\r\nEvil",
+            "X-Test\t",
+            "X-Test/1",
+            "X-Café",
+        ] {
+            let err = card()
+                .with_remote(
+                    Remote::streamable_http("https://example.com/mcp")
+                        .with_header(KeyValueInput::new(bad_name, Input::new("bad"))),
+                )
+                .validate()
+                .expect_err(&alloc::format!("accepted invalid header name {bad_name:?}"));
+            assert_eq!(err.field, "remotes[].headers[].name", "{bad_name:?}");
+        }
+
+        // Control chars in header value/default and input variable value/default.
+        for bad_val in ["ok\r\nEvil: 1", "val\x00", "val\x7f", "val\nline"] {
+            let err = card()
+                .with_remote(
+                    Remote::streamable_http("https://example.com/mcp").with_header(
+                        KeyValueInput::new("X-Key", Input::new("k").with_value(bad_val)),
+                    ),
+                )
+                .validate()
+                .unwrap_err();
+            assert_eq!(err.field, "remotes[].headers[]");
+
+            let err = card()
+                .with_remote(
+                    Remote::streamable_http("https://example.com/mcp").with_header(
+                        KeyValueInput::new("X-Key", Input::new("k").with_default(bad_val)),
+                    ),
+                )
+                .validate()
+                .unwrap_err();
+            assert_eq!(err.field, "remotes[].headers[]");
+
+            let err = card()
+                .with_remote(
+                    Remote::streamable_http("https://example.com/mcp").with_header(
+                        KeyValueInput::new("X-Key", Input::new("k"))
+                            .with_variable("tok", Input::new("t").with_default(bad_val)),
+                    ),
+                )
+                .validate()
+                .unwrap_err();
+            assert_eq!(err.field, "remotes[].headers[].variables[]");
+
+            let err = card()
+                .with_remote(
+                    Remote::streamable_http("https://{tenant}.example.com/mcp")
+                        .with_variable("tenant", Input::new("t").with_value(bad_val)),
+                )
+                .validate()
+                .unwrap_err();
+            assert_eq!(err.field, "remotes[].variables[]");
+        }
     }
 }

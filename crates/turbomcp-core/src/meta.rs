@@ -254,8 +254,10 @@ pub fn set_request_meta(msg: &mut JsonRpcMessage, key: &str, value: Value) {
         JsonRpcMessage::Notification(n) => &mut n.params,
         JsonRpcMessage::Response(_) => return,
     };
-    let params = params.get_or_insert_with(|| Value::Object(Map::new()));
-    let Some(obj) = params.as_object_mut() else {
+    if matches!(params, None | Some(Value::Null)) {
+        *params = Some(Value::Object(Map::new()));
+    }
+    let Some(obj) = params.as_mut().and_then(Value::as_object_mut) else {
         return;
     };
     let meta = obj

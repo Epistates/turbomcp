@@ -160,6 +160,7 @@ impl Revision {
             schema["$ref"] = Value::String(format!("#/{}/{def}", self.defs_key));
             let compiled = Arc::new(
                 jsonschema::options()
+                    .offline()
                     .should_validate_formats(true)
                     .build(&schema)
                     .expect("a vendored schema compiles"),
@@ -240,6 +241,11 @@ pub fn check(version: &ProtocolVersion, message: &JsonRpcMessage, answering: Opt
                     codes::HEADER_MISMATCH
                         | codes::MISSING_REQUIRED_CLIENT_CAPABILITY
                         | codes::UNSUPPORTED_PROTOCOL_VERSION
+                        | codes::NOT_FOUND
+                        | codes::FORBIDDEN
+                        | codes::RESOURCE_EXHAUSTED
+                        | codes::UNSUPPORTED
+                        | codes::CALLBACK_ENDPOINT_ERROR
                 ));
         assert!(
             !forbidden,
@@ -823,5 +829,48 @@ mod tests {
             &result(json!({ "content": "not an array" })),
             Some("tools/call"),
         );
+    }
+
+    #[test]
+    fn sep_3415_error_codes_are_allowed_on_2026_07_28() {
+        for code in [
+            codes::NOT_FOUND,
+            codes::FORBIDDEN,
+            codes::RESOURCE_EXHAUSTED,
+            codes::UNSUPPORTED,
+            codes::CALLBACK_ENDPOINT_ERROR,
+        ] {
+            let err = rpc_error(1, code, Some(json!({ "detail": "events" })));
+            check(&V0728, &err, Some("events/subscribe"));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "forbidden error code")]
+    fn unallocated_reserved_error_code_is_still_forbidden_on_2026_07_28() {
+        let unallocated = rpc_error(1, codes::CALLBACK_ENDPOINT_ERROR - 1, None);
+        check(&V0728, &unallocated, Some("tools/call"));
+    }
+
+    #[test]
+    fn offline_schema_options_reject_network_and_file_refs() {
+        for schema in [
+            json!({
+                "$id": "https://example.com/a.json",
+                "$ref": "b.json"
+            }),
+            json!({
+                "$ref": "file:///etc/passwd"
+            }),
+        ] {
+            assert!(
+                jsonschema::options()
+                    .offline()
+                    .should_validate_formats(true)
+                    .build(&schema)
+                    .is_err(),
+                "offline options must refuse external $ref: {schema}"
+            );
+        }
     }
 }
