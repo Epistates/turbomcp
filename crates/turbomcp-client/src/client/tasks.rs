@@ -111,9 +111,10 @@ impl Client {
         self.require_server_capability("resources.subscribe", request::RESOURCES_SUBSCRIBE)?;
         let mut params = Map::new();
         params.insert("uri".into(), json!(uri.into()));
-        self.versioned_request(request::RESOURCES_SUBSCRIBE, params)
-            .await
-            .map(drop)
+        let v = self
+            .versioned_request(request::RESOURCES_SUBSCRIBE, params)
+            .await?;
+        self.expect_empty_result(request::RESOURCES_SUBSCRIBE, v)
     }
 
     /// Drop a [`subscribe_resource`](Self::subscribe_resource) subscription
@@ -128,9 +129,10 @@ impl Client {
         self.require_server_capability("resources.subscribe", request::RESOURCES_UNSUBSCRIBE)?;
         let mut params = Map::new();
         params.insert("uri".into(), json!(uri.into()));
-        self.versioned_request(request::RESOURCES_UNSUBSCRIBE, params)
-            .await
-            .map(drop)
+        let v = self
+            .versioned_request(request::RESOURCES_UNSUBSCRIBE, params)
+            .await?;
+        self.expect_empty_result(request::RESOURCES_UNSUBSCRIBE, v)
     }
 
     // ---- logging ------------------------------------------------------------
@@ -160,9 +162,10 @@ impl Client {
         self.require_server_capability("logging", request::LOGGING_SET_LEVEL)?;
         let mut params = Map::new();
         params.insert("level".into(), json!(level));
-        self.versioned_request(request::LOGGING_SET_LEVEL, params)
-            .await
-            .map(drop)
+        let v = self
+            .versioned_request(request::LOGGING_SET_LEVEL, params)
+            .await?;
+        self.expect_empty_result(request::LOGGING_SET_LEVEL, v)
     }
 
     /// Tell the server this client's root list changed
@@ -240,9 +243,46 @@ impl Client {
     pub async fn task_cancel(&self, task_id: &str) -> ClientResult<()> {
         let mut params = Map::new();
         params.insert("taskId".into(), json!(task_id));
-        self.versioned_request(request::TASKS_CANCEL, params)
-            .await
-            .map(|_| ())
+        let v = self
+            .versioned_request(request::TASKS_CANCEL, params)
+            .await?;
+        // On `2025-11-25`, `CancelTaskResult` returns the cancelled Task
+        // object (`taskId`, `status`, ...); on `2026-07-28`, `tasks/cancel`
+        // returns an empty result (`{ "resultType": "complete" }`).
+        if !self.version.is_stateless() && v.get("taskId").is_some() {
+            TaskInfo::from_wire(&v).map(drop)
+        } else {
+            self.expect_empty_result(request::TASKS_CANCEL, v)
+        }
+    }
+
+    /// Validate that an empty-result RPC (`ping`, `resources/subscribe`,
+    /// `resources/unsubscribe`, `logging/setLevel`, `2026-07-28` `tasks/cancel`)
+    /// returned a JSON object carrying no unexpected payload fields beyond
+    /// `_meta` and `resultType`.
+    pub(super) fn expect_empty_result(&self, method: &str, value: Value) -> ClientResult<()> {
+        let Value::Object(map) = value else {
+            return Err(ClientError::Decode(format!(
+                "`{method}` result must be an object, not {}",
+                json_kind(&value)
+            )));
+        };
+        if let Some(meta) = map.get("_meta")
+            && !meta.is_object()
+        {
+            return Err(ClientError::Decode(format!(
+                "`{method}` result `_meta` must be an object, not {}",
+                json_kind(meta)
+            )));
+        }
+        for key in map.keys() {
+            if key != "_meta" && key != "resultType" {
+                return Err(ClientError::Decode(format!(
+                    "`{method}` expected an empty result object, found unexpected field `{key}`"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Enumerate this session's tasks (`tasks/list`), one page at a time.
@@ -338,7 +378,7 @@ impl Client {
                     return Err(ClientError::Rpc(turbomcp_core::JsonRpcError {
                         code: err
                             .and_then(|e| e.get("code"))
-                            .and_then(Value::as_i64)
+                            .and_then(value_as_i64)
                             .and_then(|c| i32::try_from(c).ok())
                             .unwrap_or(turbomcp_core::codes::INTERNAL_ERROR),
                         message: err
@@ -360,65 +400,77 @@ impl Client {
                         Some(call) => call.over(&self.handler),
                         None => self.handler.clone(),
                     };
-                    if !handler.has_request_handlers() {
-                        return Err(ClientError::InputHandler {
-                            key: task_id.clone(),
-                            method: "task input".to_owned(),
-                            source: Box::new(turbomcp_core::JsonRpcError {
-                                code: turbomcp_core::codes::METHOD_NOT_FOUND,
-                                message: "task requires input but the client registered no handler"
-                                    .to_owned(),
-                                data: None,
-                            }),
-                        });
-                    }
                     // Answer each outstanding request exactly once (the spec
                     // has clients dedup keys across consecutive polls; keys
-                    // are unique over the task's lifetime).
+                    // are unique over the task's lifetime), running multiple
+                    // requests concurrently so one slow elicitation does not
+                    // block sibling sampling/roots calls.
                     let mut responses = Map::new();
                     if let Some(requests) = current.get("inputRequests").and_then(Value::as_object)
                     {
-                        for (key, req) in requests {
-                            if answered.contains(key) {
-                                continue;
-                            }
+                        let pending: Vec<(&String, &Value)> = requests
+                            .iter()
+                            .filter(|(key, _)| !answered.contains(*key))
+                            .collect();
+                        if !pending.is_empty() {
                             // Every new key runs a handler, and a task can
                             // name new ones for as long as it runs.
-                            if answered.len() >= MAX_TASK_INPUTS {
+                            if answered.len().saturating_add(pending.len()) > MAX_TASK_INPUTS {
                                 return Err(ClientError::Protocol(format!(
                                     "task {task_id} asked for more than \
                                      {MAX_TASK_INPUTS} inputs; giving up"
                                 )));
                             }
-                            let req_method = req
-                                .get("method")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let req_params = req.get("params").cloned();
-                            // Fires if this call is cancelled or dropped mid-handler.
-                            let cancel = turbomcp_core::CancellationToken::new();
-                            let _cancel_on_drop = cancel.clone().drop_guard();
-                            let ctx = HandlerContext::new(
-                                self.version.clone(),
-                                req_params.as_ref(),
-                                cancel,
-                            )
-                            .with_input_key(key.clone());
-                            let answer = tokio::time::timeout(
-                                self.conn.input_timeout(),
-                                dispatch_server_request(handler, &ctx, req_method, req_params),
-                            )
-                            .await
-                            .map_err(|_| ClientError::Timeout)?
-                            .map_err(|source| {
-                                ClientError::InputHandler {
-                                    key: key.clone(),
-                                    method: req_method.to_owned(),
-                                    source: Box::new(source),
-                                }
-                            })?;
-                            answered.insert(key.clone());
-                            responses.insert(key.clone(), answer);
+                            if pending.len() > MAX_INPUT_REQUESTS {
+                                return Err(ClientError::Protocol(format!(
+                                    "task {task_id} asked for {} inputs at once; the client answers at most \
+                                     {MAX_INPUT_REQUESTS} at once",
+                                    pending.len()
+                                )));
+                            }
+                            let input_timeout = self.conn.input_timeout();
+                            let answers = futures::future::try_join_all(pending.into_iter().map(
+                                |(key, req)| {
+                                    let version = &self.version;
+                                    async move {
+                                        let req_method = req
+                                            .get("method")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let req_params = req.get("params").cloned();
+                                        // Fires if this call is cancelled or dropped mid-handler.
+                                        let cancel = turbomcp_core::CancellationToken::new();
+                                        let _cancel_on_drop = cancel.clone().drop_guard();
+                                        let ctx = HandlerContext::new(
+                                            version.clone(),
+                                            req_params.as_ref(),
+                                            cancel,
+                                        )
+                                        .with_input_key(key.clone());
+                                        tokio::time::timeout(
+                                            input_timeout,
+                                            dispatch_server_request(
+                                                handler, &ctx, req_method, req_params,
+                                            ),
+                                        )
+                                        .await
+                                        .map_err(|_| ClientError::Timeout)?
+                                        .map(|answer| (key.clone(), answer))
+                                        .map_err(
+                                            |source| ClientError::InputHandler {
+                                                key: key.clone(),
+                                                method: req_method.to_owned(),
+                                                source: Box::new(source),
+                                            },
+                                        )
+                                    }
+                                },
+                            ))
+                            .await?;
+                            for (key, answer) in answers {
+                                answered.insert(key.clone());
+                                responses.insert(key, answer);
+                            }
                         }
                     }
                     if !responses.is_empty() {
@@ -439,7 +491,7 @@ impl Client {
             }
             let interval = current
                 .get("pollIntervalMs")
-                .and_then(Value::as_u64)
+                .and_then(value_as_u64)
                 .unwrap_or(DEFAULT_TASK_POLL_MS)
                 .max(MIN_TASK_POLL_MS);
             tokio::time::sleep(until_next_poll(interval, ttl, first_seen)).await;
@@ -517,7 +569,7 @@ impl Client {
             }
             let interval = current
                 .get("pollInterval")
-                .and_then(Value::as_u64)
+                .and_then(value_as_u64)
                 .unwrap_or(DEFAULT_TASK_POLL_MS)
                 .max(MIN_TASK_POLL_MS);
             let nap = tokio::time::sleep(until_next_poll(interval, ttl, first_seen));
@@ -667,12 +719,23 @@ impl Client {
         }
         let mut params = original.clone();
         let mut state_only_rounds = 0u32;
+        let reissuable = REISSUABLE.contains(&method);
         for round in 0..MAX_MRTR_ROUNDS {
             let result = match self
-                .versioned_request_waiting(method, params, facts.clone(), per.wait())
+                .versioned_request_once(method, params, facts.clone(), per.wait())
                 .await
             {
                 Ok(result) => result,
+                Err(ClientError::StreamLost) if reissuable && round == 0 => {
+                    tracing::debug!(method, "response stream lost; re-issuing once");
+                    match self
+                        .versioned_request_once(method, original.clone(), facts.clone(), per.wait())
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(e) => return Err(Box::new((e, Some(original)))),
+                    }
+                }
                 Err(e) => return Err(Box::new((e, (round == 0).then_some(original)))),
             };
             if !self
@@ -686,6 +749,56 @@ impl Client {
                     .map_err(|e| Box::new((e, None)));
             }
 
+            // Validate `InputRequiredResult` shape before spending a round:
+            // `requestState` (if present) must be a string, `inputRequests`
+            // (if present and non-null) must be an object, and at least one
+            // of non-empty `inputRequests` or `requestState` MUST be present.
+            let request_state = match result.get("requestState") {
+                None => None,
+                Some(Value::String(s)) => Some(Value::String(s.clone())),
+                Some(_) => {
+                    return Err(Box::new((
+                        ClientError::Protocol(
+                            "InputRequiredResult `requestState` must be a string".into(),
+                        ),
+                        None,
+                    )));
+                }
+            };
+            let requests = match result.get("inputRequests") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(map)) if !map.is_empty() => Some(map),
+                Some(Value::Object(_)) => None,
+                Some(_) => {
+                    return Err(Box::new((
+                        ClientError::Protocol(
+                            "InputRequiredResult `inputRequests` must be an object".into(),
+                        ),
+                        None,
+                    )));
+                }
+            };
+            if requests.is_none() && request_state.is_none() {
+                return Err(Box::new((
+                    ClientError::Protocol(
+                        "InputRequiredResult must contain `inputRequests` or `requestState`".into(),
+                    ),
+                    None,
+                )));
+            }
+
+            // Check round exhaustion BEFORE invoking user/LLM input handlers
+            // or sleeping so the final round never wastes work whose answers
+            // would be immediately discarded.
+            if round + 1 == MAX_MRTR_ROUNDS {
+                return Err(Box::new((
+                    ClientError::MrtrExhausted {
+                        rounds: MAX_MRTR_ROUNDS,
+                    },
+                    None,
+                )));
+            }
+
             // Each retry is the original request plus what *this* round
             // asked for, and nothing from an earlier one: "If the
             // `InputRequiredResult` does not contain a `requestState` field,
@@ -693,10 +806,6 @@ impl Client {
             // round's state echoed a token the server had stopped issuing,
             // which it must reject.
             params = original.clone();
-            let requests = result
-                .get("inputRequests")
-                .and_then(Value::as_object)
-                .filter(|requests| !requests.is_empty());
             if let Some(requests) = requests {
                 // The call's own handlers answer what it asks, over the
                 // client's.
@@ -704,22 +813,6 @@ impl Client {
                     Some(call) => call.over(&self.handler),
                     None => self.handler.clone(),
                 };
-                if !handlers.has_request_handlers() {
-                    return Err(Box::new((
-                        ClientError::InputHandler {
-                            key: String::new(),
-                            method: method.to_owned(),
-                            source: Box::new(turbomcp_core::JsonRpcError {
-                                code: turbomcp_core::codes::METHOD_NOT_FOUND,
-                                message:
-                                    "server requires input (MRTR) but the client registered no handler"
-                                        .to_owned(),
-                                data: None,
-                            }),
-                        },
-                        None,
-                    )));
-                }
                 if requests.len() > MAX_INPUT_REQUESTS {
                     return Err(Box::new((
                         ClientError::Protocol(format!(
@@ -776,8 +869,8 @@ impl Client {
                 let backoff = Duration::from_millis(50 << state_only_rounds.min(6));
                 tokio::time::sleep(backoff).await;
             }
-            if let Some(state) = result.get("requestState") {
-                params.insert("requestState".into(), state.clone());
+            if let Some(state) = request_state {
+                params.insert("requestState".into(), state);
             }
         }
         Err(Box::new((
@@ -916,29 +1009,66 @@ impl Client {
         Ok(result)
     }
 
+    /// [`versioned_request_waiting`](Self::versioned_request_waiting) without
+    /// cloning `params` for `StreamLost` re-issue (used when the caller
+    /// already retains `original`, avoiding a redundant deep clone).
+    pub(super) async fn versioned_request_once(
+        &self,
+        method: &str,
+        mut params: Map<String, Value>,
+        mut facts: Extensions,
+        wait: Wait,
+    ) -> ClientResult<Value> {
+        self.stamp_version(&mut params, &mut facts);
+        let result = self
+            .conn
+            .request_waiting(method, Some(Value::Object(params)), facts, wait)
+            .await?;
+        if self.result_is_input_required(&result)? && !MRTR_METHODS.contains(&method) {
+            return Err(ClientError::Protocol(format!(
+                "server answered `{method}` with `input_required`, which only \
+                 tools/call, resources/read and prompts/get may return"
+            )));
+        }
+        Ok(result)
+    }
+
     /// Stamp a request with the negotiated version: the `2026-07-28` `_meta`
     /// envelope, merged into any `_meta` the caller set (a progress token)
     /// rather than clobbering it, and on every revision a [`WireVersion`]
     /// fact for the transport.
     pub(super) fn stamp_version(&self, params: &mut Map<String, Value>, facts: &mut Extensions) {
-        if self.version == ProtocolVersion::V2026_07_28
-            && let Some(meta) = params
-                .entry("_meta")
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-        {
-            for (key, value) in &self.request_meta {
-                if !meta.contains_key(key) {
-                    meta.insert(key.clone(), value.clone());
+        if self.version == ProtocolVersion::V2026_07_28 {
+            match params.get_mut("_meta") {
+                None => {
+                    params.insert("_meta".into(), self.request_meta_value.clone());
                 }
+                Some(Value::Object(meta)) => {
+                    for (key, value) in &self.request_meta {
+                        if !meta.contains_key(key) {
+                            meta.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+                Some(_) => {}
             }
         }
-        facts.extend(&self.wire_facts);
+        if facts.is_empty() {
+            *facts = self.wire_facts.clone();
+        } else {
+            facts.extend(&self.wire_facts);
+        }
     }
 
     /// Resolve one call's options against this session.
     pub(super) fn prepare(&self, options: &CallOptions) -> ClientResult<Prepared> {
+        const CACHE_SAFE_META: &[&str] =
+            &[keys::PROGRESS_TOKEN, "traceparent", "tracestate", "baggage"];
         let mut meta = options.checked_meta()?;
+        let custom_meta = options
+            .meta
+            .keys()
+            .any(|k| !CACHE_SAFE_META.contains(&k.as_str()));
         if let Some(level) = options.log_level {
             if !self.version.is_stateless() {
                 return Err(ClientError::Unsupported {
@@ -962,6 +1092,7 @@ impl Client {
         }
         Ok(Prepared {
             meta,
+            custom_meta,
             timeout: options.timeout,
             reset_on_progress: options.reset_timeout_on_progress,
             progress,
@@ -1043,11 +1174,13 @@ impl Client {
                 .map_err(|e| ClientError::Decode(e.to_string()))
         };
         let mut value = value;
-        let Err(error) = strict else {
+        if strict.is_ok() {
             return strict;
-        };
+        }
         let Some(Value::Array(items)) = value.get_mut(key) else {
-            return Err(error);
+            // Re-run through `serde_path_to_error` on the cold error path so
+            // the caller still gets the exact failing field path.
+            return self.decode::<D, L, N>(value);
         };
         let stateless = self.version == ProtocolVersion::V2026_07_28;
         let before = items.len();
@@ -1076,8 +1209,9 @@ impl Client {
             keep
         });
         if items.len() == before {
-            // No item was at fault.
-            return Err(error);
+            // No item was at fault; re-run through `serde_path_to_error` so
+            // top-level/sibling field errors keep their full JSON path.
+            return self.decode::<D, L, N>(value);
         }
         self.decode::<D, L, N>(value)
     }
@@ -1125,6 +1259,41 @@ pub(super) fn created_task(answer: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Convert a JSON number (including exact integral float forms such as
+/// `-32602.0` or `-3.2602e4` within ±2^53) to `i64`. Rejects fractional
+/// numbers, NaN, infinity, and out-of-range values.
+pub(crate) fn value_as_i64(value: &Value) -> Option<i64> {
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    let number = value.as_number()?;
+    if let Some(n) = number.as_i64() {
+        return Some(n);
+    }
+    let f = number.as_f64()?;
+    if !(-EXACT..=EXACT).contains(&f) {
+        return None;
+    }
+    let n = f as i64;
+    #[allow(clippy::cast_precision_loss)] // within ±2^53, exact
+    (n as f64 == f).then_some(n)
+}
+
+/// Convert a JSON number (including exact non-negative integral float forms
+/// such as `2000.0` or `6e4` within 0..=2^53) to `u64`.
+pub(crate) fn value_as_u64(value: &Value) -> Option<u64> {
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    let number = value.as_number()?;
+    if let Some(n) = number.as_u64() {
+        return Some(n);
+    }
+    let f = number.as_f64()?;
+    if !(0.0..=EXACT).contains(&f) {
+        return None;
+    }
+    let n = f as u64;
+    #[allow(clippy::cast_precision_loss)] // within 0..=2^53, exact
+    (n as f64 == f).then_some(n)
+}
+
 /// Take a task's TTL from its latest description: a number replaces it,
 /// `null` makes it unlimited, and a description that leaves it out (which the
 /// spec doesn't allow) keeps the last one seen.
@@ -1132,7 +1301,7 @@ pub(super) fn refresh_ttl(ttl: &mut Option<Duration>, task: &Value, key: &str) {
     match task.get(key) {
         Some(Value::Null) => *ttl = None,
         Some(value) => {
-            if let Some(ms) = value.as_u64() {
+            if let Some(ms) = value_as_u64(value) {
                 *ttl = Some(Duration::from_millis(ms));
             }
         }
@@ -1199,5 +1368,39 @@ impl Drop for CancelTaskOnDrop<'_> {
                 tracing::debug!(%task_id, %error, "tasks/cancel for an abandoned task failed");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::{value_as_i64, value_as_u64};
+    use serde_json::json;
+
+    #[test]
+    fn exact_integral_float_forms_convert_and_fractionals_reject() {
+        assert_eq!(value_as_i64(&json!(-32602)), Some(-32602));
+        assert_eq!(value_as_i64(&json!(-32602.0)), Some(-32602));
+        assert_eq!(value_as_i64(&json!(-3.2602e4)), Some(-32602));
+        assert_eq!(value_as_i64(&json!(0.0)), Some(0));
+        assert_eq!(value_as_i64(&json!(-0.0)), Some(0));
+        assert_eq!(
+            value_as_i64(&json!(9_007_199_254_740_992.0)),
+            Some(1i64 << 53)
+        );
+        assert_eq!(value_as_i64(&json!(1.5)), None);
+        assert_eq!(value_as_i64(&json!(-1.5)), None);
+        assert_eq!(value_as_i64(&json!(1e30)), None);
+        assert_eq!(value_as_i64(&json!("100")), None);
+
+        assert_eq!(value_as_u64(&json!(60000)), Some(60000));
+        assert_eq!(value_as_u64(&json!(60000.0)), Some(60000));
+        assert_eq!(value_as_u64(&json!(2e3)), Some(2000));
+        assert_eq!(value_as_u64(&json!(-0.0)), Some(0));
+        assert_eq!(value_as_u64(&json!(u64::MAX)), Some(u64::MAX));
+        assert_eq!(value_as_u64(&json!(-1.0)), None);
+        assert_eq!(value_as_u64(&json!(-1)), None);
+        assert_eq!(value_as_u64(&json!(1.25)), None);
+        assert_eq!(value_as_u64(&json!(1e30)), None);
+        assert_eq!(value_as_u64(&json!("60000")), None);
     }
 }

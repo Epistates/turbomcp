@@ -47,7 +47,7 @@ pub async fn connect_child(
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn().map_err(ClientError::Spawn)?;
+    let mut child = spawn_with_shim_fallback(command).map_err(ClientError::Spawn)?;
 
     let not_captured =
         |pipe| ClientError::Spawn(std::io::Error::other(format!("{pipe} not captured")));
@@ -119,5 +119,174 @@ pub fn inherit_safe_environment(command: &mut Command) {
             Some(value) => command.env(name, value),
             None => command.env_remove(name),
         };
+    }
+}
+
+/// Default Windows `PATHEXT` extensions consulted when the environment does
+/// not specify `PATHEXT`.
+#[cfg(any(windows, test))]
+const DEFAULT_WINDOWS_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// Spawn `command`, falling back on Windows to resolving `.cmd`/`.bat`/`.exe`
+/// shims along the child's effective `PATH` + `PATHEXT` when `CreateProcess`
+/// reports `NotFound` (which happens for `npx`, `uvx`, and similar shims).
+fn spawn_with_shim_fallback(mut command: Command) -> std::io::Result<tokio::process::Child> {
+    match command.spawn() {
+        Ok(child) => Ok(child),
+        #[cfg(windows)]
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let std_cmd = command.as_std();
+            let program = std_cmd.get_program();
+            let path = std_cmd
+                .get_envs()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+                .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+                .or_else(|| std::env::var_os("PATH"));
+            let pathext = std_cmd
+                .get_envs()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATHEXT"))
+                .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+                .or_else(|| std::env::var_os("PATHEXT"));
+            let Some(resolved) =
+                resolve_program_in_path(program, path.as_deref(), pathext.as_deref())
+            else {
+                return Err(err);
+            };
+            let mut rebuilt = Command::new(resolved);
+            rebuilt.args(std_cmd.get_args());
+            rebuilt.env_clear();
+            for (k, v) in std_cmd.get_envs() {
+                if let Some(v) = v {
+                    rebuilt.env(k, v);
+                }
+            }
+            if let Some(dir) = std_cmd.get_current_dir() {
+                rebuilt.current_dir(dir);
+            }
+            rebuilt
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            rebuilt.spawn()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Resolve a bare program name against `path` using Windows `PATHEXT`
+/// extensions (`.COM`, `.EXE`, `.BAT`, `.CMD`, …). Returns `None` when
+/// `program` already contains a path separator/drive prefix or no matching
+/// file exists.
+#[cfg(any(windows, test))]
+fn resolve_program_in_path(
+    program: &std::ffi::OsStr,
+    path: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let raw = program.to_string_lossy();
+    if raw.is_empty() || raw.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let path = path?;
+    let exts_owned = pathext
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_WINDOWS_PATHEXT.to_owned());
+    let exts: Vec<&str> = exts_owned
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect();
+    let has_known_ext = exts
+        .iter()
+        .any(|ext| raw.len() > ext.len() && raw[raw.len() - ext.len()..].eq_ignore_ascii_case(ext));
+
+    for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if has_known_ext {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            continue;
+        }
+        for ext in &exts {
+            let mut name = program.to_os_string();
+            name.push(ext);
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            // On case-sensitive filesystems (and tests on Unix), also check
+            // the lowercased extension (`npx.cmd`).
+            let lower = ext.to_ascii_lowercase();
+            if lower != *ext {
+                let mut lower_name = program.to_os_string();
+                lower_name.push(&lower);
+                let lower_candidate = dir.join(&lower_name);
+                if lower_candidate.is_file() {
+                    return Some(lower_candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn resolve_program_in_path_finds_cmd_and_bat_shims() {
+        let dir =
+            std::env::temp_dir().join(format!("turbomcp-client-shim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let npx_cmd = dir.join("npx.cmd");
+        let tool_bat = dir.join("tool.BAT");
+        std::fs::write(&npx_cmd, "@echo off\r\n").unwrap();
+        std::fs::write(&tool_bat, "@echo off\r\n").unwrap();
+
+        let path = std::env::join_paths([&dir]).unwrap();
+        let resolved_npx = resolve_program_in_path(OsStr::new("npx"), Some(path.as_os_str()), None)
+            .expect("npx.cmd resolved");
+        assert!(resolved_npx.is_file());
+        assert_eq!(
+            resolved_npx
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+            "npx.cmd"
+        );
+
+        let resolved_bat =
+            resolve_program_in_path(OsStr::new("tool"), Some(path.as_os_str()), None)
+                .expect("tool.BAT resolved");
+        assert!(resolved_bat.is_file());
+        assert_eq!(
+            resolved_bat
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+            "tool.bat"
+        );
+
+        // Explicit paths with separators are left untouched.
+        assert_eq!(
+            resolve_program_in_path(OsStr::new("./npx"), Some(path.as_os_str()), None),
+            None
+        );
+        // Unknown commands return None.
+        assert_eq!(
+            resolve_program_in_path(OsStr::new("missing-bin"), Some(path.as_os_str()), None),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,86 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use parking_lot::RwLock;
+
 use super::*;
 use turbomcp_service::spi::mcp_headers::HeaderParam;
 #[cfg(test)]
 use turbomcp_service::spi::mcp_headers::header_params_from_schema;
+
+/// Sentinel stored in atomic generation slots when `Option<u64>` is `None`.
+const NO_GEN: u64 = u64::MAX;
+
+/// Concurrency-friendly wrapper over [`ToolCatalog`]: readers take a shared
+/// [`RwLock`] (and skip locking altogether when the catalog is empty or
+/// already current via atomic generation pre-checks).
+pub(super) struct CatalogState {
+    listed_gen: AtomicU64,
+    failed_gen: AtomicU64,
+    has_facts: AtomicBool,
+    epoch: AtomicU64,
+    inner: RwLock<ToolCatalog>,
+}
+
+impl Default for CatalogState {
+    fn default() -> Self {
+        Self {
+            listed_gen: AtomicU64::new(NO_GEN),
+            failed_gen: AtomicU64::new(NO_GEN),
+            has_facts: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            inner: RwLock::new(ToolCatalog::default()),
+        }
+    }
+}
+
+impl CatalogState {
+    pub(super) fn read(&self) -> parking_lot::RwLockReadGuard<'_, ToolCatalog> {
+        self.inner.read()
+    }
+
+    pub(super) fn write_with<R>(&self, f: impl FnOnce(&mut ToolCatalog) -> R) -> R {
+        let mut catalog = self.inner.write();
+        let out = f(&mut catalog);
+        self.listed_gen
+            .store(catalog.listed.unwrap_or(NO_GEN), Ordering::Release);
+        self.failed_gen
+            .store(catalog.failed.unwrap_or(NO_GEN), Ordering::Release);
+        self.has_facts
+            .store(!catalog.facts.is_empty(), Ordering::Release);
+        self.epoch.store(catalog.epoch, Ordering::Release);
+        out
+    }
+
+    pub(super) fn has_facts(&self) -> bool {
+        self.has_facts.load(Ordering::Acquire)
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_listed_at(&self, generation: u64) -> bool {
+        self.listed_gen.load(Ordering::Acquire) == generation
+    }
+
+    pub(super) fn needs_refresh(&self, generation: u64) -> bool {
+        let listed = self.listed_gen.load(Ordering::Acquire);
+        listed != NO_GEN
+            && listed != generation
+            && self.failed_gen.load(Ordering::Acquire) != generation
+    }
+}
+
+/// All per-call catalog facts gathered in a single read-lock acquisition.
+pub(super) struct ToolCallSnapshot {
+    pub(super) mirrors: BTreeMap<String, String>,
+    pub(super) epoch: u64,
+    #[cfg(feature = "schema-validation")]
+    pub(super) generation: u64,
+    pub(super) task_support: Option<Option<neutral::TaskSupport>>,
+    #[cfg(feature = "schema-validation")]
+    pub(super) output_check: Option<(Option<Arc<jsonschema::Validator>>, bool, u64)>,
+}
 
 /// What the last `tools/list` said, and which `tools/list_changed` it is
 /// current to.
@@ -28,25 +107,41 @@ impl Client {
     /// What `tools/list` said about `name`'s `taskSupport`, without cloning
     /// the whole [`ToolFacts`] entry.
     pub(super) fn tool_task_support(&self, name: &str) -> Option<Option<neutral::TaskSupport>> {
-        let catalog = self.tools.lock();
+        if !self.tools.has_facts() {
+            return None;
+        }
+        let catalog = self.tools.read();
         (catalog.generation == self.conn.tools_generation())
             .then(|| catalog.facts.get(name).map(|facts| facts.task_support))
             .flatten()
     }
 
-    /// Build `x-mcp-header` mirror values for `name` from `arguments` and
-    /// return the catalog epoch observed under the same lock acquisition.
-    pub(super) fn tool_header_mirrors_and_epoch(
+    /// Gather `x-mcp-header` mirrors, catalog epoch, `taskSupport`, and
+    /// compiled output validator for `name` under at most ONE shared read lock
+    /// (zero locks when the catalog is empty).
+    pub(super) fn tool_call_snapshot(
         &self,
         name: &str,
         arguments: &Map<String, Value>,
-    ) -> (BTreeMap<String, String>, u64) {
-        let mut mirrors = BTreeMap::new();
-        let catalog = self.tools.lock();
+    ) -> ToolCallSnapshot {
         let generation = self.conn.tools_generation();
-        if catalog.generation == generation
-            && let Some(facts) = catalog.facts.get(name)
-        {
+        if !self.tools.has_facts() {
+            return ToolCallSnapshot {
+                mirrors: BTreeMap::new(),
+                epoch: self.tools.epoch(),
+                #[cfg(feature = "schema-validation")]
+                generation,
+                task_support: None,
+                #[cfg(feature = "schema-validation")]
+                output_check: None,
+            };
+        }
+        let mut mirrors = BTreeMap::new();
+        let catalog = self.tools.read();
+        let epoch = catalog.epoch;
+        let current = catalog.generation == generation;
+        let facts = current.then(|| catalog.facts.get(name)).flatten();
+        if let Some(facts) = facts {
             for param in &facts.headers {
                 let mut value: Option<&Value> = None;
                 for (i, segment) in param.path.iter().enumerate() {
@@ -61,7 +156,26 @@ impl Client {
                 }
             }
         }
-        (mirrors, catalog.epoch)
+        ToolCallSnapshot {
+            mirrors,
+            epoch,
+            #[cfg(feature = "schema-validation")]
+            generation,
+            task_support: facts.map(|f| f.task_support),
+            #[cfg(feature = "schema-validation")]
+            output_check: facts.map(|f| (f.output.clone(), f.rechecked, epoch)),
+        }
+    }
+
+    /// Build `x-mcp-header` mirror values for `name` from `arguments` and
+    /// return the catalog epoch observed under the same read-lock acquisition.
+    pub(super) fn tool_header_mirrors_and_epoch(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+    ) -> (BTreeMap<String, String>, u64) {
+        let snap = self.tool_call_snapshot(name, arguments);
+        (snap.mirrors, snap.epoch)
     }
 
     /// Compiled output validator and `rechecked` flag for `name`, with the
@@ -72,7 +186,10 @@ impl Client {
         &self,
         name: &str,
     ) -> Option<(Option<Arc<jsonschema::Validator>>, bool, u64)> {
-        let catalog = self.tools.lock();
+        if !self.tools.has_facts() {
+            return None;
+        }
+        let catalog = self.tools.read();
         let generation = self.conn.tools_generation();
         (catalog.generation == generation)
             .then(|| {
@@ -87,7 +204,10 @@ impl Client {
     /// Compiled output validator for `name` if still current.
     #[cfg(feature = "schema-validation")]
     pub(super) fn output_validator(&self, name: &str) -> Option<Arc<jsonschema::Validator>> {
-        let catalog = self.tools.lock();
+        if !self.tools.has_facts() {
+            return None;
+        }
+        let catalog = self.tools.read();
         let generation = self.conn.tools_generation();
         (catalog.generation == generation)
             .then(|| {
@@ -102,7 +222,7 @@ impl Client {
     /// Whether a complete listing finished since the server last said its
     /// tools changed.
     pub(super) fn listed_completely(&self) -> bool {
-        self.tools.lock().listed == Some(self.conn.tools_generation())
+        self.tools.is_listed_at(self.conn.tools_generation())
     }
 
     /// Learn the tools again before a call, when what this client knew is out
@@ -111,13 +231,15 @@ impl Client {
     /// isn't made to fetch every page behind its back. Until the listing
     /// succeeds, the facts are unknown (no mirrors, no validation).
     pub(super) async fn refresh_stale_tools(&self) {
+        let generation = self.conn.tools_generation();
+        if !self.tools.needs_refresh(generation) {
+            return;
+        }
         let stale = |catalog: &ToolCatalog, generation: u64| {
             catalog.listed.is_some_and(|listed| listed != generation)
                 && catalog.failed != Some(generation)
         };
-        if stale(&self.tools.lock(), self.conn.tools_generation()) {
-            self.relist_tools(stale).await;
-        }
+        self.relist_tools(stale).await;
     }
 
     /// List every tool on behalf of whoever needs it now. A caller arriving
@@ -134,7 +256,7 @@ impl Client {
     ) -> bool {
         let _turn = self.relisting.lock().await;
         let generation = self.conn.tools_generation();
-        if !needed(&self.tools.lock(), generation) {
+        if !needed(&self.tools.read(), generation) {
             return false;
         }
         if let Some(cache) = &self.cache {
@@ -144,9 +266,10 @@ impl Client {
             Ok(_) => true,
             Err(error) => {
                 tracing::warn!(%error, "could not learn the server's tools; calls go ahead without them");
-                let mut catalog = self.tools.lock();
-                catalog.failed = Some(generation);
-                catalog.epoch += 1;
+                self.tools.write_with(|catalog| {
+                    catalog.failed = Some(generation);
+                    catalog.epoch += 1;
+                });
                 false
             }
         }
@@ -376,6 +499,10 @@ mod header_param_tests {
 #[derive(Default)]
 pub(super) struct Prepared {
     pub(super) meta: Map<String, Value>,
+    /// Whether `CallOptions` supplied custom non-observability `_meta` keys
+    /// (anything other than `progressToken`, `traceparent`, `tracestate`,
+    /// `baggage`), which must bypass the SEP-2549 response cache.
+    pub(super) custom_meta: bool,
     pub(super) timeout: Option<Duration>,
     pub(super) reset_on_progress: bool,
     pub(super) progress: Option<Registration>,

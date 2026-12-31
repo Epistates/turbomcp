@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use turbomcp_core::{CancellationToken, LogLevel};
 use turbomcp_protocol::neutral;
 
@@ -21,6 +21,22 @@ use super::{Client, tool_arguments};
 use crate::{CallOptions, ClientError, ClientResult};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Tool arguments supplied either as a pre-built JSON object (zero-copy) or
+/// as any `Serialize` value converted when the request is awaited.
+enum CallArguments<A> {
+    Map(Map<String, Value>),
+    Serialize(A),
+}
+
+impl<A: Serialize> CallArguments<A> {
+    fn into_map(self) -> ClientResult<Map<String, Value>> {
+        match self {
+            Self::Map(map) => Ok(map),
+            Self::Serialize(value) => tool_arguments(value),
+        }
+    }
+}
 
 macro_rules! option_methods {
     () => {
@@ -165,7 +181,7 @@ impl<'a> Future for ListToolsRequest<'a> {
 pub struct CallToolRequest<'a, A = ()> {
     client: &'a Client,
     name: String,
-    arguments: Option<A>,
+    arguments: Option<CallArguments<A>>,
     options: CallOptions,
     future: Option<BoxFuture<'a, ClientResult<neutral::CallToolResult>>>,
 }
@@ -175,7 +191,7 @@ impl<'a> CallToolRequest<'a, ()> {
         Self {
             client,
             name,
-            arguments: Some(()),
+            arguments: Some(CallArguments::Map(Map::new())),
             options: CallOptions::new(),
             future: None,
         }
@@ -190,7 +206,19 @@ impl<'a, A> CallToolRequest<'a, A> {
         CallToolRequest {
             client: self.client,
             name: self.name,
-            arguments: Some(arguments),
+            arguments: Some(CallArguments::Serialize(arguments)),
+            options: self.options,
+            future: self.future,
+        }
+    }
+
+    /// Supply (or replace) the tool arguments directly as a JSON object map,
+    /// avoiding `serde_json::to_value` serialization and cloning.
+    pub fn arguments_map(self, arguments: Map<String, Value>) -> CallToolRequest<'a, ()> {
+        CallToolRequest {
+            client: self.client,
+            name: self.name,
+            arguments: Some(CallArguments::Map(arguments)),
             options: self.options,
             future: self.future,
         }
@@ -218,7 +246,7 @@ where
                 .expect("arguments set at construction");
             let options = std::mem::take(&mut this.options);
             this.future = Some(Box::pin(async move {
-                let arguments = tool_arguments(arguments)?;
+                let arguments = arguments.into_map()?;
                 client
                     .run(&options, client.call_tool_inner(&name, arguments, &options))
                     .await
@@ -237,7 +265,7 @@ where
 pub struct CallToolAsRequest<'a, T, A = ()> {
     client: &'a Client,
     name: String,
-    arguments: Option<A>,
+    arguments: Option<CallArguments<A>>,
     options: CallOptions,
     typed: PhantomData<fn() -> T>,
     future: Option<BoxFuture<'a, ClientResult<T>>>,
@@ -248,7 +276,7 @@ impl<'a, T> CallToolAsRequest<'a, T, ()> {
         Self {
             client,
             name,
-            arguments: Some(()),
+            arguments: Some(CallArguments::Map(Map::new())),
             options: CallOptions::new(),
             typed: PhantomData,
             future: None,
@@ -262,7 +290,20 @@ impl<'a, T, A> CallToolAsRequest<'a, T, A> {
         CallToolAsRequest {
             client: self.client,
             name: self.name,
-            arguments: Some(arguments),
+            arguments: Some(CallArguments::Serialize(arguments)),
+            options: self.options,
+            typed: PhantomData,
+            future: self.future,
+        }
+    }
+
+    /// Supply (or replace) the tool arguments directly as a JSON object map,
+    /// avoiding `serde_json::to_value` serialization and cloning.
+    pub fn arguments_map(self, arguments: Map<String, Value>) -> CallToolAsRequest<'a, T, ()> {
+        CallToolAsRequest {
+            client: self.client,
+            name: self.name,
+            arguments: Some(CallArguments::Map(arguments)),
             options: self.options,
             typed: PhantomData,
             future: self.future,
@@ -292,7 +333,7 @@ where
                 .expect("arguments set at construction");
             let options = std::mem::take(&mut this.options);
             this.future = Some(Box::pin(async move {
-                let arguments = tool_arguments(arguments)?;
+                let arguments = arguments.into_map()?;
                 let result = client
                     .run(&options, client.call_tool_inner(&name, arguments, &options))
                     .await?;

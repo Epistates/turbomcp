@@ -592,7 +592,7 @@ async fn a_server_teardown_ends_the_subscription() {
     assert!(next.is_none());
     assert_eq!(
         subscription.end(),
-        Some(turbomcp_client::SubscriptionEnd::Closed)
+        Some(turbomcp_client::SubscriptionEnd::ServerCancelled)
     );
 }
 

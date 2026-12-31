@@ -61,7 +61,7 @@ impl TaskInfo {
         };
         let millis = |keys: [&str; 2]| {
             keys.iter()
-                .find_map(|key| value.get(*key).and_then(Value::as_u64))
+                .find_map(|key| value.get(*key).and_then(crate::client::value_as_u64))
                 .map(Duration::from_millis)
         };
         let status = required("status")?;
@@ -82,7 +82,16 @@ impl TaskInfo {
             result: value.get("result").cloned(),
             error: value
                 .get("error")
-                .map(|e| crate::error::decode(e.clone()))
+                .map(|e| {
+                    let mut normalized = e.clone();
+                    if let Some(obj) = normalized.as_object_mut()
+                        && let Some(code) = obj.get("code").and_then(crate::client::value_as_i64)
+                        && let Ok(code) = i32::try_from(code)
+                    {
+                        obj.insert("code".into(), Value::from(code));
+                    }
+                    crate::error::decode(normalized)
+                })
                 .transpose()
                 .map_err(|e| match e {
                     ClientError::Decode(why) => {
