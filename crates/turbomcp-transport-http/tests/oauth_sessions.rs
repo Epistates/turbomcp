@@ -491,16 +491,17 @@ async fn oauth_session_restore_and_lock_free_proactive_refresh() {
         .await
         .expect("proactive refresh should start");
 
-    // Caller 2 runs WHILE caller 1's refresh HTTP call is blocked: must NOT wait!
-    let fast_tok = tokio::time::timeout(Duration::from_millis(200), session_p.bearer())
-        .await
-        .expect("concurrent bearer() must not block on refresh I/O")
-        .unwrap();
-    assert_eq!(fast_tok.as_str(), "soon-expiring");
-
+    // Caller 2 runs WHILE caller 1's refresh HTTP call is blocked: it waits on
+    // the single-flight refresh (not returning the dying token), and both
+    // callers observe the single refreshed token.
+    let s2 = Arc::clone(&session_p);
+    let t2 = tokio::spawn(async move { s2.bearer().await });
+    tokio::task::yield_now().await;
     release2.notify_waiters();
-    let refreshed = t1.await.unwrap().unwrap();
-    assert_eq!(refreshed.as_str(), "refreshed-now");
+
+    let (r1, r2) = tokio::join!(t1, t2);
+    assert_eq!(r1.unwrap().unwrap().as_str(), "refreshed-now");
+    assert_eq!(r2.unwrap().unwrap().as_str(), "refreshed-now");
 }
 
 struct StaticAssertion(IdentityAssertion);

@@ -320,7 +320,7 @@ impl crate::BearerSource for OAuthSession {
     async fn bearer(&self) -> Option<zeroize::Zeroizing<String>> {
         // Fast snapshot under a short lock — never hold `self.state` across
         // refresh or credential-store network I/O.
-        let (access_token, expiring, already_expired, can_refresh, unsaved, snapshot) = {
+        let (access_token, can_refresh, unsaved, snapshot) = {
             let state = self.state.lock().await;
             let current = state.as_ref()?;
             let expiring = current.tokens.expires_within(EXPIRY_SKEW);
@@ -330,13 +330,10 @@ impl crate::BearerSource for OAuthSession {
             if expiring && current.refresh_dead {
                 return None;
             }
-            let already_expired = current.tokens.expires_within(Duration::ZERO);
             let can_refresh =
                 expiring && !current.refresh_dead && current.tokens.refresh_token.is_some();
             (
                 current.tokens.access_token.clone(),
-                expiring,
-                already_expired,
                 can_refresh,
                 current.unsaved,
                 (
@@ -351,18 +348,11 @@ impl crate::BearerSource for OAuthSession {
         let mut save_after = unsaved.then_some(snapshot);
 
         if can_refresh {
-            // While a proactive refresh is already running in another task,
-            // concurrent requests may keep using the still-live token instead
-            // of stalling behind the refresh HTTP call.
-            let refresh_guard = if !already_expired {
-                match self.refreshing.try_lock() {
-                    Ok(guard) => Some(guard),
-                    Err(_) => return Some(token_to_return),
-                }
-            } else {
-                Some(self.refreshing.lock().await)
-            };
-            if let Some(_guard) = refresh_guard {
+            // Coordinate expiring callers through `self.refreshing` so only one
+            // refresh runs and every waiter observes its outcome (`self.state`
+            // stays unlocked during network I/O).
+            let _guard = self.refreshing.lock().await;
+            {
                 // Re-read state in case another task finished refreshing while
                 // we waited for `self.refreshing`.
                 let recheck = {
@@ -426,10 +416,8 @@ impl crate::BearerSource for OAuthSession {
                         }
                         Err(error) => {
                             tracing::warn!(%error, "token refresh failed; will retry");
-                            if expiring && already_expired {
-                                // Still return the token so a `401` challenge can
-                                // re-authorize if the refresh server stays down.
-                            }
+                            // Still return `token_to_return` so a `401` challenge
+                            // can re-authorize if the refresh server stays down.
                         }
                     }
                 }
