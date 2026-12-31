@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -14,8 +15,6 @@ use turbomcp_core::{
 };
 use turbomcp_protocol::{methods, neutral, version};
 use turbomcp_service::ProtocolError;
-
-use crate::session::SessionBackend;
 
 use turbomcp_core::SessionId;
 
@@ -31,7 +30,7 @@ use turbomcp_core::SessionId;
 ///   `initialize`, answered in-band as a JSON-RPC error.
 /// - `Ok(Ok(ctx))` — live session.
 pub(super) async fn legacy_context(
-    sessions: &dyn SessionBackend,
+    shared: &super::Shared,
     req: &JsonRpcRequest,
     ext: &Extensions,
 ) -> Result<Result<RequestContext, JsonRpcMessage>, ProtocolError> {
@@ -45,13 +44,17 @@ pub(super) async fn legacy_context(
     };
     let sid = session.as_str();
     // The transport admitted the request on this session, and read it then.
+    // If any session was terminated since admission, re-verify against the
+    // backend so a `DELETE` racing between `admit()` and dispatch still yields
+    // `UnknownSession` (HTTP 404).
+    let current_epoch = shared.termination_epoch.load(Ordering::Acquire);
     let admitted = ext
         .get::<super::AdmittedSession>()
-        .filter(|admitted| admitted.id == *session)
+        .filter(|admitted| admitted.id == *session && admitted.admit_epoch == current_epoch)
         .map(|admitted| Arc::clone(&admitted.state));
     let state = match admitted {
         Some(state) => state,
-        None => match sessions.get(session).await? {
+        None => match shared.sessions.get(session).await? {
             Some(state) => state,
             None => return Err(ProtocolError::UnknownSession(sid.to_owned())),
         },
@@ -114,12 +117,19 @@ pub(super) fn build_context(req: &JsonRpcRequest, ext: &Extensions) -> RequestCo
         // they go.
         let (mut consumed, propagated) = turbomcp_core::meta::partition(meta.clone());
         // Everything the client said about itself, `description`, `icons`
-        // and `websiteUrl` included.
-        if let Some(info) = consumed
-            .remove(meta::keys::CLIENT_INFO)
-            .and_then(|v| serde_json::from_value::<Implementation>(v).ok())
-        {
-            ctx = ctx.with_client_info(info);
+        // and `websiteUrl` included — bounded identically to stateful
+        // `initialize` so oversized icon data URIs cannot flood logs/telemetry.
+        if let Some(raw_info) = consumed.remove(meta::keys::CLIENT_INFO) {
+            if json_within_limit(&raw_info, super::handshake::MAX_CLIENT_INFO_BYTES) {
+                if let Ok(info) = serde_json::from_value::<Implementation>(raw_info) {
+                    ctx = ctx.with_client_info(info);
+                }
+            } else {
+                tracing::warn!(
+                    limit = super::handshake::MAX_CLIENT_INFO_BYTES,
+                    "ignoring stateless `_meta.clientInfo` exceeding size limit"
+                );
+            }
         }
         if let Some(caps) = consumed.remove(meta::keys::CLIENT_CAPABILITIES) {
             ctx.client_capabilities = Some(Arc::new(caps));
@@ -127,6 +137,34 @@ pub(super) fn build_context(req: &JsonRpcRequest, ext: &Extensions) -> RequestCo
         ctx = ctx.with_propagated_meta(propagated);
     }
     ctx
+}
+
+/// Check whether `value`'s compact JSON encoding fits in `max` bytes without
+/// allocating an intermediate buffer.
+fn json_within_limit(value: &Value, max: usize) -> bool {
+    struct CappedCounter {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for CappedCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let next = self.written.saturating_add(buf.len());
+            if next > self.limit {
+                return Err(std::io::Error::other("size limit exceeded"));
+            }
+            self.written = next;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = CappedCounter {
+        written: 0,
+        limit: max,
+    };
+    serde_json::to_writer(&mut counter, value).is_ok()
 }
 
 pub(super) fn parse_call_tool_params(

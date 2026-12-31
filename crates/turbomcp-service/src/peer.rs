@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -37,6 +38,12 @@ use turbomcp_core::{
 use crate::NetworkFacts;
 use crate::observe::{PeerObserver, PeerScope, Watch};
 
+static NEXT_PEER_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+fn next_peer_handle() -> u64 {
+    NEXT_PEER_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A handle to one connection's (or one response stream's) ordered outbound
 /// queue. Cheap to clone; never keeps the connection open.
 #[derive(Clone)]
@@ -45,6 +52,9 @@ pub struct Peer {
     tx: mpsc::WeakSender<JsonRpcMessage>,
     /// Who watches what goes out through this handle.
     watch: Option<Arc<Watch>>,
+    /// Monotonic identity token assigned on construction and observer updates
+    /// so hot paths can detect unchanged handles in O(1).
+    handle_id: u64,
 }
 
 impl core::fmt::Debug for Peer {
@@ -83,6 +93,7 @@ impl Peer {
             id: id.into(),
             tx: tx.downgrade(),
             watch: None,
+            handle_id: next_peer_handle(),
         }
     }
 
@@ -103,7 +114,15 @@ impl Peer {
             network,
             version,
         ));
+        self.handle_id = next_peer_handle();
         self
+    }
+
+    /// Whether `self` and `other` were cloned from the same underlying handle
+    /// (same connection queue and observer chain).
+    #[must_use]
+    pub fn same_handle(&self, other: &Self) -> bool {
+        self.handle_id == other.handle_id
     }
 
     /// Start the observers on a request (with its `id`) or notification for
@@ -359,6 +378,18 @@ impl SessionStreams {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether `self` and `other` reference the same underlying stream registry
+    /// and observer chain.
+    #[must_use]
+    pub fn same_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.streams, &other.streams)
+            && match (&self.watch, &other.watch) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
     }
 
     /// Make `peer` the stream for `session` until the guard drops. `close` is

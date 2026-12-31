@@ -71,27 +71,37 @@ impl ToolVisibilityKind {
 }
 
 pub(super) struct UiToolSpec {
-    pub(super) resource_uri: LitStr,
+    pub(super) resource_uri: Option<LitStr>,
     pub(super) visibility: Vec<ToolVisibilityKind>,
 }
 
 impl UiToolSpec {
     pub(super) fn to_tokens_with(&self, facade: &TokenStream) -> TokenStream {
-        let uri = &self.resource_uri;
-        if self.visibility.is_empty() {
-            return quote!(.with_meta_entry(
+        let visibility: Vec<&str> = self
+            .visibility
+            .iter()
+            .map(|visibility| visibility.as_str())
+            .collect();
+        match (&self.resource_uri, visibility.is_empty()) {
+            (Some(uri), true) => quote!(.with_meta_entry(
                 "ui",
                 #facade::__macros::serde_json::json!({ "resourceUri": #uri }),
-            ));
+            )),
+            (Some(uri), false) => quote!(.with_meta_entry(
+                "ui",
+                #facade::__macros::serde_json::json!({
+                    "resourceUri": #uri,
+                    "visibility": [#(#visibility),*],
+                }),
+            )),
+            (None, false) => quote!(.with_meta_entry(
+                "ui",
+                #facade::__macros::serde_json::json!({
+                    "visibility": [#(#visibility),*],
+                }),
+            )),
+            (None, true) => TokenStream::new(),
         }
-        let visibility = self.visibility.iter().map(|visibility| visibility.as_str());
-        quote!(.with_meta_entry(
-            "ui",
-            #facade::__macros::serde_json::json!({
-                "resourceUri": #uri,
-                "visibility": [#(#visibility),*],
-            }),
-        ))
     }
 }
 
@@ -423,6 +433,7 @@ impl MarkerKind {
                     | "output_schema"
                     | "ui"
                     | "visibility"
+                    | "boxed"
             ),
             Self::Prompt => matches!(
                 key,
@@ -450,7 +461,7 @@ impl MarkerKind {
         match self {
             Self::Tool => {
                 "`description = \"…\"`, `name = \"…\"`, `title = \"…\"`, `task`, `defer_task`, \
-                 `scopes(\"…\", …)`, `tags(\"…\", …)`, `schema_extend = \"{…}\"`, \
+                 `boxed`, `scopes(\"…\", …)`, `tags(\"…\", …)`, `schema_extend = \"{…}\"`, \
                  `icon(…)`, `meta(\"key\" = …)`, `output_schema = Type`, \
                  `ui = \"ui://…\"`, `visibility(app|model)`, or a behavior hint \
                  (`read_only`, `destructive`, `idempotent`, `open_world`)"
@@ -494,6 +505,8 @@ pub(super) enum ArgKind {
     Task(TaskSupportKind),
     /// `defer_task`: the handler starts the task itself (`ctx.task.start()`).
     DeferTask,
+    /// `boxed`: erase the handler future behind `Pin<Box<dyn Future + Send>>`.
+    Boxed,
     Scopes(Vec<String>),
     Tags(Vec<String>),
     Hint(HintKind, bool),
@@ -522,6 +535,7 @@ impl ArgKind {
             Self::MimeType(_) => "mime_type",
             Self::Task(_) => "task",
             Self::DeferTask => "defer_task",
+            Self::Boxed => "boxed",
             Self::Scopes(_) => "scopes",
             Self::Tags(_) => "tags",
             Self::Hint(k, _) => k.key(),
@@ -610,6 +624,15 @@ impl Parse for MarkerArg {
                     return Err(syn::Error::new(
                         meta.span(),
                         "`defer_task` is a flag: write it bare",
+                    ));
+                }
+            },
+            "boxed" => match &meta {
+                Meta::Path(_) => ArgKind::Boxed,
+                _ => {
+                    return Err(syn::Error::new(
+                        meta.span(),
+                        "`boxed` is a flag: write it bare",
                     ));
                 }
             },
@@ -1034,6 +1057,8 @@ pub(super) struct MarkerArgs {
     pub(super) task_support: Option<TaskSupportKind>,
     /// `defer_task`, with where it was written.
     pub(super) defer_task: Option<Span>,
+    /// `boxed`, with where it was written.
+    pub(super) boxed: Option<Span>,
     pub(super) scopes: Vec<String>,
     pub(super) tags: Vec<String>,
     pub(super) hints: ToolHints,
@@ -1101,6 +1126,9 @@ impl MarkerArgs {
                 ArgKind::DeferTask => {
                     set_once(&mut parsed.defer_task, a.span, a.span, "defer_task")?;
                 }
+                ArgKind::Boxed => {
+                    set_once(&mut parsed.boxed, a.span, a.span, "boxed")?;
+                }
                 ArgKind::Scopes(s) => {
                     if seen_scopes {
                         return Err(syn::Error::new(a.span, "duplicate `scopes` argument"));
@@ -1149,7 +1177,7 @@ impl MarkerArgs {
                     set_once(
                         &mut parsed.ui,
                         UiToolSpec {
-                            resource_uri: uri,
+                            resource_uri: Some(uri),
                             visibility: Vec::new(),
                         },
                         a.span,
@@ -1181,14 +1209,16 @@ impl MarkerArgs {
                 "`defer_task` requires `task` or `task = \"required\"` on the same #[tool]",
             ));
         }
-        if let Some((visibility, span)) = parsed.visibility.take() {
-            let Some(ui) = &mut parsed.ui else {
-                return Err(syn::Error::new(
-                    span,
-                    "`visibility` requires `ui = \"ui://…\"` on the same #[tool]",
-                ));
-            };
-            ui.visibility = visibility;
+        if let Some((visibility, _span)) = parsed.visibility.take() {
+            match &mut parsed.ui {
+                Some(ui) => ui.visibility = visibility,
+                None => {
+                    parsed.ui = Some(UiToolSpec {
+                        resource_uri: None,
+                        visibility,
+                    });
+                }
+            }
         }
         Ok(parsed)
     }

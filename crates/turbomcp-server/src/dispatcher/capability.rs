@@ -246,10 +246,62 @@ where
     })
 }
 
-/// What a call is addressing, for the pre-dispatch visibility check.
-enum Component<'a> {
-    Resource(&'a str),
-    Prompt(&'a str),
+/// Enforce declared `io.turbomcp/scopes` metadata on a component (resource,
+/// template, or prompt), demanding any missing scopes on [`ScopeChallenge`] so
+/// Streamable HTTP answers with a `403 insufficient_scope` step-up challenge.
+fn enforce_declared_scopes(
+    ctx: &RequestContext,
+    meta: &Map<String, Value>,
+) -> Result<(), McpError> {
+    let required: Vec<&str> = crate::visibility::declared_scopes(meta).collect();
+    if !required.is_empty() && !ctx.has_scopes(&required) {
+        let scopes: Vec<String> = required.into_iter().map(String::from).collect();
+        if let Some(challenge) = ctx.extensions.get::<turbomcp_service::ScopeChallenge>() {
+            challenge.demand(&scopes);
+        }
+        return Err(McpError::insufficient_scope(scopes));
+    }
+    Ok(())
+}
+
+/// Resource or matching template metadata resolved by catalog lookup.
+enum LookedUpResource {
+    Concrete(neutral::Resource),
+    Template(neutral::ResourceTemplate),
+}
+
+impl LookedUpResource {
+    fn kind_id_meta(&self) -> (ComponentKind, &str, &Map<String, Value>) {
+        match self {
+            Self::Concrete(r) => (ComponentKind::Resource, &r.uri, &r.meta),
+            Self::Template(t) => (ComponentKind::ResourceTemplate, &t.uri_template, &t.meta),
+        }
+    }
+}
+
+async fn lookup_resource_component<S: McpServerCore>(
+    router: &MethodRouter<S>,
+    server: &S,
+    ctx: &RequestContext,
+    uri: &str,
+) -> McpResult<Option<LookedUpResource>> {
+    if let Some(fut) = router.dispatch_lookup_resource(
+        server.clone(),
+        ListResourcesContext::new(ctx.clone()),
+        uri.into(),
+    ) && let Some(r) = fut.await?
+    {
+        return Ok(Some(LookedUpResource::Concrete(r)));
+    }
+    if let Some(fut) = router.dispatch_lookup_resource_template(
+        server.clone(),
+        ListResourceTemplatesContext::new(ctx.clone()),
+        uri.into(),
+    ) && let Some(t) = fut.await?
+    {
+        return Ok(Some(LookedUpResource::Template(t)));
+    }
+    Ok(None)
 }
 
 /// Enforce SEP-2243's mirror rules for one `tools/call`: for every
@@ -361,14 +413,18 @@ fn mirrors(body: &Value, header: &str) -> bool {
     }
 }
 
-/// [`hidden`] for a resource URI, for the paths that address one without going
-/// through [`dispatch_capability`] — the legacy `resources/subscribe` arm and
-/// the draft `subscriptions/listen` filter.
+/// Whether the installed visibility policy hides `uri`, for the paths that
+/// address a resource without going through [`dispatch_capability`] — the
+/// legacy `resources/subscribe` arm and the draft `subscriptions/listen` filter.
 ///
 /// Both deliver `notifications/resources/updated`, so a policy that stops a
 /// caller *reading* a resource has to stop them watching it change: the update
 /// notification names the URI, and a stream of them is a side channel on a
 /// resource the caller was refused.
+///
+/// A resource no lookup finds **is** treated as hidden when a policy is
+/// installed: the policy can only judge what it can see, so what it can't see
+/// is refused (deny by default).
 pub(super) async fn resource_hidden<S: McpServerCore>(
     shared: &Shared,
     router: &MethodRouter<S>,
@@ -376,81 +432,18 @@ pub(super) async fn resource_hidden<S: McpServerCore>(
     ctx: &RequestContext,
     uri: &str,
 ) -> McpResult<bool> {
-    hidden(shared, router, server, ctx, Component::Resource(uri)).await
-}
-
-/// Whether the installed policy hides the component a call is addressing.
-///
-/// A policy decides on a component's *metadata*, but a `tools/call` carries
-/// only a name — so this lists the corresponding capability to find it. That
-/// extra list is the price of "hidden means unreachable"; it is paid only when
-/// a policy is installed, and skipped entirely otherwise.
-///
-/// A component no lookup finds **is** treated as hidden: the policy can only
-/// judge what it can see, so what it can't see is refused, exactly as one it
-/// hides. Deny by default, as every peer SDK with a component registry does.
-/// A server that serves URIs it doesn't list (legal: the spec never requires
-/// a readable URI to appear in `resources/list`) makes them judgeable by
-/// overriding [`WithResources::lookup_resource`](crate::WithResources::lookup_resource)
-/// to return a `Resource` for them, with the metadata the policy decides on.
-async fn hidden<S: McpServerCore>(
-    shared: &Shared,
-    router: &MethodRouter<S>,
-    server: &S,
-    ctx: &RequestContext,
-    component: Component<'_>,
-) -> McpResult<bool> {
     if shared.visibility.is_none() {
         return Ok(false);
     }
-    let judge =
-        |kind, id: &str, meta: &Map<String, Value>| policy_hides(shared, ctx, kind, id, meta);
-    match component {
-        Component::Prompt(name) => {
-            let Some(fut) = router.dispatch_lookup_prompt(
-                server.clone(),
-                ListPromptsContext::new(ctx.clone()),
-                name.into(),
-            ) else {
-                return Ok(true);
-            };
-            Ok(fut
-                .await?
-                .is_none_or(|p| judge(ComponentKind::Prompt, &p.name, &p.meta)))
-        }
-        Component::Resource(uri) => {
-            if let Some(fut) = router.dispatch_lookup_resource(
-                server.clone(),
-                ListResourcesContext::new(ctx.clone()),
-                uri.into(),
-            ) && let Some(r) = fut.await?
-            {
-                return Ok(judge(ComponentKind::Resource, &r.uri, &r.meta));
+    Ok(
+        match lookup_resource_component(router, server, ctx, uri).await? {
+            Some(found) => {
+                let (kind, id, meta) = found.kind_id_meta();
+                policy_hides(shared, ctx, kind, id, meta)
             }
-            if let Some(fut) = router.dispatch_lookup_resource_template(
-                server.clone(),
-                ListResourceTemplatesContext::new(ctx.clone()),
-                uri.into(),
-            ) && let Some(t) = fut.await?
-            {
-                return Ok(judge(
-                    ComponentKind::ResourceTemplate,
-                    &t.uri_template,
-                    &t.meta,
-                ));
-            }
-            // Neither a listed resource nor a registered template matches, so
-            // there is nothing for the policy to judge: refused, as a hidden
-            // one is. Deferring to the handler here let through whatever the
-            // handler chose to serve, and for resources the policy is the only
-            // gate there is. A handler that normalizes URIs (case, a trailing
-            // slash, percent-encoding) served a hidden `secret://x` as
-            // `secret://x/`, which no exact-match lookup finds, and a URI under
-            // a template the matcher can't parse slipped past the template's
-            // own tags.
-            Ok(true)
-        }
-    }
+            None => true,
+        },
+    )
 }
 
 /// Whether the visibility policy (if any) hides a component the lookup found.
@@ -773,23 +766,30 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             {
                 return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
             }
-            if match hidden(
-                shared,
-                router,
-                &server,
-                &ctx,
-                Component::Resource(&params.uri),
-            )
-            .await
-            {
-                Ok(hidden) => hidden,
+            match lookup_resource_component(router, &server, &ctx, &params.uri).await {
+                Ok(Some(found)) => {
+                    let (kind, comp_id, meta) = found.kind_id_meta();
+                    if policy_hides(shared, &ctx, kind, comp_id, meta) {
+                        return error_response_for(
+                            id,
+                            &W::VERSION,
+                            &McpError::resource_not_found(params.uri),
+                        );
+                    }
+                    if let Err(e) = enforce_declared_scopes(&ctx, meta) {
+                        return error_response_for(id, &W::VERSION, &e);
+                    }
+                }
+                Ok(None) => {
+                    if shared.visibility.is_some() {
+                        return error_response_for(
+                            id,
+                            &W::VERSION,
+                            &McpError::resource_not_found(params.uri),
+                        );
+                    }
+                }
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
-            } {
-                return error_response_for(
-                    id,
-                    &W::VERSION,
-                    &McpError::resource_not_found(params.uri),
-                );
             }
             let fut = router
                 .dispatch_read_resource(
@@ -855,23 +855,50 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                 Ok(p) => p,
                 Err(e) => return error_response_for(id, &W::VERSION, &e),
             };
-            if match hidden(
-                shared,
-                router,
-                &server,
-                &ctx,
-                Component::Prompt(&params.name),
-            )
-            .await
-            {
-                Ok(hidden) => hidden,
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            } {
-                return error_response_for(
-                    id,
-                    &W::VERSION,
-                    &McpError::invalid_params(format!("unknown prompt: {}", params.name)),
-                );
+            let looked_up = match router.dispatch_lookup_prompt(
+                server.clone(),
+                ListPromptsContext::new(ctx.clone()),
+                params.name.clone(),
+            ) {
+                Some(fut) => match fut.await {
+                    Ok(p) => p,
+                    Err(e) => return error_response_for(id, &W::VERSION, &e),
+                },
+                None => None,
+            };
+            match looked_up {
+                Some(prompt) => {
+                    if policy_hides(
+                        shared,
+                        &ctx,
+                        ComponentKind::Prompt,
+                        &prompt.name,
+                        &prompt.meta,
+                    ) {
+                        return error_response_for(
+                            id,
+                            &W::VERSION,
+                            &McpError::invalid_params(format!("unknown prompt: {}", params.name)),
+                        );
+                    }
+                    // Found and visible: telemetry may name it, whatever happens next.
+                    if let Some(found) = ctx.extensions.get::<turbomcp_service::spi::TargetFound>()
+                    {
+                        found.set();
+                    }
+                    if let Err(e) = enforce_declared_scopes(&ctx, &prompt.meta) {
+                        return error_response_for(id, &W::VERSION, &e);
+                    }
+                }
+                None => {
+                    if shared.visibility.is_some() {
+                        return error_response_for(
+                            id,
+                            &W::VERSION,
+                            &McpError::invalid_params(format!("unknown prompt: {}", params.name)),
+                        );
+                    }
+                }
             }
             let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
                 Ok(h) => h,
@@ -1112,6 +1139,11 @@ pub(super) async fn prepare_tool<S: McpServerCore, W: WireFamily>(
         })
     }) {
         return Err(Box::new(unknown()));
+    }
+    if !shared.extensions.is_empty()
+        && let Err(e) = extension::authorize_tool_call(&shared.extensions, &W::VERSION, &tool, ctx)
+    {
+        return Err(Box::new(error_response_for(id, &W::VERSION, &e)));
     }
     // Found and visible: telemetry may name it, whatever happens next.
     if let Some(found) = ctx.extensions.get::<turbomcp_service::spi::TargetFound>() {

@@ -505,25 +505,34 @@ where
                             Err(_) => break,
                         },
                     };
-                    let write = tokio::time::timeout(write_timeout, transport.send(out));
-                    tokio::pin!(write);
-                    let written = tokio::select! {
-                        biased;
-                        written = &mut write => written,
-                        // Shutdown fired with this write still going (or about to
-                        // start: the select above is unbiased). The write goes on,
-                        // so its reply isn't lost, but `drain_timeout` bounds the
-                        // whole shutdown, so it gets until the drain's deadline.
-                        () = shutdown.cancelled() => {
-                            let deadline = Instant::now() + drain_timeout;
-                            shutdown_deadline = Some(deadline);
-                            match tokio::time::timeout_at(deadline, &mut write).await {
-                                Ok(written) => written,
-                                // Out of time mid-write: a clean end, as it is
-                                // when a write sticks during the drain.
-                                Err(_) => {
-                                    cut_mid_write = true;
-                                    break 'drive Ok(());
+                    // Fast-path poll once before arming `timeout` and `select!`:
+                    // uncontended pipe/channel sends complete immediately on the
+                    // first poll without touching Tokio's runtime timer wheel.
+                    let send = transport.send(out);
+                    tokio::pin!(send);
+                    let written = if let Some(res) = send.as_mut().now_or_never() {
+                        Ok(res)
+                    } else {
+                        let write = tokio::time::timeout(write_timeout, send);
+                        tokio::pin!(write);
+                        tokio::select! {
+                            biased;
+                            written = &mut write => written,
+                            // Shutdown fired with this write still going (or about to
+                            // start: the select above is unbiased). The write goes on,
+                            // so its reply isn't lost, but `drain_timeout` bounds the
+                            // whole shutdown, so it gets until the drain's deadline.
+                            () = shutdown.cancelled() => {
+                                let deadline = Instant::now() + drain_timeout;
+                                shutdown_deadline = Some(deadline);
+                                match tokio::time::timeout_at(deadline, &mut write).await {
+                                    Ok(written) => written,
+                                    // Out of time mid-write: a clean end, as it is
+                                    // when a write sticks during the drain.
+                                    Err(_) => {
+                                        cut_mid_write = true;
+                                        break 'drive Ok(());
+                                    }
                                 }
                             }
                         }

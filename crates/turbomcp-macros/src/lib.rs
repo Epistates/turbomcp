@@ -136,11 +136,16 @@ pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Accepts `#[tool]`, `#[tool("description")]`, or a list of:
 /// `description = …`, `name = "…"`, `title = …`, `task` (or
 /// `task = "optional"` / `task = "required"` / `task = "forbidden"`),
-/// `defer_task`, `scopes("…", …)`, `tags("…", …)`, `icon(…)`, `meta("key" = …)`,
-/// `output_schema = T`, `ui = "ui://…"`, `visibility(app|model)`, and the
-/// behavior hints `read_only` /
+/// `defer_task`, `boxed`, `scopes("…", …)`, `tags("…", …)`, `icon(…)`,
+/// `meta("key" = …)`, `output_schema = T`, `ui = "ui://…"`,
+/// `visibility(app|model)`, and the behavior hints `read_only` /
 /// `destructive` / `idempotent` / `open_world` (bare = true, or `= false` to
 /// declare the opposite — distinct from leaving a hint unset).
+///
+/// `boxed` erases the handler future behind `Pin<Box<dyn Future + Send>>`
+/// inside the generated `WithTools::call_tool` arm, sidestepping rustc's
+/// higher-ranked lifetime (`Send` is not general enough) limitation when a
+/// tool calls generic `AsyncFn` helpers.
 ///
 /// `defer_task` (beside `task` or `task = "required"`) lets the handler start
 /// the task itself with `ctx.task.start()`: the call runs synchronously until
@@ -149,8 +154,9 @@ pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// `ui` adds neutral MCP Apps metadata (`_meta.ui.resourceUri`) without
 /// requiring a dependency on `turbomcp-ext-apps`. `visibility` restricts the
-/// audiences allowed to use the tool and requires `ui`; it accepts
-/// `visibility(app)`, `visibility(model, app)`, or `visibility = "app"`.
+/// audiences allowed to use the tool (with or without `ui`, enabling app-only
+/// helper tools); it accepts `visibility(app)`, `visibility(model, app)`, or
+/// `visibility = "app"`.
 ///
 /// `task` lets the tool run as a task (`taskSupport: optional`); `task =
 /// "required"` lets it run *only* as one, and `task = "forbidden"` never.

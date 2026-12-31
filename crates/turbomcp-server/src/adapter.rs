@@ -28,6 +28,7 @@
 //! live sessions included.
 
 use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -45,6 +46,42 @@ use uuid::Uuid;
 
 use crate::dispatcher::SessionEnd;
 
+/// Serialization queue behind an in-flight `initialize`, with a lock-free
+/// atomic fast path once the handshake (and any messages pipelined behind it)
+/// have drained.
+#[derive(Default)]
+struct HandshakeGate {
+    /// Count of active `initialize` calls and pipelined messages queued behind
+    /// them. Zero on the steady-state post-handshake path, allowing callers to
+    /// skip `queue.lock()` completely.
+    pending: AtomicUsize,
+    queue: Mutex<Option<watch::Receiver<()>>>,
+}
+
+/// Drops its watch turn first and then decrements [`HandshakeGate::pending`]
+/// with `Release` ordering so any caller observing `pending == 0` sees the
+/// session committed by the handshake.
+struct TurnGuard {
+    turn: Option<watch::Sender<()>>,
+    gate: Arc<HandshakeGate>,
+}
+
+impl TurnGuard {
+    fn new(turn: watch::Sender<()>, gate: Arc<HandshakeGate>) -> Self {
+        Self {
+            turn: Some(turn),
+            gate,
+        }
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        drop(self.turn.take());
+        self.gate.pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Wraps an inner `Service<McpRequest>` (normally the
 /// [`VersionDispatcher`](crate::VersionDispatcher)) with per-connection legacy
 /// session tracking. Construct one adapter per connection; clones share the
@@ -59,13 +96,13 @@ pub struct LegacySessionAdapter<S> {
     /// then by each message parked behind it (its sender drops once that
     /// message has been called). A message that finds it unsettled waits on
     /// it, so the queue is released one message at a time, in arrival order.
-    handshake: Arc<Mutex<Option<watch::Receiver<()>>>>,
+    handshake: Arc<HandshakeGate>,
 }
 
 impl<S> core::fmt::Debug for LegacySessionAdapter<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LegacySessionAdapter")
-            .field("handshaken", &self.session.session.lock().is_some())
+            .field("handshaken", &self.session.has_session())
             .finish_non_exhaustive()
     }
 }
@@ -73,7 +110,14 @@ impl<S> core::fmt::Debug for LegacySessionAdapter<S> {
 /// A connection's session slot, and what ends the session with it.
 #[derive(Default)]
 struct ConnectionSession {
-    session: Mutex<Option<Session>>,
+    /// Lock-free cache for the first (and almost always only) handshake on
+    /// this connection, eliminating per-call mutex acquisition and `String`
+    /// allocations on the hot path.
+    first: OnceLock<Arc<Session>>,
+    /// Set if a second `initialize` replaces the first session on the same
+    /// connection, falling back to the authoritative mutex slot.
+    reinitialized: AtomicBool,
+    session: Mutex<Option<Arc<Session>>>,
     end: Option<SessionEnd>,
     /// The driver's word on whether the connection failed, from the first
     /// message that carries it.
@@ -81,16 +125,26 @@ struct ConnectionSession {
 }
 
 impl ConnectionSession {
-    fn lock(&self) -> parking_lot::MutexGuard<'_, Option<Session>> {
-        self.session.lock()
+    fn has_session(&self) -> bool {
+        if !self.reinitialized.load(Ordering::Acquire) {
+            return self.first.get().is_some();
+        }
+        self.session.lock().is_some()
     }
 
     /// Make `session` the connection's, ending any it replaces (a client that
     /// runs `initialize` twice on one connection).
     fn commit(&self, session: Session) {
-        let replaced = self.lock().replace(session);
+        let arc = Arc::new(session);
+        let replaced = self.session.lock().replace(Arc::clone(&arc));
+        if replaced.is_some() {
+            self.reinitialized.store(true, Ordering::Release);
+        } else {
+            let _ = self.first.set(arc);
+        }
         if let (Some(end), Some(old)) = (&self.end, replaced) {
-            end.clone().end(old.id, SessionEndReason::Closed);
+            end.clone()
+                .end(old.id.as_str().to_owned(), SessionEndReason::Closed);
         }
     }
 
@@ -113,7 +167,7 @@ impl Drop for ConnectionSession {
             } else {
                 SessionEndReason::Closed
             };
-            end.end(session.id, reason);
+            end.end(session.id.as_str().to_owned(), reason);
         }
     }
 }
@@ -121,20 +175,20 @@ impl Drop for ConnectionSession {
 /// Ends a tentative session if an `initialize` future is dropped (cancelled)
 /// before committing the session to [`ConnectionSession`].
 struct TentativeSession {
-    id: Option<String>,
+    id: Option<SessionId>,
     end: Option<SessionEnd>,
 }
 
 impl TentativeSession {
-    fn commit(&mut self) -> String {
-        self.id.take().unwrap_or_default()
+    fn commit(&mut self) -> SessionId {
+        self.id.take().unwrap_or_else(|| SessionId::new(""))
     }
 }
 
 impl Drop for TentativeSession {
     fn drop(&mut self) {
         if let (Some(end), Some(id)) = (self.end.take(), self.id.take()) {
-            end.end(id, SessionEndReason::Closed);
+            end.end(id.as_str().to_owned(), SessionEndReason::Closed);
         }
     }
 }
@@ -142,7 +196,7 @@ impl Drop for TentativeSession {
 /// What a completed handshake established for this connection.
 #[derive(Clone)]
 struct Session {
-    id: String,
+    id: SessionId,
     /// The version `initialize` settled on — stamped onto every later
     /// version-less message so dispatch answers in the right wire shape.
     version: ProtocolVersion,
@@ -154,7 +208,7 @@ impl<S> LegacySessionAdapter<S> {
         Self {
             inner,
             session: Arc::new(ConnectionSession::default()),
-            handshake: Arc::new(Mutex::new(None)),
+            handshake: Arc::new(HandshakeGate::default()),
         }
     }
 
@@ -164,26 +218,32 @@ impl<S> LegacySessionAdapter<S> {
         Self {
             inner,
             session: Arc::new(ConnectionSession {
+                first: OnceLock::new(),
+                reinitialized: AtomicBool::new(false),
                 session: Mutex::new(None),
                 end: Some(end),
                 failed: OnceLock::new(),
             }),
-            handshake: Arc::new(Mutex::new(None)),
+            handshake: Arc::new(HandshakeGate::default()),
         }
     }
 
     /// Join the queue behind an unanswered handshake, if there is one: the
     /// turn to wait for (the handshake's, or the message ahead's), and this
-    /// message's own, to drop once it has been called.
-    fn queue_behind_handshake(&self) -> Option<(watch::Receiver<()>, watch::Sender<()>)> {
-        let mut gate = self.handshake.lock();
+    /// message's own guard, to drop once it has been called.
+    fn queue_behind_handshake(&self) -> Option<(watch::Receiver<()>, TurnGuard)> {
+        if self.handshake.pending.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut gate = self.handshake.queue.lock();
         match gate.as_ref() {
             // `Err` means the sender dropped: the queue has drained.
             Some(rx) if rx.has_changed().is_ok() => {
                 let ahead = rx.clone();
                 let (turn, behind) = watch::channel(());
+                self.handshake.pending.fetch_add(1, Ordering::AcqRel);
                 *gate = Some(behind);
-                Some((ahead, turn))
+                Some((ahead, TurnGuard::new(turn, Arc::clone(&self.handshake))))
             }
             _ => {
                 *gate = None;
@@ -193,12 +253,10 @@ impl<S> LegacySessionAdapter<S> {
     }
 }
 
-/// Stamp a version-less message with the connection's session, if it has one:
-/// the negotiated version into `_meta` (where the dispatcher reads a
-/// request's version), the session id into the request's extensions.
-fn stamp(session: &ConnectionSession, request: &mut McpRequest) {
-    let session = session.lock().clone();
-    let Some(session) = session else { return };
+/// Stamp a version-less message with `session`: the negotiated version into
+/// `_meta` (where the dispatcher reads a request's version), and the shared
+/// [`SessionId`] (`Arc<str>`, zero heap allocation) into extensions.
+fn stamp_session(session: &Session, request: &mut McpRequest) {
     let msg = &mut request.message;
     let params = match &*msg {
         JsonRpcMessage::Request(r) => r.params.as_ref(),
@@ -217,12 +275,26 @@ fn stamp(session: &ConnectionSession, request: &mut McpRequest) {
                 meta::keys::PROTOCOL_VERSION,
                 json!(session.version.as_str()),
             );
-            request.extensions.insert(SessionId::new(session.id));
+            request.extensions.insert(session.id.clone());
         }
         Some(stated) if stated.is_stateful() => {
-            request.extensions.insert(SessionId::new(session.id));
+            request.extensions.insert(session.id.clone());
         }
         Some(_) => {}
+    }
+}
+
+/// Stamp a version-less message with the connection's session, if it has one.
+/// Lock-free and zero-`String`-clone on the steady-state post-handshake path.
+fn stamp(session: &ConnectionSession, request: &mut McpRequest) {
+    if !session.reinitialized.load(Ordering::Acquire) {
+        if let Some(active) = session.first.get() {
+            stamp_session(active, request);
+        }
+        return;
+    }
+    if let Some(active) = session.session.lock().clone() {
+        stamp_session(&active, request);
     }
 }
 
@@ -264,15 +336,16 @@ where
             // flip the connection into legacy mode. If a prior `initialize` is
             // already in flight, wait for it so the two handshakes serialize
             // and neither leaks a session.
-            let candidate = Uuid::new_v4().to_string();
-            msg.extensions.insert(SessionId::new(candidate.as_str()));
+            let candidate = SessionId::new(Uuid::new_v4().to_string());
+            msg.extensions.insert(candidate.clone());
             let session = Arc::clone(&self.session);
             let prior = {
-                let mut gate = self.handshake.lock();
+                let mut gate = self.handshake.queue.lock();
                 let prev = gate.as_ref().filter(|rx| rx.has_changed().is_ok()).cloned();
                 let (done, waiters) = watch::channel(());
+                self.handshake.pending.fetch_add(1, Ordering::AcqRel);
                 *gate = Some(waiters);
-                (prev, done)
+                (prev, TurnGuard::new(done, Arc::clone(&self.handshake)))
             };
             let (mut prior_rx, done) = prior;
             let mut tentative = TentativeSession {

@@ -983,6 +983,31 @@ async fn an_accepted_answer_that_misses_the_schema_is_refused() {
     );
 }
 
+#[cfg(feature = "schema-validation")]
+#[test]
+fn elicitation_schema_validation_fails_offline_on_external_refs() {
+    let accepted = json!({ "action": "accept", "content": { "x": "ok" } });
+    let https_relative = json!({
+        "$id": "https://127.0.0.1:9/base/schema.json",
+        "type": "object",
+        "properties": { "x": { "$ref": "other.json" } }
+    });
+    let file_ref = json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "file:///etc/hosts" } }
+    });
+    for schema in [https_relative, file_ref] {
+        let err =
+            super::handle::checked_outcome(&neutral::ElicitParams::new("test", schema), &accepted)
+                .expect_err("external $ref in requestedSchema must fail offline");
+        assert!(
+            matches!(err.kind(), McpErrorKind::Internal)
+                && err.message().contains("Retrieval is disabled"),
+            "{err:?}"
+        );
+    }
+}
+
 /// `elicit_all` on MRTR used to skip the form-subset check `elicit` makes,
 /// so an unrenderable form went out batched in `inputRequests`.
 #[tokio::test]

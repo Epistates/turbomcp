@@ -25,9 +25,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -111,17 +111,18 @@ struct LegacyRoute {
     /// The URIs it subscribed to, each with who subscribed (the session's
     /// caller at the time).
     uris: HashMap<String, Subscriber>,
-    /// When the session last sent anything.
-    last_seen: Instant,
+    /// Milliseconds since the registry's `epoch` when the session last sent
+    /// anything (updated with a 1s debounce on the read-lock fast path).
+    last_seen_ms: AtomicU64,
 }
 
 impl LegacyRoute {
-    fn new() -> Self {
+    fn new(now_ms: u64) -> Self {
         Self {
             connection: None,
             streams: None,
             uris: HashMap::new(),
-            last_seen: Instant::now(),
+            last_seen_ms: AtomicU64::new(now_ms),
         }
     }
 
@@ -159,13 +160,16 @@ impl Subscription {
 }
 
 /// Shared map of live subscriptions; dispatcher clones share it via `Arc`.
-#[derive(Default)]
 pub(crate) struct SubscriptionRegistry {
     inner: Mutex<HashMap<(String, RequestId), Subscription>>,
     /// Inverted index: URI → draft `(connection_id, request_id)` subscribers.
     draft_by_uri: Mutex<HashMap<String, HashSet<(String, RequestId)>>>,
     /// Legacy (`2025-11-25`) per-session routes, keyed by session id.
-    legacy: Mutex<HashMap<String, LegacyRoute>>,
+    /// Read-mostly: steady-state calls check route identity under a shared read
+    /// lock and only acquire a write lock on route creation or handle changes.
+    legacy: RwLock<HashMap<String, LegacyRoute>>,
+    /// Monotonic origin for debounced `last_seen_ms` timestamps.
+    epoch: Instant,
     /// Inverted index: URI → legacy `session_id` subscribers.
     legacy_by_uri: Mutex<HashMap<String, HashSet<String>>>,
     /// One pending-flush flag per [`ListChangedKind`] slot (local delivery).
@@ -185,6 +189,24 @@ pub(crate) struct SubscriptionRegistry {
     /// The connections whose close is awaited, each once: see
     /// [`end_with`](Self::end_with).
     awaiting_close: Mutex<HashSet<String>>,
+}
+
+impl Default for SubscriptionRegistry {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            draft_by_uri: Mutex::default(),
+            legacy: RwLock::default(),
+            epoch: Instant::now(),
+            legacy_by_uri: Mutex::default(),
+            pending: Default::default(),
+            bus_pending: Default::default(),
+            route_capacity: AtomicUsize::new(0),
+            watched: Mutex::default(),
+            watcher: std::sync::OnceLock::new(),
+            awaiting_close: Mutex::default(),
+        }
+    }
 }
 
 /// Who watches a resource: the caller behind a `resources/subscribe`, or a
@@ -259,8 +281,21 @@ impl Watcher {
             let run = Arc::clone(&self.run);
             tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
-                    if let Some(hook) = run(event) {
-                        hook.await;
+                    let fut =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(event)))
+                        {
+                            Ok(fut) => fut,
+                            Err(_) => {
+                                tracing::error!(
+                                    "resource watcher hook panicked while constructing future"
+                                );
+                                continue;
+                            }
+                        };
+                    if let Some(hook) = fut
+                        && let Err(panic) = turbomcp_service::spi::catch_panic(hook).await
+                    {
+                        tracing::error!(panic, "resource watcher hook panicked");
                     }
                 }
             });
@@ -507,13 +542,53 @@ impl SubscriptionRegistry {
 
     // ---- legacy (2025-11-25) session routes -----------------------------------
 
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Record (or refresh) where a legacy session's messages can be delivered,
     /// from what the request's transport attached. Called on every legacy
     /// dispatch so the stdio fallback stays current.
+    ///
+    /// Fast-paths under a shared read lock whenever the route already exists
+    /// with the same `Peer` / `SessionStreams` handle, debouncing `last_seen`
+    /// timestamp updates to a 1-second window so hot-path calls avoid taking
+    /// an exclusive lock or cloning handles.
     pub(crate) fn legacy_touch(&self, session: &str, ext: &Extensions) {
+        const TOUCH_DEBOUNCE_MS: u64 = 1_000;
+        let peer = ext.get::<Peer>();
+        let streams = ext.get::<SessionStreams>();
+        {
+            let routes = self.read_legacy();
+            if let Some(route) = routes.get(session) {
+                let streams_unchanged = match (streams, route.streams.as_ref()) {
+                    (None, _) => true,
+                    (Some(incoming), Some(current)) => current.same_handle(incoming),
+                    (Some(_), None) => false,
+                };
+                // On HTTP (`streams.is_some()`), every POST carries a transient
+                // `Peer` that closes as soon as the POST finishes; session
+                // publishes ride `route.streams` (GET SSE), so once `streams`
+                // is recorded we don't need to swap `route.connection`.
+                let peer_unchanged = streams.is_some()
+                    || match (peer, route.connection.as_ref()) {
+                        (None, _) => true,
+                        (Some(incoming), Some(current)) => current.same_handle(incoming),
+                        (Some(_), None) => false,
+                    };
+                if streams_unchanged && peer_unchanged {
+                    let now_ms = self.elapsed_ms();
+                    let prev = route.last_seen_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= TOUCH_DEBOUNCE_MS {
+                        route.last_seen_ms.store(now_ms, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
+        }
         let mut gone = Vec::new();
         {
-            let mut routes = self.lock_legacy();
+            let mut routes = self.write_legacy();
             self.touch_route(&mut routes, session, ext, &mut gone);
         }
         if !gone.is_empty() {
@@ -587,10 +662,11 @@ impl SubscriptionRegistry {
                 return None;
             }
         }
+        let now_ms = self.elapsed_ms();
         let route = routes
             .entry(session.to_owned())
-            .or_insert_with(LegacyRoute::new);
-        route.last_seen = Instant::now();
+            .or_insert_with(|| LegacyRoute::new(now_ms));
+        route.last_seen_ms.store(now_ms, Ordering::Relaxed);
         if let Some(peer) = peer {
             route.connection = Some(peer.clone());
         }
@@ -616,7 +692,7 @@ impl SubscriptionRegistry {
     ) -> Result<(), McpError> {
         let mut gone = Vec::new();
         let added = {
-            let mut routes = self.lock_legacy();
+            let mut routes = self.write_legacy();
             let Some(route) = self.touch_route(&mut routes, session, ext, &mut gone) else {
                 drop(routes);
                 if !gone.is_empty() {
@@ -669,7 +745,7 @@ impl SubscriptionRegistry {
     /// Legacy `resources/unsubscribe` (idempotent — unknown URIs are a no-op).
     pub(crate) fn legacy_unsubscribe(&self, session: &str, uri: &str) {
         let removed = {
-            let mut routes = self.lock_legacy();
+            let mut routes = self.write_legacy();
             let removed = routes
                 .get_mut(session)
                 .and_then(|route| route.uris.remove(uri));
@@ -696,7 +772,7 @@ impl SubscriptionRegistry {
     /// existed.
     pub(crate) fn legacy_remove(&self, session: &str) -> bool {
         let Some(mut route) = ({
-            let mut routes = self.lock_legacy();
+            let mut routes = self.write_legacy();
             let removed = routes.remove(session);
             if let Some(ref r) = removed {
                 let mut by_uri = self.legacy_by_uri.lock();
@@ -786,7 +862,7 @@ impl SubscriptionRegistry {
         }
 
         let legacy_targets: Vec<Peer> = {
-            let routes = self.lock_legacy();
+            let routes = self.read_legacy();
             let by_uri = self.legacy_by_uri.lock();
             by_uri
                 .get(uri)
@@ -823,7 +899,7 @@ impl SubscriptionRegistry {
         // No stream right now is not a reason to drop the route: an HTTP
         // client may reconnect its `GET`.
         let targets: Vec<Peer> = self
-            .lock_legacy()
+            .read_legacy()
             .iter()
             .filter(|(_, route)| wants(route))
             .filter_map(|(session, route)| route.peer(session))
@@ -921,8 +997,12 @@ impl SubscriptionRegistry {
         self.inner.lock()
     }
 
-    fn lock_legacy(&self) -> parking_lot::MutexGuard<'_, HashMap<String, LegacyRoute>> {
-        self.legacy.lock()
+    fn read_legacy(&self) -> parking_lot::RwLockReadGuard<'_, HashMap<String, LegacyRoute>> {
+        self.legacy.read()
+    }
+
+    fn write_legacy(&self) -> parking_lot::RwLockWriteGuard<'_, HashMap<String, LegacyRoute>> {
+        self.legacy.write()
     }
 }
 
@@ -1030,11 +1110,21 @@ impl Route {
         {
             return None;
         }
-        self.peer.clone().filter(Peer::is_open).or_else(|| {
-            self.session
-                .as_ref()
-                .and_then(|(streams, session)| streams.get(session.as_str()))
-        })
+        if let Some(peer) = self.peer.clone().filter(Peer::is_open) {
+            return Some(peer);
+        }
+        let fallback = self
+            .session
+            .as_ref()
+            .and_then(|(streams, session)| streams.get(session.as_str()));
+        if fallback.is_some() {
+            tracing::warn!(
+                had_originating_peer = self.peer.is_some(),
+                "originating request stream unavailable; falling back to legacy session GET stream \
+                 for request-associated server message"
+            );
+        }
+        fallback
     }
 }
 
@@ -1594,13 +1684,88 @@ pub(crate) mod tests {
             reg.legacy_subscribe("d", &Extensions::new(), "mem://d".into(), &caller(None))
                 .is_err()
         );
-        let routes = reg.lock_legacy();
+        let routes = reg.read_legacy();
         assert_eq!(routes.len(), 2);
         assert!(
             routes["a"].uris.contains_key("mem://a"),
             "a's subscription survived"
         );
         assert!(!routes.contains_key("c"));
+    }
+
+    #[tokio::test]
+    async fn watcher_recovers_from_sync_and_async_hook_panics() {
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let reg = SubscriptionRegistry::default();
+        reg.set_watcher(Watcher::new(Arc::new(move |event| {
+            let uri = match event {
+                WatchEvent::Start(_, uri) => uri,
+                WatchEvent::Stop(_, _) => return None,
+            };
+            if uri == "mem://sync-panic" {
+                panic!("sync watcher hook boom");
+            }
+            let done_tx = done_tx.clone();
+            Some(Box::pin(async move {
+                if uri == "mem://async-panic" {
+                    panic!("async watcher hook boom");
+                }
+                let _ = done_tx.send(uri);
+            }))
+        })));
+
+        reg.legacy_subscribe(
+            "s",
+            &Extensions::new(),
+            "mem://sync-panic".into(),
+            &caller(None),
+        )
+        .unwrap();
+        reg.legacy_subscribe(
+            "s",
+            &Extensions::new(),
+            "mem://async-panic".into(),
+            &caller(None),
+        )
+        .unwrap();
+        reg.legacy_subscribe(
+            "s",
+            &Extensions::new(),
+            "mem://healthy".into(),
+            &caller(None),
+        )
+        .unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+            .await
+            .expect("watcher task must survive earlier panics")
+            .expect("healthy watch event must still run");
+        assert_eq!(delivered, "mem://healthy");
+    }
+
+    #[tokio::test]
+    async fn legacy_touch_reuses_unchanged_peer_and_refreshes_on_new_peer() {
+        let reg = SubscriptionRegistry::default();
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(8);
+        let peer1 = Peer::new("conn-1", &tx1);
+        let ext1 = Extensions::new().with(peer1.clone());
+
+        reg.legacy_touch("sess", &ext1);
+        // Repeated touch with the same handle hits the read-lock fast path.
+        reg.legacy_touch("sess", &ext1);
+        reg.publish_legacy(methods::notification::TOOLS_LIST_CHANGED, None, |_| true)
+            .await;
+        assert!(rx1.try_recv().is_ok());
+
+        // Switching to a new peer handle takes the write path and updates routing.
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(8);
+        let peer2 = Peer::new("conn-2", &tx2);
+        let ext2 = Extensions::new().with(peer2);
+        reg.legacy_touch("sess", &ext2);
+        reg.publish_legacy(methods::notification::TOOLS_LIST_CHANGED, None, |_| true)
+            .await;
+        assert!(rx2.try_recv().is_ok());
+        assert!(rx1.try_recv().is_err());
     }
 
     #[tokio::test]

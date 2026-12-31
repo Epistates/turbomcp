@@ -46,6 +46,8 @@ pub(super) struct Handler {
     pub(super) task_support: Option<TaskSupportKind>,
     /// `#[tool(task, defer_task)]`: the handler starts the task itself.
     pub(super) defer_task: bool,
+    /// `#[tool(boxed)]`: wrap the handler future in `Box::pin(async move { ... })`.
+    pub(super) boxed: bool,
     /// `scopes(…)`: OAuth scopes the caller must hold (tools, resources, prompts).
     pub(super) scopes: Vec<String>,
     /// `tags(…)`: categorization for catalog policy, carried in the
@@ -96,6 +98,7 @@ impl Handler {
         self.mime_type = args.mime_type;
         self.task_support = args.task_support;
         self.defer_task = args.defer_task.is_some();
+        self.boxed = args.boxed.is_some();
         self.scopes = args.scopes;
         self.tags = args.tags;
         self.hints = args.hints;
@@ -391,6 +394,7 @@ impl Handler {
             ret_ty,
             task_support: None,
             defer_task: false,
+            boxed: false,
             scopes: Vec::new(),
             tags: Vec::new(),
             title: None,

@@ -36,6 +36,19 @@ use crate::subscriptions::WatchEvent;
 use crate::tool_transform::ToolTransform;
 use crate::traits::{McpServerCore, WithCompletions, WithPrompts, WithResources, WithTools};
 
+/// Convert a `ToolExecutionFailed` error into a `CallToolResult { is_error: true }`,
+/// leaving protocol errors and `Ok` results untouched.
+pub(crate) fn normalize_tool_execution_failed(
+    result: McpResult<neutral::CallToolResult>,
+) -> McpResult<neutral::CallToolResult> {
+    match result {
+        Err(e) if matches!(e.kind(), McpErrorKind::ToolExecutionFailed { .. }) => {
+            Ok(crate::response::tool_error(&e, e.to_string()))
+        }
+        other => other,
+    }
+}
+
 /// The answer to a call whose caller lacks `scopes`: a tool error the model
 /// can read, and, where the transport can send one (HTTP with an
 /// authenticator), the step-up challenge naming them.
@@ -641,8 +654,9 @@ impl<S: McpServerCore> MethodRouter<S> {
     ///
     /// A tool that ran and failed is a result the model reads, not a protocol
     /// error, whichever way the handler (or an interceptor) said so: a
-    /// `tool_execution_failed` error becomes an `isError` result, and missing
-    /// scopes become the step-up refusal.
+    /// `tool_execution_failed` error becomes an `isError` result inside the
+    /// terminal handler so outer redaction interceptors always inspect the
+    /// final `CallToolResult`, and missing scopes become the step-up refusal.
     pub(crate) fn dispatch_call_tool(
         &self,
         server: S,
@@ -654,14 +668,16 @@ impl<S: McpServerCore> MethodRouter<S> {
             .extensions
             .get::<turbomcp_service::ScopeChallenge>()
             .cloned();
-        let call = match &self.tool_transforms {
-            None => self.intercept(&self.call_tool, hooks::call_tool, server, ctx, params)?,
-            // Last added first: each transform undoes its own definition from
-            // a call shaped by the ones added after it.
-            Some(state) => {
-                let handler = Arc::clone(self.call_tool.as_ref()?);
-                let transforms = Arc::clone(&state.transforms);
-                let wrapped: CallToolHandler<S> = Arc::new(move |server, mut ctx, mut params| {
+        let handler = Arc::clone(self.call_tool.as_ref()?);
+        let call = if self.interceptors.is_empty() && self.tool_transforms.is_none() {
+            handler(server, ctx, params)
+        } else {
+            let transforms = self
+                .tool_transforms
+                .as_ref()
+                .map(|state| Arc::clone(&state.transforms));
+            let terminal: CallToolHandler<S> = Arc::new(move |server, mut ctx, mut params| {
+                if let Some(transforms) = &transforms {
                     for transform in transforms.iter().rev() {
                         if let Err(e) = transform.call(&mut ctx, &mut params) {
                             let answer = crate::IntoCallToolResult::into_call_tool_result_for(
@@ -671,10 +687,11 @@ impl<S: McpServerCore> MethodRouter<S> {
                             return Box::pin(std::future::ready(answer));
                         }
                     }
-                    handler(server, ctx, params)
-                });
-                self.intercept_arc(wrapped, hooks::call_tool, server, ctx, params)
-            }
+                }
+                let fut = handler(server, ctx, params);
+                Box::pin(async move { normalize_tool_execution_failed(fut.await) })
+            });
+            self.intercept_arc(terminal, hooks::call_tool, server, ctx, params)
         };
         Some(Box::pin(async move {
             match call.await {

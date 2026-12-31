@@ -134,15 +134,18 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         .map(|c| gen_completions_impl(&target, c));
 
     let mut registrations = TokenStream::new();
-    if !tools.is_empty() {
-        registrations.extend(quote!(router = router.with_tools();));
-    }
-    if !resources.is_empty() {
-        registrations.extend(quote!(router = router.with_resources();));
-    }
-    if !prompts.is_empty() {
-        registrations.extend(quote!(router = router.with_prompts();));
-    }
+    registrations.extend(register_capability(
+        &tools,
+        quote!(router = router.with_tools();),
+    ));
+    registrations.extend(register_capability(
+        &resources,
+        quote!(router = router.with_resources();),
+    ));
+    registrations.extend(register_capability(
+        &prompts,
+        quote!(router = router.with_prompts();),
+    ));
     if let Some(c) = completion.as_ref() {
         let cfgs = &c.cfgs;
         registrations.extend(quote!(#(#cfgs)* { router = router.with_completions(); }));
@@ -217,6 +220,43 @@ impl Target<'_> {
 }
 
 const NAME_REMEDY: &str = "rename one, or give it a distinct `name = \"…\"`";
+
+/// Emit `register` unconditionally if any handler has no `#[cfg]`, or gated on
+/// the disjunction of each handler's `#[cfg]` conjunction when every handler of
+/// that kind is conditionally compiled — so a server with all routes of a kind
+/// compiled out does not advertise an empty capability.
+fn register_capability(handlers: &[Handler], register: TokenStream) -> TokenStream {
+    if handlers.is_empty() {
+        return TokenStream::new();
+    }
+    if handlers.iter().any(|h| h.cfgs.is_empty()) {
+        return register;
+    }
+    let clauses: Vec<TokenStream> = handlers
+        .iter()
+        .map(|h| {
+            let preds: Vec<TokenStream> = h
+                .cfgs
+                .iter()
+                .map(|attr| match &attr.meta {
+                    syn::Meta::List(list) => list.tokens.clone(),
+                    other => other.to_token_stream(),
+                })
+                .collect();
+            if preds.len() == 1 {
+                preds[0].clone()
+            } else {
+                quote!(all(#(#preds),*))
+            }
+        })
+        .collect();
+    if clauses.len() == 1 {
+        let only = &clauses[0];
+        quote!(#[cfg(#only)] { #register })
+    } else {
+        quote!(#[cfg(any(#(#clauses),*))] { #register })
+    }
+}
 
 /// Reject two handlers claiming one wire identity — dispatch matches on it, so
 /// the second could never run. Tools and prompts are keyed by wire name (they

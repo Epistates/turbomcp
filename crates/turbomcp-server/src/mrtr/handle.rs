@@ -1024,15 +1024,15 @@ pub(super) fn elicit_url_request_value(
 /// says both parties SHOULD). An accepted form is entirely client-supplied,
 /// and on MRTR it is whatever the client put in `inputResponses`; without this,
 /// every handler would have to re-validate by hand, or forget to.
-fn checked_outcome(
+pub(super) fn checked_outcome(
     params: &neutral::ElicitParams,
     raw: &Value,
 ) -> McpResult<neutral::ElicitOutcome> {
     let outcome = parse_elicit_outcome(raw)?;
     #[cfg(feature = "schema-validation")]
     if outcome.accepted() {
-        let validator = jsonschema::validator_for(&params.requested_schema)
-            .map_err(|e| McpError::internal(format!("invalid requestedSchema: {e}")))?;
+        let validator =
+            crate::catalog::compile_peer_schema(&params.requested_schema, "requestedSchema")?;
         let content = Value::Object(outcome.content.clone());
         if let Err(e) = validator.validate(&content) {
             return Err(McpError::invalid_params(format!(
