@@ -23,11 +23,13 @@ use handlers::{health, mcp_delete, mcp_get, mcp_post, resource_metadata};
 #[cfg(feature = "websocket-server")]
 pub use websocket::WebSocketConfig;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
-use std::sync::Arc;
-use std::time::Duration;
+use parking_lot::Mutex;
 
 use crate::headers;
 use axum::Json;
@@ -69,8 +71,185 @@ use sse::{AbortOnDrop, Outlet, SSE_CHANNEL_CAPACITY, empty_stream, request_strea
 use streams::StreamSlot;
 use turbomcp_service::spi::{Admission, StreamGuard};
 use validate::{
-    declared_version, message_has_version, request_id, validate_request_headers, version_header,
+    declared_version, message_has_version, reject_duplicate_singleton_headers, request_id,
+    validate_request_headers, version_header,
 };
+
+/// Peer process credentials (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` /
+/// `LOCAL_PEERPID` on macOS/BSD) extracted from an accepted Unix domain socket
+/// connection. Attached to each request's [`Extensions`] when serving over a
+/// Unix domain socket.
+#[cfg(unix)]
+#[cfg_attr(docsrs, doc(cfg(unix)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UnixPeerCredentials {
+    /// Effective user ID of the connecting process.
+    pub uid: u32,
+    /// Effective group ID of the connecting process.
+    pub gid: u32,
+    /// Process ID of the connecting process, when reported by the OS.
+    pub pid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl UnixPeerCredentials {
+    /// Format as a stable `NetworkFacts::peer_address` identifier.
+    pub(super) fn peer_address(self) -> String {
+        match self.pid {
+            Some(pid) => format!("unix:uid={}:gid={}:pid={pid}", self.uid, self.gid),
+            None => format!("unix:uid={}:gid={}", self.uid, self.gid),
+        }
+    }
+}
+
+/// Request extension inserted by the Unix domain socket accept loop.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UnixConnectionInfo {
+    pub(super) credentials: Option<UnixPeerCredentials>,
+}
+
+struct SessionEntry {
+    tasks: TaskTracker,
+    close: CancellationToken,
+    last_activity: Instant,
+    owner: Option<String>,
+    /// True once registered by a successful `initialize` or `admit()`.
+    /// Unregistered transient entries (e.g. forged ids without a terminator)
+    /// are pruned as soon as their active calls end.
+    registered: bool,
+    active_calls: usize,
+}
+
+/// Per-session active call tracking, close signaling, and idle-timeout book-
+/// keeping shared across HTTP handlers and the periodic idle sweeper.
+#[derive(Clone, Default)]
+pub(super) struct ActiveSessions {
+    inner: Arc<Mutex<HashMap<String, SessionEntry>>>,
+}
+
+/// Keeps a session's `active_calls` count incremented for the lifetime of an
+/// in-flight request task and exposes the session's close token.
+pub(super) struct SessionCallGuard {
+    sessions: ActiveSessions,
+    session: String,
+    pub(super) close: CancellationToken,
+}
+
+impl Drop for SessionCallGuard {
+    fn drop(&mut self) {
+        self.sessions.leave_call(&self.session);
+    }
+}
+
+impl ActiveSessions {
+    /// Register a newly initialized stateful session.
+    pub(super) fn register(&self, sid: &str, owner: Option<&str>) {
+        let now = Instant::now();
+        let mut map = self.inner.lock();
+        let entry = map.entry(sid.to_owned()).or_insert_with(|| SessionEntry {
+            tasks: TaskTracker::new(),
+            close: CancellationToken::new(),
+            last_activity: now,
+            owner: owner.map(str::to_owned),
+            registered: true,
+            active_calls: 0,
+        });
+        entry.registered = true;
+        entry.last_activity = now;
+        if let Some(owner) = owner {
+            entry.owner = Some(owner.to_owned());
+        }
+    }
+
+    /// Record valid activity on an admitted session.
+    pub(super) fn touch(&self, sid: &str, owner: Option<&str>) {
+        self.register(sid, owner);
+    }
+
+    /// Enter an in-flight call on `sid`, returning a guard that decrements the
+    /// active count on drop and carries the session's close token.
+    pub(super) fn enter_call(&self, sid: &str) -> SessionCallGuard {
+        let now = Instant::now();
+        let close = {
+            let mut map = self.inner.lock();
+            let entry = map.entry(sid.to_owned()).or_insert_with(|| SessionEntry {
+                tasks: TaskTracker::new(),
+                close: CancellationToken::new(),
+                last_activity: now,
+                owner: None,
+                registered: false,
+                active_calls: 0,
+            });
+            entry.active_calls += 1;
+            entry.last_activity = now;
+            entry.close.clone()
+        };
+        SessionCallGuard {
+            sessions: self.clone(),
+            session: sid.to_owned(),
+            close,
+        }
+    }
+
+    fn leave_call(&self, sid: &str) {
+        let mut map = self.inner.lock();
+        let remove = match map.get_mut(sid) {
+            Some(entry) => {
+                entry.active_calls = entry.active_calls.saturating_sub(1);
+                entry.last_activity = Instant::now();
+                !entry.registered && entry.active_calls == 0
+            }
+            None => false,
+        };
+        if remove {
+            map.remove(sid);
+        }
+    }
+
+    /// The per-session [`TaskTracker`], if tracked.
+    pub(super) fn tracker(&self, sid: &str) -> Option<TaskTracker> {
+        self.inner.lock().get(sid).map(|e| e.tasks.clone())
+    }
+
+    /// The per-session close [`CancellationToken`], if tracked.
+    pub(super) fn close_token(&self, sid: &str) -> Option<CancellationToken> {
+        self.inner.lock().get(sid).map(|e| e.close.clone())
+    }
+
+    /// Cancel and remove `sid`, returning its [`TaskTracker`] so `DELETE` can
+    /// await in-flight handlers before answering `204`.
+    pub(super) fn terminate(&self, sid: &str) -> Option<TaskTracker> {
+        let entry = self.inner.lock().remove(sid)?;
+        entry.close.cancel();
+        Some(entry.tasks)
+    }
+
+    /// Remove and return every idle session whose `last_activity` is older
+    /// than `idle_timeout` and has no currently running calls.
+    fn take_expired(
+        &self,
+        idle_timeout: Duration,
+    ) -> Vec<(String, Option<String>, CancellationToken, TaskTracker)> {
+        let now = Instant::now();
+        let mut map = self.inner.lock();
+        let expired_ids: Vec<String> = map
+            .iter()
+            .filter(|(_, entry)| {
+                entry.active_calls == 0 && now.duration_since(entry.last_activity) >= idle_timeout
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let mut out = Vec::with_capacity(expired_ids.len());
+        for sid in expired_ids {
+            if let Some(entry) = map.remove(&sid) {
+                entry.close.cancel();
+                out.push((sid, entry.owner, entry.close, entry.tasks));
+            }
+        }
+        out
+    }
+}
 
 /// The listener failed to bind or to accept: the boundary error every
 /// transport's `serve` returns.
@@ -135,6 +314,10 @@ struct HttpShared<S> {
     event_store: Option<Arc<dyn resume::EventStore>>,
     /// The resumable streams whose calls are still running.
     resumable: resume::ResumableStreams,
+    /// Per-session active call trackers, close tokens, and idle timestamps.
+    sessions: ActiveSessions,
+    /// Grace window `DELETE` waits for a session's in-flight calls to finish.
+    session_close_grace: Duration,
     /// Server-initiated polling of resumable streams, if on.
     sse_polling: Option<SsePolling>,
     /// How long a detached resumable `GET` stream waits to be resumed.
@@ -239,6 +422,8 @@ impl<S> HttpState<S> {
             calls: config.calls.clone(),
             event_store: config.event_store.clone(),
             resumable: resume::ResumableStreams::default(),
+            sessions: ActiveSessions::default(),
+            session_close_grace: config.session_close_grace,
             sse_polling: config.sse_polling,
             detached_stream_ttl: config.detached_stream_ttl,
             detached_budget: KeyedBudget::new(
@@ -395,6 +580,10 @@ pub struct Http {
 enum Listen {
     Addr(SocketAddr),
     Listener(tokio::net::TcpListener),
+    #[cfg(unix)]
+    UnixPath(std::path::PathBuf),
+    #[cfg(unix)]
+    UnixListener(tokio::net::UnixListener),
 }
 
 impl Http {
@@ -417,6 +606,32 @@ impl Http {
         }
     }
 
+    /// Bind a Unix domain socket at `path` with `config` (`0600` default
+    /// permissions, stale-socket check, and peer credential extraction).
+    ///
+    /// On Linux, `path` may also name an abstract namespace socket prefixed
+    /// with `@` (for example `"@turbomcp-agent"`).
+    #[cfg(unix)]
+    #[cfg_attr(docsrs, doc(cfg(unix)))]
+    #[must_use]
+    pub fn bind_unix(path: impl Into<std::path::PathBuf>, config: HttpConfig) -> Self {
+        Self {
+            listen: Listen::UnixPath(path.into()),
+            config,
+        }
+    }
+
+    /// Serve on an already-bound [`tokio::net::UnixListener`] with `config`.
+    #[cfg(unix)]
+    #[cfg_attr(docsrs, doc(cfg(unix)))]
+    #[must_use]
+    pub fn unix_listener(listener: tokio::net::UnixListener, config: HttpConfig) -> Self {
+        Self {
+            listen: Listen::UnixListener(listener),
+            config,
+        }
+    }
+
     /// Serve by `config`.
     #[must_use]
     pub fn with_config(mut self, config: HttpConfig) -> Self {
@@ -425,16 +640,192 @@ impl Http {
     }
 }
 
+/// Guard against serving unauthenticated on a non-loopback network address
+/// unless the operator explicitly opted in.
+fn check_non_loopback_auth(addr: SocketAddr, config: &HttpConfig) -> Result<(), ProtocolError> {
+    if !addr.ip().is_loopback() && config.authenticator.is_none() {
+        if !config.allow_unauthenticated_remote {
+            return Err(ProtocolError::Transport(format!(
+                "refusing to serve non-loopback address {addr} without an authenticator; \
+                 configure HttpConfig::with_authenticator(...) or opt in explicitly with \
+                 HttpConfig::with_unauthenticated_remote_allowed(true)"
+            )));
+        }
+        tracing::warn!(
+            %addr,
+            "serving non-loopback MCP endpoint with no authentication"
+        );
+    }
+    Ok(())
+}
+
 impl Serve for Http {
     async fn serve<H: ServerHandle>(self, server: H) -> Result<(), ProtocolError> {
-        let listener = match self.listen {
-            Listen::Addr(addr) => tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(io_error)?,
-            Listen::Listener(listener) => listener,
-        };
-        serve_listener(listener, server, self.config).await
+        match self.listen {
+            Listen::Addr(addr) => {
+                check_non_loopback_auth(addr, &self.config)?;
+                let listener = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .map_err(io_error)?;
+                serve_listener(listener, server, self.config).await
+            }
+            Listen::Listener(listener) => serve_listener(listener, server, self.config).await,
+            #[cfg(unix)]
+            Listen::UnixPath(path) => {
+                let (listener, cleanup) = bind_unix_socket(&path, self.config.unix_socket_mode)?;
+                let result = serve_unix_listener(listener, server, self.config).await;
+                drop(cleanup);
+                result
+            }
+            #[cfg(unix)]
+            Listen::UnixListener(listener) => {
+                serve_unix_listener(listener, server, self.config).await
+            }
+        }
     }
+}
+
+/// Remove a bound filesystem Unix socket path when the server exits.
+#[cfg(unix)]
+struct UnlinkOnDrop(Option<std::path::PathBuf>);
+
+#[cfg(unix)]
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Bind a Unix domain socket at `path`, rejecting active sockets and non-socket
+/// files, removing stale socket files, and applying `mode` (default `0600`).
+#[cfg(unix)]
+fn bind_unix_socket(
+    path: &std::path::Path,
+    mode: u32,
+) -> Result<(tokio::net::UnixListener, UnlinkOnDrop), ProtocolError> {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+
+    #[cfg(target_os = "linux")]
+    if let Some(name) = path.to_str().and_then(|s| s.strip_prefix('@')) {
+        use std::os::linux::net::SocketAddrExt as _;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+            .map_err(io_error)?;
+        let std_listener = std::os::unix::net::UnixListener::bind_addr(&addr).map_err(io_error)?;
+        std_listener.set_nonblocking(true).map_err(io_error)?;
+        let listener = tokio::net::UnixListener::from_std(std_listener).map_err(io_error)?;
+        return Ok((listener, UnlinkOnDrop(None)));
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io_error(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("refusing to replace non-socket path `{}`", path.display()),
+                )));
+            }
+            // Probe whether a live server is currently accepting on the socket.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(io_error(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!(
+                            "unix socket `{}` is already in use by a live server",
+                            path.display()
+                        ),
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(io_error(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!(
+                            "unix socket `{}` exists and is not accessible ({e})",
+                            path.display()
+                        ),
+                    )));
+                }
+                Err(_) => {
+                    // Stale socket left behind after a crash: safe to unlink.
+                    std::fs::remove_file(path).map_err(io_error)?;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e)),
+    }
+
+    let listener = tokio::net::UnixListener::bind(path).map_err(io_error)?;
+    let cleanup = UnlinkOnDrop(Some(path.to_path_buf()));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(io_error)?;
+    Ok((listener, cleanup))
+}
+
+/// Periodically sweep idle sessions, closing their streams, resumable stores,
+/// and dispatcher state until `shutdown` fires.
+async fn run_idle_session_sweep<S>(
+    state: HttpState<S>,
+    idle_timeout: Duration,
+    interval: Duration,
+    shutdown: CancellationToken,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick at t=0.
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            _ = tick.tick() => {}
+        }
+        let expired = state.sessions.take_expired(idle_timeout);
+        for (sid, owner, close, tasks) in expired {
+            close.cancel();
+            state.streams.close(&sid);
+            state
+                .resumable
+                .terminate_session(&sid, state.event_store.as_deref())
+                .await;
+            if let Some(terminator) = &state.session_terminator
+                && let Err(e) = terminator
+                    .terminate(&SessionId::new(sid.as_str()), owner.as_deref())
+                    .await
+            {
+                tracing::warn!(
+                    session = %sid,
+                    error = %e,
+                    "idle session sweep failed to terminate session"
+                );
+            }
+            tasks.close();
+        }
+    }
+}
+
+/// Spawn the periodic idle-session sweeper task when configured and the server
+/// supports stateful sessions.
+fn spawn_idle_sweeper<S: Send + Sync + 'static>(
+    state: &HttpState<S>,
+    config: &HttpConfig,
+    shutdown: &CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let idle_timeout = config.session_idle_timeout?;
+    if !state.serves_sessions() {
+        return None;
+    }
+    let interval = config.session_sweep_interval.unwrap_or_else(|| {
+        (idle_timeout / 4).clamp(Duration::from_secs(5), Duration::from_secs(60))
+    });
+    let state = state.clone();
+    let shutdown = shutdown.clone();
+    Some(tokio::spawn(run_idle_session_sweep(
+        state,
+        idle_timeout,
+        interval,
+        shutdown,
+    )))
 }
 
 /// When the shutdown token fires, live `subscriptions/listen` requests get
@@ -451,19 +842,8 @@ async fn serve_listener<H: ServerHandle>(
     server: H,
     mut config: HttpConfig,
 ) -> Result<(), ProtocolError> {
-    let requested = config.shutdown.clone();
-    let deadline = Deadline::new(config.shutdown_timeout);
-    let (shutdown, closing) =
-        close_then_shut_down(&server, requested.clone(), config.shutdown_timeout, None);
-    config.shutdown = shutdown.clone();
-    let remaining = Remaining::of(&config);
-    let limits = Limits {
-        connections: config.max_connections,
-        connections_per_ip: config.max_connections_per_ip,
-        trusted_proxies: config.trusted_proxies.clone().into(),
-        header_read_timeout: config.header_read_timeout,
-    };
     if let Ok(addr) = listener.local_addr() {
+        check_non_loopback_auth(addr, &config)?;
         // Loopback listeners default to a loopback Host allowlist against
         // DNS-rebinding attacks unless the operator explicitly pinned hosts or
         // opted out via `with_any_host_allowed()`.
@@ -476,8 +856,22 @@ async fn serve_listener<H: ServerHandle>(
         }
         tracing::info!(%addr, "turbomcp http transport listening");
     }
-    let app = router(server, config);
-    let accepting = accept(listener, app, limits, shutdown, deadline.clone());
+    let requested = config.shutdown.clone();
+    let deadline = Deadline::new(config.shutdown_timeout);
+    let (shutdown, closing) =
+        close_then_shut_down(&server, requested.clone(), config.shutdown_timeout, None);
+    config.shutdown = shutdown.clone();
+    let remaining = Remaining::of(&config);
+    let limits = Limits {
+        connections: config.max_connections,
+        connections_per_ip: config.max_connections_per_ip,
+        trusted_proxies: config.trusted_proxies.clone().into(),
+        header_read_timeout: config.header_read_timeout,
+    };
+    let state = HttpState::new(&server, &config);
+    let sweeper = spawn_idle_sweeper(&state, &config, &shutdown);
+    let app = routes(server, state, &config);
+    let accepting = accept(listener, app, limits, shutdown.clone(), deadline.clone());
     // The clock starts when shutdown is asked for, not when the listen
     // streams have closed.
     let started = async {
@@ -492,6 +886,66 @@ async fn serve_listener<H: ServerHandle>(
         result = &mut accepting => result.map_err(io_error)?,
         () = &mut closing => unreachable!("the close task never completes"),
         () = &mut started => unreachable!("the clock never completes"),
+    }
+    shutdown.cancel();
+    if let Some(handle) = sweeper {
+        let _ = tokio::time::timeout_at(deadline.at(), handle).await;
+    }
+    remaining.finish_by(deadline.at()).await;
+    Ok(())
+}
+
+/// Serve `server` over an accepted Unix domain socket listener, reusing the
+/// same hyper H1/H2 accept loop, connection budget, idle session sweeper, and
+/// graceful shutdown machinery as TCP listeners.
+#[cfg(unix)]
+async fn serve_unix_listener<H: ServerHandle>(
+    listener: tokio::net::UnixListener,
+    server: H,
+    mut config: HttpConfig,
+) -> Result<(), ProtocolError> {
+    if matches!(config.hosts, HostPolicy::Default) {
+        config.hosts = HostPolicy::Allowlist(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "[::1]".to_owned(),
+        ]);
+    }
+    if let Ok(addr) = listener.local_addr() {
+        tracing::info!(?addr, "turbomcp http unix transport listening");
+    }
+    let requested = config.shutdown.clone();
+    let deadline = Deadline::new(config.shutdown_timeout);
+    let (shutdown, closing) =
+        close_then_shut_down(&server, requested.clone(), config.shutdown_timeout, None);
+    config.shutdown = shutdown.clone();
+    let remaining = Remaining::of(&config);
+    let limits = Limits {
+        connections: config.max_connections,
+        connections_per_ip: config.max_connections_per_ip,
+        trusted_proxies: config.trusted_proxies.clone().into(),
+        header_read_timeout: config.header_read_timeout,
+    };
+    let state = HttpState::new(&server, &config);
+    let sweeper = spawn_idle_sweeper(&state, &config, &shutdown);
+    let app = routes(server, state, &config);
+    let accepting = accept_unix(listener, app, limits, shutdown.clone(), deadline.clone());
+    let started = async {
+        requested.cancelled().await;
+        deadline.at();
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(accepting);
+    tokio::pin!(closing);
+    tokio::pin!(started);
+    tokio::select! {
+        result = &mut accepting => result.map_err(io_error)?,
+        () = &mut closing => unreachable!("the close task never completes"),
+        () = &mut started => unreachable!("the clock never completes"),
+    }
+    shutdown.cancel();
+    if let Some(handle) = sweeper {
+        let _ = tokio::time::timeout_at(deadline.at(), handle).await;
     }
     remaining.finish_by(deadline.at()).await;
     Ok(())
@@ -745,6 +1199,127 @@ async fn idle_for(mut open: tokio::sync::watch::Receiver<usize>, after: Duration
 /// forever. An HTTP/2 connection with no request open for the header
 /// timeout is closed with `GOAWAY`, and one whose peer stops answering
 /// pings is closed too.
+/// Per-connection lifecycle parameters passed to [`serve_hyper_connection`].
+struct ConnectionContext {
+    open: tokio::sync::watch::Receiver<usize>,
+    shutdown: CancellationToken,
+    header_read_timeout: Duration,
+    connection_slot: BudgetSlot<RateKey>,
+    peer_label: String,
+}
+
+/// Serve a single accepted byte stream (TCP or Unix domain socket) with the
+/// shared HTTP/1.1 + HTTP/2 auto-detection, header-read timeout, HTTP/2 idle
+/// GOAWAY, and graceful shutdown logic.
+async fn serve_hyper_connection<IO, Svc>(
+    mut stream: IO,
+    service: Svc,
+    http: hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>,
+    ctx: ConnectionContext,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    Svc: tower::Service<
+            axum::http::Request<hyper::body::Incoming>,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    Svc::Future: Send + 'static,
+{
+    use hyper_util::rt::TokioIo;
+    use tokio::io::AsyncReadExt as _;
+
+    let ConnectionContext {
+        open,
+        shutdown,
+        header_read_timeout,
+        connection_slot,
+        peer_label,
+    } = ctx;
+    let _connection_slot = connection_slot;
+    // `auto::Builder` buffers/reads the 24-byte HTTP/2 cleartext preface
+    // before handing off to `http1` (where `header_read_timeout` lives).
+    // Bound the protocol-detection phase here so a 0-byte or partial-preface
+    // peer cannot hang the socket indefinitely.
+    let mut prefix = [0u8; H2_PREFACE.len()];
+    let mut filled = 0usize;
+    let deadline = tokio::time::Instant::now() + header_read_timeout;
+    while filled < prefix.len() {
+        let read = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            res = tokio::time::timeout_at(deadline, stream.read(&mut prefix[filled..])) => res,
+        };
+        match read {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => {
+                filled += n;
+                if !H2_PREFACE.starts_with(&prefix[..filled]) {
+                    break;
+                }
+            }
+        }
+    }
+    let h2 = &prefix[..filled] == H2_PREFACE;
+    let prefixed = PrefixedStream {
+        prefix,
+        pos: 0,
+        len: filled,
+        inner: stream,
+    };
+    let connection = http.serve_connection_with_upgrades(
+        TokioIo::new(prefixed),
+        hyper_util::service::TowerToHyperService::new(service),
+    );
+    tokio::pin!(connection);
+    // HTTP/1 bounds an idle connection with its header timeout.
+    let idle = async {
+        if h2 {
+            idle_for(open, header_read_timeout).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    let served = tokio::select! {
+        served = connection.as_mut() => served,
+        () = shutdown.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+        () = idle => {
+            tracing::debug!(peer = %peer_label, "idle HTTP/2 connection; closing");
+            connection.as_mut().graceful_shutdown();
+            // `GOAWAY` waits for the peer to acknowledge a ping, which
+            // an idle peer may never do: it gets one more timeout.
+            match tokio::time::timeout(header_read_timeout, connection).await {
+                Ok(served) => served,
+                Err(_) => return,
+            }
+        }
+    };
+    if let Err(e) = served {
+        tracing::debug!(error = %e, "connection ended with an error");
+    }
+}
+
+fn auto_http_builder(
+    header_read_timeout: Duration,
+) -> hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor> {
+    use hyper_util::rt::{TokioExecutor, TokioTimer};
+    // Auto HTTP/1.1 + HTTP/2: browsers and HTTP/2 clients multiplex SSE,
+    // `subscriptions/listen`, and POSTs over one connection without hitting
+    // HTTP/1.1's 6-connection per-origin cap.
+    let mut http = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    http.http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(H2_KEEPALIVE_INTERVAL));
+    http
+}
+
 async fn accept(
     listener: tokio::net::TcpListener,
     app: Router,
@@ -752,7 +1327,6 @@ async fn accept(
     shutdown: CancellationToken,
     drain: Deadline,
 ) -> std::io::Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use tower::ServiceExt as _;
 
     let connections_budget = ConnectionBudget::new(
@@ -761,16 +1335,7 @@ async fn accept(
         Arc::clone(&limits.trusted_proxies),
     );
     let connections = TaskTracker::new();
-    // Auto HTTP/1.1 + HTTP/2: browsers and HTTP/2 clients multiplex SSE,
-    // `subscriptions/listen`, and POSTs over one connection without hitting
-    // HTTP/1.1's 6-connection per-origin cap.
-    let mut http = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    http.http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(limits.header_read_timeout);
-    http.http2()
-        .timer(TokioTimer::new())
-        .keep_alive_interval(Some(H2_KEEPALIVE_INTERVAL));
+    let http = auto_http_builder(limits.header_read_timeout);
     loop {
         let global = tokio::select! {
             global = connections_budget.acquire_global() => global,
@@ -826,78 +1391,18 @@ async fn accept(
                 }
             },
         );
-        let http = http.clone();
-        let shutdown = shutdown.clone();
-        let header_read_timeout = limits.header_read_timeout;
-        connections.spawn(async move {
-            use tokio::io::AsyncReadExt as _;
-
-            let _connection_slot = connection_slot;
-            // `auto::Builder` buffers/reads the 24-byte HTTP/2 cleartext preface
-            // before handing off to `http1` (where `header_read_timeout` lives).
-            // Bound the protocol-detection phase here so a 0-byte or
-            // partial-preface peer cannot hang the socket indefinitely.
-            let mut tcp = tcp;
-            let mut prefix = [0u8; H2_PREFACE.len()];
-            let mut filled = 0usize;
-            let deadline = tokio::time::Instant::now() + header_read_timeout;
-            while filled < prefix.len() {
-                let read = tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => return,
-                    res = tokio::time::timeout_at(deadline, tcp.read(&mut prefix[filled..])) => res,
-                };
-                match read {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
-                    Ok(Ok(n)) => {
-                        filled += n;
-                        if !H2_PREFACE.starts_with(&prefix[..filled]) {
-                            break;
-                        }
-                    }
-                }
-            }
-            let h2 = &prefix[..filled] == H2_PREFACE;
-            let stream = PrefixedStream {
-                prefix,
-                pos: 0,
-                len: filled,
-                inner: tcp,
-            };
-            let connection = http.serve_connection_with_upgrades(
-                TokioIo::new(stream),
-                hyper_util::service::TowerToHyperService::new(service),
-            );
-            tokio::pin!(connection);
-            // HTTP/1 bounds an idle connection with its header timeout.
-            let idle = async {
-                if h2 {
-                    idle_for(open, header_read_timeout).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-            let served = tokio::select! {
-                served = connection.as_mut() => served,
-                () = shutdown.cancelled() => {
-                    connection.as_mut().graceful_shutdown();
-                    connection.await
-                }
-                () = idle => {
-                    tracing::debug!(%peer, "idle HTTP/2 connection; closing");
-                    connection.as_mut().graceful_shutdown();
-                    // `GOAWAY` waits for the peer to acknowledge a ping, which
-                    // an idle peer may never do: it gets one more timeout.
-                    match tokio::time::timeout(header_read_timeout, connection).await {
-                        Ok(served) => served,
-                        Err(_) => return,
-                    }
-                }
-            };
-            if let Err(e) = served {
-                tracing::debug!(error = %e, "connection ended with an error");
-            }
-        });
+        connections.spawn(serve_hyper_connection(
+            tcp,
+            service,
+            http.clone(),
+            ConnectionContext {
+                open,
+                shutdown: shutdown.clone(),
+                header_read_timeout: limits.header_read_timeout,
+                connection_slot,
+                peer_label: peer.to_string(),
+            },
+        ));
     }
     drop(listener);
     connections.close();
@@ -908,6 +1413,116 @@ async fn accept(
         tracing::warn!(
             open = connections.len(),
             "connections still open at the end of the shutdown deadline"
+        );
+    }
+    Ok(())
+}
+
+/// Accept loop for Unix domain sockets, reusing [`serve_hyper_connection`] and
+/// extracting OS peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`) onto each
+/// request.
+#[cfg(unix)]
+async fn accept_unix(
+    listener: tokio::net::UnixListener,
+    app: Router,
+    limits: Limits,
+    shutdown: CancellationToken,
+    drain: Deadline,
+) -> std::io::Result<()> {
+    use tower::ServiceExt as _;
+
+    let connections_budget = ConnectionBudget::new(
+        limits.connections,
+        limits.connections_per_ip,
+        Arc::clone(&limits.trusted_proxies),
+    );
+    let connections = TaskTracker::new();
+    let http = auto_http_builder(limits.header_read_timeout);
+    loop {
+        let global = tokio::select! {
+            global = connections_budget.acquire_global() => global,
+            () = shutdown.cancelled() => break,
+        };
+        let (stream, _addr) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionRefused
+                    ) {
+                        tracing::error!(error = %e, "unix accept failed; retrying in 1s");
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+            },
+            () = shutdown.cancelled() => break,
+        };
+        let credentials = stream.peer_cred().ok().map(|cred| UnixPeerCredentials {
+            uid: cred.uid(),
+            gid: cred.gid(),
+            pid: cred.pid(),
+        });
+        let client_key = match credentials {
+            Some(cred) => RateKey::Subject(format!("unix:uid={}", cred.uid)),
+            None => RateKey::Global,
+        };
+        let Ok(connection_slot) = connections_budget
+            .budget
+            .admit_with_global(client_key, global)
+        else {
+            tracing::debug!(
+                ?credentials,
+                limit = limits.connections_per_ip,
+                "per-peer unix connection cap reached; closing"
+            );
+            drop(stream);
+            continue;
+        };
+        let peer_label = credentials
+            .map(UnixPeerCredentials::peer_address)
+            .unwrap_or_else(|| "unix".to_owned());
+        let info = UnixConnectionInfo { credentials };
+        let (activity, open) = Activity::new();
+        let app = app.clone();
+        let service = tower::service_fn(
+            move |mut request: axum::http::Request<hyper::body::Incoming>| {
+                request.extensions_mut().insert(info);
+                let active = activity.enter();
+                let call = app.clone().oneshot(request);
+                async move {
+                    let response = call.await?;
+                    Ok::<_, std::convert::Infallible>(
+                        response.map(|body| body::Holding::body(body, active)),
+                    )
+                }
+            },
+        );
+        connections.spawn(serve_hyper_connection(
+            stream,
+            service,
+            http.clone(),
+            ConnectionContext {
+                open,
+                shutdown: shutdown.clone(),
+                header_read_timeout: limits.header_read_timeout,
+                connection_slot,
+                peer_label,
+            },
+        ));
+    }
+    drop(listener);
+    connections.close();
+    if tokio::time::timeout_at(drain.at(), connections.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            open = connections.len(),
+            "unix connections still open at the end of the shutdown deadline"
         );
     }
     Ok(())

@@ -108,6 +108,10 @@ where
             &state.trusted_proxies,
             NetworkFacts::http(peer.http_version()),
         ));
+    #[cfg(unix)]
+    if let Some(cred) = peer.unix_credentials() {
+        ext.insert(cred);
+    }
     if let Some(authenticated) = authenticated {
         ext.insert(authenticated.identity);
         if let Some(token) = authenticated.token {
@@ -123,6 +127,13 @@ where
         {
             ext.insert(rules);
         }
+    }
+
+    // Reject duplicate singleton transport headers unconditionally across all
+    // protocol wires and event-store settings (echoing the request id).
+    if let Some(rejection) = reject_duplicate_singleton_headers(&headers, request_id(&msg).as_ref())
+    {
+        return rejection;
     }
 
     // "If the server receives a request with an invalid **or unsupported**
@@ -265,6 +276,7 @@ where
         let stored = match &state.session_terminator {
             Some(terminator) => match terminator.admit(&session, subject.as_deref()).await {
                 Ok(Some(view)) => {
+                    state.sessions.touch(session.as_str(), subject.as_deref());
                     ext.extend(&view.extensions);
                     view.version
                 }
@@ -372,6 +384,7 @@ where
                 && matches!(&reply, JsonRpcMessage::Response(r) if r.error.is_none())
                 && let Ok(value) = HeaderValue::from_str(&sid)
             {
+                state.sessions.register(&sid, subject.as_deref());
                 resp.headers_mut().insert(headers::SESSION_ID, value);
             }
             resp
@@ -616,6 +629,17 @@ where
     // (see `Admission`). The call's task gives it back when it ends, if
     // nothing took it.
     request.extensions.insert(admission.clone());
+    let session_guard = session.as_deref().map(|s| state.sessions.enter_call(s));
+    let session_close = session_guard.as_ref().map(|g| g.close.clone());
+    let session_tracker = session.as_deref().and_then(|s| state.sessions.tracker(s));
+    // Charge a per-session tracker token onto the admission slot BEFORE
+    // dispatch so a cooperatively-cancelled handler running inside
+    // `VersionDispatcher`'s detached `within_grace` task keeps the session's
+    // `TaskTracker` non-empty until cleanup actually finishes (so `DELETE`
+    // awaits it bounded by `session_close_grace` before answering `204`).
+    if let Some(tracker) = &session_tracker {
+        admission.charge(tracker.token());
+    }
     let call = call_catching_panics(&mut svc, Some(request_id.clone()), request);
     let slot = admission.release_on_drop();
     // The call's outcome travels apart from its mid-flight messages, so a
@@ -624,13 +648,19 @@ where
     // outlet holds its only strong sender), after the outcome is sent: drain
     // the channel, then read the outcome, and nothing is out of order.
     let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
-    let task = state.calls.spawn(async move {
+    let task_future = async move {
         let _slot = slot;
+        let _session_guard = session_guard;
         let _ = outcome_tx.send(call.await);
         drop(outlet);
-    });
+    };
+    let task = match session_tracker {
+        Some(tracker) => state.calls.spawn(tracker.track_future(task_future)),
+        None => state.calls.spawn(task_future),
+    };
     let abort = (!detach).then(|| AbortOnDrop(task.abort_handle()));
 
+    let mut outcome = outcome;
     tokio::select! {
         biased;
         first = rx.recv() => match first {
@@ -641,7 +671,7 @@ where
                 outcome,
                 request_id,
                 state.sse_keepalive,
-                abort,
+                (abort, session_close),
             ),
             // The call ended without emitting anything first.
             None => match outcome.await {
@@ -653,6 +683,19 @@ where
                 Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
             },
         },
+        () = async {
+            match session_close.as_ref() {
+                Some(close) => close.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => {
+            // Session was terminated before headers flushed: answer 404 rather
+            // than upgrading to 200 empty SSE.
+            match outcome.try_recv() {
+                Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
+                _ => session_not_found(Some(&request_id)),
+            }
+        }
         // Still working: send the headers now and let keep-alives hold the
         // connection, rather than keep them back until the deadline (ours,
         // or a proxy's) cuts the call off.
@@ -663,7 +706,7 @@ where
             outcome,
             request_id,
             state.sse_keepalive,
-            abort,
+            (abort, session_close),
         ),
     }
 }
@@ -697,6 +740,12 @@ where
         return protocol_error_response(&e, Some(request_id));
     }
     request.extensions.insert(admission.clone());
+    let session_guard = state.sessions.enter_call(&session);
+    let session_close = session_guard.close.clone();
+    let session_tracker = state.sessions.tracker(&session);
+    if let Some(tracker) = &session_tracker {
+        admission.charge(tracker.token());
+    }
     let call = call_catching_panics(&mut svc, Some(request_id.clone()), request);
     let slot = admission.release_on_drop();
     let (attached, mut events) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
@@ -704,8 +753,9 @@ where
     let stream = publisher.id().to_owned();
     let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
     let id = request_id.clone();
-    state.calls.spawn(async move {
+    let task_future = async move {
         let _slot = slot;
+        let _session_guard = session_guard;
         let run = async {
             let outcome = call.await;
             drop(outlet);
@@ -732,13 +782,25 @@ where
         }
         let _ = outcome_tx.send(result);
         recorder.finish().await;
-    });
+    };
+    match session_tracker {
+        Some(tracker) => {
+            state.calls.spawn(tracker.track_future(task_future));
+        }
+        None => {
+            state.calls.spawn(task_future);
+        }
+    }
 
     let mut outcome = outcome;
     tokio::select! {
         biased;
         first = events.recv() => match first {
-            None => empty_stream(),
+            None => match (&mut outcome).await {
+                Ok(Ok(Some(reply))) => reply_response(state, &reply, challenge.as_ref(), false),
+                Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
+                Ok(Ok(None)) | Err(_) => empty_stream(),
+            },
             // Answered with nothing on the way: plain JSON, with the status
             // the outcome calls for.
             Some((_, JsonRpcMessage::Response(_))) => match (&mut outcome).await {
@@ -755,7 +817,7 @@ where
                     vec![first],
                     Some(events),
                     (state.sse_keepalive, state.sse_polling.filter(|_| prime)),
-                    None,
+                    (None, Some(session_close)),
                 )
             }
         },
@@ -767,6 +829,14 @@ where
             Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
             Ok(Ok(None)) | Err(_) => empty_stream(),
         },
+        () = session_close.cancelled() => {
+            // Session was terminated before headers flushed: answer 404 rather
+            // than upgrading to 200 SSE.
+            match outcome.try_recv() {
+                Ok(Err(e)) => protocol_error_response(&e, Some(request_id)),
+                _ => session_not_found(Some(&request_id)),
+            }
+        }
         () = tokio::time::sleep(state.sse_upgrade_after) => {
             publisher.publish().await;
             resume::resumable_stream(
@@ -776,7 +846,7 @@ where
                 Vec::new(),
                 Some(events),
                 (state.sse_keepalive, state.sse_polling.filter(|_| prime)),
-                None,
+                (None, Some(session_close)),
             )
         }
     }
@@ -808,7 +878,7 @@ pub(super) async fn resume_stream<S>(
             events.into_iter().map(|e| (e.seq, e.message)).collect(),
             live,
             (state.sse_keepalive, state.sse_polling.filter(|_| pollable)),
-            Some(Box::new(slot)),
+            (Some(Box::new(slot)), state.sessions.close_token(session)),
         ),
         Ok(None) => unknown_event_rejection(last_event_id),
         Err(e) => protocol_error_response(&ProtocolError::Unavailable(e.to_string()), None),
@@ -854,6 +924,9 @@ where
     if !accepts(&headers, &mime::TEXT_EVENT_STREAM) {
         return not_acceptable_rejection("GET requires an Accept header listing text/event-stream");
     }
+    if let Some(rejection) = reject_duplicate_singleton_headers(&headers, None) {
+        return rejection;
+    }
     if let Some(rejection) = state.reject_version_header(&headers) {
         return rejection;
     }
@@ -887,7 +960,10 @@ where
             .admit(&SessionId::new(sid), subject.as_deref())
             .await
         {
-            Ok(Some(view)) => view.version,
+            Ok(Some(view)) => {
+                state.sessions.touch(sid, subject.as_deref());
+                view.version
+            }
             Ok(None) => return session_not_found(None),
             Err(e) => return protocol_error_response(&e, None),
         },
@@ -1060,6 +1136,7 @@ pub(super) async fn resumable_get<S>(
     let stream = recorder.id().to_owned();
     let ttl = state.detached_stream_ttl;
     let detached_budget = state.detached_budget.clone();
+    let stream_close = close.clone();
     state.calls.spawn(async move {
         // The registry entry and the queue's only sender: while this task
         // runs, the dispatcher reaches the stream, connection or not.
@@ -1103,7 +1180,7 @@ pub(super) async fn resumable_get<S>(
         Vec::new(),
         Some(events),
         (state.sse_keepalive, state.sse_polling.filter(|_| prime)),
-        Some(Box::new(slot)),
+        (Some(Box::new(slot)), Some(stream_close)),
     )
 }
 
@@ -1131,6 +1208,9 @@ where
     }
     if !state.serves_sessions() {
         return method_not_allowed("this endpoint serves only 2026-07-28, which has no sessions");
+    }
+    if let Some(rejection) = reject_duplicate_singleton_headers(&headers, None) {
+        return rejection;
     }
     if let Some(rejection) = state.reject_version_header(&headers) {
         return rejection;
@@ -1166,11 +1246,26 @@ where
         .await
     {
         Ok(true) => {
+            let tracker = state.sessions.terminate(sid);
             state.streams.close(sid);
             state
                 .resumable
                 .terminate_session(sid, state.event_store.as_deref())
                 .await;
+            if let Some(tasks) = tracker {
+                tasks.close();
+                if tokio::time::timeout(state.session_close_grace, tasks.wait())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        session = sid,
+                        running = tasks.len(),
+                        grace = ?state.session_close_grace,
+                        "in-flight session handlers did not finish within session_close_grace"
+                    );
+                }
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         // Unknown/already-terminated session: the spec maps this to 404 so the

@@ -74,6 +74,9 @@ pub(super) type Outcome = Result<Option<JsonRpcMessage>, ProtocolError>;
 /// any), then every message the call sends, then its outcome (the final
 /// response, or a JSON-RPC error for a protocol failure; nothing if it was
 /// cancelled), which ends the stream.
+///
+/// When `session_close` fires (the session was terminated by `DELETE` or idle
+/// expiry), the stream aborts immediately instead of draining buffered events.
 pub(super) fn request_stream(
     codec: DefaultCodec,
     first: Option<JsonRpcMessage>,
@@ -81,30 +84,54 @@ pub(super) fn request_stream(
     outcome: tokio::sync::oneshot::Receiver<Outcome>,
     id: RequestId,
     keepalive: Duration,
-    abort: Option<AbortOnDrop>,
+    (abort, session_close): (Option<AbortOnDrop>, Option<CancellationToken>),
 ) -> Response {
     let head = futures::stream::iter(first.map(|m| Ok::<_, Infallible>(sse_event(&codec, &m))));
-    let tail = futures::stream::unfold(Some((rx, outcome, id, abort)), move |live| async move {
-        let (mut rx, outcome, id, abort) = live?;
-        if let Some(msg) = rx.recv().await {
-            return Some((
-                Ok::<_, Infallible>(sse_event(&codec, &msg)),
-                Some((rx, outcome, id, abort)),
-            ));
-        }
-        // The channel closed: the call is over.
-        let last = match outcome.await {
-            Ok(Ok(Some(reply))) => reply,
-            Ok(Err(e)) => turbomcp_core::JsonRpcResponse::error(
-                id,
-                super::reject::redacted_protocol_error(&e),
-            )
-            .into(),
-            Ok(Ok(None)) | Err(_) => return None,
-        };
-        drop(abort);
-        Some((Ok(sse_event(&codec, &last)), None))
-    });
+    let tail = futures::stream::unfold(
+        Some((rx, outcome, id, abort, session_close)),
+        move |live| async move {
+            let (mut rx, outcome, id, abort, session_close) = live?;
+            let next_msg = match &session_close {
+                Some(close) => {
+                    if close.is_cancelled() {
+                        return None;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = close.cancelled() => return None,
+                        msg = rx.recv() => msg,
+                    }
+                }
+                None => rx.recv().await,
+            };
+            if let Some(msg) = next_msg {
+                return Some((
+                    Ok::<_, Infallible>(sse_event(&codec, &msg)),
+                    Some((rx, outcome, id, abort, session_close)),
+                ));
+            }
+            // The channel closed: the call is over.
+            let outcome_res = match &session_close {
+                Some(close) => tokio::select! {
+                    biased;
+                    () = close.cancelled() => return None,
+                    res = outcome => res,
+                },
+                None => outcome.await,
+            };
+            let last = match outcome_res {
+                Ok(Ok(Some(reply))) => reply,
+                Ok(Err(e)) => turbomcp_core::JsonRpcResponse::error(
+                    id,
+                    super::reject::redacted_protocol_error(&e),
+                )
+                .into(),
+                Ok(Ok(None)) | Err(_) => return None,
+            };
+            drop(abort);
+            Some((Ok(sse_event(&codec, &last)), None))
+        },
+    );
     let stream = futures::StreamExt::chain(head, tail);
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive).text("keep-alive"));
     (

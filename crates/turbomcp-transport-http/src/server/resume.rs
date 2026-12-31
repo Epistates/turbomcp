@@ -1059,7 +1059,10 @@ pub(super) fn resumable_stream(
     events: Vec<Numbered>,
     live: Option<mpsc::Receiver<Numbered>>,
     (keepalive, polling): (Duration, Option<super::SsePolling>),
-    hold: Option<Box<dyn Send + Sync>>,
+    (hold, session_close): (
+        Option<Box<dyn Send + Sync>>,
+        Option<turbomcp_service::CancellationToken>,
+    ),
 ) -> Response {
     // Callers pass `polling = None` for `2025-06-18` (which has no polling);
     // resumed `2025-11-25` GET streams pass `prime = false` with `polling = Some(...)`
@@ -1082,27 +1085,54 @@ pub(super) fn resumable_stream(
     // its `retry`, goes out after the last event.
     let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cut_short = Arc::clone(&polled);
-    let tail = futures::stream::unfold(live.filter(|_| !ended).map(|rx| (rx, hold)), move |live| {
-        let stream = tail_stream.clone();
-        let cut_short = Arc::clone(&cut_short);
-        async move {
-            let (mut rx, hold) = live?;
-            let next = match deadline {
-                Some(at) => tokio::select! {
-                    next = rx.recv() => next,
-                    () = tokio::time::sleep_until(at) => {
-                        cut_short.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return None;
-                    }
-                },
-                None => rx.recv().await,
-            };
-            let (seq, msg) = next?;
-            let event = numbered_event(&codec, &stream, seq, &msg);
-            let next = (!matches!(msg, JsonRpcMessage::Response(_))).then_some((rx, hold));
-            Some((Ok::<_, Infallible>(event), next))
-        }
-    });
+    let tail = futures::stream::unfold(
+        live.filter(|_| !ended).map(|rx| (rx, hold, session_close)),
+        move |live| {
+            let stream = tail_stream.clone();
+            let cut_short = Arc::clone(&cut_short);
+            async move {
+                let (mut rx, hold, session_close) = live?;
+                if session_close
+                    .as_ref()
+                    .is_some_and(turbomcp_service::CancellationToken::is_cancelled)
+                {
+                    return None;
+                }
+                let next = match (deadline, session_close.as_ref()) {
+                    (Some(at), Some(close)) => tokio::select! {
+                        biased;
+                        () = close.cancelled() => return None,
+                        next = rx.recv() => next,
+                        () = tokio::time::sleep_until(at) => {
+                            cut_short.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return None;
+                        }
+                    },
+                    (Some(at), None) => tokio::select! {
+                        next = rx.recv() => next,
+                        () = tokio::time::sleep_until(at) => {
+                            cut_short.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return None;
+                        }
+                    },
+                    (None, Some(close)) => tokio::select! {
+                        biased;
+                        () = close.cancelled() => return None,
+                        next = rx.recv() => next,
+                    },
+                    (None, None) => rx.recv().await,
+                };
+                let (seq, msg) = next?;
+                let event = numbered_event(&codec, &stream, seq, &msg);
+                let next = (!matches!(msg, JsonRpcMessage::Response(_))).then_some((
+                    rx,
+                    hold,
+                    session_close,
+                ));
+                Some((Ok::<_, Infallible>(event), next))
+            }
+        },
+    );
     let body = futures::StreamExt::chain(futures::stream::iter(head), tail);
     let sse = Sse::new(body).keep_alive(KeepAlive::new().interval(keepalive).text("keep-alive"));
     let response = (

@@ -78,19 +78,28 @@ pub(super) async fn enforce_auth<S>(
 
 // ---- rate limiting -----------------------------------------------------------
 
-/// The request's peer IP, if axum captured one. An infallible extractor: a
-/// real socket carries `ConnectInfo<SocketAddr>` in the request extensions
-/// (set by `into_make_service_with_connect_info`); oneshot/test harnesses and
-/// mounts without connect info simply have none. `Option<ConnectInfo<_>>` can't
-/// be used directly — axum 0.8's `Option` extractor needs
-/// `OptionalFromRequestParts`, which `ConnectInfo` doesn't implement.
+/// The request's peer IP (or Unix domain socket credentials), if captured.
+/// An infallible extractor: a TCP socket carries `ConnectInfo<SocketAddr>`,
+/// a Unix domain socket carries [`UnixConnectionInfo`], and oneshot/test
+/// harnesses and mounts without connect info simply have neither.
 pub(super) struct PeerIp {
     socket: Option<SocketAddr>,
     forwarded: Option<String>,
     version: axum::http::Version,
+    #[cfg(unix)]
+    unix_cred: Option<super::UnixPeerCredentials>,
+    #[cfg(unix)]
+    is_unix: bool,
 }
 
 impl PeerIp {
+    /// Unix peer credentials extracted from the accepted Unix domain socket,
+    /// when this request arrived over UDS.
+    #[cfg(unix)]
+    pub(super) fn unix_credentials(&self) -> Option<super::UnixPeerCredentials> {
+        self.unix_cred
+    }
+
     /// The effective client IP for rate limiting. If the direct socket peer is a
     /// trusted proxy, walk `X-Forwarded-For` from the right to the first hop that
     /// isn't itself trusted; otherwise use the socket peer as-is.
@@ -120,12 +129,22 @@ impl PeerIp {
 
     /// `base` (what protocol the request rides) with the client as this
     /// request's peer: the IP [`client_ip`](Self::client_ip) resolves, and the
-    /// socket's port when that IP is the socket's own.
+    /// socket's port when that IP is the socket's own. Over a Unix domain
+    /// socket, records `transport = "unix"` and the peer's UID/GID(/PID).
     pub(super) fn network(
         &self,
         trusted: &[IpNet],
-        base: turbomcp_service::NetworkFacts,
+        mut base: turbomcp_service::NetworkFacts,
     ) -> turbomcp_service::NetworkFacts {
+        #[cfg(unix)]
+        if self.is_unix {
+            base.transport = "unix";
+            let peer = match self.unix_cred {
+                Some(cred) => cred.peer_address(),
+                None => "unix".to_owned(),
+            };
+            return base.with_peer(peer, None);
+        }
         match self.client_ip(trusted) {
             Some(ip) => {
                 let port = self
@@ -188,6 +207,8 @@ impl PeerIp {
                 },
             },
         };
+        #[cfg(unix)]
+        let unix_info = parts.extensions.get::<super::UnixConnectionInfo>().copied();
         PeerIp {
             version: parts.version,
             socket: parts
@@ -195,6 +216,10 @@ impl PeerIp {
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ConnectInfo(addr)| *addr),
             forwarded,
+            #[cfg(unix)]
+            unix_cred: unix_info.and_then(|u| u.credentials),
+            #[cfg(unix)]
+            is_unix: unix_info.is_some(),
         }
     }
 }
@@ -278,10 +303,27 @@ pub(super) fn accepts_all<const N: usize>(headers: &HeaderMap, required: [&mime:
     best.iter().all(|(_, q)| *q > 0.0)
 }
 
-/// When a bearer token's `exp` claim (seconds since the epoch) passes: the
-/// end of what a long-lived connection or stream it opened may carry.
+#[cfg(feature = "oauth")]
+use turbomcp_auth::numeric_date_floor;
+
+/// Parse a JWT `NumericDate` claim (RFC 7519 §2) as whole Unix epoch seconds,
+/// rounding fractional values down toward earlier expiry.
+#[cfg(not(feature = "oauth"))]
+fn numeric_date_floor(v: &serde_json::Value) -> Option<u64> {
+    let n = v.as_number()?;
+    if let Some(seconds) = n.as_u64() {
+        return Some(seconds);
+    }
+    let seconds = n.as_f64().filter(|s| s.is_finite() && *s >= 0.0)?;
+    let whole = seconds.floor();
+    Some(whole.min(u64::MAX as f64) as u64)
+}
+
+/// When a bearer token's `exp` claim (seconds since the epoch, integer or
+/// fractional RFC 7519 `NumericDate`) passes: the end of what a long-lived
+/// connection or stream it opened may carry.
 pub(super) fn expires_at(identity: &turbomcp_core::Identity) -> Option<tokio::time::Instant> {
-    let exp = identity.claim("exp")?.as_u64()?;
+    let exp = numeric_date_floor(identity.claim("exp")?)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
@@ -293,7 +335,7 @@ pub(super) fn expires_at(identity: &turbomcp_core::Identity) -> Option<tokio::ti
 /// validator took it (inside a clock-skew allowance): it can serve a
 /// request, but not open a stream, which would end the moment it began.
 pub(super) fn token_lapsed(identity: &turbomcp_core::Identity) -> bool {
-    let Some(exp) = identity.claim("exp").and_then(serde_json::Value::as_u64) else {
+    let Some(exp) = identity.claim("exp").and_then(numeric_date_floor) else {
         return false;
     };
     std::time::SystemTime::now()
@@ -523,6 +565,10 @@ mod tests {
             socket: Some(SocketAddr::new(ip(socket), 50_000)),
             forwarded: xff.map(str::to_owned),
             version: axum::http::Version::HTTP_11,
+            #[cfg(unix)]
+            unix_cred: None,
+            #[cfg(unix)]
+            is_unix: false,
         }
     }
 
@@ -594,6 +640,10 @@ mod tests {
                 socket: None,
                 forwarded: Some("1.2.3.4".into()),
                 version: axum::http::Version::HTTP_11,
+                #[cfg(unix)]
+                unix_cred: None,
+                #[cfg(unix)]
+                is_unix: false,
             }
             .client_ip(&trusted),
             None
@@ -654,5 +704,37 @@ mod tests {
         h.append(header::ACCEPT, "*/*;q=1".parse().unwrap());
         assert!(accepts_all(&h, both));
         assert!(!accepts(&HeaderMap::new(), &mime::APPLICATION_JSON));
+    }
+
+    #[test]
+    fn fractional_jwt_exp_claims_enforce_stream_expiry() {
+        use serde_json::json;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let with_exp = |exp: serde_json::Value| {
+            let mut map = serde_json::Map::new();
+            map.insert("exp".to_owned(), exp);
+            Identity::bearer("alice", map)
+        };
+
+        let past = with_exp(json!(1_700_000_000.5));
+        assert!(token_lapsed(&past), "fractional past exp must lapse");
+        assert!(expires_at(&past).is_some());
+
+        let future = with_exp(json!(now as f64 + 60.75));
+        assert!(!token_lapsed(&future), "fractional future exp is live");
+        assert!(expires_at(&future).is_some());
+
+        let negative = with_exp(json!(-1.5));
+        assert!(!token_lapsed(&negative));
+        assert!(expires_at(&negative).is_none());
+
+        let non_numeric = with_exp(json!("1700000000"));
+        assert!(!token_lapsed(&non_numeric));
+        assert!(expires_at(&non_numeric).is_none());
     }
 }

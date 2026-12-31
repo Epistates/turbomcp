@@ -150,6 +150,9 @@ pub use ws_client::{WebSocketClientConfig, WebSocketClientTransport, connect_web
 
 #[cfg(feature = "http-server")]
 mod server;
+#[cfg(all(unix, feature = "http-server"))]
+#[cfg_attr(docsrs, doc(cfg(all(unix, feature = "http-server"))))]
+pub use server::UnixPeerCredentials;
 #[cfg(feature = "websocket-server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket-server")))]
 pub use server::WebSocketConfig;
@@ -183,8 +186,8 @@ pub mod fuzzing {
 #[cfg(feature = "http-client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
 pub use client::{
-    FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, fetch_server_card,
-    fetch_server_card_with,
+    DirectHttpFuture, FetchedCard, HttpClientConfig, HttpClientError, HttpClientLimits,
+    HttpClientTransport, HttpDirectRequester, fetch_server_card, fetch_server_card_with,
 };
 
 #[cfg(feature = "oauth")]

@@ -20,19 +20,21 @@
 //! `notifications/cancelled` notification.
 
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use eventsource_stream2::Eventsource;
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use tokio::sync::{mpsc, watch};
 use turbomcp_core::{
-    CancellationToken, Extensions, InvalidFrame, JsonRpcError, JsonRpcMessage, JsonRpcResponse,
-    ProtocolVersion, RequestId,
+    CancellationToken, Extensions, InvalidFrame, JsonRpcError, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, ProtocolVersion, RequestId,
 };
 use turbomcp_protocol::methods::{notification, request};
 use turbomcp_service::spi::mcp_headers;
@@ -85,8 +87,12 @@ type Slot = Option<tokio::sync::OwnedSemaphorePermit>;
 enum PumpFailure {
     /// The request failed: network, HTTP status, decode.
     Failed(String),
+    /// A non-2xx HTTP response with structured failure metadata.
+    Http(Box<HttpFailure>),
     /// The response stream ended before the response arrived.
     StreamLost,
+    /// A malformed batch/response frame belonging to this request.
+    InvalidFrame(Box<InvalidFrame>),
 }
 
 impl From<String> for PumpFailure {
@@ -103,10 +109,13 @@ impl From<&str> for PumpFailure {
 
 mod pump;
 mod session;
+mod sse;
 
 #[cfg(fuzzing)]
 pub use pump::fuzz_sse;
-use pump::{bounded_body, cancelled_request_id, post_and_pump, resolve_protocol_version};
+use pump::{
+    bounded_body, cancelled_request_id, post_and_pump, pump_direct, resolve_protocol_version,
+};
 use session::{SessionReplay, is_event_stream, recover_session};
 
 /// How long to wait before re-opening the standalone stream when the server
@@ -141,6 +150,8 @@ pub struct HttpClientLimits {
     pub max_posts: usize,
     /// Maximum JSON response body or individual SSE event in bytes.
     pub max_response_bytes: usize,
+    /// Maximum non-2xx HTTP error response body size in bytes (default 64 KiB).
+    pub max_error_response_bytes: usize,
     /// Deadline for a non-streaming response body, and for the whole POST of
     /// a notification or a response, which nobody waits on.
     pub body_timeout: Duration,
@@ -160,11 +171,146 @@ impl Default for HttpClientLimits {
             // `resources/read` works over one transport and failed at 1 MiB on
             // the other.
             max_response_bytes: 64 * 1024 * 1024,
+            max_error_response_bytes: 64 * 1024,
             body_timeout: Duration::from_secs(30),
             header_timeout: Duration::from_secs(30),
             sse_idle_timeout: None,
         }
     }
+}
+
+/// Lock-free storage for the active negotiated MCP protocol version.
+///
+/// Known [`ProtocolVersion`] revisions are encoded into a single [`AtomicU8`]
+/// so steady-state POSTs read and confirm the version with zero mutex locks
+/// and zero `String` allocations. Unknown revision strings fall back to a
+/// mutex only when actually observed.
+pub(super) struct VersionSlot {
+    known: AtomicU8,
+    custom: Mutex<Option<String>>,
+}
+
+const VER_NONE: u8 = 0;
+const VER_2024_11_05: u8 = 1;
+const VER_2025_03_26: u8 = 2;
+const VER_2025_06_18: u8 = 3;
+const VER_2025_11_25: u8 = 4;
+const VER_2026_07_28: u8 = 5;
+const VER_CUSTOM: u8 = 6;
+
+impl VersionSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            known: AtomicU8::new(VER_NONE),
+            custom: Mutex::new(None),
+        }
+    }
+
+    fn known_code(v: &str) -> Option<(u8, &'static str)> {
+        match v {
+            "2024-11-05" => Some((VER_2024_11_05, "2024-11-05")),
+            "2025-03-26" => Some((VER_2025_03_26, "2025-03-26")),
+            "2025-06-18" => Some((VER_2025_06_18, "2025-06-18")),
+            "2025-11-25" => Some((VER_2025_11_25, "2025-11-25")),
+            "2026-07-28" => Some((VER_2026_07_28, "2026-07-28")),
+            _ => None,
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<Cow<'static, str>> {
+        match self.known.load(Ordering::Acquire) {
+            VER_NONE => None,
+            VER_2024_11_05 => Some(Cow::Borrowed("2024-11-05")),
+            VER_2025_03_26 => Some(Cow::Borrowed("2025-03-26")),
+            VER_2025_06_18 => Some(Cow::Borrowed("2025-06-18")),
+            VER_2025_11_25 => Some(Cow::Borrowed("2025-11-25")),
+            VER_2026_07_28 => Some(Cow::Borrowed("2026-07-28")),
+            _ => self.custom.lock().clone().map(Cow::Owned),
+        }
+    }
+
+    pub(super) fn set_str(&self, v: &str) -> Cow<'static, str> {
+        if let Some((code, static_v)) = Self::known_code(v) {
+            if self.known.load(Ordering::Acquire) != code {
+                self.known.store(code, Ordering::Release);
+            }
+            Cow::Borrowed(static_v)
+        } else {
+            *self.custom.lock() = Some(v.to_owned());
+            self.known.store(VER_CUSTOM, Ordering::Release);
+            Cow::Owned(v.to_owned())
+        }
+    }
+
+    pub(super) fn set_protocol_version(&self, v: &ProtocolVersion) -> Cow<'static, str> {
+        self.set_str(v.as_str())
+    }
+
+    pub(super) fn clear(&self) {
+        if self.known.swap(VER_NONE, Ordering::AcqRel) == VER_CUSTOM {
+            *self.custom.lock() = None;
+        }
+    }
+
+    /// True when the remembered version is unset or `2026-07-28` (where closing
+    /// the POST response stream is the cancellation signal).
+    pub(super) fn is_draft_or_unset(&self) -> bool {
+        matches!(
+            self.known.load(Ordering::Acquire),
+            VER_NONE | VER_2026_07_28
+        )
+    }
+
+    /// True when the remembered version is stateful (not `2026-07-28`).
+    pub(super) fn is_stateful(&self) -> bool {
+        match self.known.load(Ordering::Acquire) {
+            VER_NONE | VER_2026_07_28 => false,
+            VER_2024_11_05 | VER_2025_03_26 | VER_2025_06_18 | VER_2025_11_25 => true,
+            _ => self
+                .custom
+                .lock()
+                .as_deref()
+                .is_some_and(|v| ProtocolVersion::from_wire(v).is_stateful()),
+        }
+    }
+}
+
+/// Per-request transport failure metadata, guarded by an [`AtomicUsize`] count
+/// so the steady-state success path skips the mutex completely.
+#[derive(Default)]
+pub(super) struct FailureMap {
+    map: Mutex<HashMap<RequestId, TransportFailure>>,
+    count: AtomicUsize,
+}
+
+impl FailureMap {
+    pub(super) fn insert(&self, id: RequestId, failure: TransportFailure) {
+        let mut map = self.map.lock();
+        if map.insert(id, failure).is_none() {
+            self.count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn remove(&self, id: &RequestId) -> Option<TransportFailure> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let removed = self.map.lock().remove(id);
+        if removed.is_some() {
+            self.count.fetch_sub(1, Ordering::Release);
+        }
+        removed
+    }
+}
+
+/// Whether `method` mutates legacy session state that must be replayed after
+/// session recovery. Guarding `replay.lock()` behind this avoids touching the
+/// mutex on `tools/call` and other hot-path requests.
+pub(super) fn is_replayable_method(method: &str) -> bool {
+    matches!(
+        method,
+        request::LOGGING_SET_LEVEL | request::RESOURCES_SUBSCRIBE | request::RESOURCES_UNSUBSCRIBE
+    )
 }
 
 /// Shared state for the spawned POST tasks: the HTTP client, target URL, the
@@ -174,6 +320,8 @@ struct Shared {
     http: reqwest::Client,
     limits: HttpClientLimits,
     url: String,
+    #[cfg(unix)]
+    unix_socket: Option<std::path::PathBuf>,
     session: Mutex<Option<String>>,
     /// The `initialize` frame this connection handshook with, kept so an
     /// expired session can be replaced the way the spec requires: a *new*
@@ -192,7 +340,7 @@ struct Shared {
     /// The negotiated protocol version last seen on an outbound signal —
     /// the `MCP-Protocol-Version` header fallback for messages that carry no
     /// signal of their own (responses to server requests, notifications).
-    version: Mutex<Option<String>>,
+    version: VersionSlot,
     /// Frames for the client, each with the request whose stream carried
     /// it (`None` for the standalone stream and synthesized answers).
     inbound_tx: mpsc::Sender<Inbound>,
@@ -218,7 +366,7 @@ struct Shared {
     posts: Mutex<HashMap<RequestId, CancellationToken>>,
     /// Why a request's POST failed, for the connection to read when the
     /// synthesized error response for it arrives.
-    failures: Mutex<HashMap<RequestId, TransportFailure>>,
+    failures: FailureMap,
     shutdown: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
     permits: Arc<tokio::sync::Semaphore>,
@@ -299,7 +447,7 @@ impl Shared {
     /// finished has no entry, which is the "cancelled too late" race the spec
     /// requires both sides to tolerate.
     fn abort_post(&self, id: &RequestId) {
-        self.failures.lock().remove(id);
+        self.failures.remove(id);
         if let Some(token) = self.posts.lock().remove(id) {
             token.cancel();
         }
@@ -319,6 +467,275 @@ impl Shared {
             },
             None => req,
         }
+    }
+}
+
+/// Boxed future returned by [`HttpDirectRequester::try_send_direct`].
+pub type DirectHttpFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<(JsonRpcResponse, Extensions), HttpClientError>> + Send + 'a>,
+>;
+
+/// Configuration builder for [`HttpClientTransport`], supporting both TCP
+/// HTTP(S) URLs and Unix domain sockets (`#[cfg(unix)]`).
+#[derive(Clone, Debug)]
+pub struct HttpClientConfig {
+    url: String,
+    limits: HttpClientLimits,
+    headers: reqwest::header::HeaderMap,
+    cleartext_bearer: bool,
+    #[cfg(unix)]
+    unix_socket: Option<std::path::PathBuf>,
+}
+
+impl HttpClientConfig {
+    /// Target a Streamable HTTP MCP endpoint at `url`.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            limits: HttpClientLimits::default(),
+            headers: reqwest::header::HeaderMap::new(),
+            cleartext_bearer: false,
+            #[cfg(unix)]
+            unix_socket: None,
+        }
+    }
+
+    /// Target a Streamable HTTP MCP server listening on a Unix domain socket
+    /// at filesystem `path` (default endpoint path `/mcp`, host `localhost`).
+    ///
+    /// Use [`with_path`](Self::with_path) to target a custom endpoint path
+    /// (for example `"/api/mcp"`).
+    #[cfg(unix)]
+    #[cfg_attr(docsrs, doc(cfg(unix)))]
+    #[must_use]
+    pub fn unix_socket(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            url: "http://localhost/mcp".to_owned(),
+            limits: HttpClientLimits::default(),
+            headers: reqwest::header::HeaderMap::new(),
+            cleartext_bearer: false,
+            unix_socket: Some(path.into()),
+        }
+    }
+
+    /// Override the HTTP request path when targeting a Unix domain socket or
+    /// HTTP endpoint (e.g. `"/api/mcp"`).
+    #[must_use]
+    pub fn with_path(mut self, path: impl AsRef<str>) -> Self {
+        let path = path.as_ref();
+        let normalized = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        if let Ok(mut parsed) = reqwest::Url::parse(&self.url) {
+            parsed.set_path(&normalized);
+            self.url = parsed.into();
+        }
+        self
+    }
+
+    /// Override the target URL (useful when customizing the `Host` header
+    /// sent over a Unix domain socket).
+    #[must_use]
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.url = url.into();
+        self
+    }
+
+    /// Configure transport resource budgets.
+    #[must_use]
+    pub fn with_limits(mut self, limits: HttpClientLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Attach default HTTP headers to every request.
+    #[must_use]
+    pub fn with_headers(mut self, headers: reqwest::header::HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Allow sending bearer/authorization credentials over remote cleartext
+    /// `http://`.
+    #[must_use]
+    pub fn with_cleartext_bearer_allowed(mut self) -> Self {
+        self.cleartext_bearer = true;
+        self
+    }
+
+    /// Build an [`HttpClientTransport`] from this configuration.
+    ///
+    /// # Errors
+    /// [`HttpClientError::ReservedHeader`] if `headers` contains an `Mcp-*`
+    /// header, or [`HttpClientError::Build`] if the underlying HTTP client
+    /// fails to initialize.
+    pub fn build(self) -> Result<HttpClientTransport, HttpClientError> {
+        HttpClientTransport::from_config(self)
+    }
+}
+
+/// Concurrent direct-dispatch handle for [`HttpClientTransport`].
+///
+/// Obtained via [`HttpClientTransport::direct_requester`]. Executes independent
+/// JSON-RPC request/response HTTP POSTs directly on the caller's Tokio task —
+/// sharing session state, bearer auth, protocol version, replay recording, and
+/// SSE stream routing with the owning transport — without serializing through
+/// a single connection actor or spawning a per-request background task.
+///
+/// Dropping an in-flight [`send_request`](Self::send_request) future drops its
+/// underlying HTTP request/SSE body directly, providing immediate cancellation
+/// on `2026-07-28`.
+#[derive(Clone)]
+pub struct HttpDirectRequester {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for HttpDirectRequester {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpDirectRequester")
+            .field("url", &self.shared.url)
+            .field("authenticated", &self.shared.bearer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpDirectRequester {
+    /// Whether `request` can be executed directly on the caller's task.
+    ///
+    /// Long-lived `subscriptions/listen` streams have no JSON-RPC response and
+    /// remain on the transport's streaming `send_with` path.
+    #[must_use]
+    pub fn supports_request(request: &JsonRpcRequest) -> bool {
+        request.method != request::SUBSCRIPTIONS_LISTEN
+    }
+
+    /// Execute `request` directly on the caller's task, returning its
+    /// [`JsonRpcResponse`] and any transport metadata (such as
+    /// [`TransportFailure`]) without hopping through the transport's inbound
+    /// queue.
+    ///
+    /// Mid-flight server→client notifications and requests arriving on a
+    /// POST's SSE stream are still delivered to the transport's inbound stream
+    /// so the connection actor dispatches them normally.
+    ///
+    /// # Errors
+    /// [`HttpClientError::CleartextBearer`], [`HttpClientError::Closed`], or
+    /// [`HttpClientError::InvalidFrame`] for a malformed response frame.
+    pub async fn send_request(
+        &self,
+        request: &JsonRpcRequest,
+        facts: &Extensions,
+    ) -> Result<(JsonRpcResponse, Extensions), HttpClientError> {
+        if self.shared.shutdown.is_cancelled() {
+            return Err(HttpClientError::Closed);
+        }
+        if (self.shared.bearer.is_some() || self.shared.header_credential)
+            && !self.shared.cleartext_bearer
+            && let Some(host) = cleartext_remote(&self.shared.url)
+        {
+            return Err(HttpClientError::CleartextBearer(host));
+        }
+
+        let msg = JsonRpcMessage::Request(request.clone());
+        if request.method == request::INITIALIZE {
+            *self.shared.handshake.lock() = Some(msg.clone());
+        }
+        if is_replayable_method(&request.method) {
+            self.shared
+                .replay
+                .lock()
+                .record(&request.method, request.params.as_ref());
+        }
+
+        let version = resolve_protocol_version(
+            &msg,
+            facts.get::<WireVersion>().map(|v| v.0.clone()),
+            &self.shared,
+        );
+        let mirrors = facts.get::<ParamHeaders>().cloned().unwrap_or_default();
+
+        let Ok(permit) = Arc::clone(&self.shared.permits).try_acquire_owned() else {
+            let refused = JsonRpcResponse::error(
+                request.id.clone(),
+                JsonRpcError {
+                    code: turbomcp_core::codes::SERVER_ERROR,
+                    message: format!(
+                        "too many concurrent requests on this HTTP client (max_posts = {})",
+                        self.shared.limits.max_posts
+                    ),
+                    data: None,
+                },
+            );
+            return Ok((refused, Extensions::new()));
+        };
+        let mut slot: Slot = Some(permit);
+        let shutdown = self.shared.shutdown.clone();
+        let outcome = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Err(HttpClientError::Closed),
+            res = pump_direct(&self.shared, msg, version, mirrors, &mut slot) => res,
+        };
+        drop(slot);
+
+        match outcome {
+            Ok(response) => Ok((response, Extensions::new())),
+            Err(PumpFailure::InvalidFrame(bad)) => Err(HttpClientError::InvalidFrame(*bad)),
+            Err(PumpFailure::Http(http_failure)) => {
+                let message = http_failure.message.clone();
+                let mut ext = Extensions::new();
+                ext.insert(TransportFailure::Http(*http_failure));
+                let resp = JsonRpcResponse::error(
+                    request.id.clone(),
+                    JsonRpcError {
+                        code: turbomcp_core::codes::SERVER_ERROR,
+                        message,
+                        data: None,
+                    },
+                );
+                Ok((resp, ext))
+            }
+            Err(PumpFailure::StreamLost) => {
+                let mut ext = Extensions::new();
+                ext.insert(TransportFailure::StreamLost);
+                let resp = JsonRpcResponse::error(
+                    request.id.clone(),
+                    JsonRpcError {
+                        code: turbomcp_core::codes::SERVER_ERROR,
+                        message: TransportFailure::StreamLost.to_string(),
+                        data: None,
+                    },
+                );
+                Ok((resp, ext))
+            }
+            Err(PumpFailure::Failed(message)) => {
+                let resp = JsonRpcResponse::error(
+                    request.id.clone(),
+                    JsonRpcError {
+                        code: turbomcp_core::codes::SERVER_ERROR,
+                        message,
+                        data: None,
+                    },
+                );
+                Ok((resp, Extensions::new()))
+            }
+        }
+    }
+
+    /// Execute `request` directly if [`supports_request`](Self::supports_request)
+    /// is true, returning `None` for requests that must stay on the actor path.
+    #[must_use]
+    pub fn try_send_direct<'a>(
+        &'a self,
+        request: &'a JsonRpcRequest,
+        facts: &'a Extensions,
+    ) -> Option<DirectHttpFuture<'a>> {
+        if !Self::supports_request(request) {
+            return None;
+        }
+        Some(Box::pin(self.send_request(request, facts)))
     }
 }
 
@@ -364,34 +781,93 @@ impl HttpClientTransport {
     /// # Errors
     /// [`HttpClientError::Build`] if the underlying HTTP client can't be built.
     pub fn new(url: impl Into<String>) -> Result<Self, HttpClientError> {
-        let http = default_http_client(reqwest::header::HeaderMap::new())?;
+        Self::from_config(HttpClientConfig::new(url))
+    }
+
+    /// Build a transport targeting a Streamable HTTP server listening on a
+    /// Unix domain socket at `path`.
+    ///
+    /// # Errors
+    /// [`HttpClientError::Build`] if the underlying HTTP client can't be built.
+    #[cfg(unix)]
+    #[cfg_attr(docsrs, doc(cfg(unix)))]
+    pub fn unix_socket(path: impl Into<std::path::PathBuf>) -> Result<Self, HttpClientError> {
+        Self::from_config(HttpClientConfig::unix_socket(path))
+    }
+
+    /// Build a transport from an [`HttpClientConfig`].
+    ///
+    /// # Errors
+    /// [`HttpClientError::ReservedHeader`] if configured headers contain an
+    /// `Mcp-*` header, or [`HttpClientError::Build`] if the HTTP client fails
+    /// to initialize.
+    pub fn from_config(mut config: HttpClientConfig) -> Result<Self, HttpClientError> {
+        if let Some(reserved) = config
+            .headers
+            .keys()
+            .find(|name| name.as_str().starts_with("mcp-"))
+        {
+            return Err(HttpClientError::ReservedHeader(reserved.to_string()));
+        }
+        let header_credential = config.headers.contains_key(reqwest::header::AUTHORIZATION);
+        if let reqwest::header::Entry::Occupied(mut credential) =
+            config.headers.entry(reqwest::header::AUTHORIZATION)
+        {
+            credential
+                .iter_mut()
+                .for_each(|value| value.set_sensitive(true));
+        }
+        #[cfg(unix)]
+        let http = http_client_with_unix_socket(config.headers, config.unix_socket.as_deref())?;
+        #[cfg(not(unix))]
+        let http = default_http_client(config.headers)?;
+        config.limits.max_posts = config
+            .limits
+            .max_posts
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let max_posts = config.limits.max_posts;
         let (inbound_tx, inbound_rx) = mpsc::channel(1024);
         Ok(Self {
             shared: Arc::new(Shared {
                 http,
-                limits: HttpClientLimits::default(),
-                url: url.into(),
+                limits: config.limits,
+                url: config.url,
+                #[cfg(unix)]
+                unix_socket: config.unix_socket,
                 session: Mutex::new(None),
                 handshake: Mutex::new(None),
                 recovery: tokio::sync::Mutex::new(()),
                 replay: Mutex::default(),
-                version: Mutex::new(None),
+                version: VersionSlot::new(),
                 inbound_tx,
                 asked: Mutex::new(HashMap::new()),
                 listening: AtomicBool::new(false),
                 bearer: None,
-                cleartext_bearer: false,
-                header_credential: false,
+                cleartext_bearer: config.cleartext_bearer,
+                header_credential,
                 posts: Mutex::new(HashMap::new()),
-                failures: Mutex::new(HashMap::new()),
+                failures: FailureMap::default(),
                 shutdown: CancellationToken::new(),
                 tasks: tokio_util::task::TaskTracker::new(),
-                permits: Arc::new(tokio::sync::Semaphore::new(1024)),
+                permits: Arc::new(tokio::sync::Semaphore::new(max_posts)),
                 stream_ready: watch::channel(false).0,
                 session_changed: watch::channel(0).0,
             }),
             inbound_rx,
         })
+    }
+
+    /// Return a cloneable [`HttpDirectRequester`] sharing this transport's
+    /// HTTP client, session state, bearer source, and SSE stream plumbing.
+    ///
+    /// Call this after applying all builder options (`with_bearer_source`,
+    /// `with_limits`, `with_headers`, etc.) and before handing the transport
+    /// to a client connection.
+    #[must_use]
+    pub fn direct_requester(&self) -> HttpDirectRequester {
+        HttpDirectRequester {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Send every request through `http` — a client you built with your own
@@ -447,6 +923,9 @@ impl HttpClientTransport {
                 .iter_mut()
                 .for_each(|value| value.set_sensitive(true));
         }
+        #[cfg(unix)]
+        let http = http_client_with_unix_socket(headers, self.shared.unix_socket.as_deref())?;
+        #[cfg(not(unix))]
         let http = default_http_client(headers)?;
         let mut this = self.with_client(http);
         Arc::get_mut(&mut this.shared)
@@ -547,6 +1026,29 @@ fn default_http_client(
         .map_err(|e| HttpClientError::Build(Box::new(e)))
 }
 
+#[cfg(unix)]
+fn http_client_with_unix_socket(
+    headers: reqwest::header::HeaderMap,
+    unix_socket: Option<&std::path::Path>,
+) -> Result<reqwest::Client, HttpClientError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(same_origin_redirects())
+        .connect_timeout(Duration::from_secs(10))
+        .default_headers(headers);
+    if let Some(path) = unix_socket {
+        if path.to_str().is_some_and(|s| s.starts_with('@')) {
+            return Err(HttpClientError::Build(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "abstract Unix socket names (`@name`) are not supported by reqwest's UDS connector; use a filesystem socket path",
+            ))));
+        }
+        builder = builder.unix_socket(path);
+    }
+    builder
+        .build()
+        .map_err(|e| HttpClientError::Build(Box::new(e)))
+}
+
 /// Follow a `307` or `308` to the same origin, at most a few times, and no
 /// other redirect.
 ///
@@ -590,6 +1092,13 @@ impl Transport for HttpClientTransport {
         if self.shared.bearer.is_some() {
             caps = caps.with_shared_principal();
         }
+        #[cfg(unix)]
+        if let Some(path) = &self.shared.unix_socket {
+            let mut facts = turbomcp_service::NetworkFacts::http(None);
+            facts.transport = "unix";
+            caps = caps.with_network(facts.with_peer(path.display().to_string(), None));
+            return caps;
+        }
         if let Ok(url) = reqwest::Url::parse(&self.shared.url) {
             let facts = turbomcp_service::NetworkFacts::http(None);
             caps = caps.with_network(match url.host_str() {
@@ -626,13 +1135,7 @@ impl Transport for HttpClientTransport {
             && let Some(id) = cancelled_request_id(n.params.as_ref())
         {
             self.shared.abort_post(&id);
-            let stream_close_cancels = self
-                .shared
-                .version
-                .lock()
-                .as_deref()
-                .is_none_or(|v| v == ProtocolVersion::V2026_07_28.as_str());
-            if stream_close_cancels {
+            if self.shared.version.is_draft_or_unset() {
                 return Ok(());
             }
         }
@@ -656,7 +1159,9 @@ impl Transport for HttpClientTransport {
         {
             *self.shared.handshake.lock() = Some(msg.clone());
         }
-        if let JsonRpcMessage::Request(r) = &msg {
+        if let JsonRpcMessage::Request(r) = &msg
+            && is_replayable_method(&r.method)
+        {
             self.shared
                 .replay
                 .lock()
@@ -784,10 +1289,13 @@ impl Transport for HttpClientTransport {
                     facts.insert(turbomcp_service::RelatedRequest(id));
                 }
                 // An error this transport answered itself carries what it saw
-                // (the HTTP status, a lost stream) beside it.
+                // (the HTTP status, a lost stream) beside it. Skip the map
+                // entirely on successful responses (and when no failures are
+                // tracked).
                 if let JsonRpcMessage::Response(response) = &msg
+                    && response.error.is_some()
                     && let Some(id) = &response.id
-                    && let Some(failure) = self.shared.failures.lock().remove(id)
+                    && let Some(failure) = self.shared.failures.remove(id)
                 {
                     facts.insert(failure);
                 }
@@ -800,8 +1308,16 @@ impl Transport for HttpClientTransport {
         self.shared.shutdown.cancel();
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
-        // Best-effort session termination (the spec's explicit DELETE).
-        let sid = self.shared.session.lock().clone();
+        // Best-effort session termination (the spec's explicit DELETE), gated
+        // strictly on a stateful negotiated version (`2026-07-28` has no
+        // sessions and forbids `DELETE`).
+        let version = self.shared.version.get();
+        let is_stateful = self.shared.version.is_stateful();
+        let sid = if is_stateful {
+            self.shared.session.lock().clone()
+        } else {
+            None
+        };
         if let Some(sid) = sid {
             let mut req = self
                 .shared
@@ -812,8 +1328,8 @@ impl Transport for HttpClientTransport {
             // "the client MUST include the `MCP-Protocol-Version` header on all
             // subsequent requests" — a strict server refuses the DELETE
             // without it, and the session outlives the client.
-            if let Some(version) = self.shared.version.lock().clone() {
-                req = req.header(headers::PROTOCOL_VERSION, version);
+            if let Some(version) = version {
+                req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
             }
             // Authenticated too: on a server that requires a bearer, an
             // unauthenticated DELETE is a 401 and the session leaks.
@@ -939,11 +1455,13 @@ mod tests {
             http: reqwest::Client::new(),
             limits: HttpClientLimits::default(),
             url: "http://unused/mcp".into(),
+            #[cfg(unix)]
+            unix_socket: None,
             session: Mutex::new(None),
             handshake: Mutex::new(None),
             recovery: tokio::sync::Mutex::new(()),
             replay: Mutex::default(),
-            version: Mutex::new(None),
+            version: VersionSlot::new(),
             inbound_tx: mpsc::channel(1).0,
             asked: Mutex::new(HashMap::new()),
             listening: AtomicBool::new(false),
@@ -953,7 +1471,7 @@ mod tests {
             posts: Mutex::new(HashMap::new()),
             stream_ready: watch::channel(false).0,
             session_changed: watch::channel(0).0,
-            failures: Mutex::new(HashMap::new()),
+            failures: FailureMap::default(),
             shutdown: CancellationToken::new(),
             tasks: tokio_util::task::TaskTracker::new(),
             permits: Arc::new(tokio::sync::Semaphore::new(1024)),
@@ -1012,5 +1530,66 @@ mod tests {
             cancelled_request_id(Some(&json!({ "requestId": { "not": "an id" } }))),
             None
         );
+    }
+
+    #[test]
+    fn version_slot_failure_map_and_replay_guard_hot_paths() {
+        let slot = VersionSlot::new();
+        assert_eq!(slot.get(), None);
+        assert!(slot.is_draft_or_unset());
+        assert!(!slot.is_stateful());
+
+        assert!(matches!(
+            slot.set_str("2025-11-25"),
+            Cow::Borrowed("2025-11-25")
+        ));
+        assert!(slot.is_stateful());
+        assert!(!slot.is_draft_or_unset());
+        assert!(matches!(slot.get(), Some(Cow::Borrowed("2025-11-25"))));
+
+        assert!(matches!(
+            slot.set_str("2026-07-28"),
+            Cow::Borrowed("2026-07-28")
+        ));
+        assert!(!slot.is_stateful());
+        assert!(slot.is_draft_or_unset());
+
+        assert!(matches!(
+            slot.set_str("2099-01-01"),
+            Cow::Owned(ref s) if s == "2099-01-01"
+        ));
+        assert_eq!(slot.get().as_deref(), Some("2099-01-01"));
+        slot.clear();
+        assert_eq!(slot.get(), None);
+
+        let failures = FailureMap::default();
+        assert!(failures.remove(&RequestId::from(1)).is_none());
+        failures.insert(RequestId::from(1), TransportFailure::StreamLost);
+        assert!(failures.remove(&RequestId::from(2)).is_none());
+        assert!(matches!(
+            failures.remove(&RequestId::from(1)),
+            Some(TransportFailure::StreamLost)
+        ));
+        assert!(failures.remove(&RequestId::from(1)).is_none());
+
+        assert!(is_replayable_method(request::LOGGING_SET_LEVEL));
+        assert!(is_replayable_method(request::RESOURCES_SUBSCRIBE));
+        assert!(is_replayable_method(request::RESOURCES_UNSUBSCRIBE));
+        assert!(!is_replayable_method("tools/call"));
+        assert!(!is_replayable_method("tools/list"));
+    }
+
+    #[test]
+    fn error_snippet_sanitizes_control_chars_and_bounds_length() {
+        assert_eq!(pump::sanitize_error_snippet(b"   \r\n  "), None);
+        let dirty = b"bad request\r\n\x1b[31mforged\x00line";
+        let sanitized = pump::sanitize_error_snippet(dirty).unwrap();
+        assert!(!sanitized.contains('\n') && !sanitized.contains('\r'));
+        assert!(!sanitized.contains('\x1b') && !sanitized.contains('\0'));
+        assert!(sanitized.contains("bad request"));
+
+        let huge = vec![b'a'; 2048];
+        let capped = pump::sanitize_error_snippet(&huge).unwrap();
+        assert_eq!(capped.len(), 512);
     }
 }

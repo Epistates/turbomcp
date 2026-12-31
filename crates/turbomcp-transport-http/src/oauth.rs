@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 use turbomcp_auth::client::{
     BearerChallenge, CallbackParams, ClientCredentials, Discovered, EnterpriseAuthorization,
     IdentityAssertion, MachineAuthorization, OAuthClient, OAuthClientError, TokenSet,
-    parse_bearer_challenge,
+    WorkloadAssertionSource, WorkloadIdentityAuthorization, parse_bearer_challenge,
 };
 use zeroize::Zeroizing;
 
@@ -24,6 +24,15 @@ struct Authorized {
     discovered: Discovered,
     credentials: ClientCredentials,
     tokens: TokenSet,
+    /// The `resource_metadata` URL from the challenge that established this
+    /// grant, if any. When a subsequent `401` names a different URL, we
+    /// re-discover before attempting refresh.
+    resource_metadata: Option<String>,
+    /// The access token obtained from the most recent `401`-driven refresh. If
+    /// the resource server immediately rejects that freshly refreshed token
+    /// with `401`, re-discover instead of looping refreshes against a retired
+    /// authorization server.
+    last_refreshed_access_token: Option<Zeroizing<String>>,
     /// The authorization server said the refresh token is dead
     /// (`invalid_grant`): only a new authorization replaces this token set.
     refresh_dead: bool,
@@ -33,15 +42,28 @@ struct Authorized {
 }
 
 impl Authorized {
-    fn new(discovered: Discovered, credentials: ClientCredentials, tokens: TokenSet) -> Self {
+    fn new(
+        discovered: Discovered,
+        credentials: ClientCredentials,
+        tokens: TokenSet,
+        resource_metadata: Option<String>,
+    ) -> Self {
         Self {
             discovered,
             credentials,
             tokens,
+            resource_metadata,
+            last_refreshed_access_token: None,
             refresh_dead: false,
             unsaved: false,
         }
     }
+}
+
+/// Outcome of an unlocked token-refresh network call.
+enum RefreshOutcome {
+    Refreshed { tokens: TokenSet, unsaved: bool },
+    Dead,
 }
 
 /// `result`'s value, or the one the error carries when the authorization
@@ -101,6 +123,10 @@ pub struct OAuthSession {
     engine: OAuthClient,
     handler: Arc<dyn AuthorizationHandler>,
     state: tokio::sync::Mutex<Option<Authorized>>,
+    /// Serializes proactive refreshes in [`BearerSource::bearer`] without
+    /// holding `state` across the refresh HTTP call, so concurrent callers
+    /// can still read a not-yet-expired token while refresh is in flight.
+    refreshing: tokio::sync::Mutex<()>,
     /// Held across an interactive authorization, so concurrent challenges
     /// send the user to the browser once; `state` is not, so requests keep
     /// their bearer while the user decides.
@@ -119,6 +145,7 @@ impl OAuthSession {
             engine,
             handler,
             state: tokio::sync::Mutex::new(None),
+            refreshing: tokio::sync::Mutex::new(()),
             interactive: tokio::sync::Mutex::new(()),
             authorization_timeout: Duration::from_secs(5 * 60),
             prompts: parking_lot::Mutex::default(),
@@ -135,33 +162,88 @@ impl OAuthSession {
         self
     }
 
-    /// Redeem `current`'s refresh token. `Ok(false)` when there is none to
-    /// use or the server said it is dead; `Err` for a failure that may pass.
-    async fn try_refresh(&self, current: &mut Authorized) -> Result<bool, String> {
-        if current.refresh_dead || current.tokens.refresh_token.is_none() {
-            return Ok(false);
+    /// Eagerly hydrate this session from the configured durable
+    /// `CredentialStore` using well-known RFC 9728 discovery — without probing
+    /// the MCP endpoint itself.
+    ///
+    /// Returns `Ok(true)` if live (or freshly refreshed) tokens were loaded
+    /// into the session, or `Ok(false)` if no usable stored tokens exist yet
+    /// (in which case the first `401` challenge will trigger interactive
+    /// authorization as usual).
+    ///
+    /// # Errors
+    /// Discovery, credential store, or transient refresh failures.
+    pub async fn restore(&self) -> Result<bool, String> {
+        let _prompting = self.interactive.lock().await;
+        if self.state.lock().await.is_some() {
+            return Ok(true);
         }
-        match self
+        let discovered = self
             .engine
-            .refresh(&current.discovered, &current.credentials, &current.tokens)
+            .discover(None)
             .await
-        {
-            Ok(tokens) => {
-                current.tokens = tokens;
-                Ok(true)
+            .map_err(|e| e.to_string())?;
+        let Some(tokens) = self
+            .engine
+            .stored_tokens(&discovered)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        let mut unsaved = false;
+        let credentials = unless_unsaved(
+            self.engine.credentials(&discovered).await,
+            carried_client,
+            &mut unsaved,
+        )?;
+        let mut restored = Authorized::new(discovered, credentials, tokens, None);
+        restored.unsaved = unsaved;
+        if restored.tokens.expires_within(EXPIRY_SKEW) {
+            if restored.tokens.refresh_token.is_none() {
+                return Ok(false);
             }
+            match self
+                .perform_refresh(
+                    &restored.discovered,
+                    &restored.credentials,
+                    &restored.tokens,
+                )
+                .await?
+            {
+                RefreshOutcome::Refreshed { tokens, unsaved } => {
+                    restored.tokens = tokens;
+                    restored.unsaved |= unsaved;
+                }
+                RefreshOutcome::Dead => return Ok(false),
+            }
+        }
+        *self.state.lock().await = Some(restored);
+        Ok(true)
+    }
+
+    /// Execute a refresh network call without holding `self.state`.
+    async fn perform_refresh(
+        &self,
+        discovered: &Discovered,
+        credentials: &ClientCredentials,
+        tokens: &TokenSet,
+    ) -> Result<RefreshOutcome, String> {
+        match self.engine.refresh(discovered, credentials, tokens).await {
+            Ok(tokens) => Ok(RefreshOutcome::Refreshed {
+                tokens,
+                unsaved: false,
+            }),
             // The old refresh token is retired: these are the live ones.
             Err(OAuthClientError::TokensNotSaved { tokens, error }) => {
                 tracing::warn!(%error, "the credential store could not save refreshed tokens; will retry");
-                current.tokens = *tokens;
-                current.unsaved = true;
-                Ok(true)
+                Ok(RefreshOutcome::Refreshed {
+                    tokens: *tokens,
+                    unsaved: true,
+                })
             }
             // A definitive answer: only the user can replace this grant.
-            Err(e) if e.is_invalid_grant() || e.is_invalid_client() => {
-                current.refresh_dead = true;
-                Ok(false)
-            }
+            Err(e) if e.is_invalid_grant() || e.is_invalid_client() => Ok(RefreshOutcome::Dead),
             // The network, the server's own error: the refresh token is
             // still good, so it is kept for the next try.
             Err(e) => Err(e.to_string()),
@@ -197,22 +279,27 @@ impl OAuthSession {
         Ok(())
     }
 
-    /// Save what the credential store couldn't before. Failing again, it is
-    /// tried again next time.
-    async fn save_unsaved(&self, current: &mut Authorized) {
-        if !current.unsaved {
-            return;
-        }
+    /// Save what the credential store couldn't before, without holding
+    /// `self.state` across store I/O.
+    async fn save_unsaved_snapshot(
+        &self,
+        discovered: &Discovered,
+        credentials: &ClientCredentials,
+        tokens: &TokenSet,
+    ) {
         let saved = async {
-            self.engine
-                .save_client(&current.discovered, &current.credentials)
-                .await?;
-            self.engine
-                .save_tokens(&current.discovered, &current.tokens)
-                .await
+            self.engine.save_client(discovered, credentials).await?;
+            self.engine.save_tokens(discovered, tokens).await
         };
         match saved.await {
-            Ok(()) => current.unsaved = false,
+            Ok(()) => {
+                let mut state = self.state.lock().await;
+                if let Some(current) = state.as_mut()
+                    && current.tokens.access_token.as_str() == tokens.access_token.as_str()
+                {
+                    current.unsaved = false;
+                }
+            }
             Err(error) => {
                 tracing::warn!(%error, "the credential store still can't save; will retry")
             }
@@ -231,22 +318,129 @@ impl std::fmt::Debug for OAuthSession {
 #[async_trait::async_trait]
 impl crate::BearerSource for OAuthSession {
     async fn bearer(&self) -> Option<zeroize::Zeroizing<String>> {
-        let mut state = self.state.lock().await;
-        let current = state.as_mut()?;
-        if current.tokens.expires_within(EXPIRY_SKEW) {
-            match self.try_refresh(current).await {
-                Ok(true) => {}
-                // Nothing to refresh with: the token goes until the server
-                // refuses it, and that challenge starts a new authorization.
-                Ok(false) if current.refresh_dead => return None,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "token refresh failed; will retry");
+        // Fast snapshot under a short lock — never hold `self.state` across
+        // refresh or credential-store network I/O.
+        let (access_token, expiring, already_expired, can_refresh, unsaved, snapshot) = {
+            let state = self.state.lock().await;
+            let current = state.as_ref()?;
+            let expiring = current.tokens.expires_within(EXPIRY_SKEW);
+            if !expiring && !current.unsaved {
+                return Some(current.tokens.access_token.clone());
+            }
+            if expiring && current.refresh_dead {
+                return None;
+            }
+            let already_expired = current.tokens.expires_within(Duration::ZERO);
+            let can_refresh =
+                expiring && !current.refresh_dead && current.tokens.refresh_token.is_some();
+            (
+                current.tokens.access_token.clone(),
+                expiring,
+                already_expired,
+                can_refresh,
+                current.unsaved,
+                (
+                    current.discovered.clone(),
+                    current.credentials.clone(),
+                    current.tokens.clone(),
+                ),
+            )
+        };
+
+        let mut token_to_return = access_token;
+        let mut save_after = unsaved.then_some(snapshot);
+
+        if can_refresh {
+            // While a proactive refresh is already running in another task,
+            // concurrent requests may keep using the still-live token instead
+            // of stalling behind the refresh HTTP call.
+            let refresh_guard = if !already_expired {
+                match self.refreshing.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(_) => return Some(token_to_return),
+                }
+            } else {
+                Some(self.refreshing.lock().await)
+            };
+            if let Some(_guard) = refresh_guard {
+                // Re-read state in case another task finished refreshing while
+                // we waited for `self.refreshing`.
+                let recheck = {
+                    let state = self.state.lock().await;
+                    let current = state.as_ref()?;
+                    if !current.tokens.expires_within(EXPIRY_SKEW) {
+                        return Some(current.tokens.access_token.clone());
+                    }
+                    if current.refresh_dead {
+                        return None;
+                    }
+                    if current.tokens.refresh_token.is_none() {
+                        None
+                    } else {
+                        Some((
+                            current.discovered.clone(),
+                            current.credentials.clone(),
+                            current.tokens.clone(),
+                        ))
+                    }
+                };
+                if let Some((discovered, credentials, tokens)) = recheck {
+                    match self
+                        .perform_refresh(&discovered, &credentials, &tokens)
+                        .await
+                    {
+                        Ok(RefreshOutcome::Refreshed {
+                            tokens: new_tokens,
+                            unsaved: new_unsaved,
+                        }) => {
+                            token_to_return = new_tokens.access_token.clone();
+                            let mut state = self.state.lock().await;
+                            if let Some(current) = state.as_mut()
+                                && current.discovered.server.issuer == discovered.server.issuer
+                                && current.tokens.access_token.as_str()
+                                    == tokens.access_token.as_str()
+                            {
+                                current.tokens = new_tokens.clone();
+                                current.last_refreshed_access_token = None;
+                                if new_unsaved {
+                                    current.unsaved = true;
+                                }
+                                save_after = current.unsaved.then(|| {
+                                    (
+                                        current.discovered.clone(),
+                                        current.credentials.clone(),
+                                        current.tokens.clone(),
+                                    )
+                                });
+                            }
+                        }
+                        Ok(RefreshOutcome::Dead) => {
+                            let mut state = self.state.lock().await;
+                            if let Some(current) = state.as_mut()
+                                && current.tokens.access_token.as_str()
+                                    == tokens.access_token.as_str()
+                            {
+                                current.refresh_dead = true;
+                            }
+                            return None;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "token refresh failed; will retry");
+                            if expiring && already_expired {
+                                // Still return the token so a `401` challenge can
+                                // re-authorize if the refresh server stays down.
+                            }
+                        }
+                    }
                 }
             }
         }
-        self.save_unsaved(current).await;
-        Some(current.tokens.access_token.clone())
+
+        if let Some((discovered, credentials, tokens)) = save_after {
+            self.save_unsaved_snapshot(&discovered, &credentials, &tokens)
+                .await;
+        }
+        Some(token_to_return)
     }
 
     async fn on_challenge(
@@ -270,13 +464,17 @@ impl crate::BearerSource for OAuthSession {
                 .as_ref()
                 .is_none_or(|c| c.scopes().iter().all(|s| tokens.scopes.contains(s)))
         };
+        let challenge_metadata = challenge.as_ref().and_then(|c| c.resource_metadata.clone());
+
         // Serialize discovery, registration, stored-token refresh, and
         // interactive authorization across concurrent challenges so a 401/403
         // burst does not stampede DCR or redeem a rotating refresh token twice.
         let _prompting = self.interactive.lock().await;
-        {
-            let mut state = self.state.lock().await;
-            if let Some(current) = state.as_mut() {
+
+        // Snapshot current state without holding `self.state` across network I/O.
+        let snapshot = {
+            let state = self.state.lock().await;
+            if let Some(current) = state.as_ref() {
                 // Another request replaced the token while this one was in
                 // flight or waiting on `interactive`.
                 if Some(current.tokens.access_token.as_str()) != rejected
@@ -285,20 +483,126 @@ impl crate::BearerSource for OAuthSession {
                 {
                     return Ok(true);
                 }
-                // A `401` for the token we hold: the refresh token comes
-                // before the user (an expiry the server noticed first, a
-                // token issued without `expires_in`).
-                if !step_up && self.try_refresh(current).await? {
-                    return Ok(true);
+                Some((
+                    current.discovered.clone(),
+                    current.credentials.clone(),
+                    current.tokens.clone(),
+                    current.resource_metadata.clone(),
+                    current.last_refreshed_access_token.clone(),
+                    current.refresh_dead,
+                ))
+            } else {
+                None
+            }
+        };
+
+        let mut already_discovered: Option<Discovered> = None;
+        if !step_up
+            && let Some((
+                cur_discovered,
+                cur_credentials,
+                cur_tokens,
+                cur_rm,
+                last_refreshed,
+                refresh_dead,
+            )) = snapshot
+        {
+            let just_refreshed_rejected =
+                rejected.is_some() && last_refreshed.as_deref().map(String::as_str) == rejected;
+            let metadata_changed = challenge_metadata
+                .as_deref()
+                .is_some_and(|m| cur_rm.as_deref() != Some(m));
+
+            if !just_refreshed_rejected
+                && !metadata_changed
+                && !refresh_dead
+                && cur_tokens.refresh_token.is_some()
+            {
+                // First `401` with unchanged metadata: try one refresh against
+                // the current AS, remembering the minted access token so a
+                // second consecutive `401` triggers re-discovery instead of
+                // looping against a retired AS.
+                match self
+                    .perform_refresh(&cur_discovered, &cur_credentials, &cur_tokens)
+                    .await?
+                {
+                    RefreshOutcome::Refreshed { tokens, unsaved } => {
+                        let minted = tokens.access_token.clone();
+                        let mut state = self.state.lock().await;
+                        if let Some(current) = state.as_mut() {
+                            current.tokens = tokens;
+                            current.last_refreshed_access_token = Some(minted);
+                            if unsaved {
+                                current.unsaved = true;
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    RefreshOutcome::Dead => {
+                        let mut state = self.state.lock().await;
+                        if let Some(current) = state.as_mut() {
+                            current.refresh_dead = true;
+                        }
+                    }
                 }
+            } else {
+                // Either our freshly refreshed token was immediately rejected
+                // with `401`, or `challenge.resource_metadata` changed, or we
+                // have no live refresh token: run discovery FIRST to detect an
+                // AS migration before touching any refresh token.
+                let discovered = self
+                    .engine
+                    .discover(challenge.as_ref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let same_as = discovered.server.issuer == cur_discovered.server.issuer;
+                if same_as
+                    && !just_refreshed_rejected
+                    && !refresh_dead
+                    && cur_tokens.refresh_token.is_some()
+                {
+                    match self
+                        .perform_refresh(&discovered, &cur_credentials, &cur_tokens)
+                        .await?
+                    {
+                        RefreshOutcome::Refreshed { tokens, unsaved } => {
+                            let minted = tokens.access_token.clone();
+                            let mut state = self.state.lock().await;
+                            if let Some(current) = state.as_mut() {
+                                current.discovered = discovered;
+                                current.resource_metadata = challenge_metadata;
+                                current.tokens = tokens;
+                                current.last_refreshed_access_token = Some(minted);
+                                if unsaved {
+                                    current.unsaved = true;
+                                }
+                            }
+                            return Ok(true);
+                        }
+                        RefreshOutcome::Dead => {
+                            let mut state = self.state.lock().await;
+                            if let Some(current) = state.as_mut() {
+                                current.refresh_dead = true;
+                            }
+                        }
+                    }
+                } else if !same_as {
+                    // AS migrated: discard old-AS tokens immediately so we
+                    // never present them to the migrated resource server.
+                    *self.state.lock().await = None;
+                }
+                already_discovered = Some(discovered);
             }
         }
 
-        let discovered = self
-            .engine
-            .discover(challenge.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let discovered = match already_discovered {
+            Some(d) => d,
+            None => self
+                .engine
+                .discover(challenge.as_ref())
+                .await
+                .map_err(|e| e.to_string())?,
+        };
         let mut unsaved = false;
         let credentials = unless_unsaved(
             self.engine.credentials(&discovered).await,
@@ -336,10 +640,34 @@ impl crate::BearerSource for OAuthSession {
             && scopes.iter().all(|scope| tokens.scopes.contains(scope))
             && Some(tokens.access_token.as_str()) != rejected
         {
-            let mut restored = Authorized::new(discovered.clone(), credentials.clone(), tokens);
+            let mut restored = Authorized::new(
+                discovered.clone(),
+                credentials.clone(),
+                tokens,
+                challenge_metadata.clone(),
+            );
             restored.unsaved = unsaved;
-            let usable = !restored.tokens.expires_within(EXPIRY_SKEW)
-                || self.try_refresh(&mut restored).await.unwrap_or(false);
+            let usable = if !restored.tokens.expires_within(EXPIRY_SKEW) {
+                true
+            } else if restored.tokens.refresh_token.is_some() {
+                match self
+                    .perform_refresh(
+                        &restored.discovered,
+                        &restored.credentials,
+                        &restored.tokens,
+                    )
+                    .await
+                {
+                    Ok(RefreshOutcome::Refreshed { tokens, unsaved }) => {
+                        restored.tokens = tokens;
+                        restored.unsaved |= unsaved;
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
             if usable {
                 *self.state.lock().await = Some(restored);
                 return Ok(true);
@@ -369,7 +697,7 @@ impl crate::BearerSource for OAuthSession {
             carried_tokens,
             &mut unsaved,
         )?;
-        let mut authorized = Authorized::new(discovered, credentials, tokens);
+        let mut authorized = Authorized::new(discovered, credentials, tokens, challenge_metadata);
         authorized.unsaved = unsaved;
         *self.state.lock().await = Some(authorized);
         Ok(true)
@@ -383,11 +711,13 @@ const EXPIRY_SKEW: Duration = Duration::from_secs(30);
 #[async_trait::async_trait]
 trait Grant: Send + Sync + 'static {
     /// A fresh token set (together with the basis fingerprint of the exact
-    /// credential that produced it), for `challenge` when the server sent one,
-    /// given the `previous` set (whose scopes a step-up widens).
+    /// credential that produced it), for `challenge` (and HTTP `status` when
+    /// driven by a challenge) given the `previous` set (whose scopes a step-up
+    /// widens).
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
+        status: Option<u16>,
         previous: Option<&TokenSet>,
     ) -> Result<(TokenSet, Option<[u8; 32]>), String>;
 
@@ -499,7 +829,7 @@ impl<G: Grant> Regranting<G> {
                 return None;
             }
             let previous = state.tokens.as_ref().map(|(t, _)| t);
-            let outcome = self.grant.grant(None, previous).await;
+            let outcome = self.grant.grant(None, None, previous).await;
             if let Err(e) = state.record(basis, outcome) {
                 tracing::warn!(error = %e, "could not obtain an access token");
                 state.tokens = None;
@@ -540,7 +870,10 @@ impl<G: Grant> Regranting<G> {
             return Err(error.to_owned());
         }
         let previous = state.tokens.as_ref().map(|(t, _)| t);
-        let outcome = self.grant.grant(challenge.as_ref(), previous).await;
+        let outcome = self
+            .grant
+            .grant(challenge.as_ref(), Some(status), previous)
+            .await;
         state.record(basis, outcome)?;
         Ok(true)
     }
@@ -594,7 +927,8 @@ impl Grant for EnterpriseGrant {
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
-        _previous: Option<&TokenSet>,
+        _status: Option<u16>,
+        previous: Option<&TokenSet>,
     ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
         let assertion = self
             .assertions
@@ -602,11 +936,17 @@ impl Grant for EnterpriseGrant {
             .await
             .ok_or("no identity assertion: the user is not signed in")?;
         let basis = Some(fingerprint(assertion.secret()));
-        let tokens = self
-            .engine
-            .authorize(&assertion, challenge)
-            .await
-            .map_err(|e| e.to_string())?;
+        let challenged = challenge.map(BearerChallenge::scopes).unwrap_or_default();
+        let tokens = match previous {
+            Some(prev) if !prev.scopes.is_empty() => {
+                let scopes = OAuthClient::step_up_scopes(&prev.scopes, &challenged);
+                self.engine
+                    .authorize_with_scopes(&assertion, challenge, &scopes)
+                    .await
+            }
+            _ => self.engine.authorize(&assertion, challenge).await,
+        }
+        .map_err(|e| e.to_string())?;
         Ok((tokens, basis))
     }
 
@@ -706,13 +1046,17 @@ impl Grant for MachineGrant {
     async fn grant(
         &self,
         challenge: Option<&BearerChallenge>,
+        status: Option<u16>,
         previous: Option<&TokenSet>,
     ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
         let discovered = {
             let mut cached = self.discovered.lock().await;
-            // A challenge naming its metadata is fresher word than ours.
-            let rediscover =
-                cached.is_none() || challenge.is_some_and(|c| c.resource_metadata.is_some());
+            // Re-discover on any `401` (even when the challenge omits
+            // `resource_metadata`, as well-known-only servers do) or whenever
+            // a challenge names explicit metadata.
+            let rediscover = cached.is_none()
+                || status == Some(401)
+                || challenge.is_some_and(|c| c.resource_metadata.is_some());
             if rediscover {
                 *cached = Some(
                     self.engine
@@ -788,6 +1132,129 @@ impl crate::BearerSource for MachineSession {
     }
 }
 
+/// Workload Identity Federation (`jwt-bearer`, SEP-1933 / RFC 7523 §2.1) as
+/// the transport's bearer source: presents an externally minted workload
+/// identity JWT (Kubernetes projected ServiceAccount token, SPIFFE JWT-SVID,
+/// GitHub Actions OIDC JWT, cloud workload identity token) directly to the
+/// MCP server's authorization server in exchange for a resource-bound access
+/// token. Attach with `HttpClientTransport::with_bearer_source`.
+pub struct WorkloadSession {
+    inner: Regranting<WorkloadGrant>,
+}
+
+struct WorkloadGrant {
+    engine: WorkloadIdentityAuthorization,
+    assertions: Arc<dyn WorkloadAssertionSource>,
+    scopes: Option<Vec<String>>,
+    discovered: tokio::sync::Mutex<Option<Discovered>>,
+}
+
+impl std::fmt::Debug for WorkloadSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkloadSession")
+            .field("resource", &self.inner.grant.engine.resource())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkloadSession {
+    /// Authorize through `engine`, obtaining fresh workload identity JWT
+    /// assertions from `assertions`.
+    #[must_use]
+    pub fn new(
+        engine: WorkloadIdentityAuthorization,
+        assertions: Arc<dyn WorkloadAssertionSource>,
+    ) -> Self {
+        Self {
+            inner: Regranting::new(WorkloadGrant {
+                engine,
+                assertions,
+                scopes: None,
+                discovered: tokio::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Ask for `scopes` (default: what the server's challenge names, else
+    /// the scopes its metadata advertises). When configured, acts as an
+    /// allowlist on `403 insufficient_scope` step-up challenges.
+    #[must_use]
+    pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.inner.grant.scopes = Some(scopes.into_iter().map(Into::into).collect());
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl Grant for WorkloadGrant {
+    async fn grant(
+        &self,
+        challenge: Option<&BearerChallenge>,
+        status: Option<u16>,
+        previous: Option<&TokenSet>,
+    ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
+        let discovered = {
+            let mut cached = self.discovered.lock().await;
+            let rediscover = cached.is_none()
+                || status == Some(401)
+                || challenge.is_some_and(|c| c.resource_metadata.is_some());
+            if rediscover {
+                *cached = Some(
+                    self.engine
+                        .discover(challenge)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            cached.clone().ok_or("no authorization server discovered")?
+        };
+        let challenged = challenge.map(BearerChallenge::scopes).unwrap_or_default();
+        let selected = match (&self.scopes, challenged.is_empty()) {
+            (Some(configured), true) => configured.clone(),
+            (Some(configured), false) => {
+                if let Some(unallowed) = challenged.iter().find(|s| !configured.contains(s)) {
+                    return Err(format!(
+                        "upstream requested scope `{unallowed}` outside configured scopes"
+                    ));
+                }
+                challenged
+            }
+            (None, _) => OAuthClient::select_scopes(challenge, &discovered),
+        };
+        let scopes = match previous {
+            Some(previous) => OAuthClient::step_up_scopes(&previous.scopes, &selected),
+            None => selected,
+        };
+        let assertion = self
+            .assertions
+            .workload_assertion(&discovered.server.issuer, &discovered.resource.resource)
+            .await
+            .map_err(|e| e.to_string())?;
+        let tokens = self
+            .engine
+            .exchange_assertion(&discovered, &assertion, &scopes)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((tokens, None))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::BearerSource for WorkloadSession {
+    async fn bearer(&self) -> Option<Zeroizing<String>> {
+        self.inner.bearer().await
+    }
+
+    async fn on_challenge(
+        &self,
+        status: u16,
+        header: Option<&str>,
+        rejected: Option<&str>,
+    ) -> Result<bool, String> {
+        self.inner.on_challenge(status, header, rejected).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,6 +1273,7 @@ mod tests {
         async fn grant(
             &self,
             _: Option<&BearerChallenge>,
+            _: Option<u16>,
             _: Option<&TokenSet>,
         ) -> Result<(TokenSet, Option<[u8; 32]>), String> {
             self.attempts.fetch_add(1, Ordering::SeqCst);

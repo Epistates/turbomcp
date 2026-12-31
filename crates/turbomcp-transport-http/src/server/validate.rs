@@ -53,12 +53,68 @@ fn repeated(headers: &HeaderMap, name: &axum::http::HeaderName) -> bool {
     headers.get_all(name).iter().nth(1).is_some()
 }
 
+/// Reject duplicate singleton MCP transport headers unconditionally across
+/// `POST`, `GET`, and `DELETE`, regardless of protocol wire or event-store
+/// configuration. Two copies of any of these headers let a proxy and this
+/// server route or resume on different values.
+pub(super) fn reject_duplicate_singleton_headers(
+    headers: &HeaderMap,
+    id: Option<&RequestId>,
+) -> Option<Response> {
+    for (name, label) in [
+        (&headers::PROTOCOL_VERSION, "MCP-Protocol-Version"),
+        (&headers::SESSION_ID, "Mcp-Session-Id"),
+        (&headers::LAST_EVENT_ID, "Last-Event-ID"),
+    ] {
+        if repeated(headers, name) {
+            return Some(header_mismatch_rejection(
+                id,
+                &format!("{label} header sent more than once"),
+            ));
+        }
+    }
+    None
+}
+
+/// Validate an optional `Mcp-Method` header against `expected_method`.
+/// Absence is allowed; duplicate, non-ASCII, or contradicting values are
+/// rejected with `400` + `HEADER_MISMATCH`.
+fn check_optional_method_header(
+    headers: &HeaderMap,
+    expected_method: &str,
+    id: Option<&RequestId>,
+) -> Option<Response> {
+    let mut sent = headers.get_all(&headers::MCP_METHOD).iter();
+    let first = sent.next()?;
+    if sent.next().is_some() {
+        return Some(header_mismatch_rejection(
+            id,
+            "mcp-method header sent more than once",
+        ));
+    }
+    let Ok(method) = first.to_str() else {
+        return Some(header_mismatch_rejection(
+            id,
+            "Mcp-Method header is not valid ASCII",
+        ));
+    };
+    if method != expected_method {
+        return Some(header_mismatch_rejection(
+            id,
+            &format!(
+                "Mcp-Method header ({method}) does not match the request body ({expected_method})"
+            ),
+        ));
+    }
+    None
+}
+
 /// Validate the transport's request-metadata headers against the body
 /// (transports spec §Request Metadata / §Server Validation). Applies to
 /// messages whose body `_meta` declares a protocol version — the stateless
-/// draft envelope; the legacy `2025-11-25` session flow keeps its
-/// negotiated-version tolerance. Any failure is `400` + a
-/// `HeaderMismatch` JSON-RPC error (`-32020`).
+/// draft envelope — and also guards `initialize` and notifications against
+/// contradicting or duplicate routing headers. Any failure is `400` + a
+/// `HeaderMismatch` JSON-RPC error.
 ///
 /// Headers are pure **mirrors** — the body stays authoritative and values are
 /// never sourced *from* headers (the earlier fill-absent `Mcp-Param-*` merge
@@ -73,7 +129,7 @@ pub(super) fn validate_request_headers(
         JsonRpcMessage::Request(r) => Some(&r.id),
         _ => None,
     };
-    // A malformed or repeated header was refused before this point.
+    // A malformed or repeated version header was refused before this point.
     let header_version = version_header(headers).ok().flatten();
 
     // The mirror invariant: when both the header and the body name a version,
@@ -87,14 +143,79 @@ pub(super) fn validate_request_headers(
         ));
     }
 
-    // The remaining rules are the draft transport's: they apply when the body
-    // carries the draft's stateless envelope. A body declaring a *legacy*
-    // version without a header keeps `2025-11-25`'s softer absence rule (the
-    // session flow governs); a *header*-only draft version on an
-    // envelope-less body (e.g. a notification, whose params carry no
-    // envelope) requires nothing further.
     let declared_draft =
         declared.is_some_and(|d| ProtocolVersion::from_wire(d) == ProtocolVersion::V2026_07_28);
+    let header_draft = header_version
+        .is_some_and(|h| ProtocolVersion::from_wire(h) == ProtocolVersion::V2026_07_28);
+
+    // An intermediary that routes on one copy of a repeated header while
+    // this server validates the other is the split the mirrors exist to
+    // prevent. Always enforce uniqueness when the draft protocol is declared
+    // in either the header or the body, regardless of message kind.
+    if declared_draft || header_draft {
+        let mirrors = headers
+            .keys()
+            .filter(|name| name.as_str().starts_with(headers::MCP_PARAM_PREFIX));
+        for name in [&headers::MCP_METHOD, &headers::MCP_NAME]
+            .into_iter()
+            .chain(mirrors)
+        {
+            if repeated(headers, name) {
+                return Some(header_mismatch_rejection(
+                    id,
+                    &format!("{name} header sent more than once"),
+                ));
+            }
+        }
+    }
+
+    // `initialize` carries no `_meta.protocolVersion` envelope on legacy wires,
+    // but an explicitly supplied `MCP-Protocol-Version` must still agree with
+    // `params.protocolVersion`, and an explicitly supplied `Mcp-Method` must
+    // equal `"initialize"`.
+    if let JsonRpcMessage::Request(r) = msg
+        && r.method == "initialize"
+    {
+        if let (Some(h), Some(body_v)) = (
+            header_version,
+            r.params
+                .as_ref()
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(serde_json::Value::as_str),
+        ) && h != body_v
+        {
+            return Some(header_mismatch_rejection(
+                id,
+                &format!(
+                    "MCP-Protocol-Version header ({h}) does not match initialize protocolVersion ({body_v})"
+                ),
+            ));
+        }
+        if let Some(rej) = check_optional_method_header(headers, &r.method, id) {
+            return Some(rej);
+        }
+        if (declared_draft || header_draft) && headers.contains_key(&headers::MCP_NAME) {
+            return Some(header_mismatch_rejection(
+                id,
+                "unexpected Mcp-Name header for method `initialize`",
+            ));
+        }
+        return None;
+    }
+
+    // Notifications do not require `Mcp-Method`, but a supplied `Mcp-Method`
+    // must be single, valid ASCII, and equal to the notification's `method`.
+    if let JsonRpcMessage::Notification(n) = msg {
+        if declared_draft && header_version.is_none() {
+            return Some(header_mismatch_rejection(
+                None,
+                "missing required MCP-Protocol-Version header",
+            ));
+        }
+        return check_optional_method_header(headers, &n.method, None);
+    }
+
+    // The remaining rules apply to draft-enveloped requests.
     if !declared_draft {
         return None;
     }
@@ -109,52 +230,41 @@ pub(super) fn validate_request_headers(
     let JsonRpcMessage::Request(req) = msg else {
         return None;
     };
-    // An intermediary that routes on one copy of a repeated header while
-    // this server validates the other is the split the mirrors exist to
-    // prevent. That holds for an `Mcp-Param-*` mirror as much as for the
-    // routing headers, though the spec says nothing about repeats.
-    let mirrors = headers
-        .keys()
-        .filter(|name| name.as_str().starts_with(headers::MCP_PARAM_PREFIX));
-    for name in [&headers::MCP_METHOD, &headers::MCP_NAME]
-        .into_iter()
-        .chain(mirrors)
-    {
-        if repeated(headers, name) {
-            return Some(header_mismatch_rejection(
-                id,
-                &format!("{name} header sent more than once"),
-            ));
-        }
-    }
 
-    // `Mcp-Method` is required on every request POST and mirrors `method`.
-    match headers
-        .get(&headers::MCP_METHOD)
-        .and_then(|v| v.to_str().ok())
-    {
+    // `Mcp-Method` is required on every draft request POST and mirrors `method`.
+    match headers.get(&headers::MCP_METHOD) {
         None => {
             return Some(header_mismatch_rejection(
                 id,
                 "missing required Mcp-Method header",
             ));
         }
-        Some(m) if m != req.method => {
-            return Some(header_mismatch_rejection(
-                id,
-                &format!(
-                    "Mcp-Method header ({m}) does not match the request body ({})",
-                    req.method
-                ),
-            ));
-        }
-        Some(_) => {}
+        Some(raw) => match raw.to_str() {
+            Err(_) => {
+                return Some(header_mismatch_rejection(
+                    id,
+                    "Mcp-Method header is not valid ASCII",
+                ));
+            }
+            Ok(m) if m != req.method => {
+                return Some(header_mismatch_rejection(
+                    id,
+                    &format!(
+                        "Mcp-Method header ({m}) does not match the request body ({})",
+                        req.method
+                    ),
+                ));
+            }
+            Ok(_) => {}
+        },
     }
 
     // `Mcp-Name` is required for `tools/call`/`resources/read`/`prompts/get`
     // and mirrors `params.name`/`params.uri` (Base64 sentinel decoded). On the
     // Tasks extension's methods it mirrors `params.taskId`; the core spec
-    // doesn't require it there, so it is checked only when sent.
+    // doesn't require it there, so it is checked only when sent. For any other
+    // method, an unsolicited `Mcp-Name` header is refused so a caller cannot
+    // spoof routing metadata to intermediaries.
     if let Some(field) = mcp_headers::routing_name_field(&req.method) {
         let required = mcp_headers::name_field_for(&req.method).is_some();
         let body_value = req
@@ -166,10 +276,16 @@ pub(super) fn validate_request_headers(
         if sent.is_none() && !required {
             return None;
         }
-        let Some(raw) = sent.and_then(|v| v.to_str().ok()) else {
+        let Some(raw) = sent else {
             return Some(header_mismatch_rejection(
                 id,
                 "missing required Mcp-Name header",
+            ));
+        };
+        let Ok(raw) = raw.to_str() else {
+            return Some(header_mismatch_rejection(
+                id,
+                "Mcp-Name header is not valid ASCII",
             ));
         };
         let Some(decoded) = mcp_headers::decode_value(raw) else {
@@ -184,6 +300,11 @@ pub(super) fn validate_request_headers(
                 &format!("Mcp-Name header does not match the request body's `{field}`"),
             ));
         }
+    } else if headers.contains_key(&headers::MCP_NAME) {
+        return Some(header_mismatch_rejection(
+            id,
+            &format!("unexpected Mcp-Name header for method `{}`", req.method),
+        ));
     }
 
     // `Mcp-Param-*` values are checked by the dispatcher, which knows the
@@ -376,6 +497,129 @@ mod tests {
                     ("MCP-Protocol-Version", "2026-07-28"),
                     ("Mcp-Method", "tools/call"),
                     ("Mcp-Name", "other_tool"),
+                ])
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn notifications_allow_absent_method_but_reject_forged_duplicate_or_non_ascii() {
+        use turbomcp_core::JsonRpcNotification;
+
+        let note = JsonRpcMessage::Notification(JsonRpcNotification::new(
+            "notifications/cancelled",
+            Some(json!({ "requestId": 1 })),
+        ));
+        // Absent Mcp-Method is permitted (both with and without draft version header).
+        assert!(validate_request_headers(&note, &headers(&[])).is_none());
+        assert!(
+            validate_request_headers(&note, &headers(&[("MCP-Protocol-Version", "2026-07-28")]))
+                .is_none()
+        );
+        // Matching Mcp-Method is permitted.
+        assert!(
+            validate_request_headers(
+                &note,
+                &headers(&[
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                    ("Mcp-Method", "notifications/cancelled"),
+                ])
+            )
+            .is_none()
+        );
+        // Contradicting Mcp-Method is rejected (header-body smuggling).
+        assert!(
+            validate_request_headers(
+                &note,
+                &headers(&[
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                    ("Mcp-Method", "tools/call"),
+                ])
+            )
+            .is_some()
+        );
+        // Duplicate Mcp-Method / Mcp-Name / Mcp-Param-* under draft header is rejected.
+        let mut dup = headers(&[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "notifications/cancelled"),
+        ]);
+        dup.append(&headers::MCP_METHOD, HeaderValue::from_static("tools/call"));
+        assert!(validate_request_headers(&note, &dup).is_some());
+
+        let mut dup_param = headers(&[("MCP-Protocol-Version", "2026-07-28")]);
+        dup_param.append("mcp-param-tenant", HeaderValue::from_static("a"));
+        dup_param.append("mcp-param-tenant", HeaderValue::from_static("b"));
+        assert!(validate_request_headers(&note, &dup_param).is_some());
+
+        // Non-ASCII Mcp-Method is rejected.
+        let mut non_ascii = headers(&[("MCP-Protocol-Version", "2026-07-28")]);
+        non_ascii.insert(
+            &headers::MCP_METHOD,
+            HeaderValue::from_bytes(b"notifications/\xff").unwrap(),
+        );
+        assert!(validate_request_headers(&note, &non_ascii).is_some());
+    }
+
+    #[test]
+    fn initialize_checks_optional_version_and_method_headers() {
+        let init = JsonRpcMessage::Request(JsonRpcRequest::new(
+            1,
+            "initialize",
+            Some(json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1" },
+            })),
+        ));
+        assert!(validate_request_headers(&init, &headers(&[])).is_none());
+        assert!(
+            validate_request_headers(
+                &init,
+                &headers(&[
+                    ("MCP-Protocol-Version", "2025-11-25"),
+                    ("Mcp-Method", "initialize"),
+                ])
+            )
+            .is_none()
+        );
+        // Contradicting MCP-Protocol-Version header.
+        assert!(
+            validate_request_headers(&init, &headers(&[("MCP-Protocol-Version", "2025-06-18")]))
+                .is_some()
+        );
+        // Contradicting Mcp-Method header.
+        assert!(
+            validate_request_headers(&init, &headers(&[("Mcp-Method", "tools/call")])).is_some()
+        );
+    }
+
+    #[test]
+    fn unsolicited_mcp_name_on_non_named_draft_request_is_rejected() {
+        let list = JsonRpcMessage::Request(JsonRpcRequest::new(
+            1,
+            "tools/list",
+            Some(json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+            })),
+        ));
+        assert!(
+            validate_request_headers(
+                &list,
+                &headers(&[
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                    ("Mcp-Method", "tools/list"),
+                ])
+            )
+            .is_none()
+        );
+        assert!(
+            validate_request_headers(
+                &list,
+                &headers(&[
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                    ("Mcp-Method", "tools/list"),
+                    ("Mcp-Name", "admin_tool"),
                 ])
             )
             .is_some()
