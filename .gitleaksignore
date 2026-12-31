@@ -1,0 +1,7 @@
+# Synthetic test fixtures (not real credentials).
+
+# Dummy PEM placeholder `"-----BEGIN PRIVATE KEY-----\n..."` in unit test `scenario_context_decodes_extension_fields`.
+966111fd32fc997784be93634d05e5497fd21aaf:crates/turbomcp-conformance/src/bin/conformance_client.rs:private-key:1076
+
+# Dummy unsigned JWT fixture `{"alg":"RS256"}.{"sub":"ks:app"}.sig` in `workload_auth` integration test.
+c0a4ad5c98ef37220c4a59ff8495bbdfac1404ee:crates/turbomcp-auth/tests/workload_auth.rs:generic-api-key:110
