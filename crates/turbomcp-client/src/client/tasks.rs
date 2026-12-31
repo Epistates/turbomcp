@@ -1116,10 +1116,16 @@ impl Client {
             }
         };
         match &options.cancel {
-            Some(token) => tokio::select! {
-                result = bounded => result,
-                () = token.cancelled() => Err(ClientError::Cancelled),
-            },
+            Some(token) => {
+                if token.is_cancelled() {
+                    return Err(ClientError::Cancelled);
+                }
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(ClientError::Cancelled),
+                    result = bounded => result,
+                }
+            }
             None => bounded.await,
         }
     }
