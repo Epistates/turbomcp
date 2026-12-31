@@ -260,8 +260,8 @@ async fn a_tool_the_server_found_names_the_span_when_it_fails() {
     assert_eq!(span.name, "tools/call add");
 }
 
-/// Nothing looks a prompt up before its handler runs, so only an answer
-/// proves the name was one the server has.
+/// A prompt the server found names the span even on an internal error; an
+/// unknown prompt stays out of the span name.
 #[tokio::test]
 async fn a_prompt_names_the_span_only_when_it_is_answered() {
     let get = |name: &str| {
@@ -273,6 +273,49 @@ async fn a_prompt_names_the_span_only_when_it_is_answered() {
     };
     let span = export(Answer::Result(json!({ "messages": [] })), get("greet")).await;
     assert_eq!(span.name, "prompts/get greet");
+    let span = export(Answer::FoundThenFail(codes::INTERNAL_ERROR), get("greet")).await;
+    assert_eq!(span.name, "prompts/get greet");
     let span = export(Answer::Fail(codes::INVALID_PARAMS), get("made-up")).await;
     assert_eq!(span.name, "prompts/get");
+}
+
+/// Client-fault codes introduced in `2026-07-28` and extensions keep their
+/// `rpc.status_code` without setting `error.type` or `ERROR` span status.
+#[tokio::test]
+async fn client_fault_extension_codes_are_not_server_errors() {
+    for code in [
+        codes::HEADER_MISMATCH,
+        codes::MISSING_REQUIRED_CLIENT_CAPABILITY,
+        codes::UNSUPPORTED_PROTOCOL_VERSION,
+        codes::NOT_FOUND,
+        codes::FORBIDDEN,
+    ] {
+        let span = export(Answer::Fail(code), call("add")).await;
+        assert!(attr(&span, "error.type").is_none(), "{code}");
+        assert_eq!(
+            attr_str(&span, "rpc.status_code").as_deref(),
+            Some(code.to_string().as_str())
+        );
+        assert_eq!(span.status, Status::Unset, "{code}");
+    }
+}
+
+/// `initialize` carries its protocol version in `params.protocolVersion`,
+/// which populates `mcp.protocol.version` on the span.
+#[tokio::test]
+async fn initialize_records_protocol_version_from_params() {
+    let req = McpRequest::new(JsonRpcRequest::new(
+        1,
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1.0.0" }
+        })),
+    ));
+    let span = export(Answer::Result(json!({})), req).await;
+    assert_eq!(
+        attr_str(&span, "mcp.protocol.version").as_deref(),
+        Some("2025-11-25")
+    );
 }

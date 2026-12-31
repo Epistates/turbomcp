@@ -50,6 +50,8 @@ struct Slot {
     key: String,
     /// The caller it counts against.
     caller: String,
+    /// Downstream session ID when keyed by [`UpstreamKey::Session`].
+    session_id: Option<String>,
     /// Every caller of its kind shares it (the [`Global`](UpstreamKey::Global)
     /// connection, or the one anonymous callers share), so it is never
     /// closed for idleness: there is no second one it would make room for,
@@ -80,14 +82,19 @@ impl UpstreamKey {
         let caller = principal
             .as_ref()
             .map_or_else(|| "anonymous".to_owned(), |p| format!("principal:{p}"));
-        let (key, shared) = match (self, session) {
-            (Self::Global, _) => (crate::remote::GLOBAL_KEY.to_owned(), true),
-            (Self::Session, Some(s)) => (format!("session:{s}:{caller}"), false),
-            (Self::Principal | Self::Session, _) => (caller.clone(), principal.is_none()),
+        let (key, session_id, shared) = match (self, session) {
+            (Self::Global, _) => (crate::remote::GLOBAL_KEY.to_owned(), None, true),
+            (Self::Session, Some(s)) => (
+                format!("session:{s}:{caller}"),
+                Some(s.as_str().to_owned()),
+                false,
+            ),
+            (Self::Principal | Self::Session, _) => (caller.clone(), None, principal.is_none()),
         };
         Slot {
             key,
             caller,
+            session_id,
             shared,
         }
     }
@@ -157,14 +164,26 @@ impl Drop for Permit {
     }
 }
 
+/// Secondary index mapping downstream session ID -> pool keys for O(1)
+/// teardown in [`Pool::end_session`].
+type SessionIndex = Arc<Mutex<HashMap<String, Vec<String>>>>;
+
 /// One key's connection, and the caller it acts for.
 struct Entry {
     permit: Mutex<Option<Permit>>,
     subject: Subject,
     link: OnceCell<Arc<Link>>,
+    /// Downstream session ID when this entry belongs to [`UpstreamKey::Session`].
+    session_id: Option<String>,
     /// Let go on purpose (its session ended): a dial still in flight for it
     /// does not bring it back.
     ended: AtomicBool,
+    /// Ensures `retire(link)` is spawned at most once across eager removal and
+    /// `moka`'s eviction listener.
+    retired: AtomicBool,
+    /// Ensures this entry's key is removed from the secondary session index at
+    /// most once across eager removal and `moka`'s eviction listener.
+    unindexed: AtomicBool,
     /// Calls waiting on the dial, the one dialling included: the entry is
     /// let go for a dial that never finished only when the last one leaves.
     waiting: AtomicUsize,
@@ -173,12 +192,21 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(permit: Permit, subject: Subject, link: OnceCell<Arc<Link>>, shared: bool) -> Self {
+    fn new(
+        permit: Permit,
+        subject: Subject,
+        link: OnceCell<Arc<Link>>,
+        session_id: Option<String>,
+        shared: bool,
+    ) -> Self {
         Self {
             permit: Mutex::new(Some(permit)),
             subject,
             link,
+            session_id,
             ended: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            unindexed: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
             shared,
         }
@@ -186,6 +214,34 @@ impl Entry {
 
     fn release_permit(&self) {
         let _ = self.permit.lock().take();
+    }
+
+    /// Spawn [`retire`] for this entry's link at most once.
+    fn retire_once(&self, runtime: &tokio::runtime::Handle) {
+        if let Some(link) = self.link.get().cloned()
+            && !self.retired.swap(true, Ordering::AcqRel)
+        {
+            runtime.spawn(retire(link));
+        }
+    }
+
+    /// Remove one occurrence of `key` from `session_index`, at most once per
+    /// entry so a late eviction listener cannot disturb a replacement entry
+    /// under the same key.
+    fn unindex_once(&self, key: &str, session_index: &SessionIndex) {
+        if let Some(sid) = self.session_id.as_deref()
+            && !self.unindexed.swap(true, Ordering::AcqRel)
+        {
+            let mut index = session_index.lock();
+            if let Some(keys) = index.get_mut(sid) {
+                if let Some(pos) = keys.iter().position(|k| k == key) {
+                    keys.swap_remove(pos);
+                }
+                if keys.is_empty() {
+                    index.remove(sid);
+                }
+            }
+        }
     }
 
     /// Whether idleness may close it: not while it is shared, opening, in
@@ -289,6 +345,9 @@ pub(crate) struct Pool {
     /// adopted by the first key that needs one.
     spare: Mutex<Option<Arc<Link>>>,
     links: moka::sync::Cache<String, Cell>,
+    /// O(1) session ID -> pool keys secondary index for [`Self::end_session`].
+    session_index: SessionIndex,
+    runtime: tokio::runtime::Handle,
     budget: Arc<Budget>,
     /// Closes idle connections; `None` when nothing is closed for idleness.
     sweeper: Option<tokio::task::JoinHandle<()>>,
@@ -318,6 +377,7 @@ impl Pool {
         for_callers: bool,
     ) -> Self {
         let runtime = tokio::runtime::Handle::current();
+        let session_index: SessionIndex = Arc::default();
         let budget = Arc::new(Budget {
             max,
             per_caller,
@@ -325,13 +385,15 @@ impl Pool {
         });
         // No capacity on the cache itself: admission is the budget's, and
         // the cache only ever drops a connection that went idle or died.
-        let mut links =
-            moka::sync::Cache::builder().eviction_listener(move |_key, cell: Cell, _cause| {
+        let listener_runtime = runtime.clone();
+        let listener_index = Arc::clone(&session_index);
+        let mut links = moka::sync::Cache::builder().eviction_listener(
+            move |key: Arc<String>, cell: Cell, _cause| {
                 cell.release_permit();
-                if let Some(link) = cell.link.get().cloned() {
-                    runtime.spawn(retire(link));
-                }
-            });
+                cell.unindex_once(&key, &listener_index);
+                cell.retire_once(&listener_runtime);
+            },
+        );
         if let Some(idle) = idle {
             links = links.time_to_idle(idle);
         }
@@ -362,6 +424,8 @@ impl Pool {
             linker,
             spare: Mutex::new(spare),
             links,
+            session_index,
+            runtime,
             budget,
             sweeper,
             shutting_down: AtomicBool::new(false),
@@ -385,6 +449,7 @@ impl Pool {
         let Slot {
             key,
             caller,
+            session_id,
             shared,
         } = self.key.of(base);
         let token = base.extensions.get::<turbomcp_service::SubjectToken>();
@@ -430,10 +495,14 @@ impl Pool {
                 .links
                 .try_get_with(key.clone(), || {
                     let permit = self.budget.admit(&caller, &self.linker.label)?;
+                    if let Some(sid) = session_id.as_deref() {
+                        self.index_session_key(sid, &key);
+                    }
                     Ok::<_, McpError>(Arc::new(Entry::new(
                         permit,
                         Subject::default(),
                         OnceCell::new(),
+                        session_id.clone(),
                         shared,
                     )))
                 })
@@ -565,10 +634,14 @@ impl Pool {
                 }
                 None => match self.budget.admit(caller, &self.linker.label) {
                     Ok(permit) => {
+                        if let Some(sid) = cell.session_id.as_deref() {
+                            self.index_session_key(sid, key);
+                        }
                         let entry = Arc::new(Entry::new(
                             permit,
                             Arc::clone(&cell.subject),
                             OnceCell::new_with(Some(Arc::clone(link))),
+                            cell.session_id.clone(),
                             cell.shared,
                         ));
                         kept = Ok(Some(Arc::clone(&entry)));
@@ -583,9 +656,20 @@ impl Pool {
         kept
     }
 
+    /// Record `key` under `session_id` in the secondary session index.
+    fn index_session_key(&self, session_id: &str, key: &str) {
+        self.session_index
+            .lock()
+            .entry(session_id.to_owned())
+            .or_default()
+            .push(key.to_owned());
+    }
+
     /// Drop `key`'s entry if it is still `cell`: another call may already
     /// have replaced it. Releases its budget permit synchronously so a
-    /// replacement can be admitted immediately even at capacity.
+    /// replacement can be admitted immediately even at capacity, and retires
+    /// its link immediately (at most once) so disabling the idle sweeper
+    /// never leaks ended connections or stdio child processes.
     fn remove(&self, key: &str, cell: &Cell) {
         let mut removed = false;
         self.links
@@ -599,6 +683,9 @@ impl Pool {
             });
         if removed {
             cell.release_permit();
+            cell.unindex_once(key, &self.session_index);
+            cell.retire_once(&self.runtime);
+            self.links.run_pending_tasks();
         }
     }
 
@@ -612,14 +699,15 @@ impl Pool {
             .collect()
     }
 
-    /// End the connection(s) of session `id`, if it has any.
+    /// End the connection(s) of session `id`, if it has any, in O(1) via the
+    /// secondary session index.
     pub(crate) fn end_session(&self, id: &str) {
         if self.key == UpstreamKey::Session {
-            let prefix = format!("session:{id}:");
-            for (k, cell) in &self.links {
-                if k.starts_with(&prefix) {
+            let keys = self.session_index.lock().remove(id).unwrap_or_default();
+            for key in keys {
+                if let Some(cell) = self.links.get(&key) {
                     cell.ended.store(true, Ordering::Release);
-                    self.remove(&k, &cell);
+                    self.remove(&key, &cell);
                 }
             }
         }
@@ -631,14 +719,20 @@ impl Pool {
         if let Some(sweeper) = &self.sweeper {
             sweeper.abort();
         }
-        let links: Vec<Arc<Link>> = self
-            .links
-            .iter()
-            .filter_map(|(_, cell)| cell.link.get().cloned())
-            .chain(self.spare.lock().take())
-            .collect();
+        let mut links: Vec<Arc<Link>> = Vec::new();
+        for (_, cell) in &self.links {
+            cell.retired.store(true, Ordering::Release);
+            if let Some(link) = cell.link.get().cloned() {
+                links.push(link);
+            }
+        }
+        if let Some(spare) = self.spare.lock().take() {
+            links.push(spare);
+        }
         futures::future::join_all(links.iter().map(|link| link.shutdown())).await;
+        self.session_index.lock().clear();
         self.links.invalidate_all();
+        self.links.run_pending_tasks();
     }
 }
 

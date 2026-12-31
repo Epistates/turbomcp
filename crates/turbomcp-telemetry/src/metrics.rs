@@ -264,7 +264,7 @@ where
                     base.extend(semconv::network_labels(network));
                 }
                 let target = Target::of(&req.message);
-                let found = matches!(target, Some(Target::Tool(_)))
+                let found = matches!(target, Some(Target::Tool(_) | Target::Prompt(_)))
                     .then(|| semconv::target_found(&mut req.extensions));
                 Some(Pending {
                     base,

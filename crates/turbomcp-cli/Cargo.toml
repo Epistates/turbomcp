@@ -18,6 +18,11 @@ path = "src/main.rs"
 # The facade owns doc/turbomcp. The CLI documents commands through --help.
 doc = false
 
+[features]
+default = []
+# Optional OpenTelemetry OTLP HTTP/protobuf export (`--otlp-endpoint` on `turbomcp proxy`).
+telemetry = ["turbomcp/otlp-http"]
+
 [dependencies]
 turbomcp = { workspace = true, features = ["client", "http-server", "http-client", "websocket-server", "websocket-client", "proxy", "client-oauth", "schema-validation"] }
 turbomcp-protocol = { workspace = true }

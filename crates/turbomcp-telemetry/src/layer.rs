@@ -134,8 +134,9 @@ where
         let target = Target::of(&req.message);
         let expects_response = semconv::expects_response(&req.message);
         let (span, named) = self.make_span(&req, target.as_ref());
-        let found = (!span.is_disabled() && matches!(target, Some(Target::Tool(_))))
-            .then(|| semconv::target_found(&mut req.extensions));
+        let found = (!span.is_disabled()
+            && matches!(target, Some(Target::Tool(_) | Target::Prompt(_))))
+        .then(|| semconv::target_found(&mut req.extensions));
         // Enter the span synchronously so work performed inside `inner.call`
         // (before the returned future is polled) inherits it too.
         let fut = {

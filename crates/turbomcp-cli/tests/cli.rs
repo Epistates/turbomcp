@@ -1183,3 +1183,113 @@ fn a_cmd_shim_starts_by_its_bare_name() {
     let listed = stdout(&output);
     assert!(listed.contains("hello"), "{listed}");
 }
+
+/// Relative `envFile` in `--config` resolves against the config file's parent
+/// directory even when `turbomcp` is invoked from a completely different CWD.
+#[cfg(unix)]
+#[test]
+fn relative_env_file_resolves_against_config_directory_not_cwd() {
+    let dir = std::env::temp_dir().join(format!("turbomcp-cli-relenv-{}", std::process::id()));
+    let cfg_dir = dir.join("config_dir");
+    let other_dir = dir.join("other_cwd");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(cfg_dir.join(".env"), "SERVER_TOKEN=from-config-dir\n").unwrap();
+    let hello = hello();
+    let cfg = cfg_dir.join("servers.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({
+            "mcpServers": {
+                "checked": {
+                    "command": "sh",
+                    "args": ["-c", r#"[ "$SERVER_TOKEN" = from-config-dir ] && exec "$0""#, hello],
+                    "envFile": ".env"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_turbomcp"))
+        .current_dir(&other_dir)
+        .args([
+            "tools",
+            "--config",
+            &cfg.to_string_lossy(),
+            "--server",
+            "checked",
+        ])
+        .output()
+        .expect("running turbomcp");
+    let _ = std::fs::remove_dir_all(&dir);
+    let listed = stdout(&output);
+    assert!(listed.contains("hello"), "{listed}");
+}
+
+/// `--preflight` fails fast at startup when two mounted servers collide on a
+/// resource URI (resources are never prefixed by mounting).
+#[test]
+fn proxy_preflight_fails_fast_on_resource_collision() {
+    let dir = std::env::temp_dir().join(format!("turbomcp-cli-preflight-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let docs = docs();
+    let cfg = dir.join("servers.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({
+            "mcpServers": {
+                "a": { "command": docs },
+                "b": { "command": docs }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = turbomcp(&[
+        "proxy",
+        "--config",
+        &cfg.to_string_lossy(),
+        "--retry-for",
+        "0",
+        "--preflight",
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("preflight"), "{stderr}");
+}
+
+/// `--network-policy public-only` refuses a loopback HTTP upstream on
+/// `turbomcp proxy`.
+#[test]
+fn proxy_network_policy_public_only_refuses_loopback_upstream() {
+    let dir = std::env::temp_dir().join(format!("turbomcp-cli-netpol-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("servers.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({
+            "mcpServers": {
+                "local": { "url": "http://127.0.0.1:9/mcp" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = turbomcp(&[
+        "proxy",
+        "--config",
+        &cfg.to_string_lossy(),
+        "--strict",
+        "--retry-for",
+        "0",
+        "--network-policy",
+        "public-only",
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}

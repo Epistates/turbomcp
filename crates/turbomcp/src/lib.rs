@@ -96,6 +96,48 @@
 //! request a JSON-RPC frame no longer carries, so they are transport-level seams
 //! (`HttpConfig::with_authenticator` / `with_rate_limiter`, feature `http`).
 //! Per-tool authorization is `#[tool(scopes(…))]`.
+//!
+//! ## Bring your own transport (one-shot dispatch)
+//!
+//! When embedding a server inside a custom transport or serverless runtime
+//! (AWS Lambda, Cloudflare Workers, a message broker, or an existing RPC
+//! frame loop), build the [`VersionDispatcher`] once and hand each decoded
+//! [`JsonRpcMessage`] to [`VersionDispatcher::dispatch_one`]:
+//!
+#![cfg_attr(feature = "server", doc = "```")]
+#![cfg_attr(not(feature = "server"), doc = "```ignore")]
+//! use serde_json::json;
+//! use turbomcp::prelude::*;
+//! use turbomcp::{JsonRpcMessage, JsonRpcRequest, McpRequest};
+//!
+//! #[derive(Clone)]
+//! struct Echo;
+//!
+//! #[server(name = "echo", version = "1.0.0")]
+//! impl Echo {
+//!     #[tool]
+//!     async fn echo(&self, text: String) -> String { text }
+//! }
+//!
+//! # async fn handle_lambda_event(
+//! #     body: &[u8],
+//! # ) -> Result<Option<JsonRpcMessage>, Box<dyn std::error::Error>> {
+//! // Build the dispatcher once (cheap to clone across requests).
+//! let dispatcher = Echo.into_server().build();
+//!
+//! // Decode one JSON-RPC message and dispatch it with optional request metadata
+//! // (for example an authenticated Identity or SessionId via `.with(...)`).
+//! let incoming: JsonRpcMessage = serde_json::from_slice(body)?;
+//! let reply = dispatcher.dispatch_one(McpRequest::new(incoming)).await?;
+//! # let _ = json!({ "ok": reply.is_some() });
+//! # Ok(reply)
+//! # }
+//! ```
+//!
+//! [`VersionDispatcher::dispatch_one`] isolates handler panics into `-32603`
+//! internal errors and runs the same version-neutral dispatch pipeline as
+//! stdio, Streamable HTTP, and WebSocket. For Axum integration with full
+//! Streamable HTTP + SSE support, see [`http::service`] (feature `http`).
 #![forbid(unsafe_code)]
 // docs.rs builds with `--cfg docsrs` on nightly so every feature-gated item
 // renders with the feature that unlocks it.
@@ -515,9 +557,13 @@ pub mod http {
     pub use turbomcp_transport_http::WebSocketConfig;
 }
 
-/// OAuth 2.1 resource-server auth: bearer-token validation + RFC 9728 metadata.
-/// Enable with the `auth` feature, then protect an HTTP endpoint with
-/// `http::HttpConfig::with_authenticator` (feature `http` / `http-server`).
+/// OAuth 2.1 resource-server auth (bearer-token validation via JWT, RFC 7662
+/// introspection, or constant-time [`auth::StaticTokenValidator`] /
+/// [`auth::StaticBearerAuthenticator`], plus RFC 9728 metadata) and the OAuth
+/// 2.1 client flows under `auth::client` (feature `client-oauth`, including
+/// PKCE, client credentials, SEP-990 ID-JAG, and SEP-1933 workload identity
+/// federation). Enable with the `auth` feature, then protect an HTTP endpoint
+/// with `http::HttpConfig::with_authenticator` (feature `http` / `http-server`).
 #[cfg(feature = "auth")]
 #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
 pub use turbomcp_auth as auth;
@@ -553,7 +599,9 @@ pub use turbomcp_service::{
 pub use turbomcp_telemetry as telemetry;
 
 /// The MCP client: [`client::ClientBuilder`] runs the handshake + version
-/// negotiation, then [`client::Client`] speaks the typed [`neutral`] API.
+/// negotiation, then [`client::Client`] speaks the typed [`neutral`] API
+/// (including SEP-2549 response caching configured via [`client::CacheConfig`]
+/// and SEP-2260 stream-origin tracking via [`client::InboundStreamOrigin`]).
 /// Enable with the `client` feature; add `http-client` for
 /// `client::HttpClientTransport` / `client::connect_http`, or
 /// `websocket-client` for `client::connect_websocket`.
@@ -700,6 +748,7 @@ pub mod prelude {
     pub use turbomcp_core::{
         Implementation, LogLevel, McpError, McpErrorKind, McpResult, RequestContext, RequestId,
     };
+    pub use turbomcp_protocol::neutral::ElicitationSchemaBuilder;
     #[cfg(feature = "server")]
     #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
     pub use turbomcp_server::{
