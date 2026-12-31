@@ -39,14 +39,14 @@ use turbomcp_conformance::harness::{
 /// it is covered by `turbomcp-protocol`'s step-down conversion tests instead.
 const SPEC_VERSIONS: &[&str] = &["2025-11-25", "2026-07-28"];
 
-/// The Tasks extension's scenarios (SEP-2663, `2026-07-28`). Tasks is in the
-/// `4.0` scope, so they are scored here even though the harness's own suites
-/// leave extensions out: each runs on its own with `--force`.
+/// Extension scenarios (`2026-07-28`): SEP-2663 Tasks (`tasks-*`) and SEP-2640
+/// Skills (`sep-2640-skills-*`). The harness's versioned `--suite all` leaves
+/// extensions out, so each runs on its own with `--force`.
 ///
-/// `tasks-status-notifications` is left out: the harness skips it on every
-/// server until it is rewritten for `subscriptions/listen`, so it would only
-/// add a skip.
-const TASKS_SCENARIOS: &[&str] = &[
+/// `tasks-status-notifications` is included so its upstream skip is tracked in
+/// the inventory — if a future harness release activates it, inventory drift
+/// surfaces it immediately.
+const EXTENSION_SCENARIOS: &[&str] = &[
     "tasks-capability-negotiation",
     "tasks-dispatch-and-envelope",
     "tasks-lifecycle",
@@ -55,7 +55,11 @@ const TASKS_SCENARIOS: &[&str] = &[
     "tasks-request-headers",
     "tasks-request-state-removal",
     "tasks-required-task-error",
+    "tasks-status-notifications",
     "tasks-wire-fields",
+    "sep-2640-skills-enumeration",
+    "sep-2640-skills-manifest",
+    "sep-2640-skills-directory",
 ];
 
 /// Floor on passing checks per revision. Not a coverage target — a tripwire for
@@ -178,7 +182,7 @@ async fn conformance_server_suite() {
     for spec_version in SPEC_VERSIONS {
         checks.extend(run_harness(&url, spec_version, Run::All).await);
     }
-    for scenario in TASKS_SCENARIOS {
+    for scenario in EXTENSION_SCENARIOS {
         checks.extend(run_harness(&url, "2026-07-28", Run::Forced(scenario)).await);
     }
     shutdown.cancel();

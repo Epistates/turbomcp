@@ -1,0 +1,10 @@
+[
+  "extensions::auth/dpop-nonce::sep-1932-client-as-nonce",
+  "extensions::auth/dpop-nonce::sep-1932-client-dpop-auth-scheme",
+  "extensions::auth/dpop-nonce::sep-1932-client-fresh-proof",
+  "extensions::auth/dpop-nonce::sep-1932-client-rs-nonce",
+  "extensions::auth/dpop-nonce::sep-1932-client-token-request-proof",
+  "extensions::auth/dpop::sep-1932-client-dpop-auth-scheme",
+  "extensions::auth/dpop::sep-1932-client-fresh-proof",
+  "extensions::auth/dpop::sep-1932-client-token-request-proof"
+]

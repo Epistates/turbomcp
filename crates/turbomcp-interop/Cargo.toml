@@ -14,7 +14,7 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
-turbomcp = { path = "../turbomcp", features = ["http", "http-client"] }
+turbomcp = { path = "../turbomcp", features = ["http", "http-client", "ext-tasks", "ext-skills", "ext-skills-client"] }
 turbomcp-service = { path = "../turbomcp-service" }
 turbomcp-core = { path = "../turbomcp-core", features = ["std"] }
 # The official Rust MCP SDK, from crates.io — interop is tested against the real
@@ -24,8 +24,11 @@ turbomcp-core = { path = "../turbomcp-core", features = ["std"] }
 rmcp = { version = "3.17.1", default-features = false, features = [
     "base64",
     "client",
+    "elicitation",
     "server",
     "macros",
+    "request-state",
+    "skill-digest",
     "transport-streamable-http-server",
     "transport-streamable-http-client-reqwest",
 ] }

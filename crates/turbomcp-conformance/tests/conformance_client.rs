@@ -22,8 +22,19 @@ const MIN_PASSING_PER_VERSION: usize = 200;
 /// building and locating it by hand.
 const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_conformance-client");
 
+/// The extension suite label used for inventory and baseline keys.
+const EXTENSIONS_VERSION: &str = "extensions";
+
+/// Minimum passing checks for `--suite extensions` (client credentials basic +
+/// jwt, enterprise-managed-authorization, and wif-jwt-bearer).
+const MIN_PASSING_EXTENSIONS: usize = 40;
+
 fn baseline_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("conformance-baseline-client.json")
+}
+
+fn extensions_baseline_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("conformance-baseline-client-extensions.json")
 }
 
 struct TempDirGuard(PathBuf);
@@ -148,4 +159,61 @@ async fn conformance_client_suite() {
     for version in SPEC_VERSIONS {
         harness::assert_inventory("client", version, &checks);
     }
+}
+
+/// Run the client `--suite extensions` suite directly against the pinned
+/// upstream package and return every check.
+async fn run_extensions_harness() -> Vec<CheckResult> {
+    let out_dir = TempDirGuard(harness::tempdir("client-extensions"));
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        tokio::process::Command::new("bunx")
+            .kill_on_drop(true)
+            .args(harness::BUNX_FLAGS)
+            .arg(CONFORMANCE_PKG)
+            .arg("client")
+            .arg("--command")
+            .arg(CLIENT_BIN)
+            .arg("--suite")
+            .arg("extensions")
+            .arg("--output-dir")
+            .arg(&out_dir.0)
+            .output(),
+    )
+    .await
+    .expect("conformance client extensions harness timed out")
+    .expect("spawn bunx conformance client extensions");
+
+    let checks = harness::parse_checks_from_dir(&out_dir.0, EXTENSIONS_VERSION);
+    assert!(
+        !checks.is_empty(),
+        "conformance client extensions harness produced no check results.\n\
+         --- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("=== SUITE SUMMARY ===")
+            && stdout.lines().any(|line| line.starts_with("Total:")),
+        "extensions harness did not complete: {stdout}"
+    );
+    checks
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conformance_client_extensions_suite() {
+    if !harness::toolchain_ready("conformance_client_extensions_suite") {
+        return;
+    }
+
+    let checks = run_extensions_harness().await;
+    assert_conformance(
+        "conformance (client extensions)",
+        &[EXTENSIONS_VERSION],
+        &checks,
+        &load_baseline(&extensions_baseline_path()),
+        MIN_PASSING_EXTENSIONS,
+    );
+    harness::assert_inventory("client-extensions", EXTENSIONS_VERSION, &checks);
 }

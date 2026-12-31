@@ -87,6 +87,17 @@ jobs:
       env:
         CARGO_TARGET_DIR: target
 
+    # Excluded workspace: keep fuzz targets formatted and compiling under
+    # `--cfg fuzzing` so they never silently rot on main.
+    - name: Check fuzz formatting
+      working-directory: fuzz
+      run: cargo fmt -- --check
+
+    - name: Check fuzz targets compile
+      env:
+        RUSTFLAGS: "--cfg fuzzing"
+      run: cargo check --locked --all-targets --manifest-path fuzz/Cargo.toml
+
     # Same --all-features as clippy so cargo reuses compiled artifacts.
     - name: Unit tests
       run: cargo test --workspace --all-features --lib --bins

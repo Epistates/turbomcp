@@ -6,6 +6,7 @@ mod adders;
 
 use axum::serve::ListenerExt;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -19,10 +20,56 @@ use turbomcp::http::{HttpConfig, service};
 use turbomcp::{Transport, TransportCapabilities};
 use turbomcp_core::{Extensions, InvalidFrame, JsonRpcMessage, RequestId};
 
+/// Power-of-two shard count for in-flight request start timestamps, eliminating
+/// single-mutex contention between concurrent callers and the transport actor.
+const PENDING_SHARDS: usize = 64;
+
+struct ShardedPending {
+    shards: [Mutex<HashMap<RequestId, Instant>>; PENDING_SHARDS],
+}
+
+impl Default for ShardedPending {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl ShardedPending {
+    fn shard_index(id: &RequestId) -> usize {
+        match id {
+            RequestId::Number(n) => (n.unsigned_abs() as usize) & (PENDING_SHARDS - 1),
+            RequestId::String(s) => {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                s.hash(&mut hasher);
+                (hasher.finish() as usize) & (PENDING_SHARDS - 1)
+            }
+        }
+    }
+
+    fn insert(&self, id: RequestId, started: Instant) {
+        let shard = Self::shard_index(&id);
+        self.shards[shard].lock().unwrap().insert(id, started);
+    }
+
+    fn remove(&self, id: &RequestId) -> Option<Instant> {
+        let shard = Self::shard_index(id);
+        self.shards[shard].lock().unwrap().remove(id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.lock().unwrap().is_empty())
+    }
+}
+
 #[derive(Default)]
 struct Stats {
-    pending: Mutex<HashMap<RequestId, Instant>>,
-    samples: Mutex<Vec<(Duration, Duration)>>,
+    pending: ShardedPending,
+    /// `(queue_latency, sampled_message)` captured off the critical path:
+    /// encoding is timed after the measurement burst rather than inline on the
+    /// transport actor.
+    samples: Mutex<Vec<(Duration, JsonRpcMessage)>>,
     accepts: AtomicUsize,
 }
 
@@ -39,10 +86,7 @@ impl RequestObserver for Stats {
         if req.method == "tools/call"
             && let Some(id) = req.id
         {
-            self.pending
-                .lock()
-                .unwrap()
-                .insert(id.clone(), Instant::now());
+            self.pending.insert(id.clone(), Instant::now());
         }
         Box::new(Scope)
     }
@@ -70,25 +114,27 @@ impl Transport for Probe {
         msg: JsonRpcMessage,
         facts: Extensions,
     ) -> Result<(), Self::Error> {
-        if let JsonRpcMessage::Request(req) = &msg
+        let sampled = if let JsonRpcMessage::Request(req) = &msg
             && req.method == "tools/call"
         {
             let now = Instant::now();
-            let start = self.stats.pending.lock().unwrap().remove(&req.id).unwrap();
+            let start = self.stats.pending.remove(&req.id).unwrap();
             self.calls += 1;
             // A prime interval avoids locking onto one worker at 16 or 64 callers.
-            if self.calls.is_multiple_of(97) {
-                let encode = Instant::now();
-                std::hint::black_box(serde_json::to_string(&msg).unwrap());
-                let elapsed = encode.elapsed();
-                self.stats
-                    .samples
-                    .lock()
-                    .unwrap()
-                    .push((now - start, elapsed));
-            }
+            self.calls
+                .is_multiple_of(97)
+                .then(|| (now - start, msg.clone()))
+        } else {
+            None
+        };
+        let result = self.http.send_with(msg, facts).await;
+        // Record the sample after dispatching to `http.send_with`, and defer
+        // JSON serialization timing until after the burst so the probe never
+        // stalls the actor mid-window.
+        if let Some(sample) = sampled {
+            self.stats.samples.lock().unwrap().push(sample);
         }
-        self.http.send_with(msg, facts).await
+        result
     }
     async fn recv(&mut self) -> Result<Option<JsonRpcMessage>, Self::Error> {
         self.http.recv().await
@@ -162,13 +208,18 @@ async fn profile() {
                     continue;
                 }
                 let accepts = stats.accepts.load(Ordering::Relaxed);
-                assert!(stats.pending.lock().unwrap().is_empty());
-                let samples = stats.samples.lock().unwrap();
-                let len = samples.len();
+                assert!(stats.pending.is_empty());
+                let captured = std::mem::take(&mut *stats.samples.lock().unwrap());
+                let len = captured.len();
                 assert!(len > 0);
-                let (mut q, mut e): (Vec<_>, Vec<_>) = samples
+                // Time encoding off the critical path after the measured burst finishes.
+                let (mut q, mut e): (Vec<_>, Vec<_>) = captured
                     .iter()
-                    .map(|(q, e)| (q.as_nanos(), e.as_nanos()))
+                    .map(|(queue_dur, msg)| {
+                        let encode = Instant::now();
+                        std::hint::black_box(serde_json::to_string(msg).unwrap());
+                        (queue_dur.as_nanos(), encode.elapsed().as_nanos())
+                    })
                     .unzip();
                 q.sort_unstable();
                 e.sort_unstable();
@@ -185,4 +236,25 @@ async fn profile() {
         drop(client);
         server.abort();
     }
+}
+
+#[test]
+fn sharded_pending_tracks_numeric_and_string_ids() {
+    let pending = ShardedPending::default();
+    assert!(pending.is_empty());
+    let now = Instant::now();
+    for i in 0..128_i64 {
+        pending.insert(RequestId::Number(i), now);
+        pending.insert(RequestId::String(format!("req-{i}")), now);
+    }
+    assert!(!pending.is_empty());
+    for i in 0..128_i64 {
+        assert!(pending.remove(&RequestId::Number(i)).is_some());
+        assert!(
+            pending
+                .remove(&RequestId::String(format!("req-{i}")))
+                .is_some()
+        );
+    }
+    assert!(pending.is_empty());
 }
