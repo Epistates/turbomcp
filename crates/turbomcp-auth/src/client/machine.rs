@@ -16,16 +16,23 @@
 //! allowed for which callers, and with which scopes, is the authorization
 //! server's policy.
 
+use std::sync::Arc;
+
 use zeroize::Zeroizing;
 
 use super::challenge::BearerChallenge;
-use super::discovery::discover_with_policy;
+use super::discovery::{discover_with_policy, same_issuer};
 use super::flow::Discovered;
 use super::registration::ClientCredentials;
 use super::token_endpoint::{
-    ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form, require_grant,
+    ClientAssertionSigner, ClientAuthMethod, TokenEndpointAuth, TokenResponse, post_form,
+    require_grant,
 };
 use super::{OAuthClientError, TokenSet};
+
+/// The extension's identifier, declared in client/server capabilities
+/// (`io.modelcontextprotocol/oauth-client-credentials`, SEP-1046).
+pub const EXTENSION_ID: &str = "io.modelcontextprotocol/oauth-client-credentials";
 
 const CLIENT_CREDENTIALS_GRANT: &str = "client_credentials";
 const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -33,7 +40,7 @@ const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 /// Machine-to-machine authorization for one MCP server. See
 /// [the module docs](self).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MachineAuthorization {
     resource: String,
     issuer: String,
@@ -43,8 +50,24 @@ pub struct MachineAuthorization {
     /// The token-endpoint method to use instead of deriving one.
     auth_method: Option<ClientAuthMethod>,
     /// Authenticate with a signed assertion rather than the secret.
-    #[cfg(feature = "jwt")]
-    assertion: Option<std::sync::Arc<super::token_endpoint::ClientAssertion>>,
+    assertion_signer: Option<Arc<dyn ClientAssertionSigner>>,
+}
+
+impl std::fmt::Debug for MachineAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineAuthorization")
+            .field(
+                "resource",
+                &crate::network::sanitize_url_for_debug(&self.resource),
+            )
+            .field(
+                "issuer",
+                &crate::network::sanitize_url_for_debug(&self.issuer),
+            )
+            .field("credentials", &self.credentials)
+            .field("auth_method", &self.auth_method)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MachineAuthorization {
@@ -92,8 +115,7 @@ impl MachineAuthorization {
             http,
             network,
             auth_method: None,
-            #[cfg(feature = "jwt")]
-            assertion: None,
+            assertion_signer: None,
         })
     }
 
@@ -123,14 +145,24 @@ impl MachineAuthorization {
         mut self,
         assertion: super::token_endpoint::ClientAssertion,
     ) -> Self {
-        self.assertion = Some(std::sync::Arc::new(assertion));
+        self.assertion_signer = Some(Arc::new(assertion));
+        self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
+        self
+    }
+
+    /// Authenticate with `private_key_jwt` assertions produced asynchronously
+    /// by an external [`ClientAssertionSigner`] (KMS, Vault Transit, or HSM).
+    #[must_use]
+    pub fn with_client_assertion_signer(mut self, signer: Arc<dyn ClientAssertionSigner>) -> Self {
+        self.assertion_signer = Some(signer);
         self.auth_method = Some(ClientAuthMethod::PrivateKeyJwt);
         self
     }
 
     /// Use `method` at the token endpoint instead of deriving one from the
     /// credentials and the authorization server's metadata. `private_key_jwt`
-    /// also requires [`with_private_key_jwt`](Self::with_private_key_jwt).
+    /// also requires [`with_private_key_jwt`](Self::with_private_key_jwt) or
+    /// [`with_client_assertion_signer`](Self::with_client_assertion_signer).
     #[must_use]
     pub fn with_client_auth_method(mut self, method: ClientAuthMethod) -> Self {
         self.auth_method = Some(method);
@@ -183,6 +215,8 @@ impl MachineAuthorization {
     /// A token for this client itself, with `scopes` (RFC 6749 §4.4).
     ///
     /// # Errors
+    /// [`OAuthClientError::IssuerChanged`] when `discovered` belongs to a
+    /// different authorization server than this flow's pinned issuer;
     /// [`OAuthClientError::Discovery`] when the client has no secret or the
     /// authorization server doesn't offer the grant;
     /// [`OAuthClientError::TokenExchange`] when it refuses the request.
@@ -191,6 +225,12 @@ impl MachineAuthorization {
         discovered: &Discovered,
         scopes: &[String],
     ) -> Result<TokenSet, OAuthClientError> {
+        self.check_issuer(discovered)?;
+        if self.credentials.client_id.trim().is_empty() {
+            return Err(OAuthClientError::Registration(
+                "client_id must not be empty".into(),
+            ));
+        }
         self.require_client_authentication(discovered, CLIENT_CREDENTIALS_GRANT)?;
         require_grant(&discovered.server, CLIENT_CREDENTIALS_GRANT)?;
         let scope = scopes.join(" ");
@@ -219,6 +259,12 @@ impl MachineAuthorization {
         subject_token: &Zeroizing<String>,
         scopes: &[String],
     ) -> Result<TokenSet, OAuthClientError> {
+        self.check_issuer(discovered)?;
+        if self.credentials.client_id.trim().is_empty() {
+            return Err(OAuthClientError::Registration(
+                "client_id must not be empty".into(),
+            ));
+        }
         self.require_client_authentication(discovered, TOKEN_EXCHANGE_GRANT)?;
         require_grant(&discovered.server, TOKEN_EXCHANGE_GRANT)?;
         let scope = scopes.join(" ");
@@ -247,6 +293,16 @@ impl MachineAuthorization {
         response.into_token_set(scopes)
     }
 
+    fn check_issuer(&self, discovered: &Discovered) -> Result<(), OAuthClientError> {
+        if !same_issuer(&self.issuer, &discovered.server.issuer) {
+            return Err(OAuthClientError::IssuerChanged {
+                expected: self.issuer.clone(),
+                discovered: discovered.server.issuer.clone(),
+            });
+        }
+        Ok(())
+    }
+
     fn require_client_authentication(
         &self,
         discovered: &Discovered,
@@ -272,13 +328,10 @@ impl MachineAuthorization {
         let method = self
             .auth_method
             .unwrap_or_else(|| ClientAuthMethod::for_server(&discovered.server, &self.credentials));
-        #[cfg(feature = "jwt")]
         let assertion = self
-            .assertion
+            .assertion_signer
             .as_deref()
-            .map(|assertion| (assertion, discovered.server.issuer.as_str()));
-        #[cfg(not(feature = "jwt"))]
-        let assertion = None;
+            .map(|signer| (signer, discovered.server.issuer.as_str()));
         let auth = TokenEndpointAuth::resolve(method, &self.credentials, assertion)?;
         post_form(
             &self.http,

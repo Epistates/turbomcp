@@ -13,6 +13,9 @@
 //! - [`flow`] — [`OAuthClient`]: PKCE authorization-code flow, RFC 8707
 //!   `resource` on every request, RFC 9207 `iss` validation, refresh,
 //!   scope step-up
+//! - [`machine`] — [`MachineAuthorization`]: client credentials & RFC 8693 token exchange
+//! - [`enterprise`] — [`EnterpriseAuthorization`]: SEP-990 ID-JAG enterprise-managed authorization
+//! - [`workload`] — [`WorkloadIdentityAuthorization`]: SEP-1933 workload identity federation (`jwt-bearer`)
 //!
 //! The interactive step is the embedding application's: [`OAuthClient::begin`]
 //! returns the URL to open; the redirect callback goes to
@@ -28,6 +31,7 @@ pub mod machine;
 pub mod registration;
 pub mod store;
 mod token_endpoint;
+pub mod workload;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -47,7 +51,8 @@ pub use registration::{
 pub use store::{CredentialStore, CredentialStoreError, MemoryCredentialStore, StoreResult};
 #[cfg(feature = "jwt")]
 pub use token_endpoint::ClientAssertion;
-pub use token_endpoint::ClientAuthMethod;
+pub use token_endpoint::{CLIENT_AUTHENTICATION_JWT_TYP, ClientAssertionSigner, ClientAuthMethod};
+pub use workload::{WorkloadAssertionSource, WorkloadIdentityAuthorization};
 
 /// The tokens one authorization produced.
 ///

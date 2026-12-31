@@ -122,70 +122,169 @@ pub async fn discover_protected_resource_with(
     .await
 }
 
+/// Fetch Protected Resource Metadata (RFC 9728): from the challenge's
+/// `resource_metadata` URL when present, else the well-known fallbacks in
+/// spec order (path-inserted, then root), under the policy `http` was built
+/// with, which checks every URL and every DNS answer.
+///
+/// Relative `resource_metadata` URLs are resolved against `resource_url`
+/// before scheme, origin, and policy checks. When `fallback_on_404` is `true`
+/// and an advertised `resource_metadata` URL returns HTTP 404, well-known
+/// candidates are tried as a fallback (any fetched document whose `resource`
+/// mismatches `resource_url` is still hard-rejected).
+///
+/// # Errors
+/// [`OAuthClientError::Discovery`] when no document can be fetched or parsed.
+pub async fn discover_protected_resource_with_fallback(
+    http: &crate::PolicyHttpClient,
+    resource_url: &str,
+    challenge_metadata_url: Option<&str>,
+    fallback_on_404: bool,
+) -> Result<ProtectedResourceMetadata, OAuthClientError> {
+    discover_protected_resource_with_options(
+        http.client(),
+        resource_url,
+        challenge_metadata_url,
+        http.policy(),
+        fallback_on_404,
+    )
+    .await
+}
+
 pub(crate) async fn discover_protected_resource_with_policy(
     http: &reqwest::Client,
     resource_url: &str,
     challenge_metadata_url: Option<&str>,
     policy: &crate::NetworkPolicy,
 ) -> Result<ProtectedResourceMetadata, OAuthClientError> {
+    discover_protected_resource_with_options(
+        http,
+        resource_url,
+        challenge_metadata_url,
+        policy,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn discover_protected_resource_with_options(
+    http: &reqwest::Client,
+    resource_url: &str,
+    challenge_metadata_url: Option<&str>,
+    policy: &crate::NetworkPolicy,
+    fallback_on_404: bool,
+) -> Result<ProtectedResourceMetadata, OAuthClientError> {
     // Clients "MUST ... use the resource metadata URL from the parsed
     // WWW-Authenticate headers when present; otherwise, they MUST fall back to
-    // constructing and requesting the well-known URIs". The URL can be on
-    // another origin (a separate metadata host, a CDN). What makes its
-    // document trustworthy is the RFC 9728 §3.3 check below that it names this
-    // resource, and the fetch runs under the network policy like every other,
-    // so a server can't aim it at a private address. Off the resource's
-    // origin it must also be HTTPS.
+    // constructing and requesting the well-known URIs". Relative URLs are
+    // resolved against `resource_url` via `Url::join` before scheme, origin,
+    // and policy checks. What makes a document trustworthy is the RFC 9728
+    // §3.3 check below that it names this resource, and the fetch runs under
+    // the network policy like every other, so a server can't aim it at a
+    // private address. Off the resource's origin it must also be HTTPS.
+    let mut advertised: Option<String> = None;
     let candidates: Vec<String> = match challenge_metadata_url {
-        Some(url) => {
-            if !same_origin(url, resource_url) {
-                require_secure_url(url, "the challenge's resource_metadata URL")?;
-            }
-            vec![url.to_owned()]
+        Some(raw) => {
+            let resolved = resolve_resource_metadata_url(resource_url, raw)?;
+            advertised = Some(resolved.clone());
+            vec![resolved]
         }
         None => protected_resource_wellknown_candidates(resource_url)?,
     };
+
     let mut last_error = String::from("no candidate URLs");
+    let mut try_fallback = false;
     for candidate in &candidates {
         match fetch_json::<ProtectedResourceMetadata>(http, candidate, policy).await {
-            Ok(meta) => {
-                if meta.authorization_servers.is_empty() {
-                    return Err(OAuthClientError::Discovery(format!(
-                        "protected resource metadata at {candidate} lists no authorization_servers"
-                    )));
-                }
-                // RFC 9728 §3.3: the `resource` in the document MUST be the
-                // resource the client is actually accessing. Skipping this
-                // check is what turns a hostile or hijacked metadata document
-                // into an account-takeover: it can name *any* authorization
-                // server, and a client that doesn't compare will happily go
-                // authorize against the attacker's and hand over the token it
-                // gets back. The `resource` parameter we send is taken from
-                // this document too, so an unchecked mismatch also requests a
-                // token audienced for something else entirely.
-                if !same_resource(&meta.resource, resource_url) {
-                    return Err(OAuthClientError::Discovery(format!(
-                        "protected resource metadata at {candidate} declares resource {:?}, \
-                         which is not the server being accessed ({resource_url}); refusing to \
-                         authorize against an authorization server chosen by a document that \
-                         is not about this resource",
-                        meta.resource,
-                    )));
-                }
-                // The document names where the user will be sent to authorize.
-                // A plaintext entry here is refused now, so the caller never
-                // gets a metadata document it might act on.
-                for issuer in &meta.authorization_servers {
-                    require_secure_url(issuer, "an advertised authorization server")?;
-                }
-                return Ok(meta);
+            Ok(meta) => return validate_protected_resource_metadata(meta, candidate, resource_url),
+            Err(FetchError::NotFound) if advertised.is_some() && fallback_on_404 => {
+                last_error = format!("{candidate}: HTTP 404 Not Found");
+                try_fallback = true;
             }
             Err(e) => last_error = format!("{candidate}: {e}"),
         }
     }
+
+    if try_fallback {
+        let fallbacks = protected_resource_wellknown_candidates(resource_url)?;
+        for candidate in &fallbacks {
+            if advertised.as_deref() == Some(candidate.as_str()) {
+                continue;
+            }
+            match fetch_json::<ProtectedResourceMetadata>(http, candidate, policy).await {
+                Ok(meta) => {
+                    return validate_protected_resource_metadata(meta, candidate, resource_url);
+                }
+                Err(e) => last_error = format!("{candidate}: {e}"),
+            }
+        }
+    }
+
     Err(OAuthClientError::Discovery(format!(
         "protected resource metadata unavailable ({last_error})"
     )))
+}
+
+fn resolve_resource_metadata_url(
+    resource_url: &str,
+    raw: &str,
+) -> Result<String, OAuthClientError> {
+    let base = Url::parse(resource_url)
+        .map_err(|e| OAuthClientError::Discovery(format!("invalid resource URL: {e}")))?;
+    let resolved = base
+        .join(raw)
+        .map_err(|_| OAuthClientError::Discovery("invalid resource_metadata URL".into()))?;
+    if !resolved.username().is_empty()
+        || resolved.password().is_some()
+        || resolved.fragment().is_some()
+    {
+        return Err(OAuthClientError::InsecureUrl {
+            what: "the challenge's resource_metadata URL".into(),
+            url: crate::network::sanitize_url_for_debug(resolved.as_str()),
+        });
+    }
+    let resolved_str = resolved.to_string();
+    if !same_origin(&resolved_str, resource_url) {
+        require_secure_url(&resolved_str, "the challenge's resource_metadata URL")?;
+    }
+    Ok(resolved_str)
+}
+
+fn validate_protected_resource_metadata(
+    meta: ProtectedResourceMetadata,
+    candidate: &str,
+    resource_url: &str,
+) -> Result<ProtectedResourceMetadata, OAuthClientError> {
+    if meta.authorization_servers.is_empty() {
+        return Err(OAuthClientError::Discovery(format!(
+            "protected resource metadata at {candidate} lists no authorization_servers"
+        )));
+    }
+    // RFC 9728 §3.3: the `resource` in the document MUST be the
+    // resource the client is actually accessing. Skipping this
+    // check is what turns a hostile or hijacked metadata document
+    // into an account-takeover: it can name *any* authorization
+    // server, and a client that doesn't compare will happily go
+    // authorize against the attacker's and hand over the token it
+    // gets back. The `resource` parameter we send is taken from
+    // this document too, so an unchecked mismatch also requests a
+    // token audienced for something else entirely.
+    if !same_resource(&meta.resource, resource_url) {
+        return Err(OAuthClientError::Discovery(format!(
+            "protected resource metadata at {candidate} declares resource {:?}, \
+             which is not the server being accessed ({resource_url}); refusing to \
+             authorize against an authorization server chosen by a document that \
+             is not about this resource",
+            meta.resource,
+        )));
+    }
+    // The document names where the user will be sent to authorize.
+    // A plaintext entry or query-bearing issuer is refused now, so the caller
+    // never gets a metadata document it might act on.
+    for issuer in &meta.authorization_servers {
+        require_issuer_url(issuer, "an advertised authorization server")?;
+    }
+    Ok(meta)
 }
 
 /// Refuse a URL the flow would carry credentials over unless it is HTTPS, or
@@ -220,6 +319,23 @@ pub(crate) fn require_secure_url(url: &str, what: &str) -> Result<(), OAuthClien
     }
 }
 
+/// Refuse an authorization server issuer identifier unless it passes
+/// [`require_secure_url`] and carries no query component (RFC 8414 §2:
+/// "no query or fragment components").
+pub(crate) fn require_issuer_url(url: &str, what: &str) -> Result<(), OAuthClientError> {
+    require_secure_url(url, what)?;
+    let parsed = Url::parse(url).map_err(|_| OAuthClientError::InsecureUrl {
+        what: what.to_owned(),
+        url: crate::network::sanitize_url_for_debug(url),
+    })?;
+    if parsed.query().is_some() {
+        return Err(OAuthClientError::Discovery(format!(
+            "{what} must not contain a query component"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `url`'s host is the loopback interface. `localhost` and anything
 /// under it are reserved for loopback by RFC 6761, alongside the literal
 /// addresses.
@@ -245,7 +361,7 @@ fn origin(u: &Url) -> (String, String, Option<u16>) {
 }
 
 /// Whether two URLs share an origin; an unparseable one shares nothing.
-fn same_origin(a: &str, b: &str) -> bool {
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
     matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if origin(&a) == origin(&b))
 }
 
@@ -449,34 +565,16 @@ pub(crate) async fn fetch_authorization_server(
     issuer: &str,
     policy: &crate::NetworkPolicy,
 ) -> Result<AuthorizationServerMetadata, OAuthClientError> {
-    // Before anything is fetched: an issuer we would talk to in the clear is
-    // refused outright, rather than after its metadata has been read and
-    // trusted.
-    require_secure_url(issuer, "the authorization server issuer")?;
+    // Before anything is fetched: an issuer we would talk to in the clear or
+    // one carrying a query string is refused outright, rather than after its
+    // metadata has been read and trusted.
+    require_issuer_url(issuer, "the authorization server issuer")?;
     let candidates = authorization_server_wellknown_candidates(issuer)?;
     let mut last_error = String::from("no candidate URLs");
     for candidate in &candidates {
         match fetch_json::<AuthorizationServerMetadata>(http, candidate, policy).await {
             Ok(meta) => {
-                // RFC 8414 §3.3 / OIDC Discovery §4.3: reject impersonation.
-                // Identical means identical: `https://as.example/` is not the
-                // issuer `https://as.example` asked for.
-                if meta.issuer != issuer {
-                    return Err(OAuthClientError::Discovery(format!(
-                        "authorization server metadata issuer mismatch: document says {}, expected {issuer}",
-                        meta.issuer
-                    )));
-                }
-                // An HTTPS issuer can still hand back plaintext endpoints, and
-                // those are where the credentials actually go — so each is
-                // checked on its own rather than inferred from the issuer.
-                if !meta.authorization_endpoint.is_empty() {
-                    require_secure_url(&meta.authorization_endpoint, "the authorization endpoint")?;
-                }
-                require_secure_url(&meta.token_endpoint, "the token endpoint")?;
-                if let Some(registration) = &meta.registration_endpoint {
-                    require_secure_url(registration, "the registration endpoint")?;
-                }
+                validate_authorization_server_metadata(issuer, &meta)?;
                 return Ok(meta);
             }
             Err(e) => last_error = format!("{candidate}: {e}"),
@@ -485,6 +583,33 @@ pub(crate) async fn fetch_authorization_server(
     Err(OAuthClientError::Discovery(format!(
         "authorization server metadata unavailable ({last_error})"
     )))
+}
+
+fn validate_authorization_server_metadata(
+    issuer: &str,
+    meta: &AuthorizationServerMetadata,
+) -> Result<(), OAuthClientError> {
+    // RFC 8414 §3.3 / OIDC Discovery §4.3: reject impersonation.
+    // Identical means identical: `https://as.example/` is not the
+    // issuer `https://as.example` asked for, and `https://as.example:443`
+    // is preserved verbatim.
+    if meta.issuer != issuer {
+        return Err(OAuthClientError::Discovery(format!(
+            "authorization server metadata issuer mismatch: document says {}, expected {issuer}",
+            meta.issuer
+        )));
+    }
+    // An HTTPS issuer can still hand back plaintext endpoints, and
+    // those are where the credentials actually go — so each is
+    // checked on its own rather than inferred from the issuer.
+    if !meta.authorization_endpoint.is_empty() {
+        require_secure_url(&meta.authorization_endpoint, "the authorization endpoint")?;
+    }
+    require_secure_url(&meta.token_endpoint, "the token endpoint")?;
+    if let Some(registration) = &meta.registration_endpoint {
+        require_secure_url(registration, "the registration endpoint")?;
+    }
+    Ok(())
 }
 
 /// The metadata endpoints for `issuer` in the MCP-mandated priority order.
@@ -519,18 +644,37 @@ fn authorization_server_wellknown_candidates(
     })
 }
 
+enum FetchError {
+    NotFound,
+    Other(String),
+}
+
+impl core::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("HTTP 404 Not Found"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 async fn fetch_json<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
     policy: &crate::NetworkPolicy,
-) -> Result<T, String> {
+) -> Result<T, FetchError> {
     let resp = policy
         .send(http, http.get(url).header("accept", "application/json"))
-        .await?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        .await
+        .map_err(FetchError::Other)?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(FetchError::NotFound);
     }
-    serde_json::from_slice(&policy.body(resp).await?).map_err(|e| e.to_string())
+    if !resp.status().is_success() {
+        return Err(FetchError::Other(format!("HTTP {}", resp.status())));
+    }
+    let body = policy.body(resp).await.map_err(FetchError::Other)?;
+    serde_json::from_slice(&body).map_err(|e| FetchError::Other(e.to_string()))
 }
 
 #[cfg(test)]
@@ -678,5 +822,159 @@ mod tests {
             c[0],
             "http://127.0.0.1:3456/.well-known/oauth-authorization-server"
         );
+    }
+
+    #[test]
+    fn explicit_default_port_443_issuer_is_preserved_verbatim() {
+        let issuer = "https://auth.example.com:443";
+        assert!(require_issuer_url(issuer, "the issuer").is_ok());
+        let candidates = authorization_server_wellknown_candidates(issuer).unwrap();
+        assert_eq!(
+            candidates,
+            vec![
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+                "https://auth.example.com/.well-known/openid-configuration",
+            ]
+        );
+        let matching: AuthorizationServerMetadata = serde_json::from_value(serde_json::json!({
+            "issuer": "https://auth.example.com:443",
+            "authorization_endpoint": "https://auth.example.com/authorize",
+            "token_endpoint": "https://auth.example.com/token",
+        }))
+        .unwrap();
+        assert!(validate_authorization_server_metadata(issuer, &matching).is_ok());
+
+        let stripped: AuthorizationServerMetadata = serde_json::from_value(serde_json::json!({
+            "issuer": "https://auth.example.com",
+            "authorization_endpoint": "https://auth.example.com/authorize",
+            "token_endpoint": "https://auth.example.com/token",
+        }))
+        .unwrap();
+        let err = validate_authorization_server_metadata(issuer, &stripped).unwrap_err();
+        assert!(err.to_string().contains("issuer mismatch"), "{err}");
+    }
+
+    #[test]
+    fn issuer_urls_reject_query_strings() {
+        for bad in [
+            "https://auth.example.com?tenant=1",
+            "https://auth.example.com/tenant?foo=bar",
+            "https://auth.example.com/tenant?",
+            "http://127.0.0.1:8080?x=1",
+        ] {
+            let err = require_issuer_url(bad, "the issuer").unwrap_err();
+            assert!(
+                matches!(err, OAuthClientError::Discovery(ref m) if m.contains("query")),
+                "{bad}: {err}"
+            );
+            assert!(
+                !err.to_string().contains("foo=bar"),
+                "query contents must not leak: {err}"
+            );
+        }
+        assert!(require_issuer_url("https://auth.example.com/tenant", "the issuer").is_ok());
+    }
+
+    #[test]
+    fn relative_resource_metadata_url_resolves_against_resource_url() {
+        assert_eq!(
+            resolve_resource_metadata_url(
+                "https://mcp.example.com/app/mcp",
+                "/.well-known/oauth-protected-resource",
+            )
+            .unwrap(),
+            "https://mcp.example.com/.well-known/oauth-protected-resource"
+        );
+        assert_eq!(
+            resolve_resource_metadata_url("https://mcp.example.com/app/mcp", "prm.json").unwrap(),
+            "https://mcp.example.com/app/prm.json"
+        );
+        // Cross-origin plaintext or scheme-switching relative URLs are still refused.
+        assert!(
+            resolve_resource_metadata_url(
+                "https://mcp.example.com/app/mcp",
+                "http://evil.example/prm",
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_resource_metadata_url("https://mcp.example.com/app/mcp", "javascript:alert(1)")
+                .is_err()
+        );
+        assert!(
+            resolve_resource_metadata_url(
+                "https://mcp.example.com/app/mcp",
+                "/.well-known/prm#frag",
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_404_fallback_uses_wellknown_but_never_overrides_resource_mismatch() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let doc_base = base.clone();
+        let app = Router::new()
+            .route("/missing-prm", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/wrong-resource-prm",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "resource": "https://other.example/mcp",
+                        "authorization_servers": ["https://as.other.example"],
+                    }))
+                }),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(move || {
+                    let b = doc_base.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "resource": format!("{b}/mcp"),
+                            "authorization_servers": [b],
+                        }))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let http = crate::NetworkPolicy::default().policy_client().unwrap();
+        let resource = format!("{base}/mcp");
+
+        // Relative URL returning 404 fails when fallback is disabled.
+        assert!(
+            discover_protected_resource_with_fallback(
+                &http,
+                &resource,
+                Some("/missing-prm"),
+                false
+            )
+            .await
+            .is_err()
+        );
+        // Same 404 falls back to well-known when enabled.
+        let meta =
+            discover_protected_resource_with_fallback(&http, &resource, Some("/missing-prm"), true)
+                .await
+                .expect("404 fallback should find well-known metadata");
+        assert_eq!(meta.resource, resource);
+
+        // A fetched document with mismatched `resource` is STILL hard-rejected even with fallback enabled.
+        let err = discover_protected_resource_with_fallback(
+            &http,
+            &resource,
+            Some("/wrong-resource-prm"),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not the server being accessed"),
+            "{err}"
+        );
+        server.abort();
     }
 }

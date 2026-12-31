@@ -14,8 +14,11 @@ categories = ["authentication", "network-programming"]
 
 [features]
 default = ["jwt", "resource-server"]
-# Resource-server HTTP authenticator (`ResourceServer`, `turbomcp-service`).
-resource-server = ["dep:turbomcp-service", "dep:tracing"]
+# Constant-time static bearer token / API-key validator (`StaticTokenValidator`).
+static-token = ["dep:sha2", "dep:subtle"]
+# Resource-server HTTP authenticators (`ResourceServer`,
+# `StaticBearerAuthenticator`, `turbomcp-service`).
+resource-server = ["static-token", "dep:turbomcp-service", "dep:tracing"]
 # JWT access tokens: `JwtValidator`, `IssuerValidators`, JWKS sources. On by
 # default; off, `ResourceServer` takes any `BearerValidator` (introspection,
 # your own) without the JWT dependency tree.

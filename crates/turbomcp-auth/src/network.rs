@@ -14,6 +14,36 @@ pub(crate) fn form_urlencode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
+/// Format a URL for `Debug` output with userinfo, query string, and fragment
+/// stripped so embedded credentials or tokens (`?token=secret`, `user:pass@`)
+/// never leak into logs.
+#[cfg(any(feature = "oauth-client", feature = "introspection"))]
+pub(crate) fn sanitize_url_for_debug(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => "<invalid-url>".to_owned(),
+    }
+}
+
+/// Well-known cloud instance-metadata hostnames blocked when `public_only` is
+/// enabled, before any DNS query is issued.
+const CLOUD_METADATA_HOSTS: &[&str] = &[
+    "metadata",
+    "metadata.google.internal",
+    "metadata.azure.internal",
+];
+
+fn is_cloud_metadata_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    CLOUD_METADATA_HOSTS.contains(&normalized.as_str())
+}
+
 /// An HTTP client bound to the [`NetworkPolicy`] it was built under.
 ///
 /// Construct via [`NetworkPolicy::policy_client`] or
@@ -145,11 +175,14 @@ impl NetworkPolicy {
         self
     }
 
-    /// Whether this policy will connect to `ip`.
+    /// Whether this policy permits connecting to `ip`.
     ///
-    /// Both the URL check and the DNS resolver route through here, so a literal
-    /// address and the same address arrived at by name are judged identically.
-    fn permits(&self, ip: IpAddr) -> bool {
+    /// Performs no I/O: custom HTTP clients (such as `hyper` or `ureq`) can
+    /// call this on every resolved address before opening a socket, getting
+    /// the same IPv4/IPv6/NAT64/mapped-IPv4 and [`allow_ranges`](Self::allow_ranges)
+    /// evaluation that SDK-built clients enforce.
+    #[must_use]
+    pub fn permits_ip(&self, ip: IpAddr) -> bool {
         if !self.public_only {
             return true;
         }
@@ -253,6 +286,12 @@ impl NetworkPolicy {
     pub async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         let host = host.trim_matches(['[', ']']);
         let name = host.trim_end_matches('.').to_ascii_lowercase();
+        if self.public_only && is_cloud_metadata_host(&name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cloud metadata hostnames are refused by this network policy",
+            ));
+        }
         let addresses: Vec<SocketAddr> = if let Ok(ip) = name.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else if name == "localhost" || name.ends_with(".localhost") {
@@ -261,7 +300,7 @@ impl NetworkPolicy {
             // and fall back to IPv6 loopback when a policy allows `::1` alone.
             let v4 = SocketAddr::from(([127, 0, 0, 1], port));
             let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
-            if self.permits(v4.ip()) || !self.permits(v6.ip()) {
+            if self.permits_ip(v4.ip()) || !self.permits_ip(v6.ip()) {
                 vec![v4]
             } else {
                 vec![v6]
@@ -272,7 +311,7 @@ impl NetworkPolicy {
         // Every answer must pass: a reply mixing a public address with a
         // private one is the shape a rebinding attack takes, and the
         // connector is free to pick either.
-        if addresses.is_empty() || !addresses.iter().all(|a| self.permits(a.ip())) {
+        if addresses.is_empty() || !addresses.iter().all(|a| self.permits_ip(a.ip())) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "DNS returned an address this network policy refuses",
@@ -305,14 +344,20 @@ impl NetworkPolicy {
                     .into(),
             );
         }
+        if self.public_only && is_cloud_metadata_host(host) {
+            return Err(
+                "endpoint host is a cloud metadata service refused by public_only NetworkPolicy"
+                    .into(),
+            );
+        }
         // A name is only checkable once resolved (the resolver does that), with
         // the exception of the loopback names, which resolve nowhere else.
         // Match `resolve()`'s behavior when only IPv6 loopback (`::1`) is allowed.
         let allowed = match ip {
-            Some(ip) => self.permits(ip),
+            Some(ip) => self.permits_ip(ip),
             None if local => {
-                self.permits(IpAddr::from([127, 0, 0, 1]))
-                    || self.permits(IpAddr::V6(Ipv6Addr::LOCALHOST))
+                self.permits_ip(IpAddr::from([127, 0, 0, 1]))
+                    || self.permits_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
             }
             None => true,
         };
@@ -746,5 +791,57 @@ mod tests {
         );
         served.abort();
         proxy_task.abort();
+    }
+
+    #[test]
+    fn permits_ip_evaluates_public_private_mapped_and_allowed_ranges() {
+        let strict = NetworkPolicy::public_only();
+        assert!(strict.permits_ip("93.184.216.34".parse().unwrap()));
+        assert!(strict.permits_ip("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()));
+        assert!(!strict.permits_ip("127.0.0.1".parse().unwrap()));
+        assert!(!strict.permits_ip("10.0.0.1".parse().unwrap()));
+        assert!(!strict.permits_ip("169.254.169.254".parse().unwrap()));
+        assert!(!strict.permits_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!strict.permits_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));
+        assert!(!strict.permits_ip("::1".parse().unwrap()));
+
+        let open = NetworkPolicy::default();
+        assert!(open.permits_ip("127.0.0.1".parse().unwrap()));
+        assert!(open.permits_ip("169.254.169.254".parse().unwrap()));
+
+        let allowed = strict.with_allowed_ranges(["10.42.0.0/16".parse().unwrap()]);
+        assert!(allowed.permits_ip("10.42.1.2".parse().unwrap()));
+        assert!(allowed.permits_ip("::ffff:10.42.1.2".parse().unwrap()));
+        assert!(!allowed.permits_ip("10.43.1.2".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn cloud_metadata_hostnames_are_blocked_when_public_only() {
+        let strict = NetworkPolicy::public_only();
+        let open = NetworkPolicy::default();
+        for host in [
+            "metadata",
+            "metadata.",
+            "METADATA",
+            "metadata.google.internal",
+            "metadata.google.internal.",
+            "Metadata.Google.Internal",
+            "metadata.azure.internal",
+            "metadata.azure.internal.",
+        ] {
+            let url = format!("https://{host}/computeMetadata/v1/");
+            assert!(
+                strict.validate_url(&url).is_err(),
+                "public_only must reject {url}"
+            );
+            assert!(
+                strict.resolve(host, 443).await.is_err(),
+                "public_only resolve must reject {host}"
+            );
+            assert!(
+                open.validate_url(&url).is_ok(),
+                "default policy allows non-public operator hosts like {url}"
+            );
+        }
     }
 }

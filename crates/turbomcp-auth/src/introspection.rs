@@ -180,7 +180,10 @@ pub struct IntrospectionValidator {
 impl core::fmt::Debug for IntrospectionValidator {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("IntrospectionValidator")
-            .field("endpoint", &self.endpoint)
+            .field(
+                "endpoint",
+                &crate::network::sanitize_url_for_debug(&self.endpoint),
+            )
             .field("auth", &self.auth)
             .field("audiences", &self.audiences)
             .field("issuers", &self.issuers)
@@ -502,16 +505,15 @@ impl IntrospectionValidator {
             let malformed = || AuthError::InvalidToken(format!("malformed `{name}` claim"));
             match claims.get(name) {
                 None | Some(Value::Null) => Ok(None),
+                Some(value) if !round_up => crate::numeric_date_floor(value)
+                    .map(Some)
+                    .ok_or_else(malformed),
                 Some(Value::Number(n)) => match n.as_u64() {
                     Some(seconds) => Ok(Some(seconds)),
                     None => {
                         let seconds = n.as_f64().filter(|s| s.is_finite() && *s >= 0.0);
                         let seconds = seconds.ok_or_else(malformed)?;
-                        let whole = if round_up {
-                            seconds.ceil()
-                        } else {
-                            seconds.floor()
-                        };
+                        let whole = seconds.ceil();
                         // Past `u64::MAX` seconds is as good as never.
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         Ok(Some(whole.min(u64::MAX as f64) as u64))
@@ -592,4 +594,24 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_sanitizes_endpoint_url() {
+        let validator = IntrospectionValidator::new(
+            "https://user:topsecret@auth.example.com/introspect?token=secret-query#frag",
+            "https://mcp.example.com",
+            ClientAuth::basic("rs", "basic-secret"),
+        );
+        let dbg = format!("{validator:?}");
+        assert!(!dbg.contains("topsecret"), "{dbg}");
+        assert!(!dbg.contains("secret-query"), "{dbg}");
+        assert!(!dbg.contains("basic-secret"), "{dbg}");
+        assert!(!dbg.contains("#frag"), "{dbg}");
+        assert!(dbg.contains("https://auth.example.com/introspect"), "{dbg}");
+    }
 }

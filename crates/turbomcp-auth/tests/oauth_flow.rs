@@ -1466,3 +1466,302 @@ async fn private_key_jwt_authenticates_code_exchange_and_refresh() {
         assert!(form["client_assertion"].contains('.'));
     }
 }
+
+/// Cross-origin `authorization_endpoint` requires RFC 9207 `iss` even when
+/// `authorization_response_iss_parameter_supported` is omitted, unless the
+/// caller explicitly opts out via `with_allow_missing_response_issuer(true)`.
+/// The opt-out never relaxes an advertised `iss` or a mismatched `iss`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_origin_authorization_endpoint_requires_iss_unless_opted_out() {
+    // Separate listener on another port -> distinct origin for `/authorize`.
+    let authz_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authz_base = format!("http://{}", authz_listener.local_addr().unwrap());
+    let authz_app = axum::Router::new().route(
+        "/authorize",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let redirect_uri = params["redirect_uri"].clone();
+            let req_state = params["state"].clone();
+            // Intentionally omit `iss` unless test adds one later.
+            Redirect::to(&format!("{redirect_uri}?code=code-1&state={req_state}"))
+        }),
+    );
+    let authz_task =
+        tokio::spawn(async move { axum::serve(authz_listener, authz_app).await.unwrap() });
+
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let engine = engine(&base);
+    let mut discovered = engine.discover(None).await.unwrap();
+    // Point authorization_endpoint at the separate origin and drop `iss` advertisement.
+    discovered.server.authorization_endpoint = format!("{authz_base}/authorize");
+    discovered
+        .server
+        .authorization_response_iss_parameter_supported = Some(false);
+    let credentials = engine.credentials(&discovered).await.unwrap();
+
+    // 1. Default client refuses callback without `iss` on cross-origin flow.
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    assert!(callback.iss.is_none());
+    let err = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("different origin") && err.to_string().contains("iss"),
+        "{err}"
+    );
+    assert!(state.lock().unwrap().token_forms.is_empty());
+
+    // 2. Callback with matching `iss` succeeds on default client.
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let mut callback = browser(&pending.authorize_url).await;
+    // Register code on mock AS since `/authorize` ran on the cross-origin server.
+    let challenge = url::Url::parse(&pending.authorize_url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .unwrap()
+        .1
+        .into_owned();
+    state
+        .lock()
+        .unwrap()
+        .codes
+        .insert("code-1".into(), challenge);
+    callback.iss = Some(base.clone());
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .expect("matching iss succeeds");
+    assert_eq!(tokens.access_token.as_str(), "access-1");
+
+    // 3. Opting into `with_allow_missing_response_issuer(true)` allows missing
+    // `iss` when unadvertised, but STILL rejects mismatched `iss` and advertised missing `iss`.
+    let relaxed = engine.with_allow_missing_response_issuer(true);
+    let pending = relaxed.begin(&discovered, &credentials, &[]).unwrap();
+    let callback_no_iss = browser(&pending.authorize_url).await;
+    let challenge = url::Url::parse(&pending.authorize_url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .unwrap()
+        .1
+        .into_owned();
+    state
+        .lock()
+        .unwrap()
+        .codes
+        .insert("code-1".into(), challenge);
+    relaxed
+        .complete(&discovered, &credentials, pending, &callback_no_iss)
+        .await
+        .expect("opt-out permits missing unadvertised iss");
+
+    // Mismatched `iss` is STILL rejected even with opt-out.
+    let pending = relaxed.begin(&discovered, &credentials, &[]).unwrap();
+    let mut bad_iss_cb = browser(&pending.authorize_url).await;
+    bad_iss_cb.iss = Some("https://attacker.example".into());
+    let err = relaxed
+        .complete(&discovered, &credentials, pending, &bad_iss_cb)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        turbomcp_auth::client::OAuthClientError::IssuerMismatch { .. }
+    ));
+
+    // Advertised `iss` is STILL required even with opt-out.
+    discovered
+        .server
+        .authorization_response_iss_parameter_supported = Some(true);
+    let pending = relaxed.begin(&discovered, &credentials, &[]).unwrap();
+    let missing_cb = browser(&pending.authorize_url).await;
+    let err = relaxed
+        .complete(&discovered, &credentials, pending, &missing_cb)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("omitted"), "{err}");
+
+    authz_task.abort();
+}
+
+/// `PendingAuthorization` binds `expected_token_endpoint`, `expected_client_id`,
+/// and per-round `redirect_uri` so code exchange cannot be diverted to another
+/// token endpoint or client, and ephemeral step-up loopback redirects send the
+/// exact `redirect_uri` used in that round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_authorization_binds_token_endpoint_client_id_and_redirect_uri() {
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let engine = engine(&base);
+    let discovered = engine.discover(None).await.unwrap();
+    let credentials = engine.credentials(&discovered).await.unwrap();
+
+    // 1. Tampered `token_endpoint` between begin() and complete() is refused.
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let mut diverted = discovered.clone();
+    diverted.server.token_endpoint = format!("{base}/evil-token");
+    let err = engine
+        .complete(&diverted, &credentials, pending, &callback)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("different token endpoint"),
+        "{err}"
+    );
+    assert!(state.lock().unwrap().token_forms.is_empty());
+
+    // 2. Changed `client_id` between begin() and complete() is refused.
+    let pending = engine.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let other_creds = turbomcp_auth::client::ClientCredentials::public("other-client");
+    let err = engine
+        .complete(&discovered, &other_creds, pending, &callback)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("different client"), "{err}");
+    assert!(state.lock().unwrap().token_forms.is_empty());
+
+    // 3. Per-round `begin_with_redirect_uri` records and sends that exact URI.
+    let step_up_redirect = "http://127.0.0.1:28888/step-up";
+    let pending = engine
+        .begin_with_redirect_uri(
+            &discovered,
+            &credentials,
+            &["files:write".into()],
+            step_up_redirect,
+        )
+        .unwrap();
+    assert_eq!(pending.redirect_uri(), step_up_redirect);
+    let callback = browser(&pending.authorize_url).await;
+    let tokens = engine
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .expect("per-round redirect_uri succeeds");
+    assert_eq!(tokens.access_token.as_str(), "access-1");
+    let s = state.lock().unwrap();
+    assert_eq!(
+        s.authorize_queries.last().unwrap()["redirect_uri"],
+        step_up_redirect
+    );
+    assert_eq!(
+        s.token_forms.last().unwrap()["redirect_uri"],
+        step_up_redirect
+    );
+}
+
+/// `OAuthClient::with_expected_issuer` filters `authorization_servers` before
+/// probing metadata, rejects absent expected issuers with `IssuerChanged`, and
+/// guards `credentials`/`begin`/`complete`/`refresh`/`stored_tokens`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_expected_issuer_pins_discovery_and_every_flow_step() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let untrusted_hits = Arc::new(AtomicUsize::new(0));
+    let untrusted_counter = Arc::clone(&untrusted_hits);
+    let untrusted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let untrusted_base = format!("http://{}", untrusted_listener.local_addr().unwrap());
+    let untrusted_app = axum::Router::new().fallback(move || {
+        let counter = Arc::clone(&untrusted_counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NOT_FOUND
+        }
+    });
+    let untrusted_task = tokio::spawn(async move {
+        axum::serve(untrusted_listener, untrusted_app)
+            .await
+            .unwrap()
+    });
+
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    // Advertise untrusted AS FIRST, honest AS SECOND.
+    state.lock().unwrap().authorization_servers_override =
+        Some(vec![untrusted_base.clone(), base.clone()]);
+
+    // Pinned to `base`: skips `untrusted_base` without probing it!
+    let pinned = engine(&base).with_expected_issuer(&base);
+    let discovered = pinned.discover(None).await.expect("discovered pinned AS");
+    assert_eq!(discovered.server.issuer, base);
+    assert_eq!(
+        untrusted_hits.load(Ordering::SeqCst),
+        0,
+        "untrusted AS must never be probed when expected_issuer is pinned"
+    );
+
+    // Pinned to an absent issuer: fails with IssuerChanged without probing untrusted AS.
+    let wrong_pin = engine(&base).with_expected_issuer("https://expected.example");
+    let err = wrong_pin.discover(None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            turbomcp_auth::client::OAuthClientError::IssuerChanged { .. }
+        ),
+        "{err}"
+    );
+    assert_eq!(untrusted_hits.load(Ordering::SeqCst), 0);
+
+    // Every downstream method refuses a `Discovered` from another issuer.
+    let credentials = pinned.credentials(&discovered).await.unwrap();
+    let pending = pinned.begin(&discovered, &credentials, &[]).unwrap();
+    let callback = browser(&pending.authorize_url).await;
+    let tokens = pinned
+        .complete(&discovered, &credentials, pending, &callback)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        wrong_pin.credentials(&discovered).await,
+        Err(turbomcp_auth::client::OAuthClientError::IssuerChanged { .. })
+    ));
+    assert!(matches!(
+        wrong_pin.begin(&discovered, &credentials, &[]),
+        Err(turbomcp_auth::client::OAuthClientError::IssuerChanged { .. })
+    ));
+    let pending2 = pinned.begin(&discovered, &credentials, &[]).unwrap();
+    assert!(matches!(
+        wrong_pin
+            .complete(&discovered, &credentials, pending2, &callback)
+            .await,
+        Err(turbomcp_auth::client::OAuthClientError::IssuerChanged { .. })
+    ));
+    assert!(matches!(
+        wrong_pin.refresh(&discovered, &credentials, &tokens).await,
+        Err(turbomcp_auth::client::OAuthClientError::IssuerChanged { .. })
+    ));
+    assert!(matches!(
+        wrong_pin.stored_tokens(&discovered).await,
+        Err(turbomcp_auth::client::OAuthClientError::IssuerChanged { .. })
+    ));
+
+    untrusted_task.abort();
+}
+
+/// Empty or whitespace-only `client_id` is refused in `begin`, `complete`, and
+/// `refresh`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_client_id_is_rejected_in_oauth_flow() {
+    let state = Shared::default();
+    let base = spawn_mock(Arc::clone(&state)).await;
+    let engine = engine(&base);
+    let discovered = engine.discover(None).await.unwrap();
+    let bad_creds = turbomcp_auth::client::ClientCredentials::public("   ");
+    assert!(matches!(
+        engine.begin(&discovered, &bad_creds, &[]),
+        Err(turbomcp_auth::client::OAuthClientError::Registration(_))
+    ));
+    let fake_tokens: turbomcp_auth::client::TokenSet = serde_json::from_value(json!({
+        "access_token": "at",
+        "refresh_token": "rt",
+        "expires_at_epoch_secs": null,
+        "scopes": [],
+    }))
+    .unwrap();
+    assert!(matches!(
+        engine.refresh(&discovered, &bad_creds, &fake_tokens).await,
+        Err(turbomcp_auth::client::OAuthClientError::Registration(_))
+    ));
+}

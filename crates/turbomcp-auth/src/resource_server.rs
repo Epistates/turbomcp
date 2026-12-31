@@ -250,7 +250,7 @@ impl<V: BearerValidator> HttpAuthenticator for ResourceServer<V> {
 /// scheme is matched case-insensitively (RFC 7235 / RFC 6750). A header with
 /// no token is malformed; a token with whitespace or a control character
 /// inside it is an invalid token, refused before it reaches the validator.
-fn bearer_token(authorization: Option<&str>) -> Result<&str, AuthError> {
+pub(crate) fn bearer_token(authorization: Option<&str>) -> Result<&str, AuthError> {
     let header = authorization.ok_or(AuthError::MissingToken)?;
     let (scheme, rest) = header
         .split_once([' ', '\t'])
@@ -273,7 +273,10 @@ fn bearer_token(authorization: Option<&str>) -> Result<&str, AuthError> {
 /// Build a `Bearer <k>="<v>", …` header value. Values are quoted and stripped
 /// of ASCII control characters (including CR/LF) so no value can inject headers
 /// or break HTTP serialization.
-fn www_authenticate(params: &[(&str, &str)]) -> String {
+pub(crate) fn www_authenticate(params: &[(&str, &str)]) -> String {
+    if params.is_empty() {
+        return "Bearer".to_owned();
+    }
     // Quoted-string escaping (RFC 9110 §5.6.4): a `"` or `\\` in a value
     // would otherwise end it early, and control characters (CR/LF/NUL) would
     // make the header value unserializable or smuggle another header.
@@ -308,7 +311,7 @@ fn www_authenticate(params: &[(&str, &str)]) -> String {
 }
 
 /// Whether an `Authorization` value is Bearer's (however malformed).
-fn names_bearer(header: &str) -> bool {
+pub(crate) fn names_bearer(header: &str) -> bool {
     header
         .split_whitespace()
         .next()
