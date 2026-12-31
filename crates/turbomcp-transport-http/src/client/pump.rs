@@ -702,9 +702,13 @@ async fn pump_sse(
                     break;
                 }
             };
-            // Always update `cursor`, including clearing it to `None` when the
-            // server sends an empty `id:` or bare `id` (WHATWG §9.2.6).
-            cursor = event.id;
+            // Update `cursor` only when this block carried an `id:` field —
+            // clearing it to `None` on empty `id:` / bare `id` (WHATWG §9.2.6),
+            // while preserving the existing resume cursor across `retry:`-only
+            // control/polling events on resumed streams.
+            if event.id_set {
+                cursor = event.id;
+            }
             if let Some(delay) = event.retry {
                 retry = delay.max(MIN_SSE_RETRY);
             }
@@ -1036,7 +1040,9 @@ pub(super) async fn listen(shared: Arc<Shared>) {
                         refusals = 0;
                     }
                     // Always update `last_event_id` (clears on empty `id:` / bare `id`).
-                    last_event_id = event.id;
+                    if event.id_set {
+                        last_event_id = event.id;
+                    }
                     if let Some(server_retry) = event.retry {
                         retry = server_retry.max(MIN_SSE_RETRY);
                     }

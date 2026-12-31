@@ -62,6 +62,12 @@ async fn handle_post(State(ep): State<Arc<Endpoint>>, body: String) -> Response 
 
     let result = match method.as_str() {
         "server/discover" => discover_result(),
+        "initialize" => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "http-failures", "version": "1.0.0" },
+        }),
+        "notifications/initialized" => return (StatusCode::ACCEPTED, session).into_response(),
         "tools/list" => match ep.behavior {
             OnList::ServerError => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, session, "upstream down")
@@ -238,12 +244,22 @@ async fn primer_and_keep_alive_events_do_not_disturb_the_response() {
     assert!(tools.tools.is_empty());
 }
 
-/// Dropping the client terminates its session with the spec's explicit
+/// Dropping a stateful client terminates its session with the spec's explicit
 /// `DELETE`, carrying the session id the server issued. Without it a
 /// long-running server accumulates a session per client that ever connected.
+/// On stateless `2026-07-28`, even an unsolicited `Mcp-Session-Id` header is
+/// ignored and never triggers `DELETE`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_client_deletes_its_session() {
-    let (client, ep) = connect(OnList::Json).await;
+    let (url, ep) = spawn(OnList::Json).await;
+    let client = connect_http(
+        ClientBuilder::new("http-failures", "1.0.0")
+            .with_connect_mode(ConnectMode::Stateful)
+            .with_timeout(Duration::from_secs(30)),
+        url,
+    )
+    .await
+    .expect("stateful handshake succeeds");
     client.list_tools().await.expect("list");
     drop(client);
 
@@ -257,11 +273,22 @@ async fn dropping_the_client_deletes_its_session() {
     assert_eq!(
         ep.deletes.load(Ordering::SeqCst),
         1,
-        "a dropped client must terminate its session exactly once"
+        "a dropped stateful client must terminate its session exactly once"
     );
     assert_eq!(
         ep.deleted_session.lock().unwrap().as_deref(),
         Some(SESSION),
         "the DELETE must name the session the server issued"
+    );
+
+    // Stateless `2026-07-28`: unsolicited `Mcp-Session-Id` must NOT trigger DELETE.
+    let (stateless_client, stateless_ep) = connect(OnList::Json).await;
+    stateless_client.list_tools().await.expect("stateless list");
+    drop(stateless_client);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        stateless_ep.deletes.load(Ordering::SeqCst),
+        0,
+        "a stateless 2026-07-28 client must never send DELETE for an unsolicited session id"
     );
 }

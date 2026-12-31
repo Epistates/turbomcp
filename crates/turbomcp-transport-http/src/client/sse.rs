@@ -32,6 +32,11 @@ pub(super) struct SseEvent {
     /// Current stream `last event ID` after processing this block: `Some(id)`
     /// when non-empty, `None` when unset or explicitly cleared (`id:` / `id`).
     pub(super) id: Option<String>,
+    /// Whether this block explicitly carried a valid `id:` field (including
+    /// empty `id:` / bare `id`, which clears the cursor). Blocks without an
+    /// `id:` field (such as a `retry:`-only polling event on a resumed stream)
+    /// leave the caller's existing resume cursor intact.
+    pub(super) id_set: bool,
     /// Reconnection delay if a valid `retry:` field appeared in this block.
     pub(super) retry: Option<Duration>,
 }
@@ -77,6 +82,7 @@ pub(super) struct SseDecoder {
     data_buf: String,
     has_data: bool,
     last_event_id: Option<String>,
+    block_set_id: bool,
     pending_retry: Option<Duration>,
     block_has_control: bool,
     queue: VecDeque<SseEvent>,
@@ -97,6 +103,7 @@ impl SseDecoder {
             data_buf: String::new(),
             has_data: false,
             last_event_id: None,
+            block_set_id: false,
             pending_retry: None,
             block_has_control: false,
             queue: VecDeque::new(),
@@ -156,6 +163,7 @@ impl SseDecoder {
         self.data_buf.clear();
         self.has_data = false;
         self.pending_retry = None;
+        self.block_set_id = false;
         self.block_has_control = false;
     }
 
@@ -220,6 +228,7 @@ impl SseDecoder {
                     // otherwise update last event ID (empty clears it).
                     if !value.contains('\0') {
                         self.last_event_id = (!value.is_empty()).then(|| value.to_owned());
+                        self.block_set_id = true;
                         self.block_has_control = true;
                     }
                 }
@@ -242,6 +251,7 @@ impl SseDecoder {
 
     fn dispatch_block(&mut self) {
         let retry = self.pending_retry.take();
+        let id_set = std::mem::take(&mut self.block_set_id);
         let has_control = std::mem::take(&mut self.block_has_control);
         let has_data = std::mem::take(&mut self.has_data);
         let event_type = std::mem::take(&mut self.event_type);
@@ -260,6 +270,7 @@ impl SseDecoder {
                 event,
                 data: Some(data),
                 id: self.last_event_id.clone(),
+                id_set,
                 retry,
             });
         } else {
@@ -269,6 +280,7 @@ impl SseDecoder {
                     event: String::new(),
                     data: None,
                     id: self.last_event_id.clone(),
+                    id_set,
                     retry,
                 });
             }
