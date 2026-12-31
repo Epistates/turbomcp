@@ -1,9 +1,14 @@
 //! Wire types for `io.modelcontextprotocol/skills` (base revision
 //! `2026-07-28`).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use thiserror::Error;
 
+use crate::catalog::digest_of;
+use crate::frontmatter::FrontmatterError;
 use turbomcp_protocol::v2026_07_28::types::Resource;
 
 /// The stable extension identifier.
@@ -30,6 +35,202 @@ pub enum CacheScope {
     Public,
 }
 
+/// Why a retrieved file does not match a skill's manifest or frontmatter.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum VerifyError {
+    /// The URI is not in the entry's complete manifest.
+    #[error("{uri} is not in the skill's manifest")]
+    NotInManifest {
+        /// URI that was not present in the manifest.
+        uri: String,
+    },
+    /// The entry is dynamic and carries no digests to verify against.
+    #[error("the skill's manifest is dynamic; no digest can be verified")]
+    DynamicManifest,
+    /// The retrieved bytes differ in length.
+    #[error("{uri} is {actual} bytes, but the manifest says {expected}")]
+    Size {
+        /// URI whose size differed.
+        uri: String,
+        /// Manifest-declared size.
+        expected: u64,
+        /// Retrieved size.
+        actual: u64,
+    },
+    /// The retrieved bytes differ in digest.
+    #[error("{uri} digest is {actual}, but the manifest says {expected}")]
+    Digest {
+        /// URI whose digest differed.
+        uri: String,
+        /// Manifest-declared digest.
+        expected: String,
+        /// Digest of the retrieved bytes.
+        actual: String,
+    },
+    /// The `SKILL.md` frontmatter does not match the entry.
+    #[error("SKILL.md frontmatter does not match the entry: {0}")]
+    Frontmatter(#[from] FrontmatterError),
+    /// The entry and the retrieved frontmatter are both valid but differ.
+    #[error("SKILL.md frontmatter differs from the entry")]
+    FrontmatterMismatch,
+}
+
+/// Why a wire [`Skill`] entry fails structural validation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum SkillValidationError {
+    /// The skill URI is malformed, unsafe, or does not end in `/SKILL.md`.
+    #[error("invalid skill URI `{0}`")]
+    InvalidUri(String),
+    /// A required frontmatter string field is missing or blank.
+    #[error("skill `{uri}` frontmatter requires a non-empty string `{field}`")]
+    MissingField {
+        /// Skill URI.
+        uri: String,
+        /// Missing or blank field name.
+        field: &'static str,
+    },
+    /// The skill `name` violates Agent Skills naming rules (1–64 lowercase
+    /// letters/digits with single internal hyphens).
+    #[error("skill `{uri}` has invalid Agent Skills name `{name}`")]
+    InvalidName {
+        /// Skill URI.
+        uri: String,
+        /// Rejected name.
+        name: String,
+    },
+    /// The skill URI's final directory segment does not match `frontmatter.name`.
+    #[error("skill `{uri}` has frontmatter name `{name}`, but its URI names `{segment}`")]
+    NameMismatch {
+        /// Skill URI.
+        uri: String,
+        /// Frontmatter name.
+        name: String,
+        /// Percent-decoded parent URI segment.
+        segment: String,
+    },
+    /// A manifest entry is invalid, duplicated, outside the skill, or missing `SKILL.md`.
+    #[error("skill `{uri}` has an invalid manifest: {reason}")]
+    InvalidManifest {
+        /// Skill URI.
+        uri: String,
+        /// Why validation failed.
+        reason: String,
+    },
+}
+
+/// Validate an Agent Skills name: 1–64 Unicode scalar values consisting of
+/// lowercase (or caseless) letters, ASCII digits, and single internal hyphens
+/// (no leading, trailing, or consecutive hyphens).
+#[must_use]
+pub fn is_valid_skill_name(name: &str) -> bool {
+    let count = name.chars().count();
+    if !(1..=64).contains(&count) {
+        return false;
+    }
+    if name.starts_with('-') || name.ends_with('-') || name.contains("--") {
+        return false;
+    }
+    name.chars().all(|c| {
+        c == '-'
+            || c.is_ascii_digit()
+            || (c.is_alphabetic() && c.to_lowercase().eq(std::iter::once(c)))
+    })
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// RFC 3986 percent-encode one path segment, keeping unreserved characters
+/// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) unencoded.
+pub(crate) fn percent_encode_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Percent-decode one URI path segment into raw bytes, returning `None` on
+/// malformed `%` escape sequences.
+pub(crate) fn percent_decode_segment_bytes(segment: &str) -> Option<Vec<u8>> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Percent-decode one URI path segment as UTF-8.
+pub(crate) fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = percent_decode_segment_bytes(segment)?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Reject control/whitespace characters, malformed percent-escapes, encoded
+/// path separators or NUL bytes, and raw or percent-encoded dot segments
+/// (`.` / `..`).
+pub(crate) fn is_safe_uri(uri: &str) -> bool {
+    if uri.is_empty() || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rest = path
+        .split_once("://")
+        .map_or(path, |(_, remainder)| remainder);
+    if rest.is_empty() {
+        return false;
+    }
+    for segment in rest.split('/') {
+        let Some(decoded) = percent_decode_segment_bytes(segment) else {
+            return false;
+        };
+        if decoded == b"."
+            || decoded == b".."
+            || decoded
+                .iter()
+                .any(|&b| b == 0 || b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_sha256_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// One file in a skill's manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillResource {
@@ -39,6 +240,33 @@ pub struct SkillResource {
     pub digest: String,
     /// Length of the file's raw bytes.
     pub size: u64,
+}
+
+impl SkillResource {
+    /// Verify `bytes` against this manifest entry's declared size and SHA-256
+    /// digest.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::Size`] or [`VerifyError::Digest`] on mismatch.
+    pub fn verify(&self, bytes: &[u8]) -> Result<(), VerifyError> {
+        let actual_size = bytes.len() as u64;
+        if self.size != actual_size {
+            return Err(VerifyError::Size {
+                uri: self.uri.clone(),
+                expected: self.size,
+                actual: actual_size,
+            });
+        }
+        let actual_digest = digest_of(bytes);
+        if self.digest != actual_digest {
+            return Err(VerifyError::Digest {
+                uri: self.uri.clone(),
+                expected: self.digest.clone(),
+                actual: actual_digest,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// A skill's file manifest, or the spec's `"dynamic"` marker.
@@ -138,60 +366,183 @@ impl Skill {
     pub fn description(&self) -> Option<&str> {
         self.frontmatter.get("description").and_then(Value::as_str)
     }
+
+    /// Validate this skill entry's URI, required frontmatter fields, Agent
+    /// Skills naming rules, URI-to-name match, and manifest integrity.
+    ///
+    /// # Errors
+    /// Returns [`SkillValidationError`] on the first invariant violation.
+    pub fn validate(&self) -> Result<(), SkillValidationError> {
+        let Some(root) = self.uri.strip_suffix("/SKILL.md") else {
+            return Err(SkillValidationError::InvalidUri(self.uri.clone()));
+        };
+        if !is_safe_uri(&self.uri) {
+            return Err(SkillValidationError::InvalidUri(self.uri.clone()));
+        }
+        let name = self
+            .name()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| SkillValidationError::MissingField {
+                uri: self.uri.clone(),
+                field: "name",
+            })?;
+        if self
+            .description()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            return Err(SkillValidationError::MissingField {
+                uri: self.uri.clone(),
+                field: "description",
+            });
+        }
+        if !is_valid_skill_name(name) {
+            return Err(SkillValidationError::InvalidName {
+                uri: self.uri.clone(),
+                name: name.to_owned(),
+            });
+        }
+        let raw_segment = root.rsplit('/').next().unwrap_or(root);
+        let segment = percent_decode_segment(raw_segment)
+            .ok_or_else(|| SkillValidationError::InvalidUri(self.uri.clone()))?;
+        if name != segment {
+            return Err(SkillValidationError::NameMismatch {
+                uri: self.uri.clone(),
+                name: name.to_owned(),
+                segment,
+            });
+        }
+        if let SkillResources::Manifest(resources) = &self.resources {
+            let prefix = &self.uri[..self.uri.len() - "SKILL.md".len()];
+            let mut seen = BTreeSet::new();
+            let mut has_skill_md = false;
+            for resource in resources {
+                if !is_safe_uri(&resource.uri) {
+                    return Err(SkillValidationError::InvalidManifest {
+                        uri: self.uri.clone(),
+                        reason: format!("unsafe manifest resource URI `{}`", resource.uri),
+                    });
+                }
+                if !resource.uri.starts_with(prefix) {
+                    return Err(SkillValidationError::InvalidManifest {
+                        uri: self.uri.clone(),
+                        reason: format!("resource `{}` is outside skill prefix", resource.uri),
+                    });
+                }
+                if !seen.insert(resource.uri.as_str()) {
+                    return Err(SkillValidationError::InvalidManifest {
+                        uri: self.uri.clone(),
+                        reason: format!("duplicate manifest entry `{}`", resource.uri),
+                    });
+                }
+                if !is_valid_sha256_digest(&resource.digest) {
+                    return Err(SkillValidationError::InvalidManifest {
+                        uri: self.uri.clone(),
+                        reason: format!(
+                            "resource `{}` has malformed sha256 digest `{}`",
+                            resource.uri, resource.digest
+                        ),
+                    });
+                }
+                if resource.uri == self.uri {
+                    has_skill_md = true;
+                }
+            }
+            if !has_skill_md {
+                return Err(SkillValidationError::InvalidManifest {
+                    uri: self.uri.clone(),
+                    reason: "manifest must include the skill's SKILL.md entry".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `skills/list` result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListSkillsResult {
-    /// Always `"complete"`.
-    #[serde(rename = "resultType")]
-    pub result_type: String,
+    /// `"complete"` on `2026-07-28+`, omitted on `2025-11-25`.
+    #[serde(
+        rename = "resultType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub result_type: Option<String>,
     /// One page of atomic skill entries.
     pub skills: Vec<Skill>,
     /// Opaque cursor for the next page.
-    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "nextCursor",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_cursor: Option<String>,
-    /// Freshness hint in milliseconds.
-    #[serde(rename = "ttlMs")]
-    pub ttl_ms: u64,
-    /// Shared-cache scope.
-    #[serde(rename = "cacheScope")]
-    pub cache_scope: CacheScope,
+    /// Freshness hint in milliseconds (`2026-07-28+`).
+    #[serde(rename = "ttlMs", default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Shared-cache scope (`2026-07-28+`).
+    #[serde(
+        rename = "cacheScope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_scope: Option<CacheScope>,
 }
 
 /// `skills/get` result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetSkillResult {
-    /// Always `"complete"`.
-    #[serde(rename = "resultType")]
-    pub result_type: String,
+    /// `"complete"` on `2026-07-28+`, omitted on `2025-11-25`.
+    #[serde(
+        rename = "resultType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub result_type: Option<String>,
     /// The requested entry.
     pub skill: Skill,
-    /// Freshness hint in milliseconds.
-    #[serde(rename = "ttlMs")]
-    pub ttl_ms: u64,
-    /// Shared-cache scope.
-    #[serde(rename = "cacheScope")]
-    pub cache_scope: CacheScope,
+    /// Freshness hint in milliseconds (`2026-07-28+`).
+    #[serde(rename = "ttlMs", default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Shared-cache scope (`2026-07-28+`).
+    #[serde(
+        rename = "cacheScope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_scope: Option<CacheScope>,
 }
 
 /// `resources/directory/read` result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadResourceDirectoryResult {
-    /// Always `"complete"`.
-    #[serde(rename = "resultType")]
-    pub result_type: String,
+    /// `"complete"` on `2026-07-28+`, omitted on `2025-11-25`.
+    #[serde(
+        rename = "resultType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub result_type: Option<String>,
     /// Direct children of the directory.
     pub resources: Vec<Resource>,
     /// Opaque cursor for the next page.
-    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "nextCursor",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_cursor: Option<String>,
-    /// Freshness hint in milliseconds.
-    #[serde(rename = "ttlMs")]
-    pub ttl_ms: u64,
-    /// Shared-cache scope.
-    #[serde(rename = "cacheScope")]
-    pub cache_scope: CacheScope,
+    /// Freshness hint in milliseconds (`2026-07-28+`).
+    #[serde(rename = "ttlMs", default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Shared-cache scope (`2026-07-28+`).
+    #[serde(
+        rename = "cacheScope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_scope: Option<CacheScope>,
 }
 
 /// The constant `resultType` value on every result in this extension.

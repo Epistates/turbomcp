@@ -46,7 +46,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Map<String, Value>, FrontmatterError
         return Err(FrontmatterError::NotObject(value.to_string()));
     };
     for required in ["name", "description"] {
-        if !map.get(required).is_some_and(Value::is_string) {
+        if !map
+            .get(required)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
             return Err(FrontmatterError::RequiredField(required));
         }
     }
@@ -185,13 +189,13 @@ impl Visitor<'_> for StrictKeyVisitor {
 fn frontmatter_block(text: &str) -> Option<&str> {
     let mut lines = text.split_inclusive('\n');
     let first = lines.next()?;
-    if first.trim_end_matches(['\r', '\n']) != "---" {
+    if first.trim_end() != "---" {
         return None;
     }
     let body_start = first.len();
     let mut offset = body_start;
     for line in lines {
-        if line.trim_end_matches(['\r', '\n']) == "---" {
+        if line.trim_end() == "---" {
             return Some(&text[body_start..offset]);
         }
         offset += line.len();

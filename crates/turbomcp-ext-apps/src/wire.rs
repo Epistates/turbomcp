@@ -50,6 +50,15 @@ impl UiToolMeta {
         })
     }
 
+    /// Metadata for an app-only helper tool with no `resourceUri`.
+    #[must_use]
+    pub fn app_only() -> Self {
+        Self {
+            resource_uri: None,
+            visibility: Some(vec![ToolVisibility::App]),
+        }
+    }
+
     /// Set the audiences that may use the tool.
     #[must_use]
     pub fn with_visibility(mut self, visibility: impl IntoIterator<Item = ToolVisibility>) -> Self {
@@ -147,6 +156,49 @@ impl UiCsp {
     ) -> Self {
         self.base_uri_domains = domains.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Validate all origin entries in this policy.
+    ///
+    /// # Errors
+    /// [`AppsError::InvalidCsp`] when any entry is malformed or unsafe.
+    pub fn validate(&self) -> Result<(), AppsError> {
+        validate_csp(self)
+    }
+
+    /// Synthesize a restrictive `Content-Security-Policy` header value from
+    /// this policy's validated origin lists.
+    ///
+    /// Empty lists fall back to `'none'`, and `default-src 'none'` +
+    /// `object-src 'none'` are always emitted.
+    ///
+    /// # Errors
+    /// [`AppsError::InvalidCsp`] when any entry fails validation.
+    pub fn to_csp_header(&self) -> Result<String, AppsError> {
+        validate_csp(self)?;
+        let join_or_none = |entries: &[String]| -> String {
+            if entries.is_empty() {
+                "'none'".to_owned()
+            } else {
+                entries.join(" ")
+            }
+        };
+        let mut directives = vec![
+            "default-src 'none'".to_owned(),
+            format!("base-uri {}", join_or_none(&self.base_uri_domains)),
+            format!("connect-src {}", join_or_none(&self.connect_domains)),
+            format!("frame-src {}", join_or_none(&self.frame_domains)),
+        ];
+        if !self.resource_domains.is_empty() {
+            let res = self.resource_domains.join(" ");
+            directives.push(format!("img-src {res}"));
+            directives.push(format!("style-src {res}"));
+            directives.push(format!("script-src {res}"));
+            directives.push(format!("font-src {res}"));
+            directives.push(format!("media-src {res}"));
+        }
+        directives.push("object-src 'none'".to_owned());
+        Ok(directives.join("; "))
     }
 }
 
@@ -315,23 +367,191 @@ pub(crate) fn is_ui_scheme(uri: &str) -> bool {
     uri.len() >= 5 && uri.as_bytes()[..5].eq_ignore_ascii_case(b"ui://")
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_segment(segment: &str) -> Option<Vec<u8>> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn validate_ui_uri(uri: &str) -> Result<(), AppsError> {
     let Some(rest) = uri.strip_prefix("ui://") else {
         return Err(AppsError::InvalidResourceUri(uri.to_owned()));
     };
-    if rest.is_empty()
-        || rest.chars().any(|c| c.is_control() || c.is_whitespace())
-        || rest
-            .split(['?', '#'])
-            .next()
-            .is_some_and(|path| path.split('/').any(|seg| seg == ".."))
-    {
+    if rest.is_empty() || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(AppsError::InvalidResourceUri(uri.to_owned()));
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    for segment in path.split('/') {
+        let Some(decoded) = percent_decode_segment(segment) else {
+            return Err(AppsError::InvalidResourceUri(uri.to_owned()));
+        };
+        if decoded == b"."
+            || decoded == b".."
+            || decoded
+                .iter()
+                .any(|&b| b == 0 || b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
+        {
+            return Err(AppsError::InvalidResourceUri(uri.to_owned()));
+        }
     }
     Ok(())
 }
 
-#[cfg(feature = "server")]
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_csp_host_port(authority: &str, require_host_not_scheme: bool) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match after {
+            "" => true,
+            s => s.strip_prefix(':').is_some_and(is_valid_port),
+        };
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if !is_valid_port(p) {
+                return false;
+            }
+            (h, Some(p))
+        }
+        None => (authority, None),
+    };
+    if require_host_not_scheme
+        && port.is_some()
+        && matches!(
+            host.to_ascii_lowercase().as_str(),
+            "data"
+                | "javascript"
+                | "vbscript"
+                | "blob"
+                | "about"
+                | "file"
+                | "http"
+                | "https"
+                | "ws"
+                | "wss"
+                | "ftp"
+                | "mailto"
+        )
+    {
+        return false;
+    }
+    if let Some(domain) = host.strip_prefix("*.") {
+        if domain.contains('*') || !domain.contains('.') {
+            return false;
+        }
+        return domain.split('.').all(is_valid_dns_label);
+    }
+    if host.contains('*') {
+        return false;
+    }
+    host.split('.').all(is_valid_dns_label)
+}
+
+fn validate_csp_entry(field: &'static str, entry: &str) -> Result<(), AppsError> {
+    let err = |reason| AppsError::InvalidCsp {
+        field,
+        value: entry.to_owned(),
+        reason,
+    };
+    if entry.is_empty() {
+        return Err(err("entry must not be empty"));
+    }
+    if entry
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == ';' || c == ',')
+    {
+        return Err(err(
+            "entry must not contain control characters, whitespace, `;`, or `,`",
+        ));
+    }
+    if entry == "'self'" {
+        return Ok(());
+    }
+    if entry.starts_with('\'') || entry.ends_with('\'') || entry.contains('\'') {
+        return Err(err(
+            "quoted CSP keywords other than `'self'` are not allowed",
+        ));
+    }
+    if let Some((scheme, rest)) = entry.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("wss") {
+            return Err(err("only `https://` and `wss://` origins are permitted"));
+        }
+        if rest.is_empty() || rest.contains('?') || rest.contains('#') {
+            return Err(err(
+                "origin must specify a host and must not carry a query or fragment",
+            ));
+        }
+        let (authority, path) = match rest.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (rest, None),
+        };
+        if !is_valid_csp_host_port(authority, false) {
+            return Err(err("origin host or port is invalid"));
+        }
+        if let Some(path) = path
+            && (path.contains('*') || path.contains('\\'))
+        {
+            return Err(err("origin path must not contain `*` or `\\`"));
+        }
+        return Ok(());
+    }
+    if entry.contains('/') || entry.contains('?') || entry.contains('#') {
+        return Err(err(
+            "host pattern must not contain a path, query, or fragment",
+        ));
+    }
+    if !is_valid_csp_host_port(entry, true) {
+        return Err(err(
+            "entry must be an `https:`/`wss:` origin or host[:port] pattern (optional leading `*.`)",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_csp(csp: &UiCsp) -> Result<(), AppsError> {
     for (field, entries) in [
         ("connectDomains", csp.connect_domains.as_slice()),
@@ -340,29 +560,13 @@ pub(crate) fn validate_csp(csp: &UiCsp) -> Result<(), AppsError> {
         ("baseUriDomains", csp.base_uri_domains.as_slice()),
     ] {
         for entry in entries {
-            if entry.is_empty() {
-                return Err(AppsError::InvalidCsp {
-                    field,
-                    value: entry.clone(),
-                    reason: "entry must not be empty",
-                });
-            }
-            if entry
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == ';')
-            {
-                return Err(AppsError::InvalidCsp {
-                    field,
-                    value: entry.clone(),
-                    reason: "entry must not contain control characters, whitespace, or `;`",
-                });
-            }
+            validate_csp_entry(field, entry)?;
         }
     }
     Ok(())
 }
 
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", feature = "client"))]
 pub(crate) fn validate_domain(domain: &str) -> Result<(), AppsError> {
     if domain.is_empty() {
         return Err(AppsError::InvalidDomain {
@@ -378,6 +582,62 @@ pub(crate) fn validate_domain(domain: &str) -> Result<(), AppsError> {
             value: domain.to_owned(),
             reason: "domain must not contain control characters, whitespace, or `;`",
         });
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "server", feature = "client"))]
+const HTML5_DOCTYPE: &str = "<!doctype html";
+
+#[cfg(any(feature = "server", feature = "client"))]
+pub(crate) fn validate_html(bytes: &[u8]) -> Result<(), AppsError> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(AppsError::EmptyHtml);
+    }
+    let html = std::str::from_utf8(bytes)
+        .map_err(|error| AppsError::InvalidHtml(format!("document is not UTF-8: {error}")))?;
+    if let Some(character) = html.chars().find(|&character| {
+        character == '\0'
+            || (character.is_control() && !matches!(character, '\t' | '\n' | '\r' | '\u{000C}'))
+    }) {
+        return Err(AppsError::InvalidHtml(format!(
+            "document contains disallowed control character U+{:04X}",
+            character as u32
+        )));
+    }
+
+    let document = html.strip_prefix('\u{feff}').unwrap_or(html).trim_start();
+    if document.is_empty() {
+        return Err(AppsError::EmptyHtml);
+    }
+    let Some(after_doctype) = document
+        .get(..HTML5_DOCTYPE.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(HTML5_DOCTYPE))
+        .and_then(|_| document.get(HTML5_DOCTYPE.len()..))
+    else {
+        return Err(AppsError::InvalidHtml(
+            "document must start with an HTML5 `<!doctype html>` declaration".to_owned(),
+        ));
+    };
+    if !after_doctype.starts_with('>')
+        && !after_doctype
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    {
+        return Err(AppsError::InvalidHtml(
+            "malformed HTML5 doctype declaration".to_owned(),
+        ));
+    }
+    let Some(close_idx) = after_doctype.find('>') else {
+        return Err(AppsError::InvalidHtml(
+            "unterminated HTML5 doctype declaration".to_owned(),
+        ));
+    };
+    if after_doctype[..close_idx].contains('<') {
+        return Err(AppsError::InvalidHtml(
+            "malformed HTML5 doctype declaration".to_owned(),
+        ));
     }
     Ok(())
 }

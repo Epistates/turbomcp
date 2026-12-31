@@ -494,6 +494,10 @@ impl Extension for TasksExtension {
         EXTENSION_ID
     }
 
+    fn requires_client_declaration(&self) -> bool {
+        true
+    }
+
     fn methods(&self) -> &'static [&'static str] {
         OWNED_METHODS
     }
@@ -573,11 +577,12 @@ impl Extension for TasksExtension {
             .collect();
         self.subs
             .subscribe(peer, subscription_id, &ids, &owner(context));
-        // Registered first, then each task's current state: a task that
-        // changed (or finished) before the subscription was in place would
-        // otherwise never be announced to a client relying on notifications.
+        // Registered first, then each task's current state to the newly
+        // registered subscriber only: a task that changed (or finished) before
+        // the subscription was in place would otherwise never be announced to
+        // it, while existing subscribers must not receive duplicate snapshots.
         for id in &ids {
-            subs::push_status(&self.subs, self.store.as_ref(), id).await;
+            subs::push_status_to(&self.subs, self.store.as_ref(), id, peer, subscription_id).await;
         }
     }
 

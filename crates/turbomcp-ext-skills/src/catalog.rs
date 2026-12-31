@@ -5,13 +5,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use turbomcp_protocol::neutral;
 
 use crate::frontmatter::{self, FrontmatterError};
-use crate::wire::{DIRECTORY_MIME_TYPE, SKILL_MIME_TYPE, Skill, SkillResource, SkillResources};
+use crate::safe_fs::{DirHandle, EntryKind};
+use crate::wire::{
+    self, DIRECTORY_MIME_TYPE, SKILL_MIME_TYPE, Skill, SkillResource, SkillResources,
+    is_valid_skill_name,
+};
 
 /// The most files a directory catalog will index.
 pub const DEFAULT_MAX_FILES: usize = 10_000;
@@ -78,6 +85,9 @@ pub struct DirectoryOptions {
     pub skill_limits: SkillLimits,
     /// Also serve files outside every skill. Only enable for a dedicated public tree.
     pub include_unlisted: bool,
+    /// Include dot-prefixed files and directories (such as `.env`, `.git`,
+    /// `.npmrc`). Defaults to `false` to avoid publishing hidden secrets.
+    pub include_hidden: bool,
 }
 
 impl Default for DirectoryOptions {
@@ -89,7 +99,18 @@ impl Default for DirectoryOptions {
             max_bytes: 64 * 1024 * 1024,
             skill_limits: SkillLimits::default(),
             include_unlisted: false,
+            include_hidden: false,
         }
+    }
+}
+
+impl DirectoryOptions {
+    /// Control whether dot-prefixed entries (`.env`, `.git`, `.npmrc`, …) are
+    /// traversed and published. Defaults to `false`.
+    #[must_use]
+    pub const fn with_include_hidden(mut self, include_hidden: bool) -> Self {
+        self.include_hidden = include_hidden;
+        self
     }
 }
 
@@ -172,6 +193,15 @@ pub enum CatalogError {
         /// Final URI path segment.
         segment: String,
     },
+    /// `frontmatter.name` violates Agent Skills naming rules (1–64 lowercase
+    /// letters/digits and single internal hyphens).
+    #[error("skill `{uri}` has invalid Agent Skills name `{name}`")]
+    InvalidSkillName {
+        /// URI of the skill.
+        uri: String,
+        /// Rejected skill name.
+        name: String,
+    },
     /// Two entries claim one URI.
     #[error("skill URI `{0}` is registered twice")]
     DuplicateSkill(String),
@@ -230,233 +260,41 @@ pub enum CatalogError {
     },
 }
 
-/// A snapshot catalog. `skills/get`, `resources/read`, and directory reads all
-/// resolve through these same maps.
-#[derive(Clone, Debug, Default)]
-pub struct SkillCatalog {
-    skills: Vec<Skill>,
-    skill_index: BTreeMap<String, usize>,
-    files: BTreeMap<String, CatalogFile>,
-    directories: BTreeMap<String, DirectoryEntry>,
+#[derive(Clone, Debug)]
+struct DirectorySource {
+    root: PathBuf,
+    options: DirectoryOptions,
 }
 
-impl SkillCatalog {
-    /// Index every `SKILL.md` under `root`.
-    ///
-    /// If `root` itself is a skill directory, its name is `root`'s final path
-    /// segment and the whole tree is one skill namespace. Otherwise each
-    /// subdirectory is a top-level skill, and nested `SKILL.md` files are
-    /// published as ordinary flat entries.
-    ///
-    /// Only regular files in a directory containing a regular `SKILL.md`
-    /// or its descendants are published. Symlinks and special files inside
-    /// the tree are skipped. Use a trusted tree that stays fixed during
-    /// indexing. Reads after publication use the in-memory snapshot.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the tree cannot be read, a `SKILL.md` is
-    /// invalid, or the configured catalog bounds are exceeded.
-    pub fn from_dir(root: impl AsRef<Path>) -> Result<Self, CatalogError> {
-        Self::from_dir_bounded(root, DEFAULT_MAX_FILES, DEFAULT_MAX_DEPTH)
-    }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CatalogSnapshot {
+    pub(crate) skills: Vec<Skill>,
+    skill_index: BTreeMap<String, usize>,
+    pub(crate) files: BTreeMap<String, CatalogFile>,
+    pub(crate) directories: BTreeMap<String, DirectoryEntry>,
+}
 
-    /// [`from_dir`](Self::from_dir) with explicit file and depth bounds.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the tree cannot be read, a `SKILL.md` is
-    /// invalid, or `max_files` / `max_depth` is exceeded.
-    pub fn from_dir_bounded(
-        root: impl AsRef<Path>,
-        max_files: usize,
-        max_depth: usize,
-    ) -> Result<Self, CatalogError> {
-        Self::from_dir_with_limits(root, max_files, max_depth, SkillLimits::default())
-    }
-
-    /// [`from_dir`](Self::from_dir) with explicit catalog and per-skill
-    /// bounds.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the tree cannot be read, a `SKILL.md` is
-    /// invalid, or any configured bound is exceeded.
-    pub fn from_dir_with_limits(
-        root: impl AsRef<Path>,
-        max_files: usize,
-        max_depth: usize,
-        skill_limits: SkillLimits,
-    ) -> Result<Self, CatalogError> {
-        Self::from_dir_with_options(
-            root,
-            DirectoryOptions {
-                max_files,
-                max_depth,
-                skill_limits,
-                ..DirectoryOptions::default()
-            },
-        )
-    }
-
-    /// Snapshot a trusted, stable directory using an explicit publication policy.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] for I/O or validation errors, non-UTF-8
-    /// entry names, or when traversal or reading exceeds a configured bound.
-    pub fn from_dir_with_options(
-        root: impl AsRef<Path>,
-        options: DirectoryOptions,
-    ) -> Result<Self, CatalogError> {
-        let root = root.as_ref();
-        let mut paths = BTreeSet::new();
-        let mut raw_dirs = BTreeSet::new();
-        walk(root, root, &options, 0, &mut paths, &mut raw_dirs)?;
-        let root_is_skill = paths.contains("SKILL.md");
-        let root_name = root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("skill")
-            .to_owned();
-
-        let uri_for = |relative: &str| -> String {
-            if root_is_skill {
-                if relative.is_empty() {
-                    format!("skill://{root_name}")
-                } else {
-                    format!("skill://{root_name}/{relative}")
-                }
-            } else {
-                format!("skill://{relative}")
-            }
-        };
-
-        let mut files = BTreeMap::new();
-        // Every inner skill is a subset of the outermost one and has the
-        // same limits. Charge only that outer skill and the global budget.
-        let mut remaining = options.max_bytes;
-        let mut budgets = BTreeMap::new();
-        let mut markers = Vec::new();
-        for relative in &paths {
-            if let Some(prefix) = relative.strip_suffix("SKILL.md")
-                && (prefix.is_empty() || prefix.ends_with('/'))
-            {
-                markers.push(relative);
-                budgets.insert(prefix, (uri_for(relative), options.skill_limits));
-            }
-        }
-        for relative in &paths {
-            let budget = outer_skill(relative, &budgets).and_then(|key| budgets.get_mut(key));
-            if budget.is_none() && !options.include_unlisted {
-                continue;
-            }
-            let bytes = read_file(&root.join(relative), &options, &mut remaining, budget)?;
-            let uri = uri_for(relative);
-            files.insert(uri.clone(), CatalogFile::inferred(uri, bytes));
-        }
-        let mut directories = BTreeMap::new();
-        for uri in files.keys() {
-            add_directory_ancestors(&mut directories, uri);
-        }
-        for relative in &raw_dirs {
-            if !options.include_unlisted && outer_skill(&format!("{relative}/"), &budgets).is_none()
-            {
-                continue;
-            }
-            let uri = uri_for(relative);
-            let name = uri.rsplit('/').next().unwrap_or(&uri).to_owned();
-            directories.insert(
-                uri.clone(),
-                DirectoryEntry {
-                    uri,
-                    name,
-                    mime_type: DIRECTORY_MIME_TYPE.to_owned(),
-                    size: None,
-                },
-            );
-        }
-
-        let mut skills = Vec::new();
-        for relative in markers {
-            let skill_dir = relative.strip_suffix("/SKILL.md").unwrap_or("");
-            let path = root.join(skill_dir);
-            let uri = uri_for(relative);
-            let frontmatter = frontmatter::parse(&files[&uri].bytes)
-                .map_err(|source| CatalogError::Frontmatter { path, source })?;
-            let name = frontmatter
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let skill_path = if root_is_skill {
-                if skill_dir.is_empty() {
-                    root_name.clone()
-                } else {
-                    format!("{root_name}/{skill_dir}")
-                }
-            } else {
-                skill_dir.to_owned()
-            };
-            let segment = skill_path.rsplit('/').next().unwrap_or(&skill_path);
-            if name != segment {
-                return Err(CatalogError::NameMismatch {
-                    uri,
-                    name,
-                    segment: segment.to_owned(),
-                });
-            }
-            let manifest = build_manifest(&files, &uri);
-            skills.push(Skill::new(uri, frontmatter).with_resources(manifest));
-        }
-        skills.sort_by(|a, b| a.uri.cmp(&b.uri));
-        let mut catalog = Self {
-            skills,
-            skill_index: BTreeMap::new(),
-            files,
-            directories,
-        };
-        catalog.reindex()?;
-        Ok(catalog)
-    }
-
-    /// Start an in-code catalog.
-    #[must_use]
-    pub fn builder() -> SkillCatalogBuilder {
-        SkillCatalogBuilder::default()
-    }
-
-    /// Every skill, sorted by URI.
-    #[must_use]
-    pub fn skills(&self) -> &[Skill] {
-        &self.skills
-    }
-
-    /// The entry for `uri`, which must be a skill's `SKILL.md` URI.
-    #[must_use]
-    pub fn get(&self, uri: &str) -> Option<&Skill> {
+impl CatalogSnapshot {
+    pub(crate) fn get(&self, uri: &str) -> Option<&Skill> {
         self.skill_index.get(uri).map(|index| &self.skills[*index])
     }
 
-    /// The file served at `uri`.
-    #[must_use]
-    pub fn file(&self, uri: &str) -> Option<&CatalogFile> {
+    pub(crate) fn file(&self, uri: &str) -> Option<&CatalogFile> {
         self.files.get(uri)
     }
 
-    /// A directory entry for `uri`.
-    #[must_use]
-    pub fn directory(&self, uri: &str) -> Option<&DirectoryEntry> {
+    pub(crate) fn directory(&self, uri: &str) -> Option<&DirectoryEntry> {
         self.directories.get(uri)
     }
 
-    /// Direct children of directory `uri`, sorted by URI. `None` when `uri`
-    /// does not exist or is not a directory.
-    #[must_use]
-    pub fn read_directory(&self, uri: &str) -> Option<Vec<DirectoryEntry>> {
+    pub(crate) fn read_directory(&self, uri: &str) -> Option<Vec<DirectoryEntry>> {
         self.directories.get(uri)?;
         let mut entries = Vec::new();
         for (file_uri, file) in &self.files {
             if parent_uri(file_uri) == Some(uri) {
                 entries.push(DirectoryEntry {
                     uri: file_uri.clone(),
-                    name: file_uri.rsplit('/').next().unwrap_or(file_uri).to_owned(),
+                    name: display_name_for_uri(file_uri),
                     mime_type: file.mime_type.clone(),
                     size: Some(file.bytes.len() as u64),
                 });
@@ -471,15 +309,11 @@ impl SkillCatalog {
         Some(entries)
     }
 
-    /// Whether `uri` names a file in this catalog.
-    #[must_use]
-    pub fn contains_file(&self, uri: &str) -> bool {
+    pub(crate) fn contains_file(&self, uri: &str) -> bool {
         self.files.contains_key(uri)
     }
 
-    /// Whether `uri` names a directory in this catalog.
-    #[must_use]
-    pub fn contains_directory(&self, uri: &str) -> bool {
+    pub(crate) fn contains_directory(&self, uri: &str) -> bool {
         self.directories.contains_key(uri)
     }
 
@@ -491,28 +325,43 @@ impl SkillCatalog {
             }
         }
         for skill in &self.skills {
-            let name = skill.name().ok_or_else(|| CatalogError::FrontmatterField {
-                uri: skill.uri.clone(),
-                field: "name",
-            })?;
-            if skill.description().is_none() {
+            let name = skill
+                .name()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| CatalogError::FrontmatterField {
+                    uri: skill.uri.clone(),
+                    field: "name",
+                })?;
+            if skill
+                .description()
+                .filter(|s| !s.trim().is_empty())
+                .is_none()
+            {
                 return Err(CatalogError::FrontmatterField {
                     uri: skill.uri.clone(),
                     field: "description",
                 });
             }
+            if !is_valid_skill_name(name) {
+                return Err(CatalogError::InvalidSkillName {
+                    uri: skill.uri.clone(),
+                    name: name.to_owned(),
+                });
+            }
             let Some(root) = skill.uri.strip_suffix("/SKILL.md") else {
                 return Err(CatalogError::SkillUri(skill.uri.clone()));
             };
-            if !is_safe_uri(&skill.uri) {
+            if !wire::is_safe_uri(&skill.uri) {
                 return Err(CatalogError::SkillUri(skill.uri.clone()));
             }
-            let segment = root.rsplit('/').next().unwrap_or(root);
+            let raw_segment = root.rsplit('/').next().unwrap_or(root);
+            let segment = wire::percent_decode_segment(raw_segment)
+                .ok_or_else(|| CatalogError::SkillUri(skill.uri.clone()))?;
             if name != segment {
                 return Err(CatalogError::NameMismatch {
                     uri: skill.uri.clone(),
                     name: name.to_owned(),
-                    segment: segment.to_owned(),
+                    segment,
                 });
             }
             let Some(skill_md) = self.files.get(&skill.uri) else {
@@ -579,6 +428,359 @@ impl SkillCatalog {
         }
         Ok(())
     }
+}
+
+struct CatalogState {
+    snapshot: RwLock<Arc<CatalogSnapshot>>,
+    source: Option<DirectorySource>,
+    reload_gate: Mutex<()>,
+}
+
+/// A snapshot catalog. `skills/get`, `resources/read`, and directory reads all
+/// resolve through one atomic snapshot. Clones share the same backing store,
+/// so calling [`SkillCatalog::reload`] updates every clone (including a
+/// running `SkillsExtension`) atomically.
+#[derive(Clone)]
+pub struct SkillCatalog {
+    inner: Arc<CatalogState>,
+}
+
+impl Default for SkillCatalog {
+    fn default() -> Self {
+        Self::from_snapshot(CatalogSnapshot::default(), None)
+    }
+}
+
+impl core::fmt::Debug for SkillCatalog {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let snap = self.snapshot();
+        f.debug_struct("SkillCatalog")
+            .field("skills", &snap.skills.len())
+            .field("files", &snap.files.len())
+            .field("directories", &snap.directories.len())
+            .field("reloadable", &self.inner.source.is_some())
+            .finish()
+    }
+}
+
+impl SkillCatalog {
+    fn from_snapshot(snapshot: CatalogSnapshot, source: Option<DirectorySource>) -> Self {
+        Self {
+            inner: Arc::new(CatalogState {
+                snapshot: RwLock::new(Arc::new(snapshot)),
+                source,
+                reload_gate: Mutex::new(()),
+            }),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        Arc::clone(&self.inner.snapshot.read())
+    }
+
+    /// Index every `SKILL.md` under `root`.
+    ///
+    /// If `root` itself is a skill directory, its name is `root`'s final path
+    /// segment and the whole tree is one skill namespace. Otherwise each
+    /// subdirectory is a top-level skill, and nested `SKILL.md` files are
+    /// published as ordinary flat entries.
+    ///
+    /// Only regular, non-hidden files in a directory containing a regular
+    /// `SKILL.md` or its descendants are published. Symlinks, FIFOs, sockets,
+    /// special files, and dot-prefixed entries are skipped. Traversal and reads
+    /// use descriptor-relative no-follow opens, and reads after publication
+    /// use the in-memory snapshot.
+    ///
+    /// # Errors
+    /// Returns [`CatalogError`] when the tree cannot be read, a `SKILL.md` is
+    /// invalid, or the configured catalog bounds are exceeded.
+    pub fn from_dir(root: impl AsRef<Path>) -> Result<Self, CatalogError> {
+        Self::from_dir_bounded(root, DEFAULT_MAX_FILES, DEFAULT_MAX_DEPTH)
+    }
+
+    /// [`from_dir`](Self::from_dir) with explicit file and depth bounds.
+    ///
+    /// # Errors
+    /// Returns [`CatalogError`] when the tree cannot be read, a `SKILL.md` is
+    /// invalid, or `max_files` / `max_depth` is exceeded.
+    pub fn from_dir_bounded(
+        root: impl AsRef<Path>,
+        max_files: usize,
+        max_depth: usize,
+    ) -> Result<Self, CatalogError> {
+        Self::from_dir_with_limits(root, max_files, max_depth, SkillLimits::default())
+    }
+
+    /// [`from_dir`](Self::from_dir) with explicit catalog and per-skill
+    /// bounds.
+    ///
+    /// # Errors
+    /// Returns [`CatalogError`] when the tree cannot be read, a `SKILL.md` is
+    /// invalid, or any configured bound is exceeded.
+    pub fn from_dir_with_limits(
+        root: impl AsRef<Path>,
+        max_files: usize,
+        max_depth: usize,
+        skill_limits: SkillLimits,
+    ) -> Result<Self, CatalogError> {
+        Self::from_dir_with_options(
+            root,
+            DirectoryOptions {
+                max_files,
+                max_depth,
+                skill_limits,
+                ..DirectoryOptions::default()
+            },
+        )
+    }
+
+    /// Snapshot a directory using an explicit publication policy.
+    ///
+    /// # Errors
+    /// Returns [`CatalogError`] for I/O or validation errors, non-UTF-8
+    /// entry names, or when traversal or reading exceeds a configured bound.
+    pub fn from_dir_with_options(
+        root: impl AsRef<Path>,
+        options: DirectoryOptions,
+    ) -> Result<Self, CatalogError> {
+        let root = root.as_ref();
+        let snapshot = load_dir_snapshot(root, options)?;
+        Ok(Self::from_snapshot(
+            snapshot,
+            Some(DirectorySource {
+                root: root.to_path_buf(),
+                options,
+            }),
+        ))
+    }
+
+    /// Atomically re-index the backing directory if this catalog was
+    /// constructed from a directory.
+    ///
+    /// Returns `Ok(true)` when the snapshot changed and was swapped in, or
+    /// `Ok(false)` when the directory contents are unchanged or the catalog
+    /// was constructed in memory via [`SkillCatalog::builder`]. If reloading
+    /// fails, the previous snapshot remains active untouched.
+    ///
+    /// # Errors
+    /// Propagates any [`CatalogError`] produced while re-indexing the
+    /// directory.
+    pub fn reload(&self) -> Result<bool, CatalogError> {
+        let Some(source) = &self.inner.source else {
+            return Ok(false);
+        };
+        let _guard = self.inner.reload_gate.lock();
+        let next = load_dir_snapshot(&source.root, source.options)?;
+        let mut current = self.inner.snapshot.write();
+        if **current == next {
+            return Ok(false);
+        }
+        *current = Arc::new(next);
+        Ok(true)
+    }
+
+    /// Start an in-code catalog.
+    #[must_use]
+    pub fn builder() -> SkillCatalogBuilder {
+        SkillCatalogBuilder::default()
+    }
+
+    /// Every skill, sorted by URI.
+    #[must_use]
+    pub fn skills(&self) -> Vec<Skill> {
+        self.snapshot().skills.clone()
+    }
+
+    /// `SKILL.md` descriptors suitable for advertising in `resources/list`
+    /// (carrying frontmatter `name`, `description`, `text/markdown`, and byte
+    /// size).
+    #[must_use]
+    pub fn listed_resources(&self) -> Vec<neutral::Resource> {
+        let snap = self.snapshot();
+        snap.skills
+            .iter()
+            .map(|skill| {
+                let name = skill.name().unwrap_or(&skill.uri).to_owned();
+                let mut resource =
+                    neutral::Resource::new(skill.uri.clone(), name).with_mime_type(SKILL_MIME_TYPE);
+                resource.description = skill.description().map(str::to_owned);
+                if let Some(file) = snap.files.get(&skill.uri) {
+                    resource = resource.with_size(file.bytes.len() as u64);
+                }
+                resource
+            })
+            .collect()
+    }
+
+    /// The entry for `uri`, which must be a skill's `SKILL.md` URI.
+    #[must_use]
+    pub fn get(&self, uri: &str) -> Option<Skill> {
+        self.snapshot().get(uri).cloned()
+    }
+
+    /// The file served at `uri`.
+    #[must_use]
+    pub fn file(&self, uri: &str) -> Option<CatalogFile> {
+        self.snapshot().file(uri).cloned()
+    }
+
+    /// A directory entry for `uri`.
+    #[must_use]
+    pub fn directory(&self, uri: &str) -> Option<DirectoryEntry> {
+        self.snapshot().directory(uri).cloned()
+    }
+
+    /// Direct children of directory `uri`, sorted by URI. `None` when `uri`
+    /// does not exist or is not a directory.
+    #[must_use]
+    pub fn read_directory(&self, uri: &str) -> Option<Vec<DirectoryEntry>> {
+        self.snapshot().read_directory(uri)
+    }
+
+    /// Whether `uri` names a file in this catalog.
+    #[must_use]
+    pub fn contains_file(&self, uri: &str) -> bool {
+        self.snapshot().contains_file(uri)
+    }
+
+    /// Whether `uri` names a directory in this catalog.
+    #[must_use]
+    pub fn contains_directory(&self, uri: &str) -> bool {
+        self.snapshot().contains_directory(uri)
+    }
+}
+
+fn load_dir_snapshot(
+    root: &Path,
+    options: DirectoryOptions,
+) -> Result<CatalogSnapshot, CatalogError> {
+    let root_dir = DirHandle::open_root(root)?;
+    let mut paths = BTreeSet::new();
+    let mut raw_dirs = BTreeSet::new();
+    walk(&root_dir, "", &options, 0, &mut paths, &mut raw_dirs)?;
+    let root_is_skill = paths.contains("SKILL.md");
+    let root_name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("skill")
+        .to_owned();
+    let encoded_root = wire::percent_encode_segment(&root_name);
+
+    let encode_relative = |relative: &str| -> String {
+        relative
+            .split('/')
+            .map(wire::percent_encode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+
+    let uri_for = |relative: &str| -> String {
+        if root_is_skill {
+            if relative.is_empty() {
+                format!("skill://{encoded_root}")
+            } else {
+                format!("skill://{encoded_root}/{}", encode_relative(relative))
+            }
+        } else {
+            format!("skill://{}", encode_relative(relative))
+        }
+    };
+
+    let mut files = BTreeMap::new();
+    // Every inner skill is a subset of the outermost one and has the
+    // same limits. Charge only that outer skill and the global budget.
+    let mut remaining = options.max_bytes;
+    let mut budgets = BTreeMap::new();
+    let mut markers = Vec::new();
+    for relative in &paths {
+        if let Some(prefix) = relative.strip_suffix("SKILL.md")
+            && (prefix.is_empty() || prefix.ends_with('/'))
+        {
+            markers.push(relative);
+            budgets.insert(prefix, (uri_for(relative), options.skill_limits));
+        }
+    }
+    for relative in &paths {
+        let budget = outer_skill(relative, &budgets).and_then(|key| budgets.get_mut(key));
+        if budget.is_none() && !options.include_unlisted {
+            continue;
+        }
+        let Some(bytes) = read_file(&root_dir, relative, &options, &mut remaining, budget)? else {
+            continue;
+        };
+        let uri = uri_for(relative);
+        files.insert(uri.clone(), CatalogFile::inferred(uri, bytes));
+    }
+    let mut directories = BTreeMap::new();
+    for uri in files.keys() {
+        add_directory_ancestors(&mut directories, uri);
+    }
+    for relative in &raw_dirs {
+        if !options.include_unlisted && outer_skill(&format!("{relative}/"), &budgets).is_none() {
+            continue;
+        }
+        let uri = uri_for(relative);
+        let name = display_name_for_uri(&uri);
+        directories.insert(
+            uri.clone(),
+            DirectoryEntry {
+                uri,
+                name,
+                mime_type: DIRECTORY_MIME_TYPE.to_owned(),
+                size: None,
+            },
+        );
+    }
+
+    let mut skills = Vec::new();
+    for relative in markers {
+        let skill_dir = relative.strip_suffix("/SKILL.md").unwrap_or("");
+        let path = root.join(skill_dir);
+        let uri = uri_for(relative);
+        let Some(skill_md) = files.get(&uri) else {
+            // `SKILL.md` vanished or became a non-regular file between walk
+            // and open; do not publish an incomplete skill.
+            continue;
+        };
+        let frontmatter = frontmatter::parse(&skill_md.bytes)
+            .map_err(|source| CatalogError::Frontmatter { path, source })?;
+        let name = frontmatter
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !is_valid_skill_name(&name) {
+            return Err(CatalogError::InvalidSkillName { uri, name });
+        }
+        let skill_path = if root_is_skill {
+            if skill_dir.is_empty() {
+                root_name.clone()
+            } else {
+                format!("{root_name}/{skill_dir}")
+            }
+        } else {
+            skill_dir.to_owned()
+        };
+        let segment = skill_path.rsplit('/').next().unwrap_or(&skill_path);
+        if name != segment {
+            return Err(CatalogError::NameMismatch {
+                uri,
+                name,
+                segment: segment.to_owned(),
+            });
+        }
+        let manifest = build_manifest(&files, &uri);
+        skills.push(Skill::new(uri, frontmatter).with_resources(manifest));
+    }
+    skills.sort_by(|a, b| a.uri.cmp(&b.uri));
+    let mut snapshot = CatalogSnapshot {
+        skills,
+        skill_index: BTreeMap::new(),
+        files,
+        directories,
+    };
+    snapshot.reindex()?;
+    Ok(snapshot)
 }
 
 fn check_skill_limits(
@@ -654,7 +856,7 @@ impl SkillCatalogBuilder {
     #[must_use]
     pub fn directory(mut self, uri: impl Into<String>) -> Self {
         let uri = uri.into();
-        let name = uri.rsplit('/').next().unwrap_or(&uri).to_owned();
+        let name = display_name_for_uri(&uri);
         self.directories.insert(
             uri.clone(),
             DirectoryEntry {
@@ -681,13 +883,13 @@ impl SkillCatalogBuilder {
     /// manifests, and configured skill-limit violations.
     pub fn build(mut self) -> Result<SkillCatalog, CatalogError> {
         for uri in self.files.keys() {
-            if !is_safe_uri(uri) {
+            if !wire::is_safe_uri(uri) {
                 return Err(CatalogError::SkillUri(uri.clone()));
             }
             add_directory_ancestors(&mut self.directories, uri);
         }
         for uri in self.directories.keys().cloned().collect::<Vec<_>>() {
-            if !is_safe_uri(&uri) {
+            if !wire::is_safe_uri(&uri) {
                 return Err(CatalogError::SkillUri(uri));
             }
             add_directory_ancestors(&mut self.directories, &uri);
@@ -702,14 +904,14 @@ impl SkillCatalogBuilder {
             }
         }
         skills.sort_by(|a, b| a.uri.cmp(&b.uri));
-        let mut catalog = SkillCatalog {
+        let mut snapshot = CatalogSnapshot {
             skills,
             skill_index: BTreeMap::new(),
             files: self.files,
             directories: self.directories,
         };
-        catalog.reindex()?;
-        Ok(catalog)
+        snapshot.reindex()?;
+        Ok(SkillCatalog::from_snapshot(snapshot, None))
     }
 }
 
@@ -778,6 +980,11 @@ fn parent_uri(uri: &str) -> Option<&str> {
     Some(&uri[..scheme.len() + 3 + parent.len()])
 }
 
+fn display_name_for_uri(uri: &str) -> String {
+    let raw = uri.rsplit('/').next().unwrap_or(uri);
+    wire::percent_decode_segment(raw).unwrap_or_else(|| raw.to_owned())
+}
+
 fn add_directory_ancestors(directories: &mut BTreeMap<String, DirectoryEntry>, uri: &str) {
     let mut child = uri;
     while let Some(parent) = parent_uri(child) {
@@ -785,7 +992,7 @@ fn add_directory_ancestors(directories: &mut BTreeMap<String, DirectoryEntry>, u
             .entry(parent.to_owned())
             .or_insert_with(|| DirectoryEntry {
                 uri: parent.to_owned(),
-                name: parent.rsplit('/').next().unwrap_or(parent).to_owned(),
+                name: display_name_for_uri(parent),
                 mime_type: DIRECTORY_MIME_TYPE.to_owned(),
                 size: None,
             });
@@ -821,22 +1028,9 @@ fn build_manifest(files: &BTreeMap<String, CatalogFile>, uri: &str) -> Vec<Skill
         .collect()
 }
 
-fn is_safe_uri(uri: &str) -> bool {
-    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let path = uri.split(['?', '#']).next().unwrap_or(uri);
-    let rest = path
-        .split_once("://")
-        .map_or(path, |(_, remainder)| remainder);
-    !rest
-        .split('/')
-        .any(|segment| segment == "." || segment == "..")
-}
-
 fn walk(
-    root: &Path,
-    dir: &Path,
+    dir: &DirHandle,
+    prefix: &str,
     options: &DirectoryOptions,
     depth: usize,
     files: &mut BTreeSet<String>,
@@ -846,6 +1040,7 @@ fn walk(
         max_files,
         max_depth,
         max_directories,
+        include_hidden,
         ..
     } = *options;
     if depth > max_depth {
@@ -854,40 +1049,35 @@ fn walk(
             what: "directory depth",
         });
     }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let relative = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .components()
-            .map(|component| component.as_os_str().to_str())
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 catalog path")
-            })?
-            .join("/");
-        if file_type.is_dir() {
-            if dirs.len() >= max_directories {
-                return Err(CatalogError::Limit {
-                    limit: max_directories,
-                    what: "directories",
-                });
+    for (name, kind) in dir.read_entries(include_hidden)? {
+        let relative = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match kind {
+            EntryKind::Dir => {
+                if dirs.len() >= max_directories {
+                    return Err(CatalogError::Limit {
+                        limit: max_directories,
+                        what: "directories",
+                    });
+                }
+                let Some(sub) = dir.open_subdir(&name)? else {
+                    continue;
+                };
+                dirs.insert(relative.clone());
+                walk(&sub, &relative, options, depth + 1, files, dirs)?;
             }
-            dirs.insert(relative);
-            walk(root, &path, options, depth + 1, files, dirs)?;
-        } else if file_type.is_file() {
-            if files.len() >= max_files {
-                return Err(CatalogError::Limit {
-                    limit: max_files,
-                    what: "files",
-                });
+            EntryKind::File => {
+                if files.len() >= max_files {
+                    return Err(CatalogError::Limit {
+                        limit: max_files,
+                        what: "files",
+                    });
+                }
+                files.insert(relative);
             }
-            files.insert(relative);
         }
     }
     Ok(())
@@ -903,11 +1093,12 @@ fn outer_skill<'a>(
 }
 
 fn read_file(
-    path: &Path,
+    root: &DirHandle,
+    relative: &str,
     options: &DirectoryOptions,
     remaining: &mut u64,
     skill: Option<&mut (String, SkillLimits)>,
-) -> Result<Vec<u8>, CatalogError> {
+) -> Result<Option<Vec<u8>>, CatalogError> {
     let mut limit = *remaining;
     if let Some((uri, left)) = skill.as_deref() {
         if left.max_files == 0 {
@@ -919,7 +1110,9 @@ fn read_file(
         }
         limit = limit.min(left.max_bytes);
     }
-    let file = std::fs::File::open(path)?;
+    let Some(file) = root.open_relative_file(relative)? else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
     // Metadata lets us reject large sparse files immediately. The bounded
     // read is authoritative even if the file has grown since metadata().
@@ -931,7 +1124,7 @@ fn read_file(
                 left.max_bytes -= bytes.len() as u64;
                 left.max_files -= 1;
             }
-            return Ok(bytes);
+            return Ok(Some(bytes));
         }
     }
     if let Some((uri, left)) = skill

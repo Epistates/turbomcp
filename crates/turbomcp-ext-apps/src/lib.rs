@@ -49,7 +49,8 @@ pub use wire::{
 
 #[cfg(feature = "client")]
 pub use client::{
-    declare, resource_meta, resource_meta_from_contents, server_supports_apps, tool_meta,
+    ReadUiResourceError, UiResourceDocument, declare, read_ui_resource, resource_meta,
+    resource_meta_from_contents, server_supports_apps, tool_meta,
 };
 #[cfg(feature = "server")]
 pub use server::{AppsExtension, UiResource, UiResourceContent};

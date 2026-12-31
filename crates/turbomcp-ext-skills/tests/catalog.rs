@@ -447,3 +447,246 @@ fn symlinked_root_skill_md_does_not_flip_namespace() {
     assert!(catalog.get("skill://refunds/SKILL.md").is_some());
     assert!(catalog.get("skill://skills-root/SKILL.md").is_none());
 }
+
+#[test]
+fn dotfiles_are_excluded_by_default_and_opt_in_via_options() {
+    use turbomcp_ext_skills::DirectoryOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("refunds/SKILL.md"),
+        &skill_md("refunds", "Process refunds"),
+    );
+    write(&root.join("refunds/.env"), b"API_KEY=super-secret\n");
+    write(
+        &root.join("refunds/.npmrc"),
+        b"//registry/:_authToken=tok\n",
+    );
+    write(&root.join("refunds/.git/config"), b"[core]\n");
+    write(&root.join("refunds/visible.md"), b"public docs\n");
+
+    let default_catalog = SkillCatalog::from_dir(root).unwrap();
+    assert!(default_catalog.contains_file("skill://refunds/visible.md"));
+    assert!(!default_catalog.contains_file("skill://refunds/.env"));
+    assert!(!default_catalog.contains_file("skill://refunds/.npmrc"));
+    assert!(!default_catalog.contains_file("skill://refunds/.git/config"));
+    assert!(!default_catalog.contains_directory("skill://refunds/.git"));
+
+    let with_hidden = SkillCatalog::from_dir_with_options(
+        root,
+        DirectoryOptions::default().with_include_hidden(true),
+    )
+    .unwrap();
+    assert!(with_hidden.contains_file("skill://refunds/.env"));
+    assert!(with_hidden.contains_file("skill://refunds/.npmrc"));
+    assert!(with_hidden.contains_file("skill://refunds/.git/config"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_subdirectories_files_and_fifos_are_skipped_without_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(&outside.path().join("secret.txt"), b"top-secret");
+
+    let root = dir.path();
+    write(
+        &root.join("refunds/SKILL.md"),
+        &skill_md("refunds", "Process refunds"),
+    );
+    // Symlinked file and symlinked subdirectory pointing outside `root`.
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        root.join("refunds/leaked.txt"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("refunds/escape-dir")).unwrap();
+
+    // Named pipe (FIFO) inside the skill directory must not block `from_dir`.
+    let fifo_path = root.join("refunds/hang.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo available on Unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let catalog = SkillCatalog::from_dir(root).unwrap();
+    assert!(catalog.contains_file("skill://refunds/SKILL.md"));
+    assert!(!catalog.contains_file("skill://refunds/leaked.txt"));
+    assert!(!catalog.contains_file("skill://refunds/escape-dir/secret.txt"));
+    assert!(!catalog.contains_file("skill://refunds/hang.fifo"));
+}
+
+#[test]
+fn from_dir_percent_encodes_spaces_and_special_chars_and_builder_rejects_encoded_dots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("refunds/SKILL.md"),
+        &skill_md("refunds", "Process refunds"),
+    );
+    write(&root.join("refunds/my guide.md"), b"guide body");
+    write(&root.join("refunds/100% done?.md"), b"percent body");
+    write(
+        &root.join("caf\u{00e9}/SKILL.md"),
+        &skill_md("caf\u{00e9}", "Unicode skill name"),
+    );
+
+    let catalog = SkillCatalog::from_dir(root).unwrap();
+    assert_eq!(
+        catalog.file("skill://refunds/my%20guide.md").unwrap().bytes,
+        b"guide body"
+    );
+    assert_eq!(
+        catalog
+            .file("skill://refunds/100%25%20done%3F.md")
+            .unwrap()
+            .bytes,
+        b"percent body"
+    );
+    assert!(
+        catalog
+            .get("skill://caf%C3%A9/SKILL.md")
+            .is_some_and(|s| s.name() == Some("caf\u{00e9}"))
+    );
+
+    let frontmatter = serde_json::json!({
+        "name": "refunds",
+        "description": "Process refunds"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    for bad in [
+        "skill://refunds/%2e%2e/escape.md",
+        "skill://refunds/%2E%2E/escape.md",
+        "skill://refunds/%2e/current.md",
+        "skill://refunds/a%2fb.md",
+        "skill://refunds/a%5cb.md",
+        "skill://refunds/a%00b.md",
+        "skill://refunds/bad%ZZ.md",
+    ] {
+        let res = SkillCatalog::builder()
+            .skill(Skill::new("skill://refunds/SKILL.md", frontmatter.clone()))
+            .file(
+                "skill://refunds/SKILL.md",
+                skill_md("refunds", "Process refunds"),
+            )
+            .file(bad, b"x".to_vec())
+            .build();
+        assert!(
+            matches!(res, Err(CatalogError::SkillUri(_))),
+            "expected SkillUri rejection for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_skills_name_validation_and_frontmatter_edge_cases() {
+    use turbomcp_ext_skills::is_valid_skill_name;
+
+    for good in ["a", "refunds", "refunds-v2", "caf\u{00e9}", &"a".repeat(64)] {
+        assert!(is_valid_skill_name(good), "expected valid name {good:?}");
+    }
+    for bad in [
+        "",
+        "MySkill",
+        "-leading",
+        "trailing-",
+        "double--hyphen",
+        "has space",
+        "has_underscore",
+        "has.dot",
+        "Caf\u{00e9}",
+        &"a".repeat(65),
+    ] {
+        assert!(!is_valid_skill_name(bad), "expected invalid name {bad:?}");
+    }
+
+    // Trailing spaces on `---` delimiters are accepted.
+    let trailing_spaces = b"---   \nname: refunds\ndescription: Process refunds\n---  \n# Body\n";
+    let parsed = Skill::from_skill_md("skill://refunds/SKILL.md", trailing_spaces).unwrap();
+    assert_eq!(parsed.name(), Some("refunds"));
+
+    // Whitespace-only name or description is rejected.
+    assert!(
+        Skill::from_skill_md(
+            "skill://refunds/SKILL.md",
+            b"---\nname: \"   \"\ndescription: ok\n---\n"
+        )
+        .is_err()
+    );
+    assert!(
+        Skill::from_skill_md(
+            "skill://refunds/SKILL.md",
+            b"---\nname: refunds\ndescription: \"  \\t \"\n---\n"
+        )
+        .is_err()
+    );
+
+    // Invalid Agent Skills name fails catalog loading.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("Bad_Name/SKILL.md"),
+        &skill_md("Bad_Name", "Invalid name"),
+    );
+    assert!(matches!(
+        SkillCatalog::from_dir(dir.path()),
+        Err(CatalogError::InvalidSkillName { .. })
+    ));
+}
+
+#[test]
+fn atomic_reload_updates_shared_handles_and_preserves_snapshot_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("refunds/SKILL.md"),
+        &skill_md("refunds", "Process refunds v1"),
+    );
+
+    let catalog = SkillCatalog::from_dir(root).unwrap();
+    let handle = catalog.clone();
+
+    assert!(
+        !catalog.reload().unwrap(),
+        "unchanged directory returns false"
+    );
+    let listed = catalog.listed_resources();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].uri, "skill://refunds/SKILL.md");
+    assert_eq!(listed[0].name, "refunds");
+    assert_eq!(listed[0].description.as_deref(), Some("Process refunds v1"));
+
+    // Modify disk contents and reload.
+    write(
+        &root.join("refunds/SKILL.md"),
+        &skill_md("refunds", "Process refunds v2"),
+    );
+    write(&root.join("refunds/extra.md"), b"extra");
+    assert!(catalog.reload().unwrap(), "changed directory returns true");
+    assert_eq!(
+        handle
+            .get("skill://refunds/SKILL.md")
+            .unwrap()
+            .description(),
+        Some("Process refunds v2")
+    );
+    assert!(handle.contains_file("skill://refunds/extra.md"));
+
+    // Introduce invalid SKILL.md: reload errors, previous snapshot remains active.
+    write(&root.join("refunds/SKILL.md"), b"not frontmatter");
+    assert!(catalog.reload().is_err());
+    assert_eq!(
+        handle
+            .get("skill://refunds/SKILL.md")
+            .unwrap()
+            .description(),
+        Some("Process refunds v2")
+    );
+
+    // In-memory builder catalog reload is a no-op returning Ok(false).
+    let in_memory = SkillCatalog::builder().build().unwrap();
+    assert!(!in_memory.reload().unwrap());
+}

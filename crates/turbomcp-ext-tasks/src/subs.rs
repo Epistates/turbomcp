@@ -170,6 +170,17 @@ impl TaskSubscriptions {
             .map(|topic| (topic.owner.clone(), topic.subscribers.clone()))
     }
 
+    /// The task's owner when `target` is currently subscribed to `task_id`.
+    fn subscriber_owner(&self, task_id: &str, target: &Subscriber) -> Option<TaskOwner> {
+        let map = self.lock();
+        let topic = map.get(task_id)?;
+        topic
+            .subscribers
+            .iter()
+            .any(|s| s.same(target))
+            .then(|| topic.owner.clone())
+    }
+
     /// Drop `peer`'s connection from every task's subscriber set (it has
     /// closed). Empties are reclaimed.
     fn drop_connection(&self, peer: &Peer) {
@@ -244,6 +255,52 @@ pub(crate) async fn push_status(subs: &TaskSubscriptions, store: &dyn TaskBacken
     } else {
         subscribers
     };
+    deliver_snapshot(subs, &subscribers, snapshot, terminal);
+}
+
+/// Push `notifications/tasks` for `task_id` to one specific subscriber only
+/// (used for catch-up delivery on `activate` so existing subscribers do not
+/// receive duplicate status snapshots).
+pub(crate) async fn push_status_to(
+    subs: &TaskSubscriptions,
+    store: &dyn TaskBackend,
+    task_id: &str,
+    peer: &Peer,
+    subscription_id: &RequestId,
+) {
+    let target = Subscriber {
+        peer: peer.clone(),
+        subscription_id: subscription_id.clone(),
+    };
+    let Some(owner) = subs.subscriber_owner(task_id, &target) else {
+        return;
+    };
+    let snapshot = match store.get(&owner, task_id).await {
+        Ok(snapshot) => snapshot,
+        Err(turbomcp_server::TaskError::NotFound) => {
+            subs.remove_topic(task_id);
+            return;
+        }
+        Err(_) => {
+            // Transient backend unavailability: never wipe live subscriptions.
+            return;
+        }
+    };
+    let terminal = snapshot.status.is_terminal();
+    let subscribers = if terminal {
+        subs.claim_terminal(task_id, std::slice::from_ref(&target))
+    } else {
+        vec![target]
+    };
+    deliver_snapshot(subs, &subscribers, snapshot, terminal);
+}
+
+fn deliver_snapshot(
+    subs: &TaskSubscriptions,
+    subscribers: &[Subscriber],
+    snapshot: turbomcp_server::TaskSnapshot,
+    terminal: bool,
+) {
     if subscribers.is_empty() {
         return;
     }
