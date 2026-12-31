@@ -458,6 +458,25 @@ impl SessionStore {
             .map(|(_, owner, version)| (owner.clone(), version.clone()))
     }
 
+    /// Admit a request from `owner` on session `id` in a single mutex
+    /// acquisition: verify ownership against the non-refreshing metadata
+    /// sidecar first so a stranger's probe never extends the session's idle
+    /// clock, then fetch (and refresh) the live session on match.
+    #[must_use]
+    pub fn admit(&self, id: &SessionId, owner: Option<&str>) -> Option<Arc<SessionState>> {
+        let matches = {
+            let meta = self.meta.lock();
+            meta.get(id.as_str())
+                .is_some_and(|(_, session_owner, _)| session_owner.as_deref() == owner)
+        };
+        if !matches {
+            return None;
+        }
+        self.cache
+            .get(id.as_str())
+            .filter(|state| state.owner.as_deref() == owner)
+    }
+
     /// Apply `change` to a session's state. Returns whether the session
     /// exists. `change` must not change [`owner`](SessionState::owner): the
     /// per-owner quota is counted by it.
@@ -597,6 +616,27 @@ pub trait SessionBackend: Send + Sync {
             .await?
             .map(|state| (state.owner.clone(), state.version.clone())))
     }
+
+    /// Admit a request from `owner` on session `id`: check ownership without
+    /// refreshing on mismatch, and return the live [`SessionState`] (refreshing
+    /// its idle clock) on match.
+    ///
+    /// Backends can override this to perform owner verification and idle-clock
+    /// refresh in a single round trip. Defaults to [`peek_owner_and_version`](Self::peek_owner_and_version)
+    /// followed by [`get`](Self::get).
+    async fn admit(
+        &self,
+        id: &SessionId,
+        owner: Option<&str>,
+    ) -> Result<Option<Arc<SessionState>>, SessionError> {
+        let Some((session_owner, _)) = self.peek_owner_and_version(id).await? else {
+            return Ok(None);
+        };
+        if session_owner.as_deref() != owner {
+            return Ok(None);
+        }
+        self.get(id).await
+    }
 }
 
 #[async_trait]
@@ -634,6 +674,14 @@ impl SessionBackend for SessionStore {
         id: &SessionId,
     ) -> Result<Option<(Option<String>, ProtocolVersion)>, SessionError> {
         Ok(SessionStore::peek_owner_and_version(self, id))
+    }
+
+    async fn admit(
+        &self,
+        id: &SessionId,
+        owner: Option<&str>,
+    ) -> Result<Option<Arc<SessionState>>, SessionError> {
+        Ok(SessionStore::admit(self, id, owner))
     }
 }
 
@@ -912,5 +960,37 @@ mod tests {
         assert!(store.remove(&id).is_some());
         let _ = store.sweep_expired();
         assert_eq!(store.peek_owner_and_version(&id), None);
+    }
+
+    #[test]
+    fn admit_checks_owner_without_refreshing_idle_clock_on_mismatch() {
+        let store =
+            SessionStore::with_capacity(8).with_idle_timeout(Some(Duration::from_millis(600)));
+        let id = SessionId::from("owned");
+        store
+            .insert(&id, state().with_owner(Some("iss|alice".into())))
+            .unwrap();
+
+        // Wrong owner is rejected without resetting the idle timer: probing
+        // repeatedly across the idle window must still allow the session to expire.
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(store.admit(&id, Some("iss|mallory")).is_none());
+            assert!(store.admit(&id, None).is_none());
+        }
+        assert!(
+            store.admit(&id, Some("iss|alice")).is_none(),
+            "failed owner probes must not keep an idle session alive"
+        );
+
+        // Matching owner succeeds and refreshes the idle timer.
+        let id2 = SessionId::from("owned-live");
+        store
+            .insert(&id2, state().with_owner(Some("iss|alice".into())))
+            .unwrap();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(store.admit(&id2, Some("iss|alice")).is_some());
+        }
     }
 }

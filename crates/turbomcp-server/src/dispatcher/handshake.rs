@@ -34,7 +34,7 @@ const MAX_CLIENT_CAPABILITIES_BYTES: usize = 64 * 1024;
 /// Upper bound on the serialized `clientInfo` a session keeps. Real ones are
 /// a name, a version and perhaps a few icons; the bound leaves room for an
 /// icon sent inline as a `data:` URI.
-const MAX_CLIENT_INFO_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CLIENT_INFO_BYTES: usize = 64 * 1024;
 
 /// Answer the `initialize` handshake (lifecycle spec §Version Negotiation):
 /// echo the requested version when supported, otherwise our latest
@@ -130,35 +130,11 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
                 &McpError::invalid_request("session is already initialized"),
             ));
         }
-        let sid = session.as_str();
-        let network = ext.get::<turbomcp_service::NetworkFacts>();
-        let state = SessionState::new(negotiated.clone(), client_info, client_capabilities)
-            .with_owner(ext.get::<Identity>().and_then(Identity::principal_key))
-            .with_peer_address(network.and_then(|facts| facts.peer_address.clone()))
-            .with_network_protocol(
-                network
-                    .and_then(|facts| facts.protocol_name)
-                    .map(String::from),
-            );
         // A handshake its client gave up on (its call timed out, or it hung
         // up) while `on_initialize` ran is never answered, so nobody would
         // hold the id of a session made now: it would sit in its owner's
         // quota until it idled out.
         if cancel.is_cancelled() {
-            return Ok(error_response(
-                id,
-                &McpError::internal("the handshake was abandoned"),
-            ));
-        }
-        // A store that can't take the session (down, or full) fails the
-        // handshake with `503`: answering success would hand the client a
-        // session id that every later request finds unknown.
-        shared.sessions.insert(session, state.clone()).await?;
-        shared.session_started(sid, &state);
-        // Given up on while the store was inserting: end it again (an
-        // observer sees it start and end).
-        if cancel.is_cancelled() {
-            abandon(shared, session).await;
             return Ok(error_response(
                 id,
                 &McpError::internal("the handshake was abandoned"),
@@ -187,16 +163,56 @@ pub(super) async fn handle_initialize<S: McpServerCore>(
     } else {
         serde_json::to_value(&result)
     };
-    Ok(match serialized {
-        Ok(mut value) => {
-            // "Servers advertise extension support in the `initialize`
-            // response" (SEP-2133). Neither stateful schema has the field, so
-            // it is patched in, as `server/discover` does.
-            advertise_extensions(&mut value, &shared.extensions, |v| *v == negotiated);
-            JsonRpcResponse::success(id, value).into()
+    let mut value = match serialized {
+        Ok(value) => value,
+        Err(e) => {
+            return Ok(error_response(
+                id,
+                &McpError::internal(format!("serialize result: {e}")),
+            ));
         }
-        Err(e) => error_response(id, &McpError::internal(format!("serialize result: {e}"))),
-    })
+    };
+    // "Servers advertise extension support in the `initialize`
+    // response" (SEP-2133). Neither stateful schema has the field, so
+    // it is patched in, as `server/discover` does.
+    advertise_extensions(&mut value, &shared.extensions, |v| *v == negotiated);
+
+    // Defer session persistence until `InitializeResult` has serialized
+    // cleanly so a serialization error never leaves an orphaned session.
+    if let Some(session) = ext.get::<SessionId>() {
+        let sid = session.as_str();
+        let network = ext.get::<turbomcp_service::NetworkFacts>();
+        let state = SessionState::new(negotiated.clone(), client_info, client_capabilities)
+            .with_owner(ext.get::<Identity>().and_then(Identity::principal_key))
+            .with_peer_address(network.and_then(|facts| facts.peer_address.clone()))
+            .with_network_protocol(
+                network
+                    .and_then(|facts| facts.protocol_name)
+                    .map(String::from),
+            );
+        if cancel.is_cancelled() {
+            return Ok(error_response(
+                id,
+                &McpError::internal("the handshake was abandoned"),
+            ));
+        }
+        // A store that can't take the session (down, or full) fails the
+        // handshake with `503`: answering success would hand the client a
+        // session id that every later request finds unknown.
+        shared.sessions.insert(session, state.clone()).await?;
+        shared.session_started(sid, &state);
+        // Given up on while the store was inserting: end it again (an
+        // observer sees it start and end).
+        if cancel.is_cancelled() {
+            abandon(shared, session).await;
+            return Ok(error_response(
+                id,
+                &McpError::internal("the handshake was abandoned"),
+            ));
+        }
+    }
+
+    Ok(JsonRpcResponse::success(id, value).into())
 }
 
 /// Pick the version to answer `initialize` with.

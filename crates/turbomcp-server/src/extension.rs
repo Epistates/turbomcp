@@ -228,6 +228,36 @@ pub trait Extension: Send + Sync + 'static {
         &[]
     }
 
+    /// Whether a client must declare this extension's capability before the
+    /// dispatcher routes its [`methods`](Extension::methods) or consults
+    /// [`read_resource`](Extension::read_resource).
+    ///
+    /// Defaults to `true` (SEP-2663 Tasks requires client declaration).
+    /// Extensions whose client declaration is optional or whose URI gate must
+    /// inspect non-declaring callers (e.g. Skills, Events, Apps) override this
+    /// to `false`.
+    fn requires_client_declaration(&self) -> bool {
+        true
+    }
+
+    /// Authorize a `tools/call` for `tool` before execution.
+    ///
+    /// Invoked inside the dispatcher's tool preparation path for every
+    /// extension speaking the request's protocol revision, allowing extensions
+    /// such as Apps to reject app-only tools called by non-declaring clients.
+    /// Defaults to `Ok(())`.
+    ///
+    /// # Errors
+    /// Return an [`McpError`](turbomcp_core::McpError) to refuse the call
+    /// before the tool handler runs.
+    fn authorize_tool_call(
+        &self,
+        _tool: &neutral::Tool,
+        _context: &RequestContext,
+    ) -> Result<(), turbomcp_core::McpError> {
+        Ok(())
+    }
+
     /// Whether this extension serves `resources/read` results of its own, so
     /// the server must advertise the core `resources` capability even when no
     /// annotated resource exists. Apps contributes `ui://` resources and
@@ -697,8 +727,25 @@ pub(crate) async fn transform_resource_templates(
     Ok(())
 }
 
+/// Run every speaking extension's `authorize_tool_call` hook in registration
+/// order.
+pub(crate) fn authorize_tool_call(
+    extensions: &[Arc<dyn Extension>],
+    version: &ProtocolVersion,
+    tool: &neutral::Tool,
+    context: &RequestContext,
+) -> Result<(), turbomcp_core::McpError> {
+    for ext in extensions {
+        if ext.protocol_versions().contains(version) {
+            ext.authorize_tool_call(tool, context)?;
+        }
+    }
+    Ok(())
+}
+
 /// Offer a `resources/read` URI to each extension that speaks `version` and
-/// that this caller declared. The first claim wins.
+/// either does not require client declaration or was declared by this caller.
+/// The first claim wins.
 pub(crate) async fn read_resource(
     extensions: &[Arc<dyn Extension>],
     version: &ProtocolVersion,
@@ -707,7 +754,7 @@ pub(crate) async fn read_resource(
 ) -> Option<Result<neutral::ReadResourceResult, turbomcp_core::McpError>> {
     for ext in extensions {
         if ext.protocol_versions().contains(version)
-            && context.supports_extension(ext.id())
+            && (!ext.requires_client_declaration() || context.supports_extension(ext.id()))
             && let Some(result) = ext.read_resource(uri, context).await
         {
             return Some(result);

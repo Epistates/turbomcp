@@ -20,7 +20,9 @@
 //! Every path converges on the same neutral handlers; only the wire family
 //! differs (selected via the private `WireFamily` trait).
 
+use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::ServerConfig;
 use std::task::{Context, Poll};
@@ -108,12 +110,21 @@ impl<S> core::fmt::Debug for VersionDispatcher<S> {
     }
 }
 
-/// The dispatcher's shared per-server state — one `Arc` per store, grouped so
-/// the deep handler call chain threads a single value instead of six (and so
-/// cross-store coordination, like session-termination tearing down a session's
-/// subscription routes, has one place to live). Cheap to clone (six `Arc`s).
+/// The dispatcher's shared per-server state behind a single `Arc`, so
+/// cloning the dispatcher or spawning a request bumps one refcount instead of
+/// a dozen.
 #[derive(Clone)]
-struct Shared {
+struct Shared(Arc<SharedInner>);
+
+impl Deref for Shared {
+    type Target = SharedInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+struct SharedInner {
     sessions: Arc<dyn SessionBackend>,
     tasks: Option<Arc<dyn TaskBackend>>,
     inflight: Arc<InFlightRegistry>,
@@ -126,7 +137,7 @@ struct Shared {
     task_input: Arc<task_input::TaskInputRelay>,
     /// Registered draft extensions, consulted for `server/discover`
     /// advertisement and modern-path method routing. One `Arc` to keep the
-    /// per-request `Shared` clone cheap.
+    /// per-request clone cheap.
     extensions: Arc<Vec<Arc<dyn Extension>>>,
     /// Opt-in: treat an elicit key reused with a different shape as an error.
     strict_elicitation_keys: bool,
@@ -157,6 +168,9 @@ struct Shared {
     /// The server's identity as `2026-07-28` results carry it; `None` when
     /// they don't.
     server_info: Option<Arc<handshake::ServerInfoMeta>>,
+    /// Monotonic counter bumped whenever any session is terminated or expired,
+    /// invalidating cached `AdmittedSession` snapshots from racing `DELETE`s.
+    termination_epoch: AtomicU64,
 }
 
 /// What a server runs when a client's roots change. See
@@ -295,6 +309,9 @@ impl Shared {
                 return;
             }
         };
+        if !expired.is_empty() {
+            self.termination_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         for expired in expired {
             let id = expired.id.as_str();
             self.inflight.cancel_scope(id);
@@ -347,6 +364,7 @@ impl Shared {
             self.session_ended(id, state, reason);
         }
         let existed = ended.is_some();
+        self.termination_epoch.fetch_add(1, Ordering::AcqRel);
         self.inflight.cancel_scope(id);
         self.subs.legacy_remove(id);
         // Nothing can ask about the session's tasks any more, so they are
@@ -380,22 +398,14 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
         owner: Option<&'a str>,
     ) -> turbomcp_service::TerminateFuture<'a> {
         Box::pin(async move {
-            // A stranger's probe must not keep someone else's session alive,
-            // so the owner is read without refreshing the idle clock.
-            let Some((session_owner, _)) = self
+            // Single backend round trip: verifies owner without refreshing on
+            // mismatch, and refreshes the idle clock on match.
+            Ok(self
                 .shared
                 .sessions
-                .peek_owner_and_version(session_id)
+                .admit(session_id, owner)
                 .await?
-            else {
-                return Ok(false);
-            };
-            if session_owner.as_deref() != owner {
-                return Ok(false);
-            }
-            // The owner's own request is activity, a `GET` stream that only
-            // checks ownership included: refresh the idle clock for it.
-            Ok(self.shared.sessions.get(session_id).await?.is_some())
+                .is_some())
         })
     }
     fn terminate<'a>(
@@ -413,36 +423,23 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
                 .await?)
         })
     }
-    /// One ownership check and one read of the session, which the request
-    /// then carries (an `AdmittedSession`), where a separate ownership
-    /// check, version lookup and the request's own read took four.
+    /// Single-round-trip ownership verification and state read, carried on the
+    /// request as an `AdmittedSession` so dispatch avoids repeating the lookup.
     fn admit<'a>(
         &'a self,
         session_id: &'a SessionId,
         owner: Option<&'a str>,
     ) -> turbomcp_service::SessionAdmitFuture<'a> {
         Box::pin(async move {
-            // As `owns`: the owner read without refreshing, so a stranger's
-            // probe keeps nobody's session alive, and the owner's request
-            // refreshes it.
-            let Some((session_owner, _)) = self
-                .shared
-                .sessions
-                .peek_owner_and_version(session_id)
-                .await?
-            else {
-                return Ok(None);
-            };
-            if session_owner.as_deref() != owner {
-                return Ok(None);
-            }
-            let Some(state) = self.shared.sessions.get(session_id).await? else {
+            let admit_epoch = self.shared.termination_epoch.load(Ordering::Acquire);
+            let Some(state) = self.shared.sessions.admit(session_id, owner).await? else {
                 return Ok(None);
             };
             let mut view = turbomcp_service::SessionView::new(Some(state.version.clone()));
             view.extensions.insert(AdmittedSession {
                 id: session_id.clone(),
                 state,
+                admit_epoch,
             });
             Ok(Some(view))
         })
@@ -457,6 +454,7 @@ impl turbomcp_service::SessionTerminator for DispatcherSessionTerminator {
 pub(crate) struct AdmittedSession {
     pub(crate) id: SessionId,
     pub(crate) state: Arc<crate::session::SessionState>,
+    pub(crate) admit_epoch: u64,
 }
 
 /// Ends one connection's stateful session once the connection is gone: the
@@ -618,7 +616,7 @@ impl<S: McpServerCore> VersionDispatcher<S> {
             server,
             router,
             supported,
-            shared: Shared {
+            shared: Shared(Arc::new(SharedInner {
                 sessions,
                 tasks,
                 inflight: Arc::new(InFlightRegistry::default()),
@@ -641,7 +639,8 @@ impl<S: McpServerCore> VersionDispatcher<S> {
                 cancellation_grace: config.cancellation_grace,
                 undeclared_tasks: config.undeclared_tasks,
                 server_info: config.server_info_meta.then(Arc::default),
-            },
+                termination_epoch: AtomicU64::new(0),
+            })),
         };
         dispatcher.warn_on_public_per_caller_results();
         Ok(dispatcher)
@@ -729,6 +728,26 @@ impl<S: McpServerCore> VersionDispatcher<S> {
             .close_all(connection.map(turbomcp_core::ConnectionId::as_str))
             .await;
     }
+
+    /// Dispatch a single inbound request or notification directly without a
+    /// long-lived transport driver — for serverless, Lambda, queue-worker, or
+    /// other bring-your-own-transport embeddings.
+    ///
+    /// Accepts an [`McpRequest`], [`JsonRpcMessage`], [`JsonRpcRequest`], or
+    /// [`JsonRpcNotification`] (via `Into<McpRequest>`). Handler panics are
+    /// caught and converted into a JSON-RPC `-32603` internal error response
+    /// (or swallowed for notifications).
+    ///
+    /// # Errors
+    /// Propagates transport-boundary [`ProtocolError`]s (such as an unknown
+    /// session or session-backend outage).
+    pub async fn dispatch_one(
+        &self,
+        request: impl Into<McpRequest>,
+    ) -> Result<Option<JsonRpcMessage>, ProtocolError> {
+        let mut svc = self.clone();
+        svc.call(request.into()).await
+    }
 }
 
 impl<S: McpServerCore> Service<McpRequest> for VersionDispatcher<S> {
@@ -797,8 +816,16 @@ impl<S: McpServerCore> Service<McpRequest> for VersionDispatcher<S> {
             }
             _ => None,
         };
+        let reply_id = match &msg {
+            JsonRpcMessage::Request(r) => Some(r.id.clone()),
+            _ => None,
+        };
         Box::pin(async move {
-            let reply = handle(server, router, supported, shared, msg, ext, tracked).await;
+            let reply = turbomcp_service::spi::catch_handler_panic(
+                reply_id,
+                handle(server, router, supported, shared, msg, ext, tracked),
+            )
+            .await;
             if mask {
                 // Every internal error this dispatcher answers, whichever path
                 // produced it, passes here on its way out.
@@ -807,6 +834,22 @@ impl<S: McpServerCore> Service<McpRequest> for VersionDispatcher<S> {
             reply
         })
     }
+}
+
+/// Distinguish session termination (`DELETE` / expiry) from client
+/// `notifications/cancelled` when a request's cancellation token fires.
+fn cancellation_outcome(
+    guard: &Option<crate::inflight::InFlightGuard>,
+    session: Option<&SessionId>,
+) -> Result<Option<JsonRpcMessage>, ProtocolError> {
+    if guard
+        .as_ref()
+        .is_some_and(crate::inflight::InFlightGuard::is_session_terminated)
+        && let Some(sid) = session
+    {
+        return Err(ProtocolError::UnknownSession(sid.as_str().to_owned()));
+    }
+    Ok(None)
 }
 
 async fn handle<S: McpServerCore>(
@@ -821,7 +864,8 @@ async fn handle<S: McpServerCore>(
     match msg {
         JsonRpcMessage::Request(req) => {
             // Registered in `call`; held until the request finishes.
-            let (cancel, _guard) = tracked.unwrap_or_default();
+            let (cancel, guard) = tracked.unwrap_or_default();
+            let session_for_cancel = ext.get::<SessionId>().cloned();
 
             // `subscriptions/listen` is the one MCP request with no JSON-RPC
             // response: its stream begins with an acknowledged *notification*
@@ -832,6 +876,10 @@ async fn handle<S: McpServerCore>(
                     &server, &router, &supported, &shared, &req, &ext, &cancel,
                 )
                 .await;
+            }
+
+            if cancel.is_cancelled() {
+                return cancellation_outcome(&guard, session_for_cancel.as_ref());
             }
 
             // "Servers SHOULD identify themselves in each result's `_meta`"
@@ -852,7 +900,7 @@ async fn handle<S: McpServerCore>(
             // out, or its client hung up, as it finished) leaves a session no
             // client was told the id of; see `handshake::abandon`.
             let abandoned_handshake = (req.method == methods::request::INITIALIZE)
-                .then(|| ext.get::<SessionId>().cloned())
+                .then(|| session_for_cancel.clone())
                 .flatten()
                 .map(|session| (session, shared.clone()));
             // Stopped while the call waits on its client: see `clock`.
@@ -873,142 +921,157 @@ async fn handle<S: McpServerCore>(
                     .await
                 }
             };
-            let dispatch: futures::future::BoxFuture<'static, _> = if abort_on_cancel {
-                Box::pin(call)
-            } else {
-                // Cooperatively, the handler runs on a task of its own: a
-                // request abandoned by dropping this future (an HTTP client
-                // disconnecting, the call limit) fires its token, as a
-                // `notifications/cancelled` does, instead of cutting the
-                // handler off at whatever `.await` it had reached. Its task
-                // takes the request's admission slot, so a handler running
-                // on after its request was abandoned still counts against
-                // the transport's in-flight limit until it ends; and however
-                // its token fired, the handler then has the grace to stop on
-                // its own before it is dropped.
-                // The request's span goes with it, so its logs and
-                // telemetry stay the request's.
-                let call = Box::pin(tracing::Instrument::instrument(
-                    call,
-                    tracing::Span::current(),
-                ));
-                let mut call = Box::pin(within_grace(call, cancel.clone(), grace));
-                let abandoned = cancel.clone().drop_guard();
-                let id = id.clone();
-                let cancelled = cancel.clone();
-                Box::pin(async move {
-                    // Polled once here first: the request starts as it
-                    // arrives (reading its session as it stands, before a
-                    // later `logging/setLevel`), and one that finishes
-                    // without waiting never pays for a task.
-                    if let std::task::Poll::Ready(out) = futures::poll!(call.as_mut()) {
-                        abandoned.disarm();
-                        return out.unwrap_or_else(|| stopped(id));
-                    }
-                    let held = admission.as_ref().and_then(|slot| slot.take());
-                    let cancelled_in_task = cancelled.clone();
-                    let out = tokio::spawn(async move {
-                        let _held = held;
-                        match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(call))
-                            .await
-                        {
-                            Ok(res) => res,
-                            Err(panic) if cancelled_in_task.is_cancelled() => {
-                                tracing::error!(
-                                    panic = panic_detail(&*panic),
-                                    "a handler panicked after its request was cancelled"
-                                );
-                                None
+            let out = if abort_on_cancel {
+                tokio::pin!(call);
+                // Fast-path synchronous completion before arming `select!`.
+                if let std::task::Poll::Ready(out) = futures::poll!(call.as_mut()) {
+                    out
+                } else {
+                    let limit = async {
+                        match &clock {
+                            Some(clock) => {
+                                clock.run_out().await;
+                                cancel.is_cancelled()
                             }
-                            Err(panic) => std::panic::resume_unwind(panic),
+                            None => std::future::pending().await,
                         }
-                    })
-                    .await;
-                    abandoned.disarm();
-                    match out {
-                        Ok(Some(out)) => out,
-                        // Stopped at the end of its grace: its token has
-                        // fired, so this answer is never sent.
-                        Ok(None) => stopped(id),
-                        // A panicking handler reaches the transport's panic
-                        // guard, as it does unspawned, unless its request
-                        // was cancelled: that one is owed no answer, the
-                        // guard's `-32603` included.
-                        Err(e) => match e.try_into_panic() {
-                            Ok(panic) if !cancelled.is_cancelled() => {
-                                std::panic::resume_unwind(panic)
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                                handshake::abandon(&shared_for_handshake, &session).await;
                             }
-                            Ok(panic) => {
-                                tracing::error!(
-                                    panic = panic_detail(&*panic),
-                                    "a handler panicked after its request was cancelled"
-                                );
-                                stopped(id)
+                            return cancellation_outcome(&guard, session_for_cancel.as_ref());
+                        }
+                        out = &mut call => out,
+                        cancelled = limit => {
+                            cancel.cancel();
+                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                                handshake::abandon(&shared_for_handshake, &session).await;
                             }
-                            Err(_) => stopped(id),
+                            if cancelled {
+                                return cancellation_outcome(&guard, session_for_cancel.as_ref());
+                            }
+                            return Ok(Some(error_response(
+                                id,
+                                &McpError::timeout("the call exceeded the server's time limit"),
+                            )));
+                        }
+                    }
+                }
+            } else {
+                // Cooperatively, poll the handler once first on the current
+                // task: requests that finish without yielding avoid spawning a
+                // task, cloning the tracing span, or constructing `within_grace`
+                // and `select!`. Only if the first poll returns `Pending` do we
+                // hand the boxed future to a detached grace task.
+                let mut call = Box::pin(call);
+                if let std::task::Poll::Ready(out) = futures::poll!(call.as_mut()) {
+                    out
+                } else {
+                    let held = admission.as_ref().and_then(|slot| slot.take());
+                    let abandoned = cancel.clone().drop_guard();
+                    let cancelled_in_task = cancel.clone();
+                    let grace_cancel = cancel.clone();
+                    let span = tracing::Span::current();
+                    let spawned = tokio::spawn(tracing::Instrument::instrument(
+                        async move {
+                            let _held = held;
+                            match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                                within_grace(call, grace_cancel, grace),
+                            ))
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(panic) if cancelled_in_task.is_cancelled() => {
+                                    tracing::error!(
+                                        panic = panic_detail(&*panic),
+                                        "a handler panicked after its request was cancelled"
+                                    );
+                                    None
+                                }
+                                Err(panic) => std::panic::resume_unwind(panic),
+                            }
                         },
+                        span,
+                    ));
+                    let id_for_stopped = id.clone();
+                    let cancelled_for_join = cancel.clone();
+                    let dispatch = async move {
+                        let out = spawned.await;
+                        abandoned.disarm();
+                        match out {
+                            Ok(Some(out)) => out,
+                            // Stopped at the end of its grace: its token has
+                            // fired, so this answer is never sent.
+                            Ok(None) => stopped(id_for_stopped),
+                            // A panicking handler reaches our panic guard as it
+                            // does unspawned, unless its request was cancelled:
+                            // that one is owed no answer, `-32603` included.
+                            Err(e) => match e.try_into_panic() {
+                                Ok(panic) if !cancelled_for_join.is_cancelled() => {
+                                    std::panic::resume_unwind(panic)
+                                }
+                                Ok(panic) => {
+                                    tracing::error!(
+                                        panic = panic_detail(&*panic),
+                                        "a handler panicked after its request was cancelled"
+                                    );
+                                    stopped(id_for_stopped)
+                                }
+                                Err(_) => stopped(id_for_stopped),
+                            },
+                        }
+                    };
+                    let limit = async {
+                        match &clock {
+                            Some(clock) => {
+                                clock.run_out().await;
+                                cancel.is_cancelled()
+                            }
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        // Under `Cancellation::Cooperative`, the spawned
+                        // `within_grace` task detaches and finishes within
+                        // `cancellation_grace`, while `handle()` returns
+                        // immediately so the SSE stream, `RequestLifetime`,
+                        // and `InFlightGuard` release without stalling.
+                        () = cancel.cancelled() => {
+                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                                handshake::abandon(&shared_for_handshake, &session).await;
+                            }
+                            return cancellation_outcome(&guard, session_for_cancel.as_ref());
+                        }
+                        out = dispatch => out,
+                        cancelled = limit => {
+                            // The handler is dropped here; firing the token
+                            // tells anything it spawned to stop too.
+                            cancel.cancel();
+                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                                handshake::abandon(&shared_for_handshake, &session).await;
+                            }
+                            // A request cancelled before its limit is owed
+                            // nothing, the timeout error included.
+                            if cancelled {
+                                return cancellation_outcome(&guard, session_for_cancel.as_ref());
+                            }
+                            return Ok(Some(error_response(
+                                id,
+                                &McpError::timeout("the call exceeded the server's time limit"),
+                            )));
+                        }
                     }
-                })
-            };
-            // Cancelled mid-flight: send nothing (cancellation spec: "stop
-            // processing … not send a response for the cancelled request").
-            // Cooperatively, the token has fired and the handler runs on to
-            // stop however it chooses; under `Cancellation::Abort` it is
-            // dropped here. Biased, and checked again after the handler: one
-            // that notices `ctx.cancellation` returns in the very poll the
-            // token fires, and an unbiased pick would answer it about half
-            // the time.
-            // Whether the request was cancelled before its limit, read as
-            // the limit passes: `select!` drops `dispatch` before running the
-            // branch, which fires the token.
-            let limit = async {
-                match &clock {
-                    Some(clock) => {
-                        clock.run_out().await;
-                        cancel.is_cancelled()
-                    }
-                    None => std::future::pending().await,
-                }
-            };
-            let out = tokio::select! {
-                biased;
-                // Under `Cancellation::Abort`, dropping `dispatch` aborts the
-                // handler directly. Under `Cancellation::Cooperative`, the
-                // spawned `within_grace` task detaches and finishes within
-                // `cancellation_grace`, while `handle()` returns `Ok(None)`
-                // immediately so the SSE stream, `RequestLifetime`, and
-                // `InFlightGuard` release without stalling for 30s.
-                () = cancel.cancelled() => {
-                    let _ = abort_on_cancel;
-                    if let Some((session, shared_for_handshake)) = abandoned_handshake {
-                        handshake::abandon(&shared_for_handshake, &session).await;
-                    }
-                    return Ok(None);
-                }
-                out = dispatch => out,
-                cancelled = limit => {
-                    // The handler is dropped here; firing the token tells
-                    // anything it spawned to stop too.
-                    cancel.cancel();
-                    if let Some((session, shared_for_handshake)) = abandoned_handshake {
-                        handshake::abandon(&shared_for_handshake, &session).await;
-                    }
-                    // A request cancelled before its limit is owed nothing,
-                    // the timeout error included.
-                    if cancelled {
-                        return Ok(None);
-                    }
-                    return Ok(Some(error_response(
-                        id,
-                        &McpError::timeout("the call exceeded the server's time limit"),
-                    )));
                 }
             };
             if cancel.is_cancelled() {
                 if let Some((session, shared_for_handshake)) = abandoned_handshake {
                     handshake::abandon(&shared_for_handshake, &session).await;
                 }
-                return Ok(None);
+                return cancellation_outcome(&guard, session_for_cancel.as_ref());
             }
             let mut out = out?;
             if let Some(identity) = identity.and_then(|(meta, i)| meta.render(i)) {
@@ -1192,20 +1255,22 @@ async fn handle_request<S: McpServerCore>(
 ) -> Result<JsonRpcMessage, ProtocolError> {
     // The fields this path needs; `sealer`/`pending` flow on into
     // `dispatch_capability` via `shared`.
-    let Shared {
+    let SharedInner {
         sessions,
         tasks,
         subs,
         ..
-    } = shared;
+    } = &**shared;
     let id = req.id.clone();
     let method = req.method.as_str();
 
     // Extension-owned methods go to the extension that speaks the
-    // request's revision, once the client has declared it: per request on the
-    // stateless wire, in `initialize` on a session. A revision no extension
-    // speaks falls through to the built-ins below (`2025-11-25`'s core
-    // `tasks/*`, where the Tasks extension speaks only `2026-07-28`).
+    // request's revision. When the extension requires client declaration
+    // (`requires_client_declaration() == true`, e.g. SEP-2663 Tasks), the
+    // client must have declared it (per request on the stateless wire, in
+    // `initialize` on a session). A revision no extension speaks falls through
+    // to the built-ins below (`2025-11-25`'s core `tasks/*`, where the Tasks
+    // extension speaks only `2026-07-28`).
     if !shared.extensions.is_empty()
         && matches!(route, VersionRoute::Modern | VersionRoute::Legacy(_))
         && let Some(version) = version::request_protocol_version(req.params.as_ref())
@@ -1216,7 +1281,7 @@ async fn handle_request<S: McpServerCore>(
             .cloned()
     {
         let mut ctx = if matches!(route, VersionRoute::Legacy(_)) {
-            match legacy_context(sessions.as_ref(), &req, ext).await? {
+            match legacy_context(shared, &req, ext).await? {
                 Ok(ctx) => ctx,
                 Err(response) => return Ok(response),
             }
@@ -1229,7 +1294,7 @@ async fn handle_request<S: McpServerCore>(
         {
             subs.legacy_touch(sid, ext);
         }
-        if !ctx.supports_extension(extension.id()) {
+        if extension.requires_client_declaration() && !ctx.supports_extension(extension.id()) {
             // "Servers MUST return this error [-32021] for non-declaring
             // clients issuing `tasks/get`, `tasks/update`, and `tasks/cancel`
             // requests." `-32601` (a 404 over HTTP) told a client that forgot
@@ -1304,7 +1369,7 @@ async fn handle_request<S: McpServerCore>(
             // belongs to the caller (never answer ping for another principal's
             // or an expired session).
             if ext.get::<SessionId>().is_some()
-                && let Err(response) = legacy_context(sessions.as_ref(), &req, ext).await?
+                && let Err(response) = legacy_context(shared, &req, ext).await?
             {
                 return Ok(response);
             }
@@ -1385,7 +1450,7 @@ async fn handle_request<S: McpServerCore>(
                     )
                 }
                 VersionRoute::Legacy(revision) => {
-                    let mut ctx = match legacy_context(sessions.as_ref(), &req, ext).await? {
+                    let mut ctx = match legacy_context(shared, &req, ext).await? {
                         Ok(ctx) => ctx,
                         Err(response) => return Ok(response),
                     };
@@ -1497,7 +1562,7 @@ async fn handle_request<S: McpServerCore>(
             match route {
                 VersionRoute::Legacy(revision) => {
                     let version = revision.version();
-                    let ctx = match legacy_context(sessions.as_ref(), &req, ext).await? {
+                    let ctx = match legacy_context(shared, &req, ext).await? {
                         Ok(ctx) => ctx,
                         Err(response) => return Ok(response),
                     };
@@ -1551,7 +1616,7 @@ async fn handle_request<S: McpServerCore>(
         methods::request::LOGGING_SET_LEVEL => {
             match route {
                 VersionRoute::Legacy(_) => {
-                    if let Err(response) = legacy_context(sessions.as_ref(), &req, ext).await? {
+                    if let Err(response) = legacy_context(shared, &req, ext).await? {
                         return Ok(response);
                     }
                     if !router.has_logging() {
@@ -1595,7 +1660,7 @@ async fn handle_request<S: McpServerCore>(
                 }
                 VersionRoute::Legacy(_) => {
                     // Same session gate as every other legacy method.
-                    if let Err(response) = legacy_context(sessions.as_ref(), &req, ext).await? {
+                    if let Err(response) = legacy_context(shared, &req, ext).await? {
                         return Ok(response);
                     }
                     // Served exactly when advertised: `initialize` offers the

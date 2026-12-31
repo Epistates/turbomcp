@@ -1100,6 +1100,9 @@ macro_rules! page_through {
             params.cursor = own.take();
             let resuming = params.cursor.is_some();
             let Some(fut) = $mount.server.$dispatch($ctx.clone(), params) else {
+                if resuming {
+                    return Err(McpError::invalid_params("not a cursor this server issued"));
+                }
                 continue;
             };
             let page = match fut.await {

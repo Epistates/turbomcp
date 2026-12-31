@@ -162,6 +162,7 @@ pub(super) fn gen_tools_impl(target: &Target, tools: &[Handler]) -> TokenStream 
         }
 
         #head {
+            #[allow(clippy::match_single_binding)]
             async fn lookup_tool(
                 &self,
                 _ctx: &#facade::ListToolsContext,
@@ -184,7 +185,7 @@ pub(super) fn gen_tools_impl(target: &Target, tools: &[Handler]) -> TokenStream 
                 ::core::result::Result::Ok(#facade::neutral::ListToolsResult::new(__items))
             }
 
-            #[allow(unused_variables)]
+            #[allow(unused_variables, clippy::match_single_binding)]
             async fn call_tool(
                 &self,
                 __tmcp_ctx: &#facade::CallToolContext,
@@ -466,11 +467,27 @@ pub(super) fn gen_tool_call_arm(target: &Target, t: &Handler) -> TokenStream {
     // reported there rather than at `#[server]`.
     let ret = t.ret_span();
     let at_ret = respanned(facade, ret);
-    let convert = quote_spanned! {ret=>
+    let invoke = quote_spanned! {ret=>
         #at_ret::IntoCallToolResult::into_call_tool_result_for(
             self.#method(#(#call_args),*).await,
             __tmcp_ctx,
         )
+    };
+    let convert = if t.boxed {
+        quote! {
+            let __tmcp_fut: ::core::pin::Pin<
+                ::std::boxed::Box<
+                    dyn ::core::future::Future<
+                        Output = #facade::McpResult<#facade::neutral::CallToolResult>,
+                    > + ::core::marker::Send + '_,
+                >,
+            > = ::std::boxed::Box::pin(async move {
+                #invoke
+            });
+            __tmcp_fut.await
+        }
+    } else {
+        invoke
     };
     quote! {
         #(#cfgs)*
@@ -822,6 +839,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
         }
 
         #head {
+            #[allow(clippy::match_single_binding)]
             async fn lookup_resource(
                 &self,
                 _ctx: &#facade::ListResourcesContext,
@@ -833,7 +851,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
                 })
             }
 
-            #[allow(unused_variables)]
+            #[allow(unused_variables, clippy::match_single_binding)]
             async fn lookup_resource_template(
                 &self,
                 _ctx: &#facade::ListResourceTemplatesContext,
@@ -859,7 +877,7 @@ pub(super) fn gen_resources_impl(target: &Target, resources: &[Handler]) -> Toke
 
             #templates_list_fn
 
-            #[allow(unused_variables)]
+            #[allow(unused_variables, clippy::match_single_binding)]
             async fn read_resource(
                 &self,
                 __tmcp_ctx: &#facade::ReadResourceContext,
@@ -977,6 +995,7 @@ pub(super) fn gen_prompts_impl(target: &Target, prompts: &[Handler]) -> TokenStr
         }
 
         #head {
+            #[allow(clippy::match_single_binding)]
             async fn lookup_prompt(
                 &self,
                 _ctx: &#facade::ListPromptsContext,
@@ -1000,7 +1019,7 @@ pub(super) fn gen_prompts_impl(target: &Target, prompts: &[Handler]) -> TokenStr
                 ::core::result::Result::Ok(#facade::neutral::ListPromptsResult::new(__items))
             }
 
-            #[allow(unused_variables)]
+            #[allow(unused_variables, clippy::match_single_binding)]
             async fn get_prompt(
                 &self,
                 __tmcp_ctx: &#facade::GetPromptContext,

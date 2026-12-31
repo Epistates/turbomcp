@@ -253,13 +253,18 @@ pub(crate) mod hooks {
         };
     }
 
-    hook!(
-        call_tool,
-        call_tool,
-        CallToolContext,
-        neutral::CallToolParams,
-        neutral::CallToolResult
-    );
+    pub(crate) fn call_tool(
+        interceptor: Arc<dyn Interceptor>,
+        ctx: CallToolContext,
+        params: neutral::CallToolParams,
+        next: NextCallTool,
+    ) -> BoxFuture<'static, McpResult<neutral::CallToolResult>> {
+        Box::pin(async move {
+            crate::router::normalize_tool_execution_failed(
+                interceptor.call_tool(ctx, params, next).await,
+            )
+        })
+    }
     hook!(
         get_prompt,
         get_prompt,

@@ -439,10 +439,17 @@ fn check(validator: &jsonschema::Validator, value: &Value) -> McpResult<()> {
 /// unsupported dialect (basic/index.mdx: "return an error indicating the
 /// dialect is not supported"), not as a malformed schema.
 fn compile(schema: &Value) -> McpResult<jsonschema::Validator> {
+    compile_peer_schema(schema, "tool schema")
+}
+
+#[cfg(feature = "schema-validation")]
+/// Compile a peer-supplied or handler-provided JSON Schema strictly offline
+/// within the shared DoS budget and bounded `fancy_regex` limits.
+pub(crate) fn compile_peer_schema(schema: &Value, label: &str) -> McpResult<jsonschema::Validator> {
     // A gateway compiles schemas an upstream wrote, so the budget comes first.
     if !schema_within_budget(schema) {
         return Err(McpError::internal(format!(
-            "tool schema exceeds the validation budget ({SchemaBudget})"
+            "{label} exceeds the validation budget ({SchemaBudget})"
         )));
     }
     peer_schema_options()
@@ -451,18 +458,19 @@ fn compile(schema: &Value) -> McpResult<jsonschema::Validator> {
             jsonschema::error::ValidationErrorKind::Referencing(
                 jsonschema::ReferencingError::UnknownSpecification { specification },
             ) => McpError::internal(format!(
-                "unsupported JSON Schema dialect `{specification}` in tool schema"
+                "unsupported JSON Schema dialect `{specification}` in {label}"
             )),
-            _ => McpError::internal(format!("invalid tool schema: {e}")),
+            _ => McpError::internal(format!("invalid {label}: {e}")),
         })
 }
 
 #[cfg(feature = "schema-validation")]
-/// How a schema someone else wrote is compiled: its regular expressions are
-/// held to the budget's size and backtracking limits, far below the engine's
-/// own defaults.
+/// How a schema someone else wrote is compiled: strictly offline (never
+/// dereferencing external `http(s):` or `file:` `$ref`s even under Cargo
+/// feature unification) and with regular expressions held to the budget's size
+/// and backtracking limits, far below the engine's own defaults.
 fn peer_schema_options() -> jsonschema::ValidationOptions<'static> {
-    jsonschema::options().with_pattern_options(
+    jsonschema::options().offline().with_pattern_options(
         jsonschema::PatternOptions::fancy_regex()
             .size_limit(MAX_PATTERN_BYTES)
             .dfa_size_limit(MAX_PATTERN_DFA_BYTES)
@@ -593,6 +601,37 @@ mod tests {
             .output(Some(&schema), result)
             .unwrap_err();
         assert!(err.to_string().contains("dialect"), "{err}");
+    }
+
+    #[test]
+    fn external_https_relative_and_file_refs_fail_offline() {
+        let v = Validators::default();
+        // Relative `$ref` under an `https:` `$id` resolves to a network URI
+        // and must fail offline without performing any I/O.
+        let https_rel = json!({
+            "$id": "https://example.com/schemas/root.json",
+            "type": "object",
+            "properties": {
+                "addr": { "$ref": "address.json" }
+            }
+        });
+        let err = input(&v, "rel_ref", &https_rel, &json!({})).unwrap_err();
+        assert!(matches!(err.kind(), McpErrorKind::Internal), "{err:?}");
+
+        // `file://` `$ref` must never read the local filesystem.
+        let file_ref = json!({
+            "type": "object",
+            "properties": {
+                "secret": { "$ref": "file:///etc/passwd" }
+            }
+        });
+        let err = input(&v, "file_ref", &file_ref, &json!({})).unwrap_err();
+        assert!(matches!(err.kind(), McpErrorKind::Internal), "{err:?}");
+
+        // Shared `compile_peer_schema` helper enforces the same offline +
+        // budget rules (e.g. for MRTR elicitation `requestedSchema`).
+        assert!(compile_peer_schema(&https_rel, "requestedSchema").is_err());
+        assert!(compile_peer_schema(&file_ref, "requestedSchema").is_err());
     }
 
     #[test]

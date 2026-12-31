@@ -289,3 +289,184 @@ fn a_method_core_on_another_revision_may_be_claimed_where_it_is_not() {
         })),
     );
 }
+
+/// An extension that does not require client declaration (Skills / Events /
+/// Apps pattern) and gates app-only tool calls and `ui://` resource reads.
+struct OpenAndGatedExt {
+    called: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl Extension for OpenAndGatedExt {
+    fn id(&self) -> &'static str {
+        "com.example/ui-open"
+    }
+
+    fn methods(&self) -> &'static [&'static str] {
+        &["open/ping"]
+    }
+
+    fn contributes_resources(&self) -> bool {
+        true
+    }
+
+    fn requires_client_declaration(&self) -> bool {
+        false
+    }
+
+    fn protocol_versions(&self) -> &'static [ProtocolVersion] {
+        EVERYWHERE
+    }
+
+    async fn dispatch(&self, request: ExtensionRequest) -> JsonRpcMessage {
+        JsonRpcResponse::success(request.request.id, json!({ "open": true })).into()
+    }
+
+    async fn read_resource(
+        &self,
+        uri: &str,
+        context: &turbomcp_core::RequestContext,
+    ) -> Option<McpResult<neutral::ReadResourceResult>> {
+        if uri.starts_with("skill://") {
+            return Some(Ok(neutral::ReadResourceResult::text(uri, "skill-content")));
+        }
+        if uri.starts_with("ui://") {
+            if !context.supports_extension(self.id()) {
+                return Some(Err(turbomcp_core::McpError::invalid_params(
+                    "ui:// resources require client extension declaration",
+                )));
+            }
+            return Some(Ok(neutral::ReadResourceResult::text(uri, "<html></html>")));
+        }
+        None
+    }
+
+    fn authorize_tool_call(
+        &self,
+        tool: &neutral::Tool,
+        context: &turbomcp_core::RequestContext,
+    ) -> McpResult<()> {
+        if tool.name == "probe" && !context.supports_extension(self.id()) {
+            return Err(turbomcp_core::McpError::invalid_params(format!(
+                "unknown tool: {}",
+                tool.name
+            )));
+        }
+        self.called.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn optional_declaration_extension_serves_methods_resources_and_authorizes_tools() {
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatcher = VersionDispatcher::with_config(
+        Probe,
+        MethodRouter::new().with_tools(),
+        turbomcp_server::ServerConfig::new().with_extension(Arc::new(OpenAndGatedExt {
+            called: Arc::clone(&called),
+        })),
+    );
+    let mut svc = LegacySessionAdapter::new(dispatcher);
+    // Initialize WITHOUT declaring `com.example/ui-open`.
+    let _ = reply(
+        &mut svc,
+        JsonRpcRequest::new(
+            0,
+            "initialize",
+            Some(json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "plain", "version": "1" },
+            })),
+        ),
+    )
+    .await;
+
+    // 1. Custom method succeeds even without client declaration.
+    let open = reply(&mut svc, JsonRpcRequest::new(1, "open/ping", None)).await;
+    assert_eq!(open.result.expect("open method")["open"], json!(true));
+
+    // 2. `skill://` resource is served to non-declaring client.
+    let skill = reply(
+        &mut svc,
+        JsonRpcRequest::new(
+            2,
+            "resources/read",
+            Some(json!({ "uri": "skill://demo/SKILL.md" })),
+        ),
+    )
+    .await;
+    assert_eq!(
+        skill.result.expect("skill resource")["contents"][0]["text"],
+        "skill-content"
+    );
+
+    // 3. `ui://` resource is intercepted and blocked by the extension even when
+    // the client did NOT declare the extension (never falling through to core).
+    let blocked_ui = reply(
+        &mut svc,
+        JsonRpcRequest::new(3, "resources/read", Some(json!({ "uri": "ui://panel" }))),
+    )
+    .await;
+    assert_eq!(
+        blocked_ui.error.expect("ui:// refused").code,
+        turbomcp_core::codes::INVALID_PARAMS
+    );
+
+    // 4. `authorize_tool_call` refuses app-only tool before handler runs.
+    let blocked_tool = reply(
+        &mut svc,
+        JsonRpcRequest::new(4, "tools/call", Some(json!({ "name": "probe" }))),
+    )
+    .await;
+    assert_eq!(
+        blocked_tool.error.expect("tool refused").code,
+        turbomcp_core::codes::INVALID_PARAMS
+    );
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+
+    // 5. A client that DOES declare the extension passes both `ui://` and `authorize_tool_call`.
+    let declaring = VersionDispatcher::with_config(
+        Probe,
+        MethodRouter::new().with_tools(),
+        turbomcp_server::ServerConfig::new().with_extension(Arc::new(OpenAndGatedExt {
+            called: Arc::clone(&called),
+        })),
+    );
+    let draft_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": { "com.example/ui-open": {} }
+        }
+    });
+    let Some(JsonRpcMessage::Response(ui_ok)) = declaring
+        .dispatch_one(JsonRpcRequest::new(
+            5,
+            "resources/read",
+            Some(json!({ "uri": "ui://panel", "_meta": draft_meta.clone() })),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(
+        ui_ok.result.unwrap()["contents"][0]["text"],
+        "<html></html>"
+    );
+
+    let Some(JsonRpcMessage::Response(tool_ok)) = declaring
+        .dispatch_one(JsonRpcRequest::new(
+            6,
+            "tools/call",
+            Some(json!({ "name": "probe", "_meta": draft_meta })),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected response");
+    };
+    assert!(tool_ok.error.is_none());
+    assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+}

@@ -10,12 +10,15 @@
 //! streams at shutdown; a transport author drives a bare service with
 //! [`serve_with`](crate::serve_with)`(stdio(), service, config)`.
 
+use std::io::IoSlice;
+
+use futures::FutureExt as _;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Stdout};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::io::StreamReader;
 use turbomcp_core::codec::{Bytes, Codec, CodecError, DefaultCodec, batch_spans, decode_message};
-use turbomcp_core::{Extensions, InvalidFrame, JsonRpcMessage, ProtocolVersion};
+use turbomcp_core::{Extensions, InvalidFrame, JsonRpcMessage, ProtocolVersion, RequestId};
 
 use crate::Transport;
 
@@ -79,9 +82,9 @@ pub struct LineTransport<R, W, C = DefaultCodec> {
     buf: Vec<u8>,
     max_line_bytes: usize,
     write_timeout: Option<std::time::Duration>,
-    /// Set after an overlong line: skip to its newline before reading on. A
-    /// field, not a local, so a `recv` dropped mid-skip resumes it.
-    discarding: bool,
+    /// State while discarding an overlong line up to its `\n`. Kept as a field
+    /// so a `recv` future dropped mid-skip resumes cleanly.
+    discarding: DiscardState,
     /// Whether a line holding a JSON-RPC batch is taken apart
     /// ([`with_batches`](LineTransport::with_batches)).
     batches: bool,
@@ -197,44 +200,128 @@ async fn write_with_timeout<F>(timeout: Option<std::time::Duration>, fut: F) -> 
 where
     F: core::future::Future<Output = std::io::Result<()>>,
 {
-    match timeout {
-        Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "line transport write timed out",
-            )
-        })?,
-        None => fut.await,
+    let Some(limit) = timeout else {
+        return fut.await;
+    };
+    tokio::pin!(fut);
+    if let Some(res) = fut.as_mut().now_or_never() {
+        return res;
+    }
+    tokio::time::timeout(limit, fut).await.map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "line transport write timed out",
+        )
+    })?
+}
+
+/// Maximum number of queued newline-terminated frames flushed together in a
+/// single vectored write batch.
+const MAX_WRITE_BATCH_FRAMES: usize = 32;
+
+/// Write all bytes across `frames` using `AsyncWriteExt::write_vectored`
+/// without copying them into an intermediate buffer.
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frames: &[Bytes],
+) -> std::io::Result<()> {
+    let mut idx = 0usize;
+    let mut offset = 0usize;
+    while idx < frames.len() {
+        let mut slices = [IoSlice::new(&[]); MAX_WRITE_BATCH_FRAMES];
+        let mut count = 0usize;
+        for (i, frame) in frames[idx..].iter().enumerate() {
+            let slice = if i == 0 { &frame[offset..] } else { &frame[..] };
+            if !slice.is_empty() {
+                slices[count] = IoSlice::new(slice);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        let mut written = writer.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole vectored batch",
+            ));
+        }
+        while written > 0 && idx < frames.len() {
+            let rem = frames[idx].len() - offset;
+            if written >= rem {
+                written -= rem;
+                idx += 1;
+                offset = 0;
+            } else {
+                offset += written;
+                written = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Append the line delimiter `\n` to an encoded frame in place whenever the
+/// underlying `Bytes` buffer is uniquely owned (avoiding a second copy in the
+/// writer task).
+fn append_newline(frame: Bytes) -> Bytes {
+    match frame.try_into_mut() {
+        Ok(mut buf) => {
+            buf.extend_from_slice(b"\n");
+            buf.freeze()
+        }
+        Err(frame) => {
+            let mut buf = Vec::with_capacity(frame.len() + 1);
+            buf.extend_from_slice(&frame);
+            buf.push(b'\n');
+            Bytes::from(buf)
+        }
     }
 }
 
-/// Write queued frames until the queue closes. Each frame and its trailing
-/// `\n` go out in a single `write_all` call, coalescing back-to-back queued
-/// frames up to 64 KiB before flushing whenever the queue runs dry.
+/// Write queued newline-terminated frames until the queue closes. Single frames
+/// write straight out of their `Bytes` buffer with zero copies; multi-frame
+/// batches use `write_vectored` when the writer supports vectored I/O (or
+/// coalesce into a bounded scratch buffer otherwise) before flushing when the
+/// queue runs dry.
 async fn write_frames<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut frames: mpsc::Receiver<Bytes>,
     write_timeout: Option<std::time::Duration>,
 ) -> std::io::Result<()> {
     const BATCH_LIMIT: usize = 64 * 1024;
-    let mut out = Vec::with_capacity(4096);
+    let vectored = writer.is_write_vectored();
+    let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH_FRAMES);
+    let mut scratch = Vec::new();
     while let Some(frame) = frames.recv().await {
-        out.extend_from_slice(&frame);
-        out.push(b'\n');
-        while out.len() < BATCH_LIMIT {
+        let mut total = frame.len();
+        batch.push(frame);
+        while total < BATCH_LIMIT && batch.len() < MAX_WRITE_BATCH_FRAMES {
             match frames.try_recv() {
                 Ok(next) => {
-                    out.extend_from_slice(&next);
-                    out.push(b'\n');
+                    total += next.len();
+                    batch.push(next);
                 }
                 Err(_) => break,
             }
         }
-        write_with_timeout(write_timeout, writer.write_all(&out)).await?;
-        out.clear();
-        if out.capacity() > BATCH_LIMIT {
-            out.shrink_to(BATCH_LIMIT);
+        if batch.len() == 1 {
+            write_with_timeout(write_timeout, writer.write_all(&batch[0])).await?;
+        } else if vectored {
+            write_with_timeout(write_timeout, write_all_vectored(&mut writer, &batch)).await?;
+        } else {
+            scratch.reserve(total);
+            for frame in &batch {
+                scratch.extend_from_slice(frame);
+            }
+            write_with_timeout(write_timeout, writer.write_all(&scratch)).await?;
+            scratch.clear();
+            if scratch.capacity() > BATCH_LIMIT {
+                scratch.shrink_to(BATCH_LIMIT);
+            }
         }
+        batch.clear();
         if frames.is_empty() {
             write_with_timeout(write_timeout, writer.flush()).await?;
         }
@@ -253,7 +340,7 @@ impl<R, W, C: Codec> LineTransport<R, W, C> {
             buf: Vec::new(),
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             write_timeout: None,
-            discarding: false,
+            discarding: DiscardState::None,
             batches: false,
             batch_version: None,
             batched: Default::default(),
@@ -300,6 +387,483 @@ impl<R, W, C: Codec> LineTransport<R, W, C> {
         self.write_timeout = timeout;
         self
     }
+}
+
+impl<R, W, C> LineTransport<R, W, C>
+where
+    R: AsyncBufRead + Unpin,
+{
+    /// Discard remaining bytes of an oversized line up to `\n` (or EOF) while
+    /// streaming them through the active [`OversizedResponseScanner`].
+    async fn finish_discarding_scan(&mut self) -> Result<StdioError, std::io::Error> {
+        loop {
+            if let DiscardState::Scanning(scanner) = &self.discarding
+                && scanner.cannot_be_response()
+            {
+                self.discarding = DiscardState::SkipOnly;
+                return Ok(StdioError::LineTooLong {
+                    max: self.max_line_bytes,
+                });
+            }
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                let DiscardState::Scanning(scanner) =
+                    std::mem::replace(&mut self.discarding, DiscardState::None)
+                else {
+                    unreachable!()
+                };
+                return Ok(oversized_error(*scanner, self.max_line_bytes));
+            }
+            let (chunk_end, consume, done) = match available.iter().position(|&b| b == b'\n') {
+                Some(i) => (i, i + 1, true),
+                None => (available.len(), available.len(), false),
+            };
+            if let DiscardState::Scanning(scanner) = &mut self.discarding {
+                scanner.feed(&available[..chunk_end]);
+            }
+            self.reader.consume(consume);
+            if done {
+                let DiscardState::Scanning(scanner) =
+                    std::mem::replace(&mut self.discarding, DiscardState::None)
+                else {
+                    unreachable!()
+                };
+                return Ok(oversized_error(*scanner, self.max_line_bytes));
+            }
+        }
+    }
+}
+
+/// State while skipping past an inbound line that exceeded `max_line_bytes`.
+enum DiscardState {
+    None,
+    /// Skip unread bytes to the next `\n` without inspecting them.
+    SkipOnly,
+    /// Stream discarded bytes through a constant-memory top-level JSON `"id"`
+    /// scanner so an oversized JSON-RPC response correlates back to its waiting
+    /// caller immediately instead of timing out.
+    Scanning(Box<OversizedResponseScanner>),
+}
+
+/// Maximum byte length buffered for a single top-level JSON key while scanning
+/// an oversized line (long enough for escaped `"method"`/`"result"`/`"error"`/`"id"`).
+const MAX_SCAN_KEY_BYTES: usize = 32;
+
+/// Maximum byte length buffered for a top-level `"id"` value while scanning an
+/// oversized response line.
+const MAX_SCAN_ID_BYTES: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurrentKey {
+    Id,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum ScanState {
+    Bom(u8),
+    BeforeRoot,
+    ExpectKeyOrEnd,
+    ExpectKey,
+    InKey {
+        escaped: bool,
+    },
+    ExpectColon,
+    ExpectValue,
+    CaptureIdString {
+        escaped: bool,
+    },
+    CaptureIdNumber,
+    SkipString {
+        escaped: bool,
+    },
+    SkipComposite {
+        depth: usize,
+        in_string: bool,
+        escaped: bool,
+    },
+    SkipPrimitive,
+    ExpectCommaOrEnd,
+    AfterRoot,
+    Failed,
+}
+
+/// Constant-memory streaming JSON top-level `"id"` / response classifier for
+/// lines that exceed `max_line_bytes`.
+///
+/// Tracks only depth-1 envelope keys (`"id"`, `"method"`, `"result"`,
+/// `"error"`), skipping nested objects/arrays/strings with an integer depth
+/// counter and fixed-cap scratch buffers so memory stays O(1) even on a
+/// multi-gigabyte line.
+struct OversizedResponseScanner {
+    state: ScanState,
+    key_buf: [u8; MAX_SCAN_KEY_BYTES],
+    key_len: usize,
+    key_overflow: bool,
+    key_has_escape: bool,
+    current_key: CurrentKey,
+    id_buf: Vec<u8>,
+    id_overflow: bool,
+    id: Option<RequestId>,
+    id_count: u8,
+    has_method: bool,
+    has_result_or_error: bool,
+}
+
+impl OversizedResponseScanner {
+    fn new() -> Self {
+        Self {
+            state: ScanState::Bom(0),
+            key_buf: [0; MAX_SCAN_KEY_BYTES],
+            key_len: 0,
+            key_overflow: false,
+            key_has_escape: false,
+            current_key: CurrentKey::Other,
+            id_buf: Vec::new(),
+            id_overflow: false,
+            id: None,
+            id_count: 0,
+            has_method: false,
+            has_result_or_error: false,
+        }
+    }
+
+    /// True once the line can no longer yield a correlated JSON-RPC response
+    /// (non-JSON flood, `"method"` present, or duplicate `"id"`).
+    fn cannot_be_response(&self) -> bool {
+        matches!(self.state, ScanState::Failed) || self.has_method || self.id_count > 1
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if matches!(self.state, ScanState::Failed) {
+                return;
+            }
+            self.step(b);
+        }
+    }
+
+    fn step(&mut self, b: u8) {
+        match self.state {
+            ScanState::Bom(0) => {
+                if b == 0xEF {
+                    self.state = ScanState::Bom(1);
+                } else {
+                    self.state = ScanState::BeforeRoot;
+                    self.step(b);
+                }
+            }
+            ScanState::Bom(1) => {
+                self.state = if b == 0xBB {
+                    ScanState::Bom(2)
+                } else {
+                    ScanState::Failed
+                };
+            }
+            ScanState::Bom(_) => {
+                self.state = if b == 0xBF {
+                    ScanState::BeforeRoot
+                } else {
+                    ScanState::Failed
+                };
+            }
+            ScanState::BeforeRoot => {
+                if is_json_ws(b) {
+                    return;
+                }
+                self.state = if b == b'{' {
+                    ScanState::ExpectKeyOrEnd
+                } else {
+                    ScanState::Failed
+                };
+            }
+            ScanState::ExpectKeyOrEnd => {
+                if is_json_ws(b) {
+                    return;
+                }
+                match b {
+                    b'}' => self.state = ScanState::AfterRoot,
+                    b'"' => self.begin_key(),
+                    _ => self.state = ScanState::Failed,
+                }
+            }
+            ScanState::ExpectKey => {
+                if is_json_ws(b) {
+                    return;
+                }
+                match b {
+                    b'"' => self.begin_key(),
+                    _ => self.state = ScanState::Failed,
+                }
+            }
+            ScanState::InKey { escaped } => {
+                if escaped {
+                    self.push_key_byte(b);
+                    self.state = ScanState::InKey { escaped: false };
+                } else if b == b'\\' {
+                    self.key_has_escape = true;
+                    self.push_key_byte(b);
+                    self.state = ScanState::InKey { escaped: true };
+                } else if b == b'"' {
+                    self.push_key_byte(b);
+                    self.finish_key();
+                    self.state = ScanState::ExpectColon;
+                } else if b < 0x20 {
+                    self.state = ScanState::Failed;
+                } else {
+                    self.push_key_byte(b);
+                }
+            }
+            ScanState::ExpectColon => {
+                if is_json_ws(b) {
+                    return;
+                }
+                self.state = if b == b':' {
+                    ScanState::ExpectValue
+                } else {
+                    ScanState::Failed
+                };
+            }
+            ScanState::ExpectValue => {
+                if is_json_ws(b) {
+                    return;
+                }
+                let capture_id = self.current_key == CurrentKey::Id && self.id_count == 1;
+                match b {
+                    b'"' => {
+                        if capture_id {
+                            self.id_buf.clear();
+                            self.id_buf.push(b'"');
+                            self.id_overflow = false;
+                            self.state = ScanState::CaptureIdString { escaped: false };
+                        } else {
+                            self.state = ScanState::SkipString { escaped: false };
+                        }
+                    }
+                    b'{' | b'[' => {
+                        self.state = ScanState::SkipComposite {
+                            depth: 1,
+                            in_string: false,
+                            escaped: false,
+                        };
+                    }
+                    b'-' | b'0'..=b'9' if capture_id => {
+                        self.id_buf.clear();
+                        self.id_buf.push(b);
+                        self.id_overflow = false;
+                        self.state = ScanState::CaptureIdNumber;
+                    }
+                    b if is_primitive_byte(b) => {
+                        self.state = ScanState::SkipPrimitive;
+                    }
+                    _ => self.state = ScanState::Failed,
+                }
+            }
+            ScanState::CaptureIdString { escaped } => {
+                if escaped {
+                    self.push_id_byte(b);
+                    self.state = ScanState::CaptureIdString { escaped: false };
+                } else if b == b'\\' {
+                    self.push_id_byte(b);
+                    self.state = ScanState::CaptureIdString { escaped: true };
+                } else if b == b'"' {
+                    self.push_id_byte(b);
+                    if !self.id_overflow
+                        && let Ok(s) = serde_json::from_slice::<String>(&self.id_buf)
+                    {
+                        self.id = Some(RequestId::String(s));
+                    }
+                    self.id_buf.clear();
+                    self.state = ScanState::ExpectCommaOrEnd;
+                } else if b < 0x20 {
+                    self.state = ScanState::Failed;
+                } else {
+                    self.push_id_byte(b);
+                }
+            }
+            ScanState::CaptureIdNumber => {
+                if is_json_ws(b) || b == b',' || b == b'}' {
+                    if !self.id_overflow
+                        && let Ok(id) = serde_json::from_slice::<RequestId>(&self.id_buf)
+                    {
+                        self.id = Some(id);
+                    }
+                    self.id_buf.clear();
+                    self.state = match b {
+                        b',' => ScanState::ExpectKey,
+                        b'}' => ScanState::AfterRoot,
+                        _ => ScanState::ExpectCommaOrEnd,
+                    };
+                } else if is_primitive_byte(b) {
+                    self.push_id_byte(b);
+                } else {
+                    self.state = ScanState::Failed;
+                }
+            }
+            ScanState::SkipString { escaped } => {
+                if escaped {
+                    self.state = ScanState::SkipString { escaped: false };
+                } else if b == b'\\' {
+                    self.state = ScanState::SkipString { escaped: true };
+                } else if b == b'"' {
+                    self.state = ScanState::ExpectCommaOrEnd;
+                } else if b < 0x20 {
+                    self.state = ScanState::Failed;
+                }
+            }
+            ScanState::SkipComposite {
+                mut depth,
+                mut in_string,
+                mut escaped,
+            } => {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    } else if b < 0x20 {
+                        self.state = ScanState::Failed;
+                        return;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth = depth.saturating_add(1),
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                self.state = ScanState::ExpectCommaOrEnd;
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.state = ScanState::SkipComposite {
+                    depth,
+                    in_string,
+                    escaped,
+                };
+            }
+            ScanState::SkipPrimitive => {
+                if is_json_ws(b) {
+                    self.state = ScanState::ExpectCommaOrEnd;
+                } else if b == b',' {
+                    self.state = ScanState::ExpectKey;
+                } else if b == b'}' {
+                    self.state = ScanState::AfterRoot;
+                } else if !is_primitive_byte(b) {
+                    self.state = ScanState::Failed;
+                }
+            }
+            ScanState::ExpectCommaOrEnd => {
+                if is_json_ws(b) {
+                    return;
+                }
+                match b {
+                    b',' => self.state = ScanState::ExpectKey,
+                    b'}' => self.state = ScanState::AfterRoot,
+                    _ => self.state = ScanState::Failed,
+                }
+            }
+            ScanState::AfterRoot => {
+                if !is_json_ws(b) {
+                    self.state = ScanState::Failed;
+                }
+            }
+            ScanState::Failed => {}
+        }
+    }
+
+    fn begin_key(&mut self) {
+        self.key_len = 0;
+        self.key_overflow = false;
+        self.key_has_escape = false;
+        self.push_key_byte(b'"');
+        self.state = ScanState::InKey { escaped: false };
+    }
+
+    fn push_key_byte(&mut self, b: u8) {
+        if self.key_len < MAX_SCAN_KEY_BYTES {
+            self.key_buf[self.key_len] = b;
+            self.key_len += 1;
+        } else {
+            self.key_overflow = true;
+        }
+    }
+
+    fn push_id_byte(&mut self, b: u8) {
+        if self.id_buf.len() < MAX_SCAN_ID_BYTES {
+            self.id_buf.push(b);
+        } else {
+            self.id_overflow = true;
+        }
+    }
+
+    fn finish_key(&mut self) {
+        self.current_key = CurrentKey::Other;
+        if self.key_overflow || self.key_len < 2 {
+            return;
+        }
+        let decoded: std::borrow::Cow<'_, str> = if !self.key_has_escape {
+            let Ok(s) = std::str::from_utf8(&self.key_buf[1..self.key_len - 1]) else {
+                return;
+            };
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            let Ok(s) = serde_json::from_slice::<String>(&self.key_buf[..self.key_len]) else {
+                return;
+            };
+            std::borrow::Cow::Owned(s)
+        };
+        match decoded.as_ref() {
+            "id" => {
+                self.id_count = self.id_count.saturating_add(1);
+                if self.id_count > 1 {
+                    self.id = None;
+                } else {
+                    self.current_key = CurrentKey::Id;
+                }
+            }
+            "method" => self.has_method = true,
+            "result" | "error" => self.has_result_or_error = true,
+            _ => {}
+        }
+    }
+
+    fn finish_response_id(self) -> Option<RequestId> {
+        if matches!(self.state, ScanState::AfterRoot)
+            && !self.has_method
+            && self.has_result_or_error
+            && self.id_count == 1
+        {
+            self.id
+        } else {
+            None
+        }
+    }
+}
+
+const fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+const fn is_primitive_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn oversized_error(scanner: OversizedResponseScanner, max: usize) -> StdioError {
+    if let Some(id) = scanner.finish_response_id() {
+        return StdioError::InvalidFrame(InvalidFrame {
+            id: Some(id),
+            is_response: true,
+            code: turbomcp_core::codes::INVALID_REQUEST,
+            message: format!("Invalid Request: frame exceeds {max} bytes"),
+        });
+    }
+    StdioError::LineTooLong { max }
 }
 
 /// Outcome of one bounded line read.
@@ -415,7 +979,7 @@ where
                 msg.method(),
                 Some("initialize" | "notifications/initialized")
             );
-        let frame = self.codec.encode(&msg)?;
+        let frame = append_newline(self.codec.encode(&msg)?);
         if self
             .writer
             .queue(self.write_timeout)?
@@ -439,7 +1003,8 @@ where
     /// has already consumed those bytes from the reader. Clearing on entry
     /// would discard them and hand the next call a truncated line, which
     /// decodes as garbage. The same goes for skipping an overlong line:
-    /// `discarding` is a field so a dropped skip picks up where it left off.
+    /// `discarding` is a field so a dropped skip or oversized-response scan
+    /// picks up where it left off.
     async fn recv(&mut self) -> Result<Option<JsonRpcMessage>, Self::Error> {
         loop {
             if let Some(span) = self.batched.next() {
@@ -450,11 +1015,18 @@ where
                 }
                 return member.map(Some).map_err(StdioError::InvalidFrame);
             }
-            if self.discarding {
-                if !skip_line(&mut self.reader).await? {
-                    return Ok(None);
+            match &self.discarding {
+                DiscardState::None => {}
+                DiscardState::SkipOnly => {
+                    if !skip_line(&mut self.reader).await? {
+                        self.discarding = DiscardState::None;
+                        return Ok(None);
+                    }
+                    self.discarding = DiscardState::None;
                 }
-                self.discarding = false;
+                DiscardState::Scanning(_) => {
+                    return Err(self.finish_discarding_scan().await?);
+                }
             }
             // Zero-copy fast path: when no partial line is buffered and the
             // reader already holds a complete newline-terminated frame, decode
@@ -466,10 +1038,10 @@ where
                 }
                 if let Some(newline) = available.iter().position(|&b| b == b'\n') {
                     if newline > self.max_line_bytes {
-                        self.discarding = true;
-                        return Err(StdioError::LineTooLong {
-                            max: self.max_line_bytes,
-                        });
+                        let mut scanner = OversizedResponseScanner::new();
+                        scanner.feed(&available[..newline]);
+                        self.reader.consume(newline + 1);
+                        return Err(oversized_error(scanner, self.max_line_bytes));
                     }
                     let line = &available[..newline];
                     // Only a negotiated batch needs to outlive this read. Keep
@@ -500,11 +1072,17 @@ where
             match read_line_capped(&mut self.reader, &mut self.buf, self.max_line_bytes).await? {
                 LineRead::Eof => return Ok(None),
                 LineRead::TooLong => {
+                    let mut scanner = OversizedResponseScanner::new();
+                    scanner.feed(&self.buf);
                     self.clear_line();
-                    self.discarding = true;
-                    return Err(StdioError::LineTooLong {
-                        max: self.max_line_bytes,
-                    });
+                    if scanner.cannot_be_response() {
+                        self.discarding = DiscardState::SkipOnly;
+                        return Err(StdioError::LineTooLong {
+                            max: self.max_line_bytes,
+                        });
+                    }
+                    self.discarding = DiscardState::Scanning(Box::new(scanner));
+                    return Err(self.finish_discarding_scan().await?);
                 }
                 LineRead::Line => {
                     if self.batches
@@ -1103,5 +1681,190 @@ mod tests {
             panic!("expected a request");
         };
         assert_eq!(req.method, "ping");
+    }
+
+    #[tokio::test]
+    async fn oversized_response_correlates_numeric_and_string_ids_before_and_after_payload() {
+        let big = "x".repeat(512);
+        let cases = [
+            (
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"blob\":\"{big}\"}}}}\n"),
+                RequestId::Number(42),
+            ),
+            (
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"result\":{{\"blob\":\"{big}\"}},\"id\":\"req-99\"}}\n"
+                ),
+                RequestId::String("req-99".into()),
+            ),
+            (
+                format!(
+                    "\u{feff}{{\"jsonrpc\":\"2.0\",\"error\":{{\"code\":-32603,\"message\":\"{big}\",\"id\":999}},\"id\":\"err-7\"}}\r\n"
+                ),
+                RequestId::String("err-7".into()),
+            ),
+            (
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"result\":{{\"nested\":\"}}}}fake\\\",\\\"id\\\":999\",\"blob\":\"{big}\"}},\"id\":7}}\n"
+                ),
+                RequestId::Number(7),
+            ),
+        ];
+
+        for (raw, expected_id) in cases {
+            let mut input = raw.into_bytes();
+            input.extend_from_slice(PING);
+            // Fast path (single chunk in BufReader) AND slow 1-byte chunked path.
+            for buf_cap in [8192, 1] {
+                let reader = BufReader::with_capacity(buf_cap, std::io::Cursor::new(input.clone()));
+                let mut t =
+                    LineTransport::new(reader, Vec::new(), DefaultCodec).with_max_line_bytes(64);
+                let err = t.recv().await.unwrap_err();
+                let frame =
+                    LineTransport::<BufReader<std::io::Cursor<Vec<u8>>>, Vec<u8>>::invalid_frame(
+                        err,
+                    )
+                    .expect("oversized response is a recoverable invalid frame");
+                assert_eq!(frame.id, Some(expected_id.clone()));
+                assert!(frame.is_response, "must be tagged as a response");
+                assert_eq!(frame.code, turbomcp_core::codes::INVALID_REQUEST);
+                assert!(t.buf.capacity() <= 64, "oversized body was never buffered");
+                // Next frame still arrives intact.
+                assert!(matches!(
+                    t.recv().await.unwrap(),
+                    Some(JsonRpcMessage::Request(_))
+                ));
+                assert!(t.recv().await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_request_and_duplicate_id_are_not_misclassified_as_responses() {
+        let big = "x".repeat(256);
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{{\"b\":\"{big}\"}}}}\n"
+        );
+        let dup = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{big}\",\"id\":2}}\n");
+        for raw in [req, dup] {
+            let mut input = raw.into_bytes();
+            input.extend_from_slice(PING);
+            let mut t = LineTransport::new(
+                BufReader::with_capacity(16, std::io::Cursor::new(input)),
+                Vec::new(),
+                DefaultCodec,
+            )
+            .with_max_line_bytes(64);
+            assert!(matches!(
+                t.recv().await.unwrap_err(),
+                StdioError::LineTooLong { max: 64 }
+            ));
+            assert!(matches!(
+                t.recv().await.unwrap(),
+                Some(JsonRpcMessage::Request(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_response_scan_is_cancel_safe_across_chunk_drops() {
+        let (mut peer, io) = tokio::io::duplex(1024);
+        let mut t = LineTransport::new(BufReader::new(io), Vec::new(), DefaultCodec)
+            .with_max_line_bytes(64);
+
+        let part1 = format!("{{\"jsonrpc\":\"2.0\",\"result\":\"{}\"", "a".repeat(120));
+        peer.write_all(part1.as_bytes()).await.unwrap();
+        // Exceeds cap while waiting for `\n`: dropping the future mid-scan
+        // must preserve scanner state.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), t.recv())
+                .await
+                .is_err()
+        );
+        peer.write_all(b",\"id\":123}\n").await.unwrap();
+        peer.write_all(PING).await.unwrap();
+
+        let err = t.recv().await.unwrap_err();
+        let frame =
+            LineTransport::<BufReader<tokio::io::DuplexStream>, Vec<u8>>::invalid_frame(err)
+                .expect("recoverable invalid frame");
+        assert_eq!(frame.id, Some(RequestId::Number(123)));
+        assert!(frame.is_response);
+        assert!(matches!(
+            t.recv().await.unwrap(),
+            Some(JsonRpcMessage::Request(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn vectored_batch_write_handles_partial_writes() {
+        struct PartialVectoredWriter {
+            buf: Arc<parking_lot::Mutex<Vec<u8>>>,
+            max_per_write: usize,
+        }
+        impl AsyncWrite for PartialVectoredWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                src: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                let take = src.len().min(self.max_per_write);
+                self.buf.lock().extend_from_slice(&src[..take]);
+                std::task::Poll::Ready(Ok(take))
+            }
+            fn poll_write_vectored(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                let mut written = 0usize;
+                let mut out = self.buf.lock();
+                for slice in bufs {
+                    let rem = self.max_per_write - written;
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(rem);
+                    out.extend_from_slice(&slice[..take]);
+                    written += take;
+                }
+                std::task::Poll::Ready(Ok(written))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let out = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let writer = PartialVectoredWriter {
+            buf: Arc::clone(&out),
+            max_per_write: 7,
+        };
+        let mut t = LineTransport::new(BufReader::new(tokio::io::empty()), writer, DefaultCodec);
+        for id in 1..=12 {
+            t.send(turbomcp_core::JsonRpcRequest::new(id, "ping", None).into())
+                .await
+                .unwrap();
+        }
+        t.close().await.unwrap();
+        let text = String::from_utf8(out.lock().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 12);
+        for (i, line) in lines.iter().enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["id"], (i + 1) as i64);
+        }
     }
 }
