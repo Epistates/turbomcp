@@ -768,7 +768,11 @@ async fn pump_sse(
             if finished {
                 // Drain the terminating chunked EOF so hyper can return the
                 // HTTP/1.1 connection to the keep-alive pool.
-                let _ = tokio::time::timeout(SSE_EOF_DRAIN_TIMEOUT, events.next()).await;
+                let deadline = tokio::time::Instant::now() + SSE_EOF_DRAIN_TIMEOUT;
+                while matches!(
+                    tokio::time::timeout_at(deadline, events.next()).await,
+                    Ok(Some(_))
+                ) {}
                 return Ok(direct_answer);
             }
         }

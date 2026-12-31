@@ -475,6 +475,9 @@ async fn post_sse_eof_drain_reuses_http1_keep_alive_connection() {
             .await
             .unwrap();
         assert!(resp.error.is_none(), "{resp:?}");
+        // Let hyper's background connection task return the idle HTTP/1.1
+        // socket to the pool even under heavy instrumentation (e.g. llvm-cov).
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
     assert_eq!(
         accepts.load(Ordering::SeqCst),
