@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -26,10 +26,11 @@ use turbomcp_client::{
 use turbomcp_core::{Extensions, JsonRpcError, RequestId, meta};
 use turbomcp_service::ParamHeaders;
 use turbomcp_service::spi::mcp_headers::{self, HeaderParam};
+use zeroize::Zeroizing;
 
 use crate::signature::{
     SUBSCRIPTION_ID, WEBHOOK_ID, WEBHOOK_SIGNATURE, WEBHOOK_TIMESTAMP, decode_secret,
-    generate_secret, verify_any,
+    generate_secret, verify, verify_any_slices,
 };
 use crate::wire::{
     ActiveParams, Arguments, ControlEnvelope, DeliveryStatus, EVENTS_LIST, EVENTS_POLL,
@@ -46,6 +47,8 @@ const MAX_LIST_PAGES: usize = 10_000;
 const DEFAULT_DEDUPE_CAPACITY: usize = 4096;
 const MAX_PENDING_SECRETS: usize = 64;
 const MAX_BOUND_SECRETS_PER_SUBSCRIPTION: usize = 8;
+/// Default maximum inbound webhook body size (256 KiB).
+pub const DEFAULT_MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 
 /// The client half of the Events extension.
 ///
@@ -957,12 +960,22 @@ struct ReceiverInner {
     cursors: Mutex<HashMap<String, Option<String>>>,
     seen: Deduplicator,
     tolerance_secs: AtomicI64,
+    max_body_bytes: AtomicUsize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ReceiverSecrets {
-    pending: Vec<Vec<u8>>,
-    bound: HashMap<String, Vec<Vec<u8>>>,
+    pending: Vec<Zeroizing<Vec<u8>>>,
+    bound: HashMap<String, Vec<Zeroizing<Vec<u8>>>>,
+}
+
+impl core::fmt::Debug for ReceiverSecrets {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReceiverSecrets")
+            .field("pending", &self.pending.len())
+            .field("bound", &self.bound.len())
+            .finish()
+    }
 }
 
 impl Default for WebhookReceiver {
@@ -972,7 +985,8 @@ impl Default for WebhookReceiver {
 }
 
 impl WebhookReceiver {
-    /// A receiver with a five-minute timestamp tolerance.
+    /// A receiver with a five-minute timestamp tolerance and 256 KiB max body
+    /// size.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -981,6 +995,7 @@ impl WebhookReceiver {
                 cursors: Mutex::new(HashMap::new()),
                 seen: Deduplicator::default(),
                 tolerance_secs: AtomicI64::new(300),
+                max_body_bytes: AtomicUsize::new(DEFAULT_MAX_WEBHOOK_BODY_BYTES),
             }),
         }
     }
@@ -994,6 +1009,17 @@ impl WebhookReceiver {
         self
     }
 
+    /// Set the maximum accepted webhook body size in bytes (default 256 KiB).
+    /// Larger bodies are rejected with `413 Payload Too Large` before
+    /// signature verification or JSON parsing.
+    #[must_use]
+    pub fn with_max_body_bytes(self, max_body_bytes: usize) -> Self {
+        self.inner
+            .max_body_bytes
+            .store(max_body_bytes.max(1), Ordering::Release);
+        self
+    }
+
     /// Register a secret that has been (or is about to be) used to subscribe.
     ///
     /// It is first held as a pending secret, so a verification challenge that
@@ -1003,7 +1029,8 @@ impl WebhookReceiver {
     /// # Errors
     /// [`WebhookReceiverError::InvalidSecret`] for malformed secrets.
     pub fn add_secret(&self, secret: &str) -> Result<(), WebhookReceiverError> {
-        let bytes = decode_secret(secret).ok_or(WebhookReceiverError::InvalidSecret)?;
+        let bytes =
+            Zeroizing::new(decode_secret(secret).ok_or(WebhookReceiverError::InvalidSecret)?);
         let mut secrets = self.inner.secrets.lock();
         if !secrets.pending.contains(&bytes) {
             if secrets.pending.len() >= MAX_PENDING_SECRETS {
@@ -1019,7 +1046,8 @@ impl WebhookReceiver {
     /// # Errors
     /// [`WebhookReceiverError::InvalidSecret`] for malformed secrets.
     pub fn bind(&self, id: &str, secret: &str) -> Result<(), WebhookReceiverError> {
-        let bytes = decode_secret(secret).ok_or(WebhookReceiverError::InvalidSecret)?;
+        let bytes =
+            Zeroizing::new(decode_secret(secret).ok_or(WebhookReceiverError::InvalidSecret)?);
         let mut secrets = self.inner.secrets.lock();
         secrets.pending.retain(|pending| pending != &bytes);
         let bound = secrets.bound.entry(id.to_owned()).or_default();
@@ -1052,6 +1080,9 @@ impl WebhookReceiver {
     /// Verify and classify one webhook request.
     #[must_use]
     pub fn handle_webhook(&self, headers: &HeaderMap, body: &[u8]) -> WebhookResponse {
+        if body.len() > self.inner.max_body_bytes.load(Ordering::Acquire) {
+            return WebhookResponse::status(StatusCode::PAYLOAD_TOO_LARGE);
+        }
         let Some(id) = header(headers, WEBHOOK_ID) else {
             return WebhookResponse::status(StatusCode::BAD_REQUEST);
         };
@@ -1072,9 +1103,9 @@ impl WebhookReceiver {
             return WebhookResponse::status(StatusCode::UNAUTHORIZED);
         }
 
-        // Try bound secrets first so normal event deliveries authenticate
-        // before any JSON parsing (and forged deliveries on known
-        // subscriptions are rejected without parsing).
+        // Authenticate against bound secrets first, then pending secrets,
+        // BEFORE parsing `body` as JSON so unauthenticated payloads never reach
+        // `serde_json`.
         let (known, bound_candidates) = {
             let secrets = self.inner.secrets.lock();
             match secrets.bound.get(subscription_id) {
@@ -1083,7 +1114,7 @@ impl WebhookReceiver {
             }
         };
         let authenticated_by_bound = known
-            && verify_any(
+            && verify_any_slices(
                 &bound_candidates,
                 id,
                 timestamp,
@@ -1095,39 +1126,29 @@ impl WebhookReceiver {
         let control = if authenticated_by_bound {
             serde_json::from_slice::<ControlEnvelope>(body).ok()
         } else {
+            let pending = self.inner.secrets.lock().pending.clone();
+            let matched_pending = pending
+                .into_iter()
+                .find(|secret| verify(secret, id, timestamp, body, signature, now, tolerance));
+            let Some(secret) = matched_pending else {
+                return WebhookResponse::status(StatusCode::UNAUTHORIZED);
+            };
+            // Signature matched a registered pending secret; now safe to parse.
             let control = serde_json::from_slice::<ControlEnvelope>(body).ok();
-            let verifying = matches!(control, Some(ControlEnvelope::Verification { .. }));
-            if !verifying {
+            let Some(ControlEnvelope::Verification { challenge }) = control else {
                 return if known {
                     WebhookResponse::status(StatusCode::UNAUTHORIZED)
                 } else {
-                    // The subscribe response may not have reached this
-                    // endpoint yet. Return a retryable status so the delivery
-                    // is not burned.
+                    // Signed with our pending secret, so the subscribe response
+                    // may not have reached this endpoint yet. Return a
+                    // retryable status so the delivery is not burned.
                     WebhookResponse::status(StatusCode::SERVICE_UNAVAILABLE)
                 };
-            }
-            let pending = self.inner.secrets.lock().pending.clone();
-            if !verify_any(&pending, id, timestamp, body, signature, now, tolerance) {
-                return WebhookResponse::status(StatusCode::UNAUTHORIZED);
-            }
-            let Some(ControlEnvelope::Verification { challenge }) = control else {
-                unreachable!("verifying checked ControlEnvelope::Verification");
             };
             if self.inner.seen.is_duplicate("challenge", &challenge) {
                 return WebhookResponse::status(StatusCode::UNAUTHORIZED);
             }
-            if let Some(secret) = pending.into_iter().find(|secret| {
-                verify_any(
-                    std::slice::from_ref(secret),
-                    id,
-                    timestamp,
-                    body,
-                    signature,
-                    now,
-                    tolerance,
-                )
-            }) {
+            {
                 let mut secrets = self.inner.secrets.lock();
                 secrets.pending.retain(|pending| pending != &secret);
                 let bound = secrets.bound.entry(subscription_id.to_owned()).or_default();
@@ -1524,5 +1545,32 @@ mod tests {
         let inner = dedupe.inner.lock();
         assert_eq!(inner.scopes.len(), 1);
         assert_eq!(inner.order.len(), 1);
+    }
+
+    #[test]
+    fn oversized_webhook_body_is_rejected_with_413_before_auth_or_parse() {
+        let receiver = WebhookReceiver::new().with_max_body_bytes(64);
+        let secret = generate_secret();
+        receiver.bind("sub-a", &secret).unwrap();
+        let big_body = vec![b'x'; 65];
+        let headers = signed_headers(&secret, "msg_big", now(), &big_body, "sub-a");
+        assert_eq!(
+            receiver.handle_webhook(&headers, &big_body).status,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16()
+        );
+    }
+
+    #[test]
+    fn unauthenticated_unknown_subscription_returns_401_without_parsing_body() {
+        let receiver = WebhookReceiver::new();
+        let wrong = generate_secret();
+        // Deeply malformed non-JSON body with an unknown subscription ID and
+        // unrecognised secret must return 401 (never 503, never parsed).
+        let body = b"{{{{not-json-at-all";
+        let headers = signed_headers(&wrong, "msg_u1", now(), body, "sub-unknown");
+        assert_eq!(
+            receiver.handle_webhook(&headers, body).status,
+            StatusCode::UNAUTHORIZED.as_u16()
+        );
     }
 }

@@ -453,3 +453,111 @@ async fn one_listen_looks_up_a_bounded_number_of_task_ids() {
         .len();
     assert_eq!(acknowledged, 256);
 }
+
+#[test]
+fn tasks_extension_requires_client_declaration() {
+    use turbomcp_server::Extension as _;
+    assert!(TasksExtension::new().requires_client_declaration());
+}
+
+/// Catch-up status pushed when a second subscriber activates on an in-flight
+/// task must go only to the new subscriber; existing subscribers must not
+/// receive duplicate `working` notifications.
+#[tokio::test]
+async fn second_subscriber_catch_up_does_not_duplicate_existing_subscriber() {
+    let mut svc = dispatcher();
+    let (tx_a, mut rx_a) = mpsc::channel(16);
+    let peer_a = Peer::new("notif-dup-a", &tx_a);
+    let (tx_b, mut rx_b) = mpsc::channel(16);
+    let peer_b = Peer::new("notif-dup-b", &tx_b);
+
+    let created = call_some(
+        &mut svc,
+        &peer_a,
+        JsonRpcRequest::new(
+            1,
+            "tools/call",
+            Some(json!({ "name": "slow", "arguments": {}, "_meta": meta("a", true) })),
+        ),
+    )
+    .await;
+    let JsonRpcMessage::Response(r) = created else {
+        panic!("expected response")
+    };
+    let task_id = r.result.unwrap()["taskId"].as_str().unwrap().to_owned();
+
+    // Subscriber A listens and consumes its ack + initial snapshot.
+    call_none(
+        &mut svc,
+        &peer_a,
+        JsonRpcRequest::new(
+            10,
+            "subscriptions/listen",
+            Some(json!({
+                "_meta": meta("a", true),
+                "notifications": { "taskIds": [task_id] },
+            })),
+        ),
+    )
+    .await;
+    let ack_a = as_notification(rx_a.recv().await.expect("ack A"));
+    assert_eq!(ack_a.method, "notifications/subscriptions/acknowledged");
+    let snap_a = as_notification(rx_a.recv().await.expect("snapshot A"));
+    assert_eq!(snap_a.method, "notifications/tasks");
+    assert_eq!(snap_a.params.as_ref().unwrap()["status"], "working");
+
+    // Subscriber B listens on the same task.
+    call_none(
+        &mut svc,
+        &peer_b,
+        JsonRpcRequest::new(
+            20,
+            "subscriptions/listen",
+            Some(json!({
+                "_meta": meta("b", true),
+                "notifications": { "taskIds": [task_id] },
+            })),
+        ),
+    )
+    .await;
+    let ack_b = as_notification(rx_b.recv().await.expect("ack B"));
+    assert_eq!(ack_b.method, "notifications/subscriptions/acknowledged");
+    let snap_b = as_notification(rx_b.recv().await.expect("snapshot B"));
+    assert_eq!(snap_b.method, "notifications/tasks");
+    assert_eq!(snap_b.params.as_ref().unwrap()["status"], "working");
+    assert_eq!(
+        snap_b.params.as_ref().unwrap()["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        json!(20)
+    );
+
+    // Subscriber A MUST NOT have received a duplicate status snapshot.
+    let dup = tokio::time::timeout(Duration::from_millis(150), rx_a.recv()).await;
+    assert!(
+        dup.is_err(),
+        "existing subscriber A received duplicate catch-up notification: {dup:?}"
+    );
+
+    // Cancelling the task still notifies both A and B with their own subscription IDs.
+    let _ = call_some(
+        &mut svc,
+        &peer_a,
+        JsonRpcRequest::new(
+            30,
+            "tasks/cancel",
+            Some(json!({ "taskId": task_id, "_meta": meta("a", true) })),
+        ),
+    )
+    .await;
+    let cancel_a = as_notification(rx_a.recv().await.expect("cancel A"));
+    assert_eq!(cancel_a.params.as_ref().unwrap()["status"], "cancelled");
+    assert_eq!(
+        cancel_a.params.as_ref().unwrap()["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        json!(10)
+    );
+    let cancel_b = as_notification(rx_b.recv().await.expect("cancel B"));
+    assert_eq!(cancel_b.params.as_ref().unwrap()["status"], "cancelled");
+    assert_eq!(
+        cancel_b.params.as_ref().unwrap()["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        json!(20)
+    );
+}

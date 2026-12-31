@@ -22,60 +22,6 @@ pub enum UiResourceContent {
     Blob(String),
 }
 
-const HTML5_DOCTYPE: &str = "<!doctype html";
-
-fn validate_html(bytes: &[u8]) -> Result<(), AppsError> {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Err(AppsError::EmptyHtml);
-    }
-    let html = std::str::from_utf8(bytes)
-        .map_err(|error| AppsError::InvalidHtml(format!("document is not UTF-8: {error}")))?;
-    if let Some(character) = html.chars().find(|&character| {
-        character == '\0'
-            || (character.is_control() && !matches!(character, '\t' | '\n' | '\r' | '\u{000C}'))
-    }) {
-        return Err(AppsError::InvalidHtml(format!(
-            "document contains disallowed control character U+{:04X}",
-            character as u32
-        )));
-    }
-
-    let document = html.strip_prefix('\u{feff}').unwrap_or(html).trim_start();
-    if document.is_empty() {
-        return Err(AppsError::EmptyHtml);
-    }
-    let Some(after_doctype) = document
-        .get(..HTML5_DOCTYPE.len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case(HTML5_DOCTYPE))
-        .and_then(|_| document.get(HTML5_DOCTYPE.len()..))
-    else {
-        return Err(AppsError::InvalidHtml(
-            "document must start with an HTML5 `<!doctype html>` declaration".to_owned(),
-        ));
-    };
-    if !after_doctype.starts_with('>')
-        && !after_doctype
-            .chars()
-            .next()
-            .is_some_and(char::is_whitespace)
-    {
-        return Err(AppsError::InvalidHtml(
-            "malformed HTML5 doctype declaration".to_owned(),
-        ));
-    }
-    let Some(close_idx) = after_doctype.find('>') else {
-        return Err(AppsError::InvalidHtml(
-            "unterminated HTML5 doctype declaration".to_owned(),
-        ));
-    };
-    if after_doctype[..close_idx].contains('<') {
-        return Err(AppsError::InvalidHtml(
-            "malformed HTML5 doctype declaration".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 /// A predeclared MCP Apps UI resource.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiResource {
@@ -106,7 +52,7 @@ impl UiResource {
         let uri = uri.into();
         wire::validate_ui_uri(&uri)?;
         let html = html.into();
-        validate_html(html.as_bytes())?;
+        wire::validate_html(html.as_bytes())?;
         Ok(Self {
             uri,
             name: name.into(),
@@ -134,7 +80,7 @@ impl UiResource {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(&blob)
             .map_err(AppsError::InvalidBase64)?;
-        validate_html(&decoded)?;
+        wire::validate_html(&decoded)?;
         Ok(Self {
             uri,
             name: name.into(),
@@ -217,12 +163,12 @@ impl UiResource {
             wire::validate_domain(domain)?;
         }
         match &self.content {
-            UiResourceContent::Html(html) => validate_html(html.as_bytes()),
+            UiResourceContent::Html(html) => wire::validate_html(html.as_bytes()),
             UiResourceContent::Blob(blob) => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(blob)
                     .map_err(AppsError::InvalidBase64)?;
-                validate_html(&decoded)
+                wire::validate_html(&decoded)
             }
         }
     }
@@ -471,12 +417,29 @@ impl Extension for AppsExtension {
         Value::Object(Map::new())
     }
 
+    fn requires_client_declaration(&self) -> bool {
+        false
+    }
+
+    fn authorize_tool_call(
+        &self,
+        tool: &neutral::Tool,
+        context: &RequestContext,
+    ) -> Result<(), McpError> {
+        if supports_apps(context) {
+            return Ok(());
+        }
+        match check_model_visibility(tool, self.tool_meta.get(&tool.name)) {
+            ToolVisibilityCheck::AllowModel => Ok(()),
+            ToolVisibilityCheck::HideFromModel => Err(McpError::invalid_params(format!(
+                "tool `{}` requires {EXTENSION_ID} with {MIME_TYPE}",
+                tool.name
+            ))),
+        }
+    }
+
     fn protocol_versions(&self) -> &'static [ProtocolVersion] {
-        &[
-            ProtocolVersion::V2025_06_18,
-            ProtocolVersion::V2025_11_25,
-            ProtocolVersion::V2026_07_28,
-        ]
+        &[ProtocolVersion::V2025_11_25, ProtocolVersion::V2026_07_28]
     }
 
     fn contributes_resources(&self) -> bool {
@@ -527,7 +490,7 @@ impl Extension for AppsExtension {
     async fn transform_resources(
         &self,
         resources: &mut Vec<neutral::Resource>,
-        _params: &neutral::ListParams,
+        params: &neutral::ListParams,
         context: &RequestContext,
     ) -> Result<(), McpError> {
         let supported = supports_apps(context);
@@ -551,9 +514,13 @@ impl Extension for AppsExtension {
                 resource.mime_type = Some(MIME_TYPE.to_owned());
             }
         }
-        for (uri, resource) in &self.resources {
-            if !present.contains(uri) {
-                resources.push(resource.descriptor());
+        // Only append registered UI resources on the first page so paginated
+        // `resources/list` responses do not duplicate them on subsequent pages.
+        if params.cursor.is_none() {
+            for (uri, resource) in &self.resources {
+                if !present.contains(uri) {
+                    resources.push(resource.descriptor());
+                }
             }
         }
         Ok(())
@@ -588,11 +555,7 @@ impl Extension for AppsExtension {
                 resource.read_contents(),
             ])));
         }
-        wire::is_ui_scheme(uri).then(|| {
-            Err(McpError::invalid_params(format!(
-                "no MCP Apps resource is served at {uri}"
-            )))
-        })
+        wire::is_ui_scheme(uri).then(|| Err(McpError::resource_not_found(uri)))
     }
 }
 

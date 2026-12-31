@@ -6,77 +6,38 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use thiserror::Error;
 use turbomcp_client::{Client, ClientBuilder, ClientError, ClientResult};
 use turbomcp_protocol::neutral;
 
-use crate::catalog::digest_of;
-use crate::frontmatter::{self, FrontmatterError};
+use crate::frontmatter;
+pub use crate::wire::VerifyError;
 use crate::wire::{
     EXTENSION_ID, GetSkillResult, ListSkillsResult, RESOURCES_DIRECTORY_READ,
     ReadResourceDirectoryResult, SKILLS_GET, SKILLS_LIST, Skill, SkillResources,
 };
 
-/// A skill's identity: the server that served it plus its URI. Names are
-/// labels, not globally unique identifiers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A skill's identity: a host-assigned server identifier plus its URI.
+///
+/// Per SEP-2640, hosts MUST identify servers by a host-assigned label, never
+/// by the server's self-reported `serverInfo.name` (which an untrusted server
+/// could spoof to collide with another server's cache or approval record).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SkillRef {
-    /// The server's `serverInfo.name`, when the handshake supplied one.
-    pub server: Option<String>,
+    /// Host-assigned server identifier (never `serverInfo.name`).
+    pub server_id: String,
     /// The skill's `SKILL.md` URI.
     pub uri: String,
 }
 
 impl SkillRef {
-    /// Identify `uri` on `client`'s server.
+    /// Identify `uri` on the server assigned `server_id` by the host.
     #[must_use]
-    pub fn new(client: &Client, uri: impl Into<String>) -> Self {
+    pub fn new(server_id: impl Into<String>, uri: impl Into<String>) -> Self {
         Self {
-            server: client.server_info().map(|info| info.name.clone()),
+            server_id: server_id.into(),
             uri: uri.into(),
         }
     }
-}
-
-/// Why a retrieved file does not match the entry the host retained.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum VerifyError {
-    /// The URI is not in the entry's complete manifest.
-    #[error("{uri} is not in the skill's manifest")]
-    NotInManifest {
-        /// URI that was not present in the manifest.
-        uri: String,
-    },
-    /// The entry is dynamic and carries no digests to verify against.
-    #[error("the skill's manifest is dynamic; no digest can be verified")]
-    DynamicManifest,
-    /// The retrieved bytes differ in length.
-    #[error("{uri} is {actual} bytes, but the manifest says {expected}")]
-    Size {
-        /// URI whose size differed.
-        uri: String,
-        /// Manifest-declared size.
-        expected: u64,
-        /// Retrieved size.
-        actual: u64,
-    },
-    /// The retrieved bytes differ in digest.
-    #[error("{uri} digest is {actual}, but the manifest says {expected}")]
-    Digest {
-        /// URI whose digest differed.
-        uri: String,
-        /// Manifest-declared digest.
-        expected: String,
-        /// Digest of the retrieved bytes.
-        actual: String,
-    },
-    /// The `SKILL.md` frontmatter does not match the entry.
-    #[error("SKILL.md frontmatter does not match the entry: {0}")]
-    Frontmatter(#[from] FrontmatterError),
-    /// The entry and the retrieved frontmatter are both valid but differ.
-    #[error("SKILL.md frontmatter differs from the entry")]
-    FrontmatterMismatch,
 }
 
 /// Add the Skills extension declaration to a client builder.
@@ -90,12 +51,42 @@ pub fn declare(builder: ClientBuilder, directory_read: bool) -> ClientBuilder {
     builder.with_extension(EXTENSION_ID, settings)
 }
 
+/// Whether the connected server advertised `io.modelcontextprotocol/skills`.
+#[must_use]
+pub fn server_supports_skills(client: &Client) -> bool {
+    client
+        .server_capabilities()
+        .extensions
+        .contains_key(EXTENSION_ID)
+}
+
+/// Whether the connected server advertised `io.modelcontextprotocol/skills`
+/// with `directoryRead: true`.
+#[must_use]
+pub fn server_supports_directory_read(client: &Client) -> bool {
+    client
+        .server_capabilities()
+        .extensions
+        .get(EXTENSION_ID)
+        .and_then(|settings| settings.get("directoryRead"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// One page of `skills/list`.
 ///
 /// # Errors
-/// Propagates request failures and returns [`ClientError::Protocol`] when the
-/// result does not match the Skills wire type.
+/// Returns [`ClientError::CapabilityMissing`] when the server did not declare
+/// `io.modelcontextprotocol/skills`, propagates request failures, and returns
+/// [`ClientError::Protocol`] when the result does not match the Skills wire
+/// type.
 pub async fn list_skills(client: &Client, cursor: Option<&str>) -> ClientResult<ListSkillsResult> {
+    if !server_supports_skills(client) {
+        return Err(ClientError::CapabilityMissing {
+            capability: format!("extensions.{EXTENSION_ID}"),
+            method: SKILLS_LIST.to_owned(),
+        });
+    }
     let mut params = Map::new();
     if let Some(cursor) = cursor {
         params.insert("cursor".to_owned(), Value::String(cursor.to_owned()));
@@ -106,9 +97,17 @@ pub async fn list_skills(client: &Client, cursor: Option<&str>) -> ClientResult<
 /// `skills/get` for `uri`.
 ///
 /// # Errors
-/// Propagates request failures and returns [`ClientError::Protocol`] when the
-/// result does not match the Skills wire type.
+/// Returns [`ClientError::CapabilityMissing`] when the server did not declare
+/// `io.modelcontextprotocol/skills`, propagates request failures, and returns
+/// [`ClientError::Protocol`] when the result does not match the Skills wire
+/// type.
 pub async fn get_skill(client: &Client, uri: &str) -> ClientResult<GetSkillResult> {
+    if !server_supports_skills(client) {
+        return Err(ClientError::CapabilityMissing {
+            capability: format!("extensions.{EXTENSION_ID}"),
+            method: SKILLS_GET.to_owned(),
+        });
+    }
     let mut params = Map::new();
     params.insert("uri".to_owned(), Value::String(uri.to_owned()));
     request(client, SKILLS_GET, params).await
@@ -128,13 +127,21 @@ pub async fn read_skill_file(
 /// One page of `resources/directory/read`.
 ///
 /// # Errors
-/// Propagates request failures and returns [`ClientError::Protocol`] when the
-/// result does not match the Skills wire type.
+/// Returns [`ClientError::CapabilityMissing`] when the server did not declare
+/// `directoryRead: true` under `io.modelcontextprotocol/skills`, propagates
+/// request failures, and returns [`ClientError::Protocol`] when the result
+/// does not match the Skills wire type.
 pub async fn read_skill_directory(
     client: &Client,
     uri: &str,
     cursor: Option<&str>,
 ) -> ClientResult<ReadResourceDirectoryResult> {
+    if !server_supports_directory_read(client) {
+        return Err(ClientError::CapabilityMissing {
+            capability: format!("extensions.{EXTENSION_ID}.directoryRead"),
+            method: RESOURCES_DIRECTORY_READ.to_owned(),
+        });
+    }
     let mut params = Map::new();
     params.insert("uri".to_owned(), Value::String(uri.to_owned()));
     if let Some(cursor) = cursor {
@@ -165,22 +172,7 @@ pub fn verify_file(skill: &Skill, uri: &str, bytes: &[u8]) -> Result<(), VerifyE
             actual: "duplicate manifest entry".to_owned(),
         });
     }
-    if expected.size != bytes.len() as u64 {
-        return Err(VerifyError::Size {
-            uri: uri.to_owned(),
-            expected: expected.size,
-            actual: bytes.len() as u64,
-        });
-    }
-    let actual = digest_of(bytes);
-    if expected.digest != actual {
-        return Err(VerifyError::Digest {
-            uri: uri.to_owned(),
-            expected: expected.digest.clone(),
-            actual,
-        });
-    }
-    Ok(())
+    expected.verify(bytes)
 }
 
 /// Verify a `SKILL.md` body's frontmatter against the entry.

@@ -39,6 +39,7 @@ impl EventType {
                 return Err(format!("schema exceeds budget ({SchemaBudget})"));
             }
             jsonschema::options()
+                .offline()
                 .with_pattern_options(
                     jsonschema::PatternOptions::fancy_regex()
                         .size_limit(MAX_PATTERN_BYTES)
@@ -92,5 +93,43 @@ mod tests {
         assert!(
             matches!(event.compile_schemas(), Err(EventsConfigError::InvalidSchema { feature: "input", reason, .. }) if reason.contains("budget"))
         );
+    }
+
+    #[test]
+    fn external_https_relative_and_file_refs_fail_offline() {
+        let https_rel = EventType::new(
+            "tick",
+            "tick",
+            json!({
+                "$id": "https://example.com/schemas/root.json",
+                "type": "object",
+                "properties": { "addr": { "$ref": "address.json" } }
+            }),
+            json!({ "type": "object" }),
+        );
+        assert!(matches!(
+            https_rel.compile_schemas(),
+            Err(EventsConfigError::InvalidSchema {
+                feature: "input",
+                ..
+            })
+        ));
+
+        let file_ref = EventType::new(
+            "tick",
+            "tick",
+            json!({ "type": "object" }),
+            json!({
+                "type": "object",
+                "properties": { "secret": { "$ref": "file:///etc/passwd" } }
+            }),
+        );
+        assert!(matches!(
+            file_ref.compile_schemas(),
+            Err(EventsConfigError::InvalidSchema {
+                feature: "payload",
+                ..
+            })
+        ));
     }
 }

@@ -27,7 +27,7 @@
 //! activation, approval, and model-context insertion are host decisions.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod catalog;
@@ -41,6 +41,7 @@ pub mod client;
 pub mod server;
 
 mod frontmatter;
+mod safe_fs;
 
 pub use catalog::{
     CatalogError, CatalogFile, DirectoryEntry, DirectoryOptions, SkillCatalog, SkillCatalogBuilder,
@@ -49,13 +50,14 @@ pub use catalog::{
 pub use frontmatter::FrontmatterError;
 pub use wire::{
     CacheScope, DIRECTORY_MIME_TYPE, EXTENSION_ID, RESOURCES_DIRECTORY_READ, SKILL_MIME_TYPE,
-    SKILLS_GET, SKILLS_LIST, Skill, SkillResource, SkillResources,
+    SKILLS_GET, SKILLS_LIST, Skill, SkillResource, SkillResources, SkillValidationError,
+    VerifyError, is_valid_skill_name,
 };
 
 #[cfg(feature = "client")]
 pub use client::{
-    SkillRef, VerifyError, declare, get_skill, list_skills, read_skill_directory, read_skill_file,
-    verify_file, verify_frontmatter,
+    SkillRef, declare, get_skill, list_skills, read_skill_directory, read_skill_file,
+    server_supports_directory_read, server_supports_skills, verify_file, verify_frontmatter,
 };
 #[cfg(feature = "server")]
 pub use server::SkillsExtension;

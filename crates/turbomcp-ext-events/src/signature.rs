@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, KeyInit, Mac as _};
 use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
 
 /// The Standard Webhooks message id header.
 pub const WEBHOOK_ID: &str = "webhook-id";
@@ -21,9 +22,9 @@ pub const SUBSCRIPTION_ID: &str = "X-MCP-Subscription-Id";
 /// If the operating system random source is unavailable.
 #[must_use]
 pub fn generate_secret() -> String {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("the OS random source is unavailable");
-    format!("whsec_{}", BASE64.encode(bytes))
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).expect("the OS random source is unavailable");
+    format!("whsec_{}", BASE64.encode(*bytes))
 }
 
 /// Decode and validate a Standard Webhooks secret.
@@ -138,12 +139,27 @@ pub fn verify_any(
     now: i64,
     tolerance_secs: i64,
 ) -> bool {
+    verify_any_slices(secrets, id, timestamp, body, header, now, tolerance_secs)
+}
+
+/// Verify a signature header against any slice of byte-convertible secrets
+/// (such as `Zeroizing<Vec<u8>>`).
+#[cfg_attr(not(feature = "client"), allow(dead_code))]
+pub(crate) fn verify_any_slices<S: AsRef<[u8]>>(
+    secrets: &[S],
+    id: &str,
+    timestamp: i64,
+    body: &[u8],
+    header: &str,
+    now: i64,
+    tolerance_secs: i64,
+) -> bool {
     if !timestamp_within_tolerance(now, timestamp, tolerance_secs) {
         return false;
     }
     secrets
         .iter()
-        .any(|secret| verify_header(secret, id, timestamp, body, header))
+        .any(|secret| verify_header(secret.as_ref(), id, timestamp, body, header))
 }
 
 #[cfg(test)]

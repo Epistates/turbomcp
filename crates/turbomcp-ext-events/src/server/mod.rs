@@ -16,6 +16,7 @@ use turbomcp_core::{
 };
 use turbomcp_server::{Extension, ExtensionRequest, SubscribeOutcome};
 use turbomcp_service::{Peer, spi};
+use zeroize::Zeroizing;
 
 use crate::errors;
 use crate::wire::{
@@ -217,29 +218,31 @@ impl EventsExtension {
         if let Some(webhooks) = &self.inner.webhooks {
             for subscription in webhook_targets {
                 let id = subscription.id.clone();
-                match subscription.source.authorize(&subscription.context).await {
+                let sub_ctx = subscription.context_snapshot();
+                match subscription.source.authorize(&sub_ctx).await {
                     Ok(()) => {}
                     Err(error) => {
                         webhooks.terminate(&id, errors::wire_error(&error)).await;
                         continue;
                     }
                 }
-                let matched = subscription
-                    .source
-                    .matches(&subscription.context, &broadcast)
-                    .await;
+                let matched = subscription.source.matches(&sub_ctx, &broadcast).await;
                 if !matched {
                     continue;
                 }
-                let transformed = match subscription
-                    .source
-                    .transform(&subscription.context, &broadcast)
-                    .await
-                {
+                let transformed = match subscription.source.transform(&sub_ctx, &broadcast).await {
                     Ok(Some(event)) => event,
                     Ok(None) => continue,
                     Err(error) => {
-                        webhooks.terminate(&id, errors::wire_error(&error)).await;
+                        // A transformation error is transient per EventHooks
+                        // contract; skip this occurrence without terminating
+                        // the subscription.
+                        tracing::warn!(
+                            subscription_id = %id,
+                            event = %broadcast.name,
+                            error = %error,
+                            "transient webhook transform error; skipping occurrence"
+                        );
                         continue;
                     }
                 };
@@ -302,27 +305,32 @@ impl EventsExtension {
             && !replacement.descriptor.supports(DeliveryMode::Push);
         let removed_webhook = previous.descriptor.supports(DeliveryMode::Webhook)
             && !replacement.descriptor.supports(DeliveryMode::Webhook);
-        if !matches!(
+        let breaking_schema = !matches!(
             input_change,
             SchemaChange::Unchanged | SchemaChange::Additive
         ) || !matches!(
             payload_change,
             SchemaChange::Unchanged | SchemaChange::Additive
-        ) || removed_push
-            || removed_webhook
-        {
+        );
+        if breaking_schema {
             let feature = if input_change == SchemaChange::Breaking {
                 "inputSchema"
             } else {
                 "payloadSchema"
             };
-            let error = if removed_push || removed_webhook {
-                errors::unsupported_delivery(if removed_push { "push" } else { "webhook" })
-            } else {
-                errors::schema_changed(feature)
-            };
+            let error = errors::schema_changed(feature);
             self.terminate_event(&replacement.descriptor.name, errors::wire_error(&error))
                 .await;
+        } else {
+            if removed_push {
+                let error = errors::unsupported_delivery("push");
+                self.terminate_push(&replacement.descriptor.name, errors::wire_error(&error));
+            }
+            if removed_webhook {
+                let error = errors::unsupported_delivery("webhook");
+                self.terminate_webhooks(&replacement.descriptor.name, errors::wire_error(&error))
+                    .await;
+            }
         }
         Ok(())
     }
@@ -339,12 +347,15 @@ impl EventsExtension {
         true
     }
 
-    async fn terminate_event(&self, name: &str, error: JsonRpcError) {
+    fn terminate_push(&self, name: &str, error: JsonRpcError) {
         for subscriber in self.inner.push.lock().values_mut() {
             if subscriber.name == name {
                 subscriber.terminate(error.clone());
             }
         }
+    }
+
+    async fn terminate_webhooks(&self, name: &str, error: JsonRpcError) {
         if let Some(webhooks) = &self.inner.webhooks {
             for id in webhooks.ids() {
                 let Some(subscription) = webhooks.get(&id) else {
@@ -355,6 +366,11 @@ impl EventsExtension {
                 }
             }
         }
+    }
+
+    async fn terminate_event(&self, name: &str, error: JsonRpcError) {
+        self.terminate_push(name, error.clone());
+        self.terminate_webhooks(name, error).await;
     }
 
     async fn notify_list_changed(&self) {
@@ -661,26 +677,49 @@ impl EventsExtension {
                 "events/subscribe delivery.mode must be `webhook`",
             ));
         }
-        if !context.identity.is_authenticated() {
-            return Err(errors::forbidden(
-                "webhook delivery requires an authenticated principal",
-            ));
-        }
+        let principal = context
+            .identity
+            .principal_key()
+            .filter(|_| context.identity.is_authenticated())
+            .ok_or_else(|| {
+                errors::forbidden("webhook delivery requires an authenticated principal")
+            })?;
         let event = self.event_for(&params.name, DeliveryMode::Webhook)?;
         validate_arguments(&event, &mut params.arguments)?;
         check_header_mirrors(context, &event.header_params, &params.arguments)?;
         let url = parse_callback_url(&params.delivery.url, webhooks.config())?;
-        let secret = crate::signature::decode_secret(&params.delivery.secret).ok_or_else(|| {
-            McpError::invalid_params(
-                "delivery.secret must be `whsec_` followed by base64 of 24-64 bytes",
-            )
-        })?;
+        let secret = Zeroizing::new(
+            crate::signature::decode_secret(&params.delivery.secret).ok_or_else(|| {
+                McpError::invalid_params(
+                    "delivery.secret must be `whsec_` followed by base64 of 24-64 bytes",
+                )
+            })?,
+        );
+
+        let sub_id = webhook::subscription_id(&principal, &url, &params.name, &params.arguments);
+        let existing = webhooks.get(&sub_id);
+        let subscription_ctx = SubscriptionContext {
+            name: params.name.clone(),
+            arguments: params.arguments.clone(),
+            principal: Some(principal),
+            subscription_id: Some(RequestId::String(sub_id)),
+            request: context.clone(),
+        };
+        // Enforce subscribe-time and refresh-time authorization BEFORE
+        // polling, verifying the endpoint, or running `on_subscribe`.
+        if let Err(error) = event.source.authorize(&subscription_ctx).await {
+            if let Some(existing) = existing {
+                webhooks
+                    .terminate(&existing.id, errors::wire_error(&error))
+                    .await;
+            }
+            return Err(error);
+        }
 
         // A refresh reuses the existing subscription's durable position, so
         // do not poll the source again. For a new subscription, resolve the
         // bootstrap position: the source validates its own cursor, and the
         // emit-only ring is snapshotted atomically with registration.
-        let existing = webhooks.subscription_for(context, &url, &params.name, &params.arguments);
         let mut initial_events = Vec::new();
         let mut truncated = false;
         let mut initial_cursor = None;
@@ -743,6 +782,7 @@ impl EventsExtension {
                 initial_events,
                 truncated,
                 ring_replay,
+                pre_authorized: true,
             })
             .await?;
         serde_json::to_value(result)
@@ -775,6 +815,10 @@ impl Extension for EventsExtension {
         } else {
             json!({})
         }
+    }
+
+    fn requires_client_declaration(&self) -> bool {
+        false
     }
 
     fn methods(&self) -> &'static [&'static str] {
@@ -856,16 +900,17 @@ impl Extension for EventsExtension {
         _peer: &Peer,
         _subscription_id: &RequestId,
         notifications: &Value,
-        client_declared: bool,
+        _client_declared: bool,
         _context: &RequestContext,
     ) -> SubscribeOutcome {
-        if !client_declared {
+        let Some(raw) = notifications.get("eventsListChanged") else {
             return SubscribeOutcome::NotApplicable;
-        }
-        let wanted = notifications
-            .get("eventsListChanged")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        };
+        let Some(wanted) = raw.as_bool() else {
+            return SubscribeOutcome::InvalidParams(
+                "`notifications.eventsListChanged` must be a boolean".to_owned(),
+            );
+        };
         if wanted && self.inner.list_changed {
             SubscribeOutcome::Subscribed(json!({ "eventsListChanged": true }))
         } else {
@@ -2186,5 +2231,174 @@ mod tests {
             assert_eq!(spi::mcp_headers::name_field_for(method), Some("name"));
         }
         assert_eq!(spi::mcp_headers::name_field_for(EVENTS_LIST), None);
+    }
+
+    #[test]
+    fn events_extension_does_not_require_client_declaration() {
+        let ext = EventsExtension::builder()
+            .event(event("x"))
+            .build()
+            .unwrap();
+        assert!(!ext.requires_client_declaration());
+    }
+
+    #[tokio::test]
+    async fn on_subscribe_rejects_non_boolean_events_list_changed() {
+        let ext = EventsExtension::builder()
+            .event(event("x"))
+            .with_list_changed(true)
+            .build()
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let peer = Peer::new("events-sub-test", &tx);
+        let id = RequestId::from(1i64);
+        let ctx = RequestContext::default();
+
+        for bad in [
+            json!({ "eventsListChanged": "yes" }),
+            json!({ "eventsListChanged": 1 }),
+            json!({ "eventsListChanged": null }),
+            json!({ "eventsListChanged": [] }),
+        ] {
+            let outcome = ext.on_subscribe(&peer, &id, &bad, false, &ctx).await;
+            assert!(
+                matches!(outcome, SubscribeOutcome::InvalidParams(_)),
+                "expected InvalidParams for {bad}, got {outcome:?}"
+            );
+        }
+
+        // Boolean `true` succeeds even without client capability declaration (SEP-3415 MAY).
+        let ok = ext
+            .on_subscribe(
+                &peer,
+                &id,
+                &json!({ "eventsListChanged": true }),
+                false,
+                &ctx,
+            )
+            .await;
+        assert!(matches!(ok, SubscribeOutcome::Subscribed(_)));
+    }
+
+    #[tokio::test]
+    async fn upsert_event_only_terminates_removed_delivery_mode() {
+        let ext = EventsExtension::builder()
+            .event(event("x"))
+            .with_webhook(WebhookConfig::new().insecure_for_tests())
+            .build()
+            .unwrap();
+
+        // Register one push subscriber and one webhook subscription.
+        let (subscriber, _rx, mut push_stopped) =
+            PushSubscriber::new("x".to_owned(), ext.inner.push_limits);
+        ext.inner
+            .push
+            .lock()
+            .insert("push-1".to_owned(), subscriber);
+
+        let sub_res: crate::wire::SubscribeResult = serde_json::from_value(
+            ext.subscribe(subscribe_params(), &authenticated_context())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let webhooks = ext.inner.webhooks.as_ref().unwrap();
+        assert!(webhooks.get(&sub_res.id).is_some());
+
+        // Remove Push only (keep Poll + Webhook): push terminates, webhook survives!
+        let mut webhook_only = event("x");
+        webhook_only.delivery = vec![DeliveryMode::Poll, DeliveryMode::Webhook];
+        ext.upsert_event(webhook_only).await.unwrap();
+
+        let push_err = push_stopped.try_recv().expect("push must be terminated");
+        assert_eq!(push_err.code, turbomcp_core::codes::UNSUPPORTED);
+        assert_eq!(push_err.data.unwrap()["value"], "push");
+        assert!(
+            webhooks.get(&sub_res.id).is_some(),
+            "webhook subscription must survive removal of Push delivery mode"
+        );
+
+        // Re-add Push, register a new push subscriber, then remove Webhook only.
+        let mut both = event("x");
+        both.delivery = vec![
+            DeliveryMode::Poll,
+            DeliveryMode::Push,
+            DeliveryMode::Webhook,
+        ];
+        ext.upsert_event(both).await.unwrap();
+
+        let (subscriber2, _rx2, mut push_stopped2) =
+            PushSubscriber::new("x".to_owned(), ext.inner.push_limits);
+        ext.inner
+            .push
+            .lock()
+            .insert("push-2".to_owned(), subscriber2);
+
+        let mut push_only = event("x");
+        push_only.delivery = vec![DeliveryMode::Poll, DeliveryMode::Push];
+        ext.upsert_event(push_only).await.unwrap();
+
+        assert!(
+            webhooks.get(&sub_res.id).is_none(),
+            "webhook subscription must be terminated when Webhook mode is removed"
+        );
+        assert!(
+            push_stopped2.try_recv().is_err(),
+            "push subscription must survive removal of Webhook delivery mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_subscribe_enforces_authorize_before_poll_and_on_subscribe() {
+        #[derive(Debug)]
+        struct GuardedSource {
+            polls: Arc<AtomicUsize>,
+            subscribes: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl EventHooks for GuardedSource {
+            async fn authorize(&self, _subscription: &SubscriptionContext) -> Result<(), McpError> {
+                Err(errors::forbidden("denied at subscribe"))
+            }
+
+            async fn on_subscribe(&self, _subscription: &SubscriptionContext) {
+                self.subscribes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[async_trait]
+        impl EventSource for GuardedSource {
+            async fn poll(&self, _request: SourceRequest) -> Result<PollBatch, McpError> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Ok(PollBatch::empty(None, 1_000))
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let subscribes = Arc::new(AtomicUsize::new(0));
+        let source: Arc<dyn EventSource> = Arc::new(GuardedSource {
+            polls: Arc::clone(&polls),
+            subscribes: Arc::clone(&subscribes),
+        });
+        let ext = webhook_extension(source);
+        let err = ext
+            .subscribe(subscribe_params(), &authenticated_context())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.jsonrpc_code(&turbomcp_core::ProtocolVersion::V2026_07_28),
+            turbomcp_core::codes::FORBIDDEN
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "poll must not run before authorize"
+        );
+        assert_eq!(
+            subscribes.load(Ordering::SeqCst),
+            0,
+            "on_subscribe must not run before authorize"
+        );
     }
 }

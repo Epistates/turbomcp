@@ -209,11 +209,151 @@ async fn resource_reads_cover_files_but_not_unrelated_schemes() {
 async fn uppercase_skill_scheme_is_claimed() {
     let extension = SkillsExtension::new(catalog());
     let context = RequestContext::default();
-    assert!(
-        extension
-            .read_resource("SKILL://refunds/missing.md", &context)
-            .await
-            .expect("claimed")
-            .is_err()
+    let err = extension
+        .read_resource("SKILL://refunds/missing.md", &context)
+        .await
+        .expect("claimed")
+        .unwrap_err();
+    assert_eq!(
+        err.jsonrpc_code(&turbomcp_core::ProtocolVersion::V2025_11_25),
+        turbomcp_core::codes::LEGACY_RESOURCE_NOT_FOUND
     );
+    assert_eq!(
+        err.jsonrpc_code(&turbomcp_core::ProtocolVersion::V2026_07_28),
+        turbomcp_core::codes::INVALID_PARAMS
+    );
+}
+
+#[tokio::test]
+async fn version_negotiation_omits_cache_envelope_on_2025_11_25() {
+    use turbomcp_core::ProtocolVersion;
+
+    let extension = SkillsExtension::new(catalog())
+        .with_directory_read(true)
+        .with_cache(60_000, CacheScope::Private);
+    assert!(!extension.requires_client_declaration());
+    assert_eq!(
+        extension.protocol_versions(),
+        &[ProtocolVersion::V2025_11_25, ProtocolVersion::V2026_07_28]
+    );
+
+    let legacy_req = |method: &str, params: Value| {
+        ExtensionRequest::new(
+            JsonRpcRequest::new(1, method, Some(params)),
+            RequestContext::new(ProtocolVersion::V2025_11_25),
+        )
+    };
+    let listed = result(extension.dispatch(legacy_req(SKILLS_LIST, json!({}))).await);
+    assert!(listed.get("resultType").is_none());
+    assert!(listed.get("ttlMs").is_none());
+    assert!(listed.get("cacheScope").is_none());
+    assert_eq!(listed["skills"].as_array().unwrap().len(), 1);
+
+    let got = result(
+        extension
+            .dispatch(legacy_req(
+                SKILLS_GET,
+                json!({ "uri": "skill://refunds/SKILL.md" }),
+            ))
+            .await,
+    );
+    assert!(got.get("resultType").is_none());
+    assert!(got.get("ttlMs").is_none());
+    assert!(got.get("cacheScope").is_none());
+
+    let dir = result(
+        extension
+            .dispatch(legacy_req(
+                RESOURCES_DIRECTORY_READ,
+                json!({ "uri": "skill://refunds" }),
+            ))
+            .await,
+    );
+    assert!(dir.get("resultType").is_none());
+    assert!(dir.get("ttlMs").is_none());
+    assert!(dir.get("cacheScope").is_none());
+}
+
+#[tokio::test]
+async fn nul_byte_text_files_are_served_as_blobs() {
+    let frontmatter = json!({
+        "name": "refunds",
+        "description": "Process refunds"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let catalog = SkillCatalog::builder()
+        .skill(Skill::new("skill://refunds/SKILL.md", frontmatter))
+        .file(
+            "skill://refunds/SKILL.md",
+            b"---\nname: refunds\ndescription: Process refunds\n---\n".to_vec(),
+        )
+        .file("skill://refunds/nul.txt", b"hello\0world".to_vec())
+        .build()
+        .unwrap();
+    let extension = SkillsExtension::new(catalog);
+    let read = extension
+        .read_resource("skill://refunds/nul.txt", &RequestContext::default())
+        .await
+        .expect("claimed")
+        .expect("served");
+    assert!(matches!(
+        &read.contents[0],
+        turbomcp_protocol::neutral::ResourceContents::Blob { mime_type, .. }
+            if mime_type.as_deref() == Some("text/plain")
+    ));
+}
+
+#[tokio::test]
+async fn dispatcher_serves_skills_to_non_declaring_clients() {
+    use std::sync::Arc;
+    use turbomcp_core::Implementation;
+    use turbomcp_server::{McpServerCore, MethodRouter, ServerConfig, VersionDispatcher};
+
+    #[derive(Clone)]
+    struct Empty;
+    impl McpServerCore for Empty {
+        fn server_info(&self) -> Implementation {
+            Implementation::new("empty", "1.0.0")
+        }
+    }
+
+    let ext = SkillsExtension::new(catalog()).with_directory_read(true);
+    let dispatcher = VersionDispatcher::with_config(
+        Empty,
+        MethodRouter::new(),
+        ServerConfig::new().with_extension(Arc::new(ext)),
+    );
+
+    // Client does NOT declare `io.modelcontextprotocol/skills` in capabilities.
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+
+    let listed = dispatcher
+        .dispatch_one(JsonRpcRequest::new(
+            1,
+            SKILLS_LIST,
+            Some(json!({ "_meta": meta })),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result(listed)["skills"][0]["uri"],
+        "skill://refunds/SKILL.md"
+    );
+
+    let read = dispatcher
+        .dispatch_one(JsonRpcRequest::new(
+            2,
+            "resources/read",
+            Some(json!({ "uri": "skill://refunds/examples/email.md", "_meta": meta })),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result(read)["contents"][0]["text"], "hello");
 }

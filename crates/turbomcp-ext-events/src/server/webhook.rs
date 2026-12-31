@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use turbomcp_core::{CancellationToken, JsonRpcError, McpError, RequestContext, RequestId};
+use turbomcp_service::spi::catch_panic;
 use url::{Host, Url};
+use zeroize::Zeroizing;
 
 use crate::errors::{self, DeliveryFailure};
 use crate::signature::{self, SUBSCRIPTION_ID, WEBHOOK_ID, WEBHOOK_SIGNATURE, WEBHOOK_TIMESTAMP};
@@ -51,20 +53,22 @@ impl Default for WebhookRetry {
 /// Webhook delivery configuration.
 ///
 /// Defaults are production-safe: HTTPS only, globally routable destinations
-/// only, endpoint verification by challenge, a 30-minute TTL cap, and no
-/// no-expiry grants. The `insecure_*` switches exist for tests and must never
+/// only, endpoint verification by challenge with per-host rate limiting, a
+/// 30-second minimum TTL floor, and a 30-minute TTL cap. No-expiry
+/// subscriptions (`ttlMs: null`) are never granted by this in-memory
+/// implementation because SEP-3415 requires durable storage to persist them
+/// across restarts. The `insecure_*` switches exist for tests and must never
 /// be used for a public server.
 #[derive(Clone, Debug)]
 pub struct WebhookConfig {
-    /// TTL granted when `ttlMs` is omitted.
+    /// Minimum finite TTL granted by the server (default 30 seconds). Prevents
+    /// sub-second refresh storms from clients requesting `ttlMs: 0` or `1`.
+    pub min_ttl: Duration,
+    /// TTL granted when `ttlMs` is omitted or `null`.
     pub default_ttl: Duration,
-    /// Longest finite TTL the server grants. `None` means the server has
-    /// durable storage and may grant the client's suggestion.
+    /// Longest finite TTL the server grants. `None` means no upper cap beyond
+    /// the client's finite suggestion.
     pub max_ttl: Option<Duration>,
-    /// Whether `ttlMs: null` (no expiry) can be granted. This requires
-    /// durable subscription storage; the in-memory implementation refuses it
-    /// by default.
-    pub allow_no_expiry: bool,
     /// Total webhook subscriptions.
     pub max_subscriptions: usize,
     /// Webhook subscriptions per authenticated principal.
@@ -73,6 +77,14 @@ pub struct WebhookConfig {
     pub max_pending_per_subscription: usize,
     /// Concurrent deliveries per subscription.
     pub max_concurrent_deliveries: usize,
+    /// Optional per-subscription outbound delivery rate limit (deliveries per
+    /// second). When throttled, `DeliveryStatus::{throttled, retry_after_ms}`
+    /// reports the active backoff window.
+    pub max_deliveries_per_second: Option<u32>,
+    /// Burst capacity for per-destination-host verification challenges (default 5).
+    pub verification_burst_per_host: u32,
+    /// Refill interval for one verification token per destination host (default 6 seconds).
+    pub verification_refill_interval: Duration,
     /// Default delay between source polls for poll-backed event types.
     pub poll_interval: Duration,
     /// Callback URL prefixes verified without a challenge.
@@ -94,13 +106,16 @@ pub struct WebhookConfig {
 impl Default for WebhookConfig {
     fn default() -> Self {
         Self {
+            min_ttl: Duration::from_secs(30),
             default_ttl: Duration::from_secs(5 * 60),
             max_ttl: Some(Duration::from_secs(30 * 60)),
-            allow_no_expiry: false,
             max_subscriptions: 10_000,
             max_subscriptions_per_principal: 256,
             max_pending_per_subscription: 1_000,
             max_concurrent_deliveries: 8,
+            max_deliveries_per_second: None,
+            verification_burst_per_host: 5,
+            verification_refill_interval: Duration::from_secs(6),
             poll_interval: Duration::from_secs(1),
             allowed_url_prefixes: Vec::new(),
             verify_well_known: true,
@@ -120,6 +135,13 @@ impl WebhookConfig {
         Self::default()
     }
 
+    /// Set the minimum finite TTL floor (default 30 seconds).
+    #[must_use]
+    pub fn with_min_ttl(mut self, min_ttl: Duration) -> Self {
+        self.min_ttl = min_ttl;
+        self
+    }
+
     /// Set the default and maximum finite TTLs.
     #[must_use]
     pub fn with_ttl(mut self, default_ttl: Duration, max_ttl: Option<Duration>) -> Self {
@@ -128,11 +150,20 @@ impl WebhookConfig {
         self
     }
 
-    /// Allow `ttlMs: null` grants. Only safe with durable subscription
-    /// storage, which this in-memory implementation does not provide.
+    /// Set the per-destination-host verification rate limit (burst capacity
+    /// and token refill interval).
     #[must_use]
-    pub fn allow_no_expiry(mut self, allow: bool) -> Self {
-        self.allow_no_expiry = allow;
+    pub fn with_verification_rate_limit(mut self, burst: u32, refill_interval: Duration) -> Self {
+        self.verification_burst_per_host = burst.max(1);
+        self.verification_refill_interval = refill_interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Configure an optional per-subscription outbound delivery rate limit in
+    /// deliveries per second.
+    #[must_use]
+    pub fn with_max_deliveries_per_second(mut self, rate: Option<u32>) -> Self {
+        self.max_deliveries_per_second = rate.map(|r| r.max(1));
         self
     }
 
@@ -216,6 +247,7 @@ struct DeliveryState {
     last_delivery_at: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
     failed_since: Mutex<Option<String>>,
+    throttled_until: Mutex<Option<Instant>>,
     watermark: Mutex<Watermark>,
     resume: Notify,
 }
@@ -231,8 +263,23 @@ impl DeliveryState {
             last_delivery_at: Mutex::new(None),
             last_error: Mutex::new(None),
             failed_since: Mutex::new(None),
+            throttled_until: Mutex::new(None),
             watermark: Mutex::new(Watermark::default()),
             resume: Notify::new(),
+        }
+    }
+
+    fn set_throttled_until(&self, until: Instant) {
+        let mut slot = self.throttled_until.lock();
+        if slot.is_none_or(|existing| until > existing) {
+            *slot = Some(until);
+        }
+    }
+
+    fn clear_expired_throttle(&self) {
+        let mut slot = self.throttled_until.lock();
+        if slot.is_some_and(|until| until <= Instant::now()) {
+            *slot = None;
         }
     }
 
@@ -285,14 +332,121 @@ impl DeliveryState {
     }
 
     fn status(&self) -> DeliveryStatus {
+        let now = Instant::now();
+        let (throttled, retry_after_ms) = match *self.throttled_until.lock() {
+            Some(until) if until > now => {
+                let remaining = until
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .max(1)
+                    .min(u128::from(u64::MAX)) as u64;
+                (Some(true), Some(remaining))
+            }
+            _ => (None, None),
+        };
         DeliveryStatus {
             active: self.active.load(Ordering::Acquire),
             last_delivery_at: self.last_delivery_at.lock().clone(),
             last_error: self.last_error.lock().clone(),
-            throttled: None,
-            retry_after_ms: None,
+            throttled,
+            retry_after_ms,
             failed_since: self.failed_since.lock().clone(),
         }
+    }
+}
+
+struct OutboundRateLimiter {
+    interval: Duration,
+    next_available: Instant,
+}
+
+impl OutboundRateLimiter {
+    fn new(rate_per_sec: u32) -> Self {
+        let nanos = 1_000_000_000u64 / u64::from(rate_per_sec.max(1));
+        Self {
+            interval: Duration::from_nanos(nanos.max(1)),
+            next_available: Instant::now(),
+        }
+    }
+
+    fn reserve(&mut self) -> Duration {
+        let now = Instant::now();
+        if self.next_available <= now {
+            self.next_available = now + self.interval;
+            Duration::ZERO
+        } else {
+            let wait = self.next_available.saturating_duration_since(now);
+            self.next_available += self.interval;
+            wait
+        }
+    }
+}
+
+struct VerificationBucket {
+    tokens: u32,
+    last_refill: Instant,
+    last_seen: Instant,
+}
+
+impl VerificationBucket {
+    fn new(burst: u32, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            last_refill: now,
+            last_seen: now,
+        }
+    }
+
+    fn try_acquire(&mut self, burst: u32, refill_interval: Duration, now: Instant) -> bool {
+        self.last_seen = now;
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        let interval_nanos = refill_interval.as_nanos().max(1);
+        let gained = (elapsed.as_nanos() / interval_nanos).min(u128::from(burst)) as u32;
+        if gained > 0 {
+            self.tokens = self.tokens.saturating_add(gained).min(burst);
+            let advance_nanos = (u128::from(gained) * interval_nanos).min(u128::from(u64::MAX));
+            self.last_refill += Duration::from_nanos(advance_nanos as u64);
+        }
+        if self.tokens > 0 {
+            self.tokens -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WebhookDnsResolver {
+    allow_private: bool,
+}
+
+impl reqwest::dns::Resolve for WebhookDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addresses.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS returned no addresses for webhook target",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_private
+                && addresses
+                    .iter()
+                    .any(|address| !is_globally_routable(address.ip()))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "webhook target resolves to a non-globally-routable IP address",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -317,23 +471,28 @@ pub(crate) struct WebhookSubscription {
     pub(crate) name: String,
     pub(crate) url: Url,
     pub(crate) source: Arc<dyn EventSource>,
-    pub(crate) context: SubscriptionContext,
+    pub(crate) context: RwLock<SubscriptionContext>,
     pub(crate) max_age_ms: Option<u64>,
     /// Serializes replay/fanout enqueue order for this subscription.
     pub(crate) enqueue_gate: Arc<tokio::sync::Mutex<()>>,
     poll_cursor: Mutex<Option<String>>,
-    secret: Mutex<Vec<u8>>,
-    previous_secret: Mutex<Option<(Vec<u8>, Instant)>>,
+    secret: Mutex<Zeroizing<Vec<u8>>>,
+    previous_secret: Mutex<Option<(Zeroizing<Vec<u8>>, Instant)>>,
     refresh_before: Mutex<Option<String>>,
     expires_at: Mutex<Option<Instant>>,
     generation: AtomicU64,
     state: Arc<DeliveryState>,
+    outbound_limiter: Option<Mutex<OutboundRateLimiter>>,
     tx: mpsc::UnboundedSender<DeliveryJob>,
     cancel: CancellationToken,
 }
 
 impl WebhookSubscription {
-    fn secrets(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn context_snapshot(&self) -> SubscriptionContext {
+        self.context.read().clone()
+    }
+
+    fn secrets(&self) -> Vec<Zeroizing<Vec<u8>>> {
         let mut secrets = vec![self.secret.lock().clone()];
         if let Some((previous, until)) = self.previous_secret.lock().as_ref()
             && *until > Instant::now()
@@ -343,7 +502,7 @@ impl WebhookSubscription {
         secrets
     }
 
-    fn rotate_secret(&self, secret: Vec<u8>) {
+    fn rotate_secret(&self, secret: Zeroizing<Vec<u8>>) {
         let mut previous = self.previous_secret.lock();
         let mut current = self.secret.lock();
         if *current != secret {
@@ -410,9 +569,11 @@ impl WebhookSubscription {
 /// All webhook state for one extension instance.
 pub(crate) struct WebhookService {
     config: WebhookConfig,
+    http_client: reqwest::Client,
     subscriptions: Mutex<HashMap<String, Arc<WebhookSubscription>>>,
     verified: Mutex<HashMap<(String, String), Instant>>,
     well_known: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    verification_buckets: Mutex<HashMap<String, VerificationBucket>>,
     delivery_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -423,7 +584,7 @@ pub(crate) struct PreparedSubscribe<'a> {
     pub(crate) arguments: Arguments,
     pub(crate) context: &'a RequestContext,
     pub(crate) url: Url,
-    pub(crate) secret: Vec<u8>,
+    pub(crate) secret: Zeroizing<Vec<u8>>,
     pub(crate) ttl_ms: Option<Option<u64>>,
     pub(crate) max_age_ms: Option<u64>,
     /// Safe response watermark, at or before every initial event.
@@ -436,6 +597,8 @@ pub(crate) struct PreparedSubscribe<'a> {
     /// registration. The snapshot cursor/response watermark is computed
     /// from the ring's sequence positions.
     pub(crate) ring_replay: Option<super::RingReplay>,
+    /// Whether the caller already ran `source.authorize` for this request.
+    pub(crate) pre_authorized: bool,
 }
 
 enum InsertOutcome {
@@ -469,11 +632,21 @@ fn check_limits_locked(
 
 impl WebhookService {
     pub(crate) fn new(config: WebhookConfig, delivery_gate: Arc<tokio::sync::Mutex<()>>) -> Self {
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(WebhookDnsResolver {
+                allow_private: config.insecure_allow_private_networks,
+            }))
+            .build()
+            .expect("webhook reqwest::Client builder must succeed with default rustls config");
         Self {
             config,
+            http_client,
             subscriptions: Mutex::new(HashMap::new()),
             verified: Mutex::new(HashMap::new()),
             well_known: Mutex::new(HashMap::new()),
+            verification_buckets: Mutex::new(HashMap::new()),
             delivery_gate,
         }
     }
@@ -503,8 +676,29 @@ impl WebhookService {
             &prepared.arguments,
         );
         let existing = self.subscriptions.lock().get(&id).cloned();
+        let sub_ctx = SubscriptionContext {
+            name: prepared.name.to_owned(),
+            arguments: prepared.arguments.clone(),
+            principal: Some(principal.clone()),
+            subscription_id: Some(RequestId::String(id.clone())),
+            request: prepared.context.clone(),
+        };
+        if !prepared.pre_authorized
+            && let Err(error) = prepared.source.authorize(&sub_ctx).await
+        {
+            if let Some(existing) = existing {
+                self.terminate(&existing.id, errors::wire_error(&error))
+                    .await;
+            }
+            return Err(error);
+        }
         if let Some(existing) = existing {
-            return Ok(self.refresh_existing(existing, prepared.secret, prepared.ttl_ms));
+            return Ok(self.refresh_existing(
+                existing,
+                prepared.secret,
+                prepared.ttl_ms,
+                prepared.context,
+            ));
         }
 
         self.check_subscription_limits(&principal)?;
@@ -520,13 +714,7 @@ impl WebhookService {
             name: prepared.name.to_owned(),
             url: prepared.url.clone(),
             source: Arc::clone(&prepared.source),
-            context: SubscriptionContext {
-                name: prepared.name.to_owned(),
-                arguments: prepared.arguments.clone(),
-                principal: Some(principal.clone()),
-                subscription_id: Some(RequestId::String(id.clone())),
-                request: prepared.context.clone(),
-            },
+            context: RwLock::new(sub_ctx),
             max_age_ms: prepared.max_age_ms,
             enqueue_gate: Arc::new(tokio::sync::Mutex::new(())),
             poll_cursor: Mutex::new(prepared.resume_cursor.clone()),
@@ -536,6 +724,10 @@ impl WebhookService {
             expires_at: Mutex::new(ttl.map(|ttl| Instant::now() + ttl)),
             generation: AtomicU64::new(0),
             state: Arc::new(DeliveryState::new()),
+            outbound_limiter: self
+                .config
+                .max_deliveries_per_second
+                .map(|rate| Mutex::new(OutboundRateLimiter::new(rate))),
             tx,
             cancel: CancellationToken::new(),
         });
@@ -593,51 +785,59 @@ impl WebhookService {
                             existing,
                             prepared.secret,
                             prepared.ttl_ms,
+                            prepared.context,
                         ));
                     }
                 }
             }
-            prepared.source.on_subscribe(&subscription.context).await;
+            let sub_ctx = subscription.context_snapshot();
+            prepared.source.on_subscribe(&sub_ctx).await;
             let shaped = super::shape_ring_replay(
                 &subscription.source,
-                &subscription.context,
+                &sub_ctx,
                 replay_events,
                 replay.epoch,
                 &replay.name,
             )
             .await;
-            let mut replay_error = None;
             for result in shaped {
                 match result {
                     Ok(event) => {
                         subscription.enqueue(event, self.config.max_pending_per_subscription);
                     }
                     Err(error) => {
-                        replay_error = Some(error);
-                        break;
+                        tracing::warn!(
+                            subscription_id = %id,
+                            event = %replay.name,
+                            error = %error,
+                            "transient transform error during webhook replay; skipping occurrence"
+                        );
                     }
                 }
             }
             drop(enqueue_guard);
             self.spawn_worker(&subscription, rx);
-            if let Some(error) = replay_error {
-                self.terminate(&id, errors::wire_error(&error)).await;
-            }
         } else {
             // A poll-backed source owns its replay. Enqueue before the
             // subscription is visible so fanout cannot reorder behind it.
-            prepared.source.on_subscribe(&subscription.context).await;
+            let sub_ctx = subscription.context_snapshot();
+            prepared.source.on_subscribe(&sub_ctx).await;
             for event in prepared.initial_events {
                 subscription.enqueue(event, self.config.max_pending_per_subscription);
             }
             match self.insert_subscription(&subscription) {
                 Ok(InsertOutcome::Inserted) => {}
                 Ok(InsertOutcome::Existing(existing)) => {
-                    prepared.source.on_unsubscribe(&subscription.context).await;
-                    return Ok(self.refresh_existing(existing, prepared.secret, prepared.ttl_ms));
+                    prepared.source.on_unsubscribe(&sub_ctx).await;
+                    return Ok(self.refresh_existing(
+                        existing,
+                        prepared.secret,
+                        prepared.ttl_ms,
+                        prepared.context,
+                    ));
                 }
                 Err(error) => {
-                    prepared.source.on_unsubscribe(&subscription.context).await;
+                    prepared.source.on_unsubscribe(&sub_ctx).await;
                     return Err(error);
                 }
             }
@@ -658,13 +858,17 @@ impl WebhookService {
     fn refresh_existing(
         self: &Arc<Self>,
         existing: Arc<WebhookSubscription>,
-        secret: Vec<u8>,
+        secret: Zeroizing<Vec<u8>>,
         ttl_ms: Option<Option<u64>>,
+        fresh_request: &RequestContext,
     ) -> SubscribeResult {
         // The status reports the state the refresh reactivates from, so
         // capture it before clearing suspension.
         let status = existing.state.status();
         let ttl = self.grant_ttl(ttl_ms);
+        // Update stored RequestContext so subsequent deliveries/polls see the
+        // refreshed caller identity, claims, and metadata.
+        existing.context.write().request = fresh_request.clone();
         existing.rotate_secret(secret);
         let generation = existing.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *existing.expires_at.lock() = ttl.map(|ttl| Instant::now() + ttl);
@@ -732,10 +936,8 @@ impl WebhookService {
             ));
         };
         subscription.cancel.cancel();
-        subscription
-            .source
-            .on_unsubscribe(&subscription.context)
-            .await;
+        let sub_ctx = subscription.context_snapshot();
+        subscription.source.on_unsubscribe(&sub_ctx).await;
         Ok(())
     }
 
@@ -747,10 +949,8 @@ impl WebhookService {
             return;
         };
         subscription.send_control(ControlEnvelope::Terminated { error });
-        subscription
-            .source
-            .on_unsubscribe(&subscription.context)
-            .await;
+        let sub_ctx = subscription.context_snapshot();
+        subscription.source.on_unsubscribe(&sub_ctx).await;
         // Let the worker flush the control envelope before it stops. The
         // worker exits on its own after sending `terminated`.
     }
@@ -775,33 +975,26 @@ impl WebhookService {
             .collect()
     }
 
-    pub(crate) fn subscription_for(
-        &self,
-        context: &RequestContext,
-        url: &Url,
-        name: &str,
-        arguments: &Arguments,
-    ) -> Option<Arc<WebhookSubscription>> {
-        let principal = context.identity.principal_key()?;
-        let id = subscription_id(&principal, url, name, arguments);
-        self.get(&id)
-    }
-
     fn check_subscription_limits(&self, principal: &str) -> Result<(), McpError> {
         let subscriptions = self.subscriptions.lock();
         check_limits_locked(&subscriptions, &self.config, principal)
     }
 
     fn grant_ttl(&self, requested: Option<Option<u64>>) -> Option<Duration> {
+        // In-memory storage cannot persist no-expiry subscriptions across
+        // restarts (SEP-3415), so `ttlMs: null` falls back to `default_ttl`.
         let requested = match requested {
-            None => Some(self.config.default_ttl),
-            Some(None) if self.config.allow_no_expiry => None,
-            Some(None) => Some(self.config.default_ttl),
-            Some(Some(ms)) => Some(Duration::from_millis(ms)),
-        }?;
+            None | Some(None) => self.config.default_ttl,
+            Some(Some(ms)) => Duration::from_millis(ms),
+        };
+        let min_ttl = self
+            .config
+            .max_ttl
+            .map_or(self.config.min_ttl, |max| self.config.min_ttl.min(max));
+        let clamped = requested.max(min_ttl);
         Some(match self.config.max_ttl {
-            Some(max) => requested.min(max),
-            None => requested,
+            Some(max) => clamped.min(max),
+            None => clamped,
         })
     }
 
@@ -838,8 +1031,44 @@ impl WebhookService {
                 subscriptions.remove(&id).expect("checked present")
             };
             removed.cancel.cancel();
-            removed.source.on_unsubscribe(&removed.context).await;
+            let sub_ctx = removed.context_snapshot();
+            removed.source.on_unsubscribe(&sub_ctx).await;
         });
+    }
+
+    fn check_verification_rate(&self, url: &Url) -> Result<(), McpError> {
+        const MAX_VERIFICATION_HOSTS: usize = 4096;
+
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let key = format!("{host}:{port}");
+        let burst = self.config.verification_burst_per_host.max(1);
+        let refill = self
+            .config
+            .verification_refill_interval
+            .max(Duration::from_millis(1));
+        let now = Instant::now();
+        let mut buckets = self.verification_buckets.lock();
+        if !buckets.contains_key(&key)
+            && buckets.len() >= MAX_VERIFICATION_HOSTS
+            && let Some(oldest) = buckets
+                .iter()
+                .min_by_key(|(_, bucket)| bucket.last_seen)
+                .map(|(k, _)| k.clone())
+        {
+            buckets.remove(&oldest);
+        }
+        let bucket = buckets
+            .entry(key)
+            .or_insert_with(|| VerificationBucket::new(burst, now));
+        if bucket.try_acquire(burst, refill, now) {
+            Ok(())
+        } else {
+            Err(errors::resource_exhausted(
+                "verification_rate",
+                Some(burst as usize),
+            ))
+        }
     }
 
     async fn verify_endpoint(
@@ -866,6 +1095,12 @@ impl WebhookService {
             .allowed_url_prefixes
             .iter()
             .any(|prefix| url_matches_prefix(url, prefix));
+        if !allowed {
+            // Rate-limit outbound verification probes (`/.well-known` and
+            // challenge POSTs) per destination `(host, port)` to prevent
+            // reflection/amplification floods.
+            self.check_verification_rate(url)?;
+        }
         let well_known = if allowed {
             false
         } else if self.config.verify_well_known {
@@ -897,10 +1132,17 @@ impl WebhookService {
         const MAX_WELL_KNOWN_CACHE: usize = 1024;
 
         let origin = url.origin().ascii_serialization();
-        if let Some((fetched, prefixes)) = self.well_known.lock().get(&origin)
-            && fetched.elapsed() < WELL_KNOWN_TTL
+        let matches_any = |prefixes: &[String]| -> bool {
+            prefixes.iter().any(|prefix| {
+                let full_prefix = format!("{origin}{prefix}");
+                url_matches_prefix(url, &full_prefix)
+            })
+        };
+        let now = Instant::now();
+        if let Some((expires_at, prefixes)) = self.well_known.lock().get(&origin)
+            && *expires_at > now
         {
-            return prefixes.iter().any(|prefix| url.path().starts_with(prefix));
+            return matches_any(prefixes);
         }
         let mut document = match origin.parse::<Url>() {
             Ok(origin) => origin,
@@ -909,7 +1151,7 @@ impl WebhookService {
         document.set_path("/.well-known/mcp-webhook-receiver.json");
         document.set_query(None);
         document.set_fragment(None);
-        let Ok((_, body)) = self
+        let Ok(response) = self
             .send_http(
                 &document,
                 "GET",
@@ -922,7 +1164,10 @@ impl WebhookService {
         else {
             return false;
         };
-        let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+        if !(200..300).contains(&response.status) {
+            return false;
+        }
+        let Ok(parsed) = serde_json::from_slice::<Value>(&response.body) else {
             return false;
         };
         let prefixes: Vec<String> = parsed
@@ -937,20 +1182,25 @@ impl WebhookService {
                     .collect()
             })
             .unwrap_or_default();
-        let allowed = prefixes.iter().any(|prefix| url.path().starts_with(prefix));
-        let mut cache = self.well_known.lock();
-        if cache.len() >= MAX_WELL_KNOWN_CACHE {
-            cache.retain(|_, (at, _)| at.elapsed() < WELL_KNOWN_TTL);
-            if cache.len() >= MAX_WELL_KNOWN_CACHE
-                && let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, (at, _))| *at)
-                    .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest);
+        let allowed = matches_any(&prefixes);
+        let cache_ttl =
+            parse_well_known_cache_ttl(response.cache_control.as_deref(), WELL_KNOWN_TTL);
+        if let Some(ttl) = cache_ttl {
+            let now = Instant::now();
+            let mut cache = self.well_known.lock();
+            if cache.len() >= MAX_WELL_KNOWN_CACHE {
+                cache.retain(|_, (expires_at, _)| *expires_at > now);
+                if cache.len() >= MAX_WELL_KNOWN_CACHE
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, (expires_at, _))| *expires_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
             }
+            cache.insert(origin, (now + ttl, prefixes));
         }
-        cache.insert(origin, (Instant::now(), prefixes));
         allowed
     }
 
@@ -974,7 +1224,7 @@ impl WebhookService {
             &format!("msg_verification_{}", random_id()),
             &body,
         );
-        let (status, response) = self
+        let response = self
             .send_http(
                 url,
                 "POST",
@@ -985,12 +1235,12 @@ impl WebhookService {
             )
             .await
             .map_err(|reason| errors::callback_endpoint(reason.as_str()))?;
-        if !(200..300).contains(&status) {
+        if !(200..300).contains(&response.status) {
             return Err(errors::callback_endpoint(
                 DeliveryFailure::ChallengeFailed.as_str(),
             ));
         }
-        let echoed = serde_json::from_slice::<Value>(&response)
+        let echoed = serde_json::from_slice::<Value>(&response.body)
             .ok()
             .and_then(|value| {
                 value
@@ -1010,10 +1260,11 @@ impl WebhookService {
         }
     }
 
-    /// Send one signed request, returning status and (optionally) a capped
-    /// response body. DNS is resolved and every address validated before the
-    /// connection, which is then pinned to those addresses with the original
-    /// Host/SNI. Redirects and environment proxies are disabled.
+    /// Send one signed request using the shared pooled `reqwest::Client`.
+    /// Literal IP targets are validated against `is_globally_routable`, and
+    /// domain targets are resolved and validated through `WebhookDnsResolver`
+    /// before connecting (preventing DNS rebinding). Redirects and environment
+    /// proxies are disabled.
     async fn send_http(
         &self,
         url: &Url,
@@ -1022,20 +1273,16 @@ impl WebhookService {
         headers: Vec<(String, String)>,
         timeout: Duration,
         read_body: bool,
-    ) -> Result<(u16, Vec<u8>), DeliveryFailure> {
-        let (host, addresses) = resolve_target(url, &self.config).await?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+    ) -> Result<HttpReply, DeliveryFailure> {
+        validate_target_url(url, &self.config)?;
+        let mut request = self
+            .http_client
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes())
+                    .map_err(|_| DeliveryFailure::Http4xx)?,
+                url.clone(),
+            )
             .timeout(timeout);
-        if let Some(host) = host {
-            builder = builder.resolve_to_addrs(&host, &addresses);
-        }
-        let client = builder.build().map_err(|_| DeliveryFailure::Tls)?;
-        let mut request = client.request(
-            reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| DeliveryFailure::Http4xx)?,
-            url.clone(),
-        );
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -1045,8 +1292,24 @@ impl WebhookService {
             .await
             .map_err(|error| classify_reqwest(&error))?;
         let status = response.status().as_u16();
+        let cache_control = response
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         if !read_body {
-            return Ok((status, Vec::new()));
+            return Ok(HttpReply {
+                status,
+                cache_control,
+                retry_after,
+                body: Vec::new(),
+            });
         }
         let mut bytes = Vec::new();
         let mut stream = response.bytes_stream();
@@ -1058,8 +1321,48 @@ impl WebhookService {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok((status, bytes))
+        Ok(HttpReply {
+            status,
+            cache_control,
+            retry_after,
+            body: bytes,
+        })
     }
+}
+
+struct HttpReply {
+    status: u16,
+    cache_control: Option<String>,
+    retry_after: Option<Duration>,
+    body: Vec<u8>,
+}
+
+/// Parse `Cache-Control` for `well_known_allows`. Returns `None` when caching
+/// must be skipped (`no-store`, `no-cache`, or `max-age=0`), otherwise the
+/// effective TTL capped at `default_ttl`.
+fn parse_well_known_cache_ttl(header: Option<&str>, default_ttl: Duration) -> Option<Duration> {
+    let Some(header) = header else {
+        return Some(default_ttl);
+    };
+    let mut ttl = default_ttl;
+    for directive in header.split(',') {
+        let token = directive.trim();
+        if token.eq_ignore_ascii_case("no-store") || token.eq_ignore_ascii_case("no-cache") {
+            return None;
+        }
+        if let Some((name, value)) = token.split_once('=')
+            && name.trim().eq_ignore_ascii_case("max-age")
+        {
+            let cleaned = value.trim().trim_matches('"');
+            if let Ok(secs) = cleaned.parse::<u64>() {
+                if secs == 0 {
+                    return None;
+                }
+                ttl = ttl.min(Duration::from_secs(secs));
+            }
+        }
+    }
+    Some(ttl)
 }
 
 async fn run_worker(
@@ -1151,6 +1454,7 @@ async fn run_poll_loop(service: Weak<WebhookService>, subscription: Arc<WebhookS
         .upgrade()
         .map(|service| service.config.poll_interval)
         .unwrap_or_else(|| Duration::from_secs(1));
+    let mut panic_streak: u32 = 0;
     loop {
         tokio::select! {
             _ = subscription.cancel.cancelled() => break,
@@ -1160,16 +1464,19 @@ async fn run_poll_loop(service: Weak<WebhookService>, subscription: Arc<WebhookS
             break;
         };
         let cursor = subscription.poll_cursor.lock().clone();
+        let sub_ctx = subscription.context_snapshot();
+        let protocol_version = sub_ctx.request.protocol_version.clone();
         let request = SourceRequest {
             name: subscription.name.clone(),
-            arguments: subscription.context.arguments.clone(),
+            arguments: sub_ctx.arguments,
             cursor,
             max_age_ms: subscription.max_age_ms,
             max_events: None,
-            request: subscription.context.request.clone(),
+            request: sub_ctx.request,
         };
-        match subscription.source.poll(request).await {
-            Ok(batch) => {
+        match catch_panic(subscription.source.poll(request)).await {
+            Ok(Ok(batch)) => {
+                panic_streak = 0;
                 if subscription.source.supports_replay() {
                     if let Some(next) = batch.cursor.clone() {
                         *subscription.poll_cursor.lock() = Some(next);
@@ -1184,8 +1491,9 @@ async fn run_poll_loop(service: Weak<WebhookService>, subscription: Arc<WebhookS
                 }
                 delay = Duration::from_millis(batch.next_poll_ms.max(100));
             }
-            Err(error) => {
-                let code = error.jsonrpc_code(&subscription.context.request.protocol_version);
+            Ok(Err(error)) => {
+                panic_streak = 0;
+                let code = error.jsonrpc_code(&protocol_version);
                 if matches!(
                     code,
                     turbomcp_core::codes::FORBIDDEN
@@ -1198,6 +1506,20 @@ async fn run_poll_loop(service: Weak<WebhookService>, subscription: Arc<WebhookS
                     break;
                 }
                 delay = service.config.poll_interval;
+            }
+            Err(panic_msg) => {
+                panic_streak = panic_streak.saturating_add(1);
+                tracing::error!(
+                    panic = %panic_msg,
+                    subscription_id = %subscription.id,
+                    event = %subscription.name,
+                    streak = panic_streak,
+                    "webhook source poll panicked; backing off"
+                );
+                let base = service.config.poll_interval.max(Duration::from_millis(50));
+                delay = base
+                    .saturating_mul(1u32 << (panic_streak - 1).min(6))
+                    .min(service.config.retry.max_backoff.max(base));
             }
         }
     }
@@ -1217,10 +1539,25 @@ async fn deliver_event(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        if let Err(error) = subscription.source.authorize(&subscription.context).await {
-            let error = errors::wire_error(&error);
-            service.terminate(&subscription.id, error).await;
-            break;
+        let sub_ctx = subscription.context_snapshot();
+        match catch_panic(subscription.source.authorize(&sub_ctx)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let error = errors::wire_error(&error);
+                service.terminate(&subscription.id, error).await;
+                break;
+            }
+            Err(panic_msg) => {
+                tracing::error!(
+                    panic = %panic_msg,
+                    subscription_id = %subscription.id,
+                    event = %subscription.name,
+                    "webhook source authorize panicked; terminating subscription"
+                );
+                let error = errors::wire_error(&McpError::internal("event authorization panicked"));
+                service.terminate(&subscription.id, error).await;
+                break;
+            }
         }
         if state.suspended.load(Ordering::Acquire) {
             let paused = Instant::now();
@@ -1229,6 +1566,21 @@ async fn deliver_event(
             }
             // Suspension pauses the retry window; it does not consume it.
             started += paused.elapsed();
+        }
+        if let Some(limiter) = &subscription.outbound_limiter {
+            let wait = limiter.lock().reserve();
+            if !wait.is_zero() {
+                state.set_throttled_until(Instant::now() + wait);
+                tokio::select! {
+                    _ = subscription.cancel.cancelled() => {
+                        state.pending.fetch_sub(1, Ordering::AcqRel);
+                        state.watermark.lock().complete(job.seq);
+                        return;
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                state.clear_expired_throttle();
+            }
         }
         let secrets = subscription.secrets();
         let body = match serde_json::to_vec(&job.event) {
@@ -1249,8 +1601,11 @@ async fn deliver_event(
                 false,
             )
             .await;
+        let mut retry_after_hint = None;
         let failure = match result {
-            Ok((200..=299, _)) => {
+            Ok(HttpReply {
+                status: 200..=299, ..
+            }) => {
                 state.record_success();
                 state.watermark.lock().complete(job.seq);
                 state.pending.fetch_sub(1, Ordering::AcqRel);
@@ -1258,9 +1613,21 @@ async fn deliver_event(
             }
             // The receiver refuses this delivery and does not want it
             // retried; the subscription itself stays active.
-            Ok((413 | 410, _)) => break,
-            Ok((400..=499, _)) => Some(DeliveryFailure::Http4xx),
-            Ok((_, _)) => Some(DeliveryFailure::Http5xx),
+            Ok(HttpReply {
+                status: 413 | 410, ..
+            }) => break,
+            Ok(HttpReply {
+                status: 429,
+                retry_after,
+                ..
+            }) => {
+                retry_after_hint = retry_after;
+                Some(DeliveryFailure::Http4xx)
+            }
+            Ok(HttpReply {
+                status: 400..=499, ..
+            }) => Some(DeliveryFailure::Http4xx),
+            Ok(_) => Some(DeliveryFailure::Http5xx),
             Err(failure) => Some(failure),
         };
         let suspended = state.record_failure(failure.expect("a non-success has a category"));
@@ -1270,14 +1637,26 @@ async fn deliver_event(
         if attempt >= retry.max_attempts || started.elapsed() >= retry.max_elapsed {
             break;
         }
-        let backoff = retry
-            .initial_backoff
-            .saturating_mul(1u32 << (attempt - 1).min(16))
-            .min(retry.max_backoff);
+        let backoff = retry_after_hint
+            .map(|hint| hint.min(retry.max_backoff))
+            .unwrap_or_else(|| {
+                retry
+                    .initial_backoff
+                    .saturating_mul(1u32 << (attempt - 1).min(16))
+                    .min(retry.max_backoff)
+            });
+        if retry_after_hint.is_some() {
+            state.set_throttled_until(Instant::now() + backoff);
+        }
         tokio::select! {
-            _ = subscription.cancel.cancelled() => return,
+            _ = subscription.cancel.cancelled() => {
+                state.pending.fetch_sub(1, Ordering::AcqRel);
+                state.watermark.lock().complete(job.seq);
+                return;
+            }
             _ = tokio::time::sleep(backoff) => {}
         }
+        state.clear_expired_throttle();
     }
     state.pending.fetch_sub(1, Ordering::AcqRel);
     state.watermark.lock().complete(job.seq);
@@ -1334,8 +1713,12 @@ async fn deliver_control(
             )
             .await;
         match result {
-            Ok((200..=299, _)) => return,
-            Ok((413 | 410, _)) => return,
+            Ok(HttpReply {
+                status: 200..=299, ..
+            }) => return,
+            Ok(HttpReply {
+                status: 413 | 410, ..
+            }) => return,
             Ok(_) | Err(_) => {}
         }
         if attempt >= retry.max_attempts || started.elapsed() >= retry.max_elapsed {
@@ -1362,11 +1745,16 @@ fn delivery_headers(
     webhook_id: &str,
     body: &[u8],
 ) -> Vec<(String, String)> {
-    delivery_headers_multi(&[secret.to_vec()], subscription_id, webhook_id, body)
+    delivery_headers_multi(
+        &[Zeroizing::new(secret.to_vec())],
+        subscription_id,
+        webhook_id,
+        body,
+    )
 }
 
 fn delivery_headers_multi(
-    secrets: &[Vec<u8>],
+    secrets: &[Zeroizing<Vec<u8>>],
     subscription_id: &str,
     webhook_id: &str,
     body: &[u8],
@@ -1410,7 +1798,12 @@ pub(crate) fn parse_callback_url(raw: &str, config: &WebhookConfig) -> Result<Ur
     Ok(url)
 }
 
-fn subscription_id(principal: &str, url: &Url, name: &str, arguments: &Arguments) -> String {
+pub(crate) fn subscription_id(
+    principal: &str,
+    url: &Url,
+    name: &str,
+    arguments: &Arguments,
+) -> String {
     let tuple = json!([principal, url.as_str(), name, arguments_value(arguments)]);
     let digest = <sha2::Sha256 as sha2::Digest>::digest(canonical(&tuple));
     let mut id = String::from("sub_");
@@ -1442,12 +1835,11 @@ fn url_matches_prefix(url: &Url, prefix: &str) -> bool {
     let Some(rest) = raw.strip_prefix(prefix) else {
         return false;
     };
-    // Prevent authority-only prefixes like `https://trusted.example` from
-    // matching `https://trusted.example.evil.com/...`.
-    if !prefix.ends_with('/')
-        && let Some((_, after_scheme)) = prefix.split_once("://")
-        && !after_scheme.contains('/')
-    {
+    // Enforce authority and path-segment boundaries so neither
+    // `https://trusted.example` matches `https://trusted.example.evil.com/...`
+    // nor `https://trusted.example/hooks` matches
+    // `https://trusted.example/hooks-admin/...`.
+    if !prefix.ends_with('/') {
         return rest.is_empty()
             || rest.starts_with('/')
             || rest.starts_with('?')
@@ -1457,8 +1849,9 @@ fn url_matches_prefix(url: &Url, prefix: &str) -> bool {
 }
 
 fn refresh_deadline(ttl: Duration) -> Option<String> {
-    let secs = i64::try_from(ttl.as_secs()).ok()?;
-    let deadline = time::OffsetDateTime::now_utc().checked_add(time::Duration::seconds(secs))?;
+    let millis = i64::try_from(ttl.as_millis()).ok()?;
+    let deadline =
+        time::OffsetDateTime::now_utc().checked_add(time::Duration::milliseconds(millis))?;
     deadline
         .format(&time::format_description::well_known::Rfc3339)
         .ok()
@@ -1481,38 +1874,26 @@ fn classify_reqwest(error: &reqwest::Error) -> DeliveryFailure {
     }
 }
 
-async fn resolve_target(
-    url: &Url,
-    config: &WebhookConfig,
-) -> Result<(Option<String>, Vec<SocketAddr>), DeliveryFailure> {
+fn validate_target_url(url: &Url, config: &WebhookConfig) -> Result<(), DeliveryFailure> {
     if url.scheme() != "https" && !(config.insecure_allow_http && url.scheme() == "http") {
         return Err(DeliveryFailure::Tls);
     }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addresses = match url.host() {
-        Some(Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
-        Some(Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
-        Some(Host::Domain(domain)) => tokio::net::lookup_host((domain, port))
-            .await
-            .map_err(|_| DeliveryFailure::ConnectionRefused)?
-            .collect::<Vec<_>>(),
-        None => return Err(DeliveryFailure::ConnectionRefused),
-    };
-    if addresses.is_empty() {
-        return Err(DeliveryFailure::ConnectionRefused);
+    match url.host() {
+        Some(Host::Ipv4(ip)) => {
+            if !config.insecure_allow_private_networks && !is_globally_routable(IpAddr::V4(ip)) {
+                return Err(DeliveryFailure::ConnectionRefused);
+            }
+            Ok(())
+        }
+        Some(Host::Ipv6(ip)) => {
+            if !config.insecure_allow_private_networks && !is_globally_routable(IpAddr::V6(ip)) {
+                return Err(DeliveryFailure::ConnectionRefused);
+            }
+            Ok(())
+        }
+        Some(Host::Domain(_)) => Ok(()),
+        None => Err(DeliveryFailure::ConnectionRefused),
     }
-    if !config.insecure_allow_private_networks
-        && addresses
-            .iter()
-            .any(|address| !is_globally_routable(address.ip()))
-    {
-        return Err(DeliveryFailure::ConnectionRefused);
-    }
-    let host = match url.host() {
-        Some(Host::Domain(domain)) => Some(domain.to_owned()),
-        _ => None,
-    };
-    Ok((host, addresses))
 }
 
 /// Whether `ip` is globally routable for SSRF purposes. This is deliberately
@@ -1620,7 +2001,7 @@ mod tests {
             arguments: Arguments::new(),
             context,
             url: url.clone(),
-            secret,
+            secret: Zeroizing::new(secret),
             ttl_ms,
             max_age_ms: None,
             initial_cursor: None,
@@ -1628,6 +2009,7 @@ mod tests {
             initial_events: Vec::new(),
             truncated: false,
             ring_replay: None,
+            pre_authorized: false,
         }
     }
 
@@ -1848,7 +2230,7 @@ mod tests {
                 arguments: Arguments::new(),
                 context: &context,
                 url: url.clone(),
-                secret: crate::signature::decode_secret(secret).unwrap(),
+                secret: Zeroizing::new(crate::signature::decode_secret(secret).unwrap()),
                 ttl_ms: None,
                 max_age_ms: None,
                 initial_cursor: Some("cursor-0".to_owned()),
@@ -1856,6 +2238,7 @@ mod tests {
                 initial_events: Vec::new(),
                 truncated: false,
                 ring_replay: None,
+                pre_authorized: false,
             })
             .await
             .unwrap();
@@ -2192,7 +2575,7 @@ mod tests {
         let (_service, _id, subscription) = test_service(&url, &old).await;
         let new_bytes =
             crate::signature::decode_secret(&crate::signature::generate_secret()).unwrap();
-        subscription.rotate_secret(new_bytes.clone());
+        subscription.rotate_secret(Zeroizing::new(new_bytes.clone()));
 
         subscription.enqueue(occurrence("e1", "cursor-1"), 100);
         let captured = tokio::time::timeout(Duration::from_secs(2), delivered.recv())
@@ -2245,7 +2628,9 @@ mod tests {
     async fn webhook_ttl_expiry_removes_the_subscription() {
         let (url, _delivered, _) = spawn_receiver(200).await;
         let service = Arc::new(WebhookService::new(
-            WebhookConfig::new().insecure_for_tests(),
+            WebhookConfig::new()
+                .insecure_for_tests()
+                .with_min_ttl(Duration::from_millis(10)),
             Arc::new(tokio::sync::Mutex::new(())),
         ));
         let context = authenticated_context("alice");
@@ -2358,7 +2743,9 @@ mod tests {
     async fn stale_expiry_timer_does_not_remove_resubscribed_entry() {
         let (url, _delivered, _) = spawn_receiver(200).await;
         let service = Arc::new(WebhookService::new(
-            WebhookConfig::new().insecure_for_tests(),
+            WebhookConfig::new()
+                .insecure_for_tests()
+                .with_min_ttl(Duration::from_millis(10)),
             Arc::new(tokio::sync::Mutex::new(())),
         ));
         let context = authenticated_context("alice");
@@ -2394,6 +2781,555 @@ mod tests {
         assert!(
             service.get(&second.id).is_some(),
             "expired timer for the previous subscription must not drop the new one"
+        );
+    }
+
+    #[test]
+    fn url_matches_prefix_enforces_path_segment_boundaries() {
+        assert!(url_matches_prefix(
+            &Url::parse("https://trusted.example/hooks").unwrap(),
+            "https://trusted.example/hooks"
+        ));
+        assert!(url_matches_prefix(
+            &Url::parse("https://trusted.example/hooks/v2").unwrap(),
+            "https://trusted.example/hooks"
+        ));
+        assert!(url_matches_prefix(
+            &Url::parse("https://trusted.example/hooks?a=1").unwrap(),
+            "https://trusted.example/hooks"
+        ));
+        assert!(!url_matches_prefix(
+            &Url::parse("https://trusted.example/hooks-admin").unwrap(),
+            "https://trusted.example/hooks"
+        ));
+        assert!(!url_matches_prefix(
+            &Url::parse("https://trusted.example/hooks2/v1").unwrap(),
+            "https://trusted.example/hooks"
+        ));
+    }
+
+    #[test]
+    fn grant_ttl_enforces_min_ttl_floor_and_refuses_no_expiry() {
+        let service =
+            WebhookService::new(WebhookConfig::new(), Arc::new(tokio::sync::Mutex::new(())));
+        // Zero and sub-second requests clamp up to `min_ttl` (30s default).
+        assert_eq!(
+            service.grant_ttl(Some(Some(0))),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            service.grant_ttl(Some(Some(1))),
+            Some(Duration::from_secs(30))
+        );
+        // `ttlMs: null` cannot grant no-expiry on in-memory storage.
+        assert_eq!(
+            service.grant_ttl(Some(None)),
+            Some(Duration::from_secs(5 * 60))
+        );
+        // Sub-second refresh deadline preserves millisecond precision.
+        let before = time::OffsetDateTime::now_utc();
+        let deadline_str = refresh_deadline(Duration::from_millis(500)).unwrap();
+        let parsed = time::OffsetDateTime::parse(
+            &deadline_str,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert!(parsed > before);
+    }
+
+    #[tokio::test]
+    async fn refresh_updates_stored_request_context_and_terminates_on_revoked_authz() {
+        let (url, mut delivered, _) = spawn_receiver(200).await;
+
+        #[derive(Debug)]
+        struct ClaimCheckHooks {
+            seen_tokens: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl EventHooks for ClaimCheckHooks {
+            async fn authorize(&self, subscription: &SubscriptionContext) -> Result<(), McpError> {
+                let role = subscription
+                    .request
+                    .identity
+                    .claim("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none")
+                    .to_owned();
+                self.seen_tokens.lock().push(role.clone());
+                if role == "revoked" {
+                    return Err(errors::forbidden("role revoked"));
+                }
+                Ok(())
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ext = EventsExtension::builder()
+            .event_source(
+                event("x"),
+                Arc::new(HooksOnly(ClaimCheckHooks {
+                    seen_tokens: Arc::clone(&seen),
+                })),
+            )
+            .with_webhook(WebhookConfig::new().insecure_for_tests())
+            .build()
+            .unwrap();
+
+        let ctx_with_role = |role: &str| {
+            let mut claims = Arguments::new();
+            claims.insert("role".to_owned(), json!(role));
+            let mut ctx = RequestContext::default();
+            ctx.identity = Identity::bearer("alice", claims);
+            ctx
+        };
+
+        let params = extension_subscribe_params(&url);
+        let first: SubscribeResult = serde_json::from_value(
+            ext.subscribe(params.clone(), &ctx_with_role("v1"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Refresh with updated claims (`v2`): stored RequestContext must update.
+        ext.subscribe(params.clone(), &ctx_with_role("v2"))
+            .await
+            .unwrap();
+        seen.lock().clear();
+        ext.emit(EventOccurrence::now("x", json!({ "ok": true })).with_event_id("e1"))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), delivered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            seen.lock().iter().all(|role| role == "v2"),
+            "deliveries after refresh must authorize with refreshed claims: {:?}",
+            *seen.lock()
+        );
+
+        // Refresh with revoked claims: must return Forbidden and terminate existing sub.
+        let err = ext
+            .subscribe(params, &ctx_with_role("revoked"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.jsonrpc_code(&turbomcp_core::ProtocolVersion::V2026_07_28),
+            turbomcp_core::codes::FORBIDDEN
+        );
+        assert!(
+            ext.inner
+                .webhooks
+                .as_ref()
+                .unwrap()
+                .get(&first.id)
+                .is_none(),
+            "failed refresh authorization must terminate the existing subscription"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_transform_error_is_transient_and_keeps_subscription_alive() {
+        let (url, mut delivered, _) = spawn_receiver(200).await;
+
+        #[derive(Debug)]
+        struct TransientTransformHooks;
+
+        #[async_trait]
+        impl EventHooks for TransientTransformHooks {
+            async fn transform(
+                &self,
+                _subscription: &SubscriptionContext,
+                event: &EventOccurrence,
+            ) -> Result<Option<EventOccurrence>, McpError> {
+                if event.data.get("bad").and_then(Value::as_bool) == Some(true) {
+                    return Err(McpError::internal("transient transform error"));
+                }
+                Ok(Some(event.clone()))
+            }
+        }
+
+        let ext = EventsExtension::builder()
+            .event_source(event("x"), Arc::new(HooksOnly(TransientTransformHooks)))
+            .with_webhook(WebhookConfig::new().insecure_for_tests())
+            .build()
+            .unwrap();
+        let ctx = authenticated_context("alice");
+        let sub: SubscribeResult = serde_json::from_value(
+            ext.subscribe(extension_subscribe_params(&url), &ctx)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Failing occurrence is skipped; subscription stays alive for next occurrence.
+        ext.emit(EventOccurrence::now("x", json!({ "bad": true })).with_event_id("bad-1"))
+            .await
+            .unwrap();
+        assert!(ext.inner.webhooks.as_ref().unwrap().get(&sub.id).is_some());
+
+        ext.emit(EventOccurrence::now("x", json!({ "bad": false })).with_event_id("good-1"))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), delivered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(body["eventId"], "good-1");
+    }
+
+    #[tokio::test]
+    async fn per_host_verification_rate_limit_blocks_flooding() {
+        let (url, _rx, hits) = spawn_receiver(500).await;
+        let mut config = WebhookConfig::new();
+        config.insecure_allow_http = true;
+        config.insecure_allow_private_networks = true;
+        config.verify_well_known = false;
+        config.request_timeout = Duration::from_secs(2);
+        config = config.with_verification_rate_limit(2, Duration::from_secs(60));
+        let service = Arc::new(WebhookService::new(
+            config,
+            Arc::new(tokio::sync::Mutex::new(())),
+        ));
+        let ctx = authenticated_context("alice");
+        let secret =
+            || crate::signature::decode_secret(&crate::signature::generate_secret()).unwrap();
+
+        // First 2 probes consume the burst (and fail challenge with CallbackEndpointError).
+        for i in 0..2 {
+            let probe_url = Url::parse(&format!("{url}?probe={i}")).unwrap();
+            let err = service
+                .subscribe(prepared_for(&probe_url, secret(), &ctx, None))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.jsonrpc_code(&turbomcp_core::ProtocolVersion::V2026_07_28),
+                turbomcp_core::codes::CALLBACK_ENDPOINT_ERROR
+            );
+        }
+        let hits_before = hits.load(Ordering::SeqCst);
+
+        // Third probe to the same (host, port) must be rejected locally with ResourceExhausted.
+        let flood_url = Url::parse(&format!("{url}?probe=flood")).unwrap();
+        let err = service
+            .subscribe(prepared_for(&flood_url, secret(), &ctx, None))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.jsonrpc_code(&turbomcp_core::ProtocolVersion::V2026_07_28),
+            turbomcp_core::codes::RESOURCE_EXHAUSTED
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before,
+            "rate-limited probe must not issue outbound HTTP traffic"
+        );
+    }
+
+    async fn spawn_well_known_server(
+        status: u16,
+        cache_control: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let cc = if cache_control.is_empty() {
+                        String::new()
+                    } else {
+                        format!("cache-control: {cache_control}\r\n")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\n{cc}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[tokio::test]
+    async fn well_known_checks_http_status_path_boundaries_and_cache_control() {
+        // 1. Non-2xx status (404) with valid JSON body must NOT be accepted.
+        let (origin_404, _) = spawn_well_known_server(404, "", r#"{"receivers":["/hooks"]}"#).await;
+        let mut config = WebhookConfig::new();
+        config.insecure_allow_http = true;
+        config.insecure_allow_private_networks = true;
+        let service = WebhookService::new(config.clone(), Arc::new(tokio::sync::Mutex::new(())));
+        assert!(
+            !service
+                .well_known_allows(&Url::parse(&format!("{origin_404}/hooks/a")).unwrap())
+                .await
+        );
+
+        // 2. 200 OK enforces path-segment boundaries and honors `Cache-Control: no-store`.
+        let (origin_ok, hits) =
+            spawn_well_known_server(200, "no-store", r#"{"receivers":["/hooks"]}"#).await;
+        assert!(
+            service
+                .well_known_allows(&Url::parse(&format!("{origin_ok}/hooks")).unwrap())
+                .await
+        );
+        assert!(
+            service
+                .well_known_allows(&Url::parse(&format!("{origin_ok}/hooks/sub")).unwrap())
+                .await
+        );
+        assert!(
+            !service
+                .well_known_allows(&Url::parse(&format!("{origin_ok}/hooks-admin")).unwrap())
+                .await
+        );
+        assert!(
+            !service
+                .well_known_allows(&Url::parse(&format!("{origin_ok}/hooks2")).unwrap())
+                .await
+        );
+        // `no-store` must prevent caching across calls.
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+        // 3. `Cache-Control: max-age=60` caches the response across calls.
+        let (origin_cached, cached_hits) =
+            spawn_well_known_server(200, "public, max-age=60", r#"{"receivers":["/hooks"]}"#).await;
+        assert!(
+            service
+                .well_known_allows(&Url::parse(&format!("{origin_cached}/hooks/a")).unwrap())
+                .await
+        );
+        assert!(
+            service
+                .well_known_allows(&Url::parse(&format!("{origin_cached}/hooks/b")).unwrap())
+                .await
+        );
+        assert_eq!(cached_hits.load(Ordering::SeqCst), 1);
+
+        // 4. `Cache-Control: max-age=0` disables caching.
+        let (origin_zero, zero_hits) =
+            spawn_well_known_server(200, "max-age=0", r#"{"receivers":["/hooks"]}"#).await;
+        assert!(
+            service
+                .well_known_allows(&Url::parse(&format!("{origin_zero}/hooks/a")).unwrap())
+                .await
+        );
+        assert!(
+            service
+                .well_known_allows(&Url::parse(&format!("{origin_zero}/hooks/b")).unwrap())
+                .await
+        );
+        assert_eq!(zero_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unauthorized_subscribe_never_calls_verify_endpoint() {
+        let (url, _rx, hits) = spawn_receiver(200).await;
+
+        #[derive(Debug)]
+        struct AlwaysDeny;
+
+        #[async_trait]
+        impl EventHooks for AlwaysDeny {
+            async fn authorize(&self, _subscription: &SubscriptionContext) -> Result<(), McpError> {
+                Err(errors::forbidden("no access"))
+            }
+        }
+
+        let mut config = WebhookConfig::new();
+        config.insecure_allow_http = true;
+        config.insecure_allow_private_networks = true;
+        config.verify_well_known = true;
+        let ext = EventsExtension::builder()
+            .event_source(event("x"), Arc::new(HooksOnly(AlwaysDeny)))
+            .with_webhook(config)
+            .build()
+            .unwrap();
+        let err = ext
+            .subscribe(
+                extension_subscribe_params(&url),
+                &authenticated_context("alice"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.jsonrpc_code(&turbomcp_core::ProtocolVersion::V2026_07_28),
+            turbomcp_core::codes::FORBIDDEN
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "unauthorized subscribe must not trigger well-known GET or verification POST"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_poll_source_recovers_and_panicking_authorize_terminates_cleanly() {
+        let (url, mut delivered, _) = spawn_receiver(200).await;
+
+        #[derive(Debug)]
+        struct FlakyPanicPoll {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl EventHooks for FlakyPanicPoll {}
+
+        #[async_trait]
+        impl EventSource for FlakyPanicPoll {
+            async fn poll(&self, _request: SourceRequest) -> Result<PollBatch, McpError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    panic!("simulated source poll panic");
+                }
+                if n == 2 {
+                    return Ok(PollBatch {
+                        events: vec![
+                            EventOccurrence::now("x", json!({ "recovered": true }))
+                                .with_event_id("after-panic"),
+                        ],
+                        cursor: Some("c2".to_owned()),
+                        truncated: false,
+                        has_more: false,
+                        next_poll_ms: 50,
+                    });
+                }
+                Ok(PollBatch::empty(Some("c0".to_owned()), 50))
+            }
+        }
+
+        let mut config = WebhookConfig::new().insecure_for_tests();
+        config.poll_interval = Duration::from_millis(50);
+        let ext = EventsExtension::builder()
+            .event_source(
+                event("x"),
+                Arc::new(FlakyPanicPoll {
+                    calls: AtomicUsize::new(0),
+                }),
+            )
+            .with_webhook(config)
+            .build()
+            .unwrap();
+        let ctx = authenticated_context("alice");
+        ext.subscribe(extension_subscribe_params(&url), &ctx)
+            .await
+            .unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(3), delivered.recv())
+            .await
+            .expect("poll loop must survive panic and deliver next batch")
+            .unwrap();
+        let body: Value = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(body["eventId"], "after-panic");
+
+        // Now test panicking `authorize()` inside `deliver_event`.
+        #[derive(Debug)]
+        struct PanicOnDeliverAuthz {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl EventHooks for PanicOnDeliverAuthz {
+            async fn authorize(&self, _subscription: &SubscriptionContext) -> Result<(), McpError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    panic!("simulated authorize panic");
+                }
+                Ok(())
+            }
+        }
+
+        let service = Arc::new(WebhookService::new(
+            WebhookConfig::new().insecure_for_tests(),
+            Arc::new(tokio::sync::Mutex::new(())),
+        ));
+        let sub_res = service
+            .subscribe(PreparedSubscribe {
+                source: Arc::new(HooksOnly(PanicOnDeliverAuthz {
+                    calls: AtomicUsize::new(0),
+                })),
+                name: "x",
+                arguments: Arguments::new(),
+                context: &ctx,
+                url: url.clone(),
+                secret: Zeroizing::new(
+                    crate::signature::decode_secret(&crate::signature::generate_secret()).unwrap(),
+                ),
+                ttl_ms: None,
+                max_age_ms: None,
+                initial_cursor: None,
+                resume_cursor: None,
+                initial_events: Vec::new(),
+                truncated: false,
+                ring_replay: None,
+                pre_authorized: false,
+            })
+            .await
+            .unwrap();
+        let subscription = service.get(&sub_res.id).unwrap();
+        subscription.enqueue(occurrence("e-panic", "c1"), 10);
+
+        for _ in 0..100 {
+            if service.get(&sub_res.id).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            service.get(&sub_res.id).is_none(),
+            "panicking authorize must terminate the subscription cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_rate_limiter_reports_throttled_delivery_status() {
+        let (url, mut delivered, _) = spawn_receiver(200).await;
+        let config = WebhookConfig::new()
+            .insecure_for_tests()
+            .with_max_deliveries_per_second(Some(1));
+        let service = Arc::new(WebhookService::new(
+            config,
+            Arc::new(tokio::sync::Mutex::new(())),
+        ));
+        let ctx = authenticated_context("alice");
+        let secret =
+            || crate::signature::decode_secret(&crate::signature::generate_secret()).unwrap();
+        let sub_res = service
+            .subscribe(prepared_for(&url, secret(), &ctx, None))
+            .await
+            .unwrap();
+        let subscription = service.get(&sub_res.id).unwrap();
+
+        // Enqueue two events: first sends immediately, second is rate-limited (~1s).
+        subscription.enqueue(occurrence("e1", "c1"), 10);
+        subscription.enqueue(occurrence("e2", "c2"), 10);
+        let _ = tokio::time::timeout(Duration::from_secs(2), delivered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut saw_throttled = false;
+        for _ in 0..40 {
+            let status = subscription.state.status();
+            if status.throttled == Some(true) && status.retry_after_ms.is_some() {
+                saw_throttled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_throttled,
+            "outbound rate limiter must populate DeliveryStatus::{{throttled, retry_after_ms}}"
         );
     }
 }

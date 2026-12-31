@@ -1,13 +1,13 @@
 //! The server half of the Skills extension.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use base64::Engine;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use turbomcp_core::{JsonRpcMessage, JsonRpcResponse, McpError, RequestContext};
+use turbomcp_core::{JsonRpcMessage, JsonRpcResponse, McpError, ProtocolVersion, RequestContext};
 use turbomcp_protocol::neutral;
 use turbomcp_protocol::v2026_07_28::types as v0728;
 use turbomcp_server::{Extension, ExtensionRequest};
@@ -28,8 +28,9 @@ const METHODS_WITH_DIRECTORY: &[&str] = &[SKILLS_LIST, SKILLS_GET, RESOURCES_DIR
 /// catalog, including files omitted from `resources/list`.
 #[derive(Clone)]
 pub struct SkillsExtension {
-    catalog: Arc<SkillCatalog>,
+    catalog: SkillCatalog,
     directory_read: bool,
+    list_resources: bool,
     page_size: usize,
     ttl_ms: u64,
     cache_scope: CacheScope,
@@ -38,8 +39,9 @@ pub struct SkillsExtension {
 impl core::fmt::Debug for SkillsExtension {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SkillsExtension")
-            .field("skills", &self.catalog.skills().len())
+            .field("skills", &self.catalog.snapshot().skills.len())
             .field("directory_read", &self.directory_read)
+            .field("list_resources", &self.list_resources)
             .field("page_size", &self.page_size)
             .finish_non_exhaustive()
     }
@@ -51,12 +53,20 @@ impl SkillsExtension {
     #[must_use]
     pub fn new(catalog: SkillCatalog) -> Self {
         Self {
-            catalog: Arc::new(catalog),
+            catalog,
             directory_read: false,
+            list_resources: false,
             page_size: 50,
             ttl_ms: 300_000,
             cache_scope: CacheScope::Public,
         }
+    }
+
+    /// The underlying catalog (shared across clones so
+    /// [`SkillCatalog::reload`] updates this extension atomically).
+    #[must_use]
+    pub fn catalog(&self) -> &SkillCatalog {
+        &self.catalog
     }
 
     /// Enable or disable `resources/directory/read`. Enabling it also
@@ -64,6 +74,14 @@ impl SkillsExtension {
     #[must_use]
     pub fn with_directory_read(mut self, enabled: bool) -> Self {
         self.directory_read = enabled;
+        self
+    }
+
+    /// Include each skill's `SKILL.md` entry in `resources/list` responses
+    /// (with frontmatter `name` and `description`). Default `false`.
+    #[must_use]
+    pub fn with_list_resources(mut self, enabled: bool) -> Self {
+        self.list_resources = enabled;
         self
     }
 
@@ -89,34 +107,41 @@ impl SkillsExtension {
         self
     }
 
-    fn list(&self, params: ListSkillsParams) -> Result<Value, McpError> {
-        let skills = self.catalog.skills();
+    fn list(&self, params: ListSkillsParams, include_envelope: bool) -> Result<Value, McpError> {
+        let snapshot = self.catalog.snapshot();
+        let skills = &snapshot.skills;
         let start = decode_cursor(params.cursor.as_deref(), skills.len())?;
         let end = start.saturating_add(self.page_size).min(skills.len());
         let result = ListSkillsResult {
-            result_type: RESULT_TYPE_COMPLETE.to_owned(),
+            result_type: include_envelope.then(|| RESULT_TYPE_COMPLETE.to_owned()),
             skills: skills[start..end].to_vec(),
             next_cursor: next_cursor(end, skills.len()),
-            ttl_ms: self.ttl_ms,
-            cache_scope: self.cache_scope,
+            ttl_ms: include_envelope.then_some(self.ttl_ms),
+            cache_scope: include_envelope.then_some(self.cache_scope),
         };
         to_value(result)
     }
 
-    fn get(&self, params: GetSkillParams) -> Result<Value, McpError> {
-        let skill = self.catalog.get(&params.uri).ok_or_else(|| {
+    fn get(&self, params: GetSkillParams, include_envelope: bool) -> Result<Value, McpError> {
+        let snapshot = self.catalog.snapshot();
+        let skill = snapshot.get(&params.uri).ok_or_else(|| {
             McpError::invalid_params(format!("No skill is served at {}", params.uri))
         })?;
         to_value(GetSkillResult {
-            result_type: RESULT_TYPE_COMPLETE.to_owned(),
+            result_type: include_envelope.then(|| RESULT_TYPE_COMPLETE.to_owned()),
             skill: skill.clone(),
-            ttl_ms: self.ttl_ms,
-            cache_scope: self.cache_scope,
+            ttl_ms: include_envelope.then_some(self.ttl_ms),
+            cache_scope: include_envelope.then_some(self.cache_scope),
         })
     }
 
-    fn read_directory(&self, params: ReadDirectoryParams) -> Result<Value, McpError> {
-        let entries = self.catalog.read_directory(&params.uri).ok_or_else(|| {
+    fn read_directory(
+        &self,
+        params: ReadDirectoryParams,
+        include_envelope: bool,
+    ) -> Result<Value, McpError> {
+        let snapshot = self.catalog.snapshot();
+        let entries = snapshot.read_directory(&params.uri).ok_or_else(|| {
             McpError::invalid_params(format!(
                 "{} does not exist or is not a directory resource",
                 params.uri
@@ -126,11 +151,11 @@ impl SkillsExtension {
         let end = start.saturating_add(self.page_size).min(entries.len());
         let resources = entries[start..end].iter().map(directory_resource).collect();
         to_value(ReadResourceDirectoryResult {
-            result_type: RESULT_TYPE_COMPLETE.to_owned(),
+            result_type: include_envelope.then(|| RESULT_TYPE_COMPLETE.to_owned()),
             resources,
             next_cursor: next_cursor(end, entries.len()),
-            ttl_ms: self.ttl_ms,
-            cache_scope: self.cache_scope,
+            ttl_ms: include_envelope.then_some(self.ttl_ms),
+            cache_scope: include_envelope.then_some(self.cache_scope),
         })
     }
 }
@@ -149,6 +174,14 @@ impl Extension for SkillsExtension {
         }
     }
 
+    fn requires_client_declaration(&self) -> bool {
+        false
+    }
+
+    fn protocol_versions(&self) -> &'static [ProtocolVersion] {
+        &[ProtocolVersion::V2025_11_25, ProtocolVersion::V2026_07_28]
+    }
+
     fn methods(&self) -> &'static [&'static str] {
         if self.directory_read {
             METHODS_WITH_DIRECTORY
@@ -161,20 +194,37 @@ impl Extension for SkillsExtension {
         true
     }
 
+    async fn transform_resources(
+        &self,
+        resources: &mut Vec<neutral::Resource>,
+        params: &neutral::ListParams,
+        _context: &RequestContext,
+    ) -> Result<(), McpError> {
+        if !self.list_resources || params.cursor.is_some() {
+            return Ok(());
+        }
+        let present: BTreeSet<String> = resources.iter().map(|r| r.uri.clone()).collect();
+        for resource in self.catalog.listed_resources() {
+            if !present.contains(&resource.uri) {
+                resources.push(resource);
+            }
+        }
+        Ok(())
+    }
+
     async fn dispatch(&self, request: ExtensionRequest) -> JsonRpcMessage {
         let id = request.request.id;
         let version = request.context.protocol_version.clone();
+        let include_envelope = !version.is_stateful();
         let method = request.request.method.as_str();
         let result = match method {
-            SKILLS_LIST => {
-                parse_opt(request.request.params.as_ref()).and_then(|params| self.list(params))
-            }
-            SKILLS_GET => {
-                parse_opt(request.request.params.as_ref()).and_then(|params| self.get(params))
-            }
+            SKILLS_LIST => parse_opt(request.request.params.as_ref())
+                .and_then(|params| self.list(params, include_envelope)),
+            SKILLS_GET => parse_opt(request.request.params.as_ref())
+                .and_then(|params| self.get(params, include_envelope)),
             RESOURCES_DIRECTORY_READ if self.directory_read => {
                 parse_opt(request.request.params.as_ref())
-                    .and_then(|params| self.read_directory(params))
+                    .and_then(|params| self.read_directory(params, include_envelope))
             }
             _ => Err(McpError::method_not_found(method)),
         };
@@ -189,21 +239,20 @@ impl Extension for SkillsExtension {
         uri: &str,
         _context: &RequestContext,
     ) -> Option<Result<neutral::ReadResourceResult, McpError>> {
-        if let Some(file) = self.catalog.file(uri) {
+        let snapshot = self.catalog.snapshot();
+        if let Some(file) = snapshot.file(uri) {
             return Some(Ok(neutral::ReadResourceResult::new(vec![contents(file)])));
         }
-        if self.catalog.contains_directory(uri) {
+        if snapshot.contains_directory(uri) {
             return Some(Err(McpError::invalid_params(format!(
                 "{uri} is a directory resource; use {RESOURCES_DIRECTORY_READ}"
             ))));
         }
         // The extension owns the `skill:` scheme (case-insensitively per
-        // RFC 3986): an unknown URI there is a protocol error, not a reason to
-        // fall through to an unrelated core resource.
+        // RFC 3986): an unknown URI there is a resource-not-found error, not a
+        // reason to fall through to an unrelated core resource.
         if uri.len() >= 6 && uri.as_bytes()[..6].eq_ignore_ascii_case(b"skill:") {
-            return Some(Err(McpError::invalid_params(format!(
-                "No skill file is served at {uri}"
-            ))));
+            return Some(Err(McpError::resource_not_found(uri)));
         }
         None
     }
@@ -256,6 +305,7 @@ fn next_cursor(end: usize, len: usize) -> Option<String> {
 fn contents(file: &CatalogFile) -> neutral::ResourceContents {
     let mime = file.mime_type.clone();
     if is_text_mime(&mime)
+        && !file.bytes.contains(&0)
         && let Ok(text) = std::str::from_utf8(&file.bytes)
     {
         return neutral::ResourceContents::text(file.uri.clone(), text).with_mime_type(mime);

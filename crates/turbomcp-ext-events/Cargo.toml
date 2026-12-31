@@ -71,6 +71,7 @@ time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, optional = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
