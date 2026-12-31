@@ -403,7 +403,20 @@ async fn obtain_one(
                     discovered: as_meta.issuer.clone(),
                 });
             }
-            Ok(credentials.clone())
+            if credentials.client_id.trim().is_empty() {
+                return Err(OAuthClientError::Registration(
+                    "pre-registered client_id must not be empty".into(),
+                ));
+            }
+            let mut normalized = credentials.clone();
+            if normalized
+                .client_secret
+                .as_deref()
+                .is_some_and(String::is_empty)
+            {
+                normalized.client_secret = None;
+            }
+            Ok(normalized)
         }
         RegistrationStrategy::MetadataDocument { client_id_url } => {
             if as_meta.client_id_metadata_document_supported != Some(true) {
@@ -449,9 +462,14 @@ async fn obtain_one(
                     .map_err(OAuthClientError::Registration)?,
             )
             .map_err(|e| OAuthClientError::Registration(format!("invalid response: {e}")))?;
+            if registered.client_id.trim().is_empty() {
+                return Err(OAuthClientError::Registration(
+                    "dynamic registration returned an empty client_id".into(),
+                ));
+            }
             Ok(ClientCredentials {
                 client_id: registered.client_id,
-                client_secret: registered.client_secret,
+                client_secret: registered.client_secret.filter(|s| !s.is_empty()),
                 client_secret_expires_at: registered.client_secret_expires_at.filter(|at| *at != 0),
                 token_endpoint_auth_method: registered.token_endpoint_auth_method,
             })
@@ -478,20 +496,55 @@ fn applies(strategy: &RegistrationStrategy, as_meta: &AuthorizationServerMetadat
 /// component, e.g. `https://example.com/client.json`." No loopback exception,
 /// unlike redirect URIs: the authorization server fetches this document, and
 /// a URL it can't fetch as HTTPS isn't a client identity at all.
+///
+/// Validates the raw string before `url::Url::parse` so WHATWG normalization
+/// cannot hide empty userinfo (`https://@`), fragments, `.`/`..` dot segments,
+/// percent-encoded dots/slashes/backslashes (`%2e`, `%2f`, `%5c`), raw `\`,
+/// or ASCII whitespace/control characters (`<= 0x20 || == 0x7f`), while still
+/// accepting valid unnormalized forms such as `:443` or uppercase hostnames.
 fn require_metadata_document_url(url: &str) -> Result<(), OAuthClientError> {
-    let parsed = url::Url::parse(url)
-        .map_err(|_| OAuthClientError::Registration("invalid client_id_url".into()))?;
+    let reject = || {
+        OAuthClientError::Registration(
+            "client_id_url must be an https URL with a non-root path and no userinfo, \
+             fragment, dot segments, encoded slashes, backslashes, or control characters"
+                .into(),
+        )
+    };
+    if url.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+        return Err(reject());
+    }
+    let rest = url
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .ok_or_else(reject)?;
+    let (authority, path_and_query) =
+        rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if authority.is_empty() || authority.contains('@') || url.contains('#') {
+        return Err(reject());
+    }
+    let raw_path = path_and_query
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if raw_path.contains("%2f")
+        || raw_path.contains("%5c")
+        || raw_path
+            .split('/')
+            .any(|seg| matches!(seg.replace("%2e", ".").as_str(), "." | ".."))
+    {
+        return Err(reject());
+    }
+    let parsed = url::Url::parse(url).map_err(|_| reject())?;
     if parsed.scheme() != "https"
+        || parsed.host().is_none()
         || matches!(parsed.path(), "" | "/")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
     {
-        return Err(OAuthClientError::Registration(
-            "client_id_url must be an https URL with a path component and no credentials or \
-             fragment"
-                .into(),
-        ));
+        return Err(reject());
     }
     Ok(())
 }
@@ -502,18 +555,54 @@ mod metadata_document_tests {
 
     #[test]
     fn a_client_id_url_needs_https_and_a_path() {
-        assert!(require_metadata_document_url("https://example.com/client.json").is_ok());
+        for good in [
+            "https://example.com/client.json",
+            "https://EXAMPLE.COM/client.json",
+            "https://example.com:443/client.json",
+            "HTTPS://Example.Com:443/clients/app.json?v=1",
+            "https://example.com/.well-known/client.json",
+            "https://example.com/a..b/client.json",
+        ] {
+            assert!(
+                require_metadata_document_url(good).is_ok(),
+                "{good} should be accepted"
+            );
+        }
         for bad in [
             "https://example.com",
             "https://example.com/",
+            "https://example.com/?v=1",
+            "https://@example.com/client.json",
+            "https://user@example.com/client.json",
             "https://user:pass@example.com/client.json",
             "https://example.com/client.json#fragment",
+            "https://example.com/client.json#",
+            "https://example.com/./client.json",
+            "https://example.com/a/../client.json",
+            "https://example.com/a/..",
+            "https://example.com/a/.",
+            "https://example.com/%2e/client.json",
+            "https://example.com/%2e%2e/client.json",
+            "https://example.com/%2E/client.json",
+            "https://example.com/.%2E/client.json",
+            "https://example.com/a%2fb/client.json",
+            "https://example.com/a%2Fb/client.json",
+            "https://example.com/a%5cb/client.json",
+            "https://example.com/a%5Cb/client.json",
+            "https://example.com/a\\b/client.json",
+            "https://example.com/.\t./client.json",
+            "https://example.com/client.json\n",
+            "https://example.com/client json",
+            "https://example.com/client\x7f.json",
             "http://example.com/client.json",
             "http://localhost/client.json",
             "not a url",
         ] {
             let error = require_metadata_document_url(bad).unwrap_err();
-            assert!(!error.to_string().contains(bad));
+            assert!(
+                !error.to_string().contains(bad),
+                "raw URL {bad:?} leaked in error: {error}"
+            );
         }
     }
 }
@@ -572,5 +661,85 @@ mod chain_tests {
         assert!(!credentials.is_expired());
         credentials.client_secret_expires_at = Some(1);
         assert!(credentials.is_expired());
+    }
+
+    #[tokio::test]
+    async fn empty_client_id_is_rejected_and_empty_secret_is_normalized() {
+        use axum::{Json, Router, routing::post};
+        let as_meta = server(serde_json::json!({
+            "issuer": "https://as.example",
+            "authorization_endpoint": "https://as.example/authorize",
+            "token_endpoint": "https://as.example/token",
+        }));
+        let http = crate::PolicyHttpClient::public_only().unwrap();
+
+        for bad_id in ["", "   "] {
+            let pre = RegistrationStrategy::preregistered(
+                ClientCredentials::public(bad_id),
+                "https://as.example",
+            );
+            assert!(
+                matches!(
+                    obtain_credentials_with(&http, &as_meta, &pre).await,
+                    Err(OAuthClientError::Registration(_))
+                ),
+                "empty pre-registered client_id {bad_id:?} must fail"
+            );
+        }
+
+        let empty_secret_pre = RegistrationStrategy::preregistered(
+            ClientCredentials::confidential("pre-public", ""),
+            "https://as.example",
+        );
+        let got = obtain_credentials_with(&http, &as_meta, &empty_secret_pre)
+            .await
+            .unwrap();
+        assert_eq!(got.client_id, "pre-public");
+        assert!(got.client_secret.is_none());
+
+        // Dynamic registration: empty client_id fails, empty client_secret normalizes to None.
+        let app = Router::new()
+            .route(
+                "/empty-id",
+                post(|| async { Json(serde_json::json!({ "client_id": "   " })) }),
+            )
+            .route(
+                "/empty-secret",
+                post(|| async {
+                    Json(serde_json::json!({ "client_id": "dyn-1", "client_secret": "" }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let local_http = crate::NetworkPolicy::default().policy_client().unwrap();
+        let dcr = RegistrationStrategy::Dynamic(DynamicRegistration::native(
+            "test",
+            vec!["http://127.0.0.1:9999/cb".into()],
+        ));
+
+        let empty_id_meta = server(serde_json::json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "registration_endpoint": format!("{base}/empty-id"),
+        }));
+        assert!(matches!(
+            obtain_credentials_with(&local_http, &empty_id_meta, &dcr).await,
+            Err(OAuthClientError::Registration(_))
+        ));
+
+        let empty_secret_meta = server(serde_json::json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "registration_endpoint": format!("{base}/empty-secret"),
+        }));
+        let dyn_creds = obtain_credentials_with(&local_http, &empty_secret_meta, &dcr)
+            .await
+            .unwrap();
+        assert_eq!(dyn_creds.client_id, "dyn-1");
+        assert!(dyn_creds.client_secret.is_none());
+        task.abort();
     }
 }

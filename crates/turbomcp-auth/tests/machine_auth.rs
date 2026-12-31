@@ -295,3 +295,53 @@ async fn private_key_jwt_sends_a_signed_assertion_instead_of_a_secret() {
     assert!(claims["jti"].as_str().is_some_and(|j| !j.is_empty()));
     assert!(claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap() <= 60);
 }
+
+#[test]
+fn extension_id_matches_sep_1046() {
+    assert_eq!(
+        turbomcp_auth::client::machine::EXTENSION_ID,
+        "io.modelcontextprotocol/oauth-client-credentials"
+    );
+}
+
+#[tokio::test]
+async fn machine_methods_reject_foreign_discovered_issuer_and_empty_client_id() {
+    let mock: Shared = Arc::default();
+    let base = spawn(Arc::clone(&mock)).await;
+    let valid = machine(&base, Some("s3cret"));
+    let discovered = valid.discover(None).await.unwrap();
+
+    let pinned_elsewhere = MachineAuthorization::new(
+        format!("{base}/mcp"),
+        "https://other.example",
+        ClientCredentials::confidential("gateway", "s3cret"),
+    )
+    .with_network_policy(NetworkPolicy::default())
+    .unwrap();
+
+    assert!(matches!(
+        pinned_elsewhere
+            .client_credentials(&discovered, &scopes())
+            .await,
+        Err(OAuthClientError::IssuerChanged { .. })
+    ));
+    assert!(matches!(
+        pinned_elsewhere
+            .exchange(&discovered, &"tok".to_owned().into(), &scopes())
+            .await,
+        Err(OAuthClientError::IssuerChanged { .. })
+    ));
+
+    let empty_id = MachineAuthorization::new(
+        format!("{base}/mcp"),
+        &base,
+        ClientCredentials::confidential("   ", "s3cret"),
+    )
+    .with_network_policy(NetworkPolicy::default())
+    .unwrap();
+    assert!(matches!(
+        empty_id.client_credentials(&discovered, &scopes()).await,
+        Err(OAuthClientError::Registration(_))
+    ));
+    assert!(mock.lock().unwrap().forms.is_empty());
+}

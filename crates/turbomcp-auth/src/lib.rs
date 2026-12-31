@@ -77,6 +77,8 @@ mod keys;
 mod metadata;
 #[cfg(feature = "resource-server")]
 mod resource_server;
+#[cfg(feature = "static-token")]
+mod static_token;
 mod validator;
 
 pub use error::AuthError;
@@ -96,7 +98,13 @@ pub use metadata::ResourceMetadata;
 #[cfg(feature = "resource-server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "resource-server")))]
 pub use resource_server::ResourceServer;
-pub use validator::{AuthPrincipal, BearerValidator};
+#[cfg(feature = "resource-server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "resource-server")))]
+pub use static_token::StaticBearerAuthenticator;
+#[cfg(feature = "static-token")]
+#[cfg_attr(docsrs, doc(cfg(feature = "static-token")))]
+pub use static_token::{StaticToken, StaticTokenValidator};
+pub use validator::{AuthPrincipal, BearerValidator, numeric_date_floor};
 
 #[cfg(feature = "http-jwks")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http-jwks")))]

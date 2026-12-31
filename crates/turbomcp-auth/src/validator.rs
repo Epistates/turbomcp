@@ -57,3 +57,64 @@ pub trait BearerValidator: Send + Sync {
         Vec::new()
     }
 }
+
+/// Parse a JWT `NumericDate` claim (RFC 7519 §2) as whole Unix epoch seconds,
+/// rounding fractional values down toward earlier expiry.
+///
+/// Returns `None` for non-numeric values, negative numbers, or non-finite
+/// floats. Useful for reading `exp` claims serialized as floating-point numbers
+/// (for example `1700000000.5`) without silently treating them as non-expiring.
+#[must_use]
+pub fn numeric_date_floor(v: &Value) -> Option<u64> {
+    let n = v.as_number()?;
+    if let Some(seconds) = n.as_u64() {
+        return Some(seconds);
+    }
+    let seconds = n.as_f64().filter(|s| s.is_finite() && *s >= 0.0)?;
+    let whole = seconds.floor();
+    // Past `u64::MAX` seconds is effectively never; Rust's saturating
+    // float-to-int cast caps out-of-range values at `u64::MAX`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(whole.min(u64::MAX as f64) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn numeric_date_floor_handles_integers_and_fractions() {
+        assert_eq!(numeric_date_floor(&json!(0)), Some(0));
+        assert_eq!(
+            numeric_date_floor(&json!(1_700_000_000)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            numeric_date_floor(&json!(1_700_000_000.0)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            numeric_date_floor(&json!(1_700_000_000.9)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(numeric_date_floor(&json!(0.9)), Some(0));
+        assert_eq!(numeric_date_floor(&json!(u64::MAX)), Some(u64::MAX));
+        assert_eq!(numeric_date_floor(&json!(1e30)), Some(u64::MAX));
+    }
+
+    #[test]
+    fn numeric_date_floor_rejects_negative_and_non_numeric_values() {
+        for bad in [
+            json!(-1),
+            json!(-0.1),
+            json!("1700000000"),
+            json!(null),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            assert_eq!(numeric_date_floor(&bad), None, "expected None for {bad}");
+        }
+    }
+}
