@@ -60,25 +60,81 @@ impl BearerValidator for OnlyMcpAccess {
     }
 }
 
+/// Build a minimal compact 3-part base64url-encoded ID-JAG JWT for the mock IdP.
+fn mock_id_jag(idp_issuer: &str, audience: &str, resource: &str) -> String {
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let header = json!({ "alg": "RS256", "typ": "oauth-id-jag+jwt" });
+    let claims = json!({
+        "iss": idp_issuer,
+        "aud": audience,
+        "sub": "alice@corp.example",
+        "client_id": "mcp-client",
+        "jti": "jag-1",
+        "iat": now,
+        "exp": now + 300,
+        "resource": resource,
+    });
+    format!(
+        "{}.{}.{}",
+        b64url(&serde_json::to_vec(&header).unwrap()),
+        b64url(&serde_json::to_vec(&claims).unwrap()),
+        b64url(b"mock-signature")
+    )
+}
+
 /// The IdP's token exchange and the authorization server's JWT bearer grant.
-async fn spawn_idp_and_as() -> String {
-    async fn as_metadata(State(base): State<String>) -> impl IntoResponse {
+async fn spawn_idp_and_as(resource: String) -> (String, String) {
+    #[derive(Clone)]
+    struct MockState {
+        base: String,
+        id_jag: String,
+    }
+    async fn as_metadata(State(state): State<MockState>) -> impl IntoResponse {
         axum::Json(json!({
-            "issuer": base,
-            "token_endpoint": format!("{base}/token"),
+            "issuer": state.base,
+            "token_endpoint": format!("{}/token", state.base),
             "authorization_grant_profiles_supported": [ID_JAG_PROFILE],
         }))
     }
-    async fn idp_token(Form(form): Form<HashMap<String, String>>) -> impl IntoResponse {
+    async fn idp_token(
+        State(state): State<MockState>,
+        Form(form): Form<HashMap<String, String>>,
+    ) -> impl IntoResponse {
         assert_eq!(form["subject_token"], "alice-id-token");
         axum::Json(json!({
-            "access_token": "id-jag-for-alice",
+            "access_token": state.id_jag,
             "issued_token_type": "urn:ietf:params:oauth:token-type:id-jag",
             "token_type": "N_A",
         }))
     }
-    async fn as_token(Form(form): Form<HashMap<String, String>>) -> impl IntoResponse {
-        assert_eq!(form["assertion"], "id-jag-for-alice");
+    async fn as_token(
+        State(state): State<MockState>,
+        Form(form): Form<HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        assert_eq!(form["assertion"], state.id_jag);
         axum::Json(
             json!({ "access_token": "mcp-access", "token_type": "Bearer", "expires_in": 3600 }),
         )
@@ -87,13 +143,19 @@ async fn spawn_idp_and_as() -> String {
         .await
         .unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let idp_issuer = format!("{base}/idp");
+    let id_jag = mock_id_jag(&idp_issuer, &base, &resource);
+    let state = MockState {
+        base: base.clone(),
+        id_jag,
+    };
     let app = axum::Router::new()
         .route("/.well-known/oauth-authorization-server", get(as_metadata))
         .route("/idp/token", post(idp_token))
         .route("/token", post(as_token))
-        .with_state(base.clone());
+        .with_state(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    base
+    (base, idp_issuer)
 }
 
 /// Alice is signed in.
@@ -108,13 +170,12 @@ impl AssertionSource for SignedIn {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_idp_authorizes_the_client_without_a_browser() {
-    let authority = spawn_idp_and_as().await;
-
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let resource = format!("http://{addr}/mcp");
+    let (authority, idp_issuer) = spawn_idp_and_as(resource.clone()).await;
     let authenticator = ResourceServer::new(
         OnlyMcpAccess,
         ResourceMetadata::new(resource.clone(), [authority.clone()]),
@@ -134,7 +195,8 @@ async fn the_idp_authorizes_the_client_without_a_browser() {
     let engine = EnterpriseAuthorization::new(
         resource.clone(),
         authority.clone(),
-        IdentityProvider::new(
+        IdentityProvider::with_issuer(
+            idp_issuer,
             format!("{authority}/idp/token"),
             ClientCredentials::public("sso-client"),
         ),
