@@ -37,7 +37,7 @@ mod webhook;
 pub use hooks::{
     EventHooks, EventSource, HooksOnly, PollBatch, PollContext, SourceRequest, SubscriptionContext,
 };
-pub use webhook::{WebhookConfig, WebhookRetry};
+pub use webhook::{WebhookConfig, WebhookLimits, WebhookRetry};
 
 use cursor::{Ring, now_rfc3339};
 use hooks::EmitOnly;
@@ -963,6 +963,7 @@ pub struct EventsExtensionBuilder {
     emit_max_events: usize,
     emit_max_age: Option<Duration>,
     webhook: Option<WebhookConfig>,
+    webhook_limits: WebhookLimits,
 }
 
 impl core::fmt::Debug for EventsExtensionBuilder {
@@ -1045,6 +1046,13 @@ impl EventsExtensionBuilder {
         self
     }
 
+    /// Configure webhook TTL floors and rate limits.
+    #[must_use]
+    pub fn with_webhook_limits(mut self, limits: WebhookLimits) -> Self {
+        self.webhook_limits = limits;
+        self
+    }
+
     /// Emit-only ring bounds: count and optional maximum age.
     #[must_use]
     pub fn with_emit_buffer(mut self, max_events: usize, max_age: Option<Duration>) -> Self {
@@ -1105,6 +1113,7 @@ impl EventsExtensionBuilder {
             emit_max_events,
             emit_max_age,
             webhook,
+            webhook_limits,
         } = self;
         let mut epoch_bytes = [0u8; 8];
         getrandom::fill(&mut epoch_bytes).expect("the OS random source is unavailable");
@@ -1138,8 +1147,13 @@ impl EventsExtensionBuilder {
             push: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
             delivery_gate: Arc::clone(&delivery_gate),
-            webhooks: webhook
-                .map(|config| Arc::new(WebhookService::new(config, Arc::clone(&delivery_gate)))),
+            webhooks: webhook.map(|config| {
+                Arc::new(WebhookService::with_limits(
+                    config,
+                    webhook_limits,
+                    Arc::clone(&delivery_gate),
+                ))
+            }),
             epoch: u64::from_be_bytes(epoch_bytes),
             list_changed,
             page_size: if page_size == 0 { 50 } else { page_size },

@@ -131,6 +131,9 @@ pub struct IdentityProvider {
     assertion_signer: Option<Arc<dyn ClientAssertionSigner>>,
 }
 
+impl std::panic::UnwindSafe for IdentityProvider {}
+impl std::panic::RefUnwindSafe for IdentityProvider {}
+
 impl std::fmt::Debug for IdentityProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IdentityProvider")
@@ -262,19 +265,41 @@ pub struct IdJag {
     pub token: Zeroizing<String>,
     /// The scopes the IdP granted, when it said.
     pub scopes: Option<Vec<String>>,
-    /// Expiration timestamp (Unix epoch seconds) validated from the ID-JAG
-    /// `exp` claim.
-    expires_at: u64,
-    /// Whether the ID-JAG JWT itself carries a `resource` claim.
-    carries_resource: bool,
+}
+
+#[derive(Deserialize)]
+struct IdJagMetaClaims {
+    #[serde(default)]
+    exp: Option<serde_json::Value>,
+    #[serde(default)]
+    resource: Option<serde_json::Value>,
+}
+
+fn parse_id_jag_meta(token: &str) -> Option<(u64, bool)> {
+    let mut parts = token.split('.');
+    let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if header_b64.is_empty() || payload_b64.is_empty() || sig_b64.is_empty() {
+        return None;
+    }
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let claims: IdJagMetaClaims = serde_json::from_slice(&payload).ok()?;
+    let exp = claims.exp.as_ref().and_then(crate::numeric_date_floor)?;
+    let carries_resource = claims.resource.as_ref().is_some_and(|v| !v.is_null());
+    Some((exp, carries_resource))
 }
 
 impl std::fmt::Debug for IdJag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IdJag")
             .field("scopes", &self.scopes)
-            .field("expires_at", &self.expires_at)
-            .field("carries_resource", &self.carries_resource)
+            .field("expires_at", &self.expires_at())
+            .field("carries_resource", &self.carries_resource())
             .finish_non_exhaustive()
     }
 }
@@ -284,19 +309,19 @@ impl IdJag {
     /// seconds).
     #[must_use]
     pub fn expires_at(&self) -> u64 {
-        self.expires_at
+        parse_id_jag_meta(&self.token).map_or(0, |(exp, _)| exp)
     }
 
     /// Whether this ID-JAG has already expired according to its `exp` claim.
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        self.expires_at <= unix_secs()
+        self.expires_at() <= unix_secs()
     }
 
     /// Whether the ID-JAG JWT carries its own `resource` claim.
     #[must_use]
     pub fn carries_resource(&self) -> bool {
-        self.carries_resource
+        parse_id_jag_meta(&self.token).is_some_and(|(_, carries)| carries)
     }
 
     /// Redeem this ID-JAG once at `discovered`'s authorization server,
@@ -710,7 +735,7 @@ impl EnterpriseAuthorization {
             ("grant_type", JWT_BEARER_GRANT),
             ("assertion", id_jag.token.as_str()),
         ];
-        if !id_jag.carries_resource {
+        if !id_jag.carries_resource() {
             form.push(("resource", discovered.resource.resource.as_str()));
         }
         let dpop_signer = self.dpop.resolve_signer(discovered)?;
@@ -1041,8 +1066,6 @@ fn validate_id_jag_response(
     Ok(IdJag {
         token: response.access_token,
         scopes: granted_vec,
-        expires_at: exp,
-        carries_resource: claims.resource.is_some(),
     })
 }
 

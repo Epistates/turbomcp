@@ -85,9 +85,6 @@ pub struct DirectoryOptions {
     pub skill_limits: SkillLimits,
     /// Also serve files outside every skill. Only enable for a dedicated public tree.
     pub include_unlisted: bool,
-    /// Include dot-prefixed files and directories (such as `.env`, `.git`,
-    /// `.npmrc`). Defaults to `false` to avoid publishing hidden secrets.
-    pub include_hidden: bool,
 }
 
 impl Default for DirectoryOptions {
@@ -99,18 +96,53 @@ impl Default for DirectoryOptions {
             max_bytes: 64 * 1024 * 1024,
             skill_limits: SkillLimits::default(),
             include_unlisted: false,
-            include_hidden: false,
         }
     }
 }
 
-impl DirectoryOptions {
+/// Directory snapshot policy extending [`DirectoryOptions`] with
+/// hidden-entry controls without breaking 4.0.x struct literals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryPolicy {
+    options: DirectoryOptions,
+    include_hidden: bool,
+}
+
+impl DirectoryPolicy {
+    /// Wrap `options`, excluding dot-prefixed entries (`.env`, `.git`,
+    /// `.npmrc`, …) by default.
+    #[must_use]
+    pub const fn new(options: DirectoryOptions) -> Self {
+        Self {
+            options,
+            include_hidden: false,
+        }
+    }
+
     /// Control whether dot-prefixed entries (`.env`, `.git`, `.npmrc`, …) are
     /// traversed and published. Defaults to `false`.
     #[must_use]
     pub const fn with_include_hidden(mut self, include_hidden: bool) -> Self {
         self.include_hidden = include_hidden;
         self
+    }
+
+    /// Underlying directory limits and publication flags.
+    #[must_use]
+    pub const fn options(&self) -> DirectoryOptions {
+        self.options
+    }
+
+    /// Whether dot-prefixed entries are traversed and published.
+    #[must_use]
+    pub const fn include_hidden(&self) -> bool {
+        self.include_hidden
+    }
+}
+
+impl From<DirectoryOptions> for DirectoryPolicy {
+    fn from(options: DirectoryOptions) -> Self {
+        Self::new(options)
     }
 }
 
@@ -263,7 +295,7 @@ pub enum CatalogError {
 #[derive(Clone, Debug)]
 struct DirectorySource {
     root: PathBuf,
-    options: DirectoryOptions,
+    policy: DirectoryPolicy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -445,6 +477,9 @@ pub struct SkillCatalog {
     inner: Arc<CatalogState>,
 }
 
+impl std::panic::UnwindSafe for SkillCatalog {}
+impl std::panic::RefUnwindSafe for SkillCatalog {}
+
 impl Default for SkillCatalog {
     fn default() -> Self {
         Self::from_snapshot(CatalogSnapshot::default(), None)
@@ -534,7 +569,8 @@ impl SkillCatalog {
         )
     }
 
-    /// Snapshot a directory using an explicit publication policy.
+    /// Snapshot a directory using an explicit publication policy (excluding
+    /// dot-prefixed entries by default).
     ///
     /// # Errors
     /// Returns [`CatalogError`] for I/O or validation errors, non-UTF-8
@@ -543,13 +579,25 @@ impl SkillCatalog {
         root: impl AsRef<Path>,
         options: DirectoryOptions,
     ) -> Result<Self, CatalogError> {
+        Self::from_dir_with_policy(root, DirectoryPolicy::new(options))
+    }
+
+    /// Snapshot a directory using an explicit [`DirectoryPolicy`].
+    ///
+    /// # Errors
+    /// Returns [`CatalogError`] for I/O or validation errors, non-UTF-8
+    /// entry names, or when traversal or reading exceeds a configured bound.
+    pub fn from_dir_with_policy(
+        root: impl AsRef<Path>,
+        policy: DirectoryPolicy,
+    ) -> Result<Self, CatalogError> {
         let root = root.as_ref();
-        let snapshot = load_dir_snapshot(root, options)?;
+        let snapshot = load_dir_snapshot(root, policy)?;
         Ok(Self::from_snapshot(
             snapshot,
             Some(DirectorySource {
                 root: root.to_path_buf(),
-                options,
+                policy,
             }),
         ))
     }
@@ -570,7 +618,7 @@ impl SkillCatalog {
             return Ok(false);
         };
         let _guard = self.inner.reload_gate.lock();
-        let next = load_dir_snapshot(&source.root, source.options)?;
+        let next = load_dir_snapshot(&source.root, source.policy)?;
         let mut current = self.inner.snapshot.write();
         if **current == next {
             return Ok(false);
@@ -652,12 +700,13 @@ impl SkillCatalog {
 
 fn load_dir_snapshot(
     root: &Path,
-    options: DirectoryOptions,
+    policy: DirectoryPolicy,
 ) -> Result<CatalogSnapshot, CatalogError> {
+    let options = policy.options;
     let root_dir = DirHandle::open_root(root)?;
     let mut paths = BTreeSet::new();
     let mut raw_dirs = BTreeSet::new();
-    walk(&root_dir, "", &options, 0, &mut paths, &mut raw_dirs)?;
+    walk(&root_dir, "", &policy, 0, &mut paths, &mut raw_dirs)?;
     let root_is_skill = paths.contains("SKILL.md");
     let root_name = root
         .file_name()
@@ -1031,7 +1080,7 @@ fn build_manifest(files: &BTreeMap<String, CatalogFile>, uri: &str) -> Vec<Skill
 fn walk(
     dir: &DirHandle,
     prefix: &str,
-    options: &DirectoryOptions,
+    policy: &DirectoryPolicy,
     depth: usize,
     files: &mut BTreeSet<String>,
     dirs: &mut BTreeSet<String>,
@@ -1040,9 +1089,9 @@ fn walk(
         max_files,
         max_depth,
         max_directories,
-        include_hidden,
         ..
-    } = *options;
+    } = policy.options;
+    let include_hidden = policy.include_hidden;
     if depth > max_depth {
         return Err(CatalogError::Limit {
             limit: max_depth,
@@ -1067,7 +1116,7 @@ fn walk(
                     continue;
                 };
                 dirs.insert(relative.clone());
-                walk(&sub, &relative, options, depth + 1, files, dirs)?;
+                walk(&sub, &relative, policy, depth + 1, files, dirs)?;
             }
             EntryKind::File => {
                 if files.len() >= max_files {

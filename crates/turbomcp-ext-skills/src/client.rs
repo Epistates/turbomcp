@@ -23,8 +23,9 @@ use crate::wire::{
 /// could spoof to collide with another server's cache or approval record).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SkillRef {
-    /// Host-assigned server identifier (never `serverInfo.name`).
-    pub server_id: String,
+    /// Host-assigned server identifier (or, for deprecated
+    /// [`SkillRef::new`], the server's `serverInfo.name`).
+    pub server: Option<String>,
     /// The skill's `SKILL.md` URI.
     pub uri: String,
 }
@@ -32,9 +33,29 @@ pub struct SkillRef {
 impl SkillRef {
     /// Identify `uri` on the server assigned `server_id` by the host.
     #[must_use]
-    pub fn new(server_id: impl Into<String>, uri: impl Into<String>) -> Self {
+    pub fn for_server(server_id: impl Into<String>, uri: impl Into<String>) -> Self {
         Self {
-            server_id: server_id.into(),
+            server: Some(server_id.into()),
+            uri: uri.into(),
+        }
+    }
+
+    /// The server identifier associated with this skill reference, if any.
+    #[must_use]
+    pub fn server_id(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
+    /// Identify `uri` on `client`'s server using its self-reported
+    /// `serverInfo.name`.
+    #[deprecated(
+        since = "4.1.0",
+        note = "use `SkillRef::for_server(host_server_id, uri)` with a host-assigned server identifier instead of self-reported `serverInfo.name` (SEP-2640)"
+    )]
+    #[must_use]
+    pub fn new(client: &Client, uri: impl Into<String>) -> Self {
+        Self {
+            server: client.server_info().map(|info| info.name.clone()),
             uri: uri.into(),
         }
     }

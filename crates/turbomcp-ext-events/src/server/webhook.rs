@@ -61,14 +61,18 @@ impl Default for WebhookRetry {
 /// be used for a public server.
 #[derive(Clone, Debug)]
 pub struct WebhookConfig {
-    /// Minimum finite TTL granted by the server (default 30 seconds). Prevents
-    /// sub-second refresh storms from clients requesting `ttlMs: 0` or `1`.
-    pub min_ttl: Duration,
     /// TTL granted when `ttlMs` is omitted or `null`.
     pub default_ttl: Duration,
     /// Longest finite TTL the server grants. `None` means no upper cap beyond
     /// the client's finite suggestion.
     pub max_ttl: Option<Duration>,
+    /// Deprecated: no-expiry subscriptions require durable storage and are
+    /// never granted by this in-memory webhook service.
+    #[deprecated(
+        since = "4.1.0",
+        note = "no-expiry subscriptions require durable storage and are ignored by the in-memory webhook service"
+    )]
+    pub allow_no_expiry: bool,
     /// Total webhook subscriptions.
     pub max_subscriptions: usize,
     /// Webhook subscriptions per authenticated principal.
@@ -77,14 +81,6 @@ pub struct WebhookConfig {
     pub max_pending_per_subscription: usize,
     /// Concurrent deliveries per subscription.
     pub max_concurrent_deliveries: usize,
-    /// Optional per-subscription outbound delivery rate limit (deliveries per
-    /// second). When throttled, `DeliveryStatus::{throttled, retry_after_ms}`
-    /// reports the active backoff window.
-    pub max_deliveries_per_second: Option<u32>,
-    /// Burst capacity for per-destination-host verification challenges (default 5).
-    pub verification_burst_per_host: u32,
-    /// Refill interval for one verification token per destination host (default 6 seconds).
-    pub verification_refill_interval: Duration,
     /// Default delay between source polls for poll-backed event types.
     pub poll_interval: Duration,
     /// Callback URL prefixes verified without a challenge.
@@ -104,18 +100,16 @@ pub struct WebhookConfig {
 }
 
 impl Default for WebhookConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            min_ttl: Duration::from_secs(30),
             default_ttl: Duration::from_secs(5 * 60),
             max_ttl: Some(Duration::from_secs(30 * 60)),
+            allow_no_expiry: false,
             max_subscriptions: 10_000,
             max_subscriptions_per_principal: 256,
             max_pending_per_subscription: 1_000,
             max_concurrent_deliveries: 8,
-            max_deliveries_per_second: None,
-            verification_burst_per_host: 5,
-            verification_refill_interval: Duration::from_secs(6),
             poll_interval: Duration::from_secs(1),
             allowed_url_prefixes: Vec::new(),
             verify_well_known: true,
@@ -135,13 +129,6 @@ impl WebhookConfig {
         Self::default()
     }
 
-    /// Set the minimum finite TTL floor (default 30 seconds).
-    #[must_use]
-    pub fn with_min_ttl(mut self, min_ttl: Duration) -> Self {
-        self.min_ttl = min_ttl;
-        self
-    }
-
     /// Set the default and maximum finite TTLs.
     #[must_use]
     pub fn with_ttl(mut self, default_ttl: Duration, max_ttl: Option<Duration>) -> Self {
@@ -150,20 +137,16 @@ impl WebhookConfig {
         self
     }
 
-    /// Set the per-destination-host verification rate limit (burst capacity
-    /// and token refill interval).
+    /// Deprecated: no-expiry subscriptions require durable storage and are
+    /// ignored by this in-memory implementation.
+    #[deprecated(
+        since = "4.1.0",
+        note = "no-expiry subscriptions require durable storage and are ignored by the in-memory webhook service"
+    )]
+    #[allow(deprecated)]
     #[must_use]
-    pub fn with_verification_rate_limit(mut self, burst: u32, refill_interval: Duration) -> Self {
-        self.verification_burst_per_host = burst.max(1);
-        self.verification_refill_interval = refill_interval.max(Duration::from_millis(1));
-        self
-    }
-
-    /// Configure an optional per-subscription outbound delivery rate limit in
-    /// deliveries per second.
-    #[must_use]
-    pub fn with_max_deliveries_per_second(mut self, rate: Option<u32>) -> Self {
-        self.max_deliveries_per_second = rate.map(|r| r.max(1));
+    pub fn allow_no_expiry(mut self, allow: bool) -> Self {
+        self.allow_no_expiry = allow;
         self
     }
 
@@ -569,12 +552,91 @@ impl WebhookSubscription {
 /// All webhook state for one extension instance.
 pub(crate) struct WebhookService {
     config: WebhookConfig,
+    limits: WebhookLimits,
     http_client: reqwest::Client,
     subscriptions: Mutex<HashMap<String, Arc<WebhookSubscription>>>,
     verified: Mutex<HashMap<(String, String), Instant>>,
     well_known: Mutex<HashMap<String, (Instant, Vec<String>)>>,
     verification_buckets: Mutex<HashMap<String, VerificationBucket>>,
     delivery_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Additive webhook rate-limit and TTL-floor settings, separate from
+/// [`WebhookConfig`] to preserve 4.0.x exhaustive struct-literal compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebhookLimits {
+    min_ttl: Duration,
+    max_deliveries_per_second: Option<u32>,
+    verification_burst_per_host: u32,
+    verification_refill_interval: Duration,
+}
+
+impl Default for WebhookLimits {
+    fn default() -> Self {
+        Self {
+            min_ttl: Duration::from_secs(30),
+            max_deliveries_per_second: None,
+            verification_burst_per_host: 5,
+            verification_refill_interval: Duration::from_secs(6),
+        }
+    }
+}
+
+impl WebhookLimits {
+    /// Production-safe defaults (30s minimum TTL, no outbound rate limit,
+    /// verification burst 5 refilling every 6 seconds per host).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the minimum finite TTL floor (default 30 seconds).
+    #[must_use]
+    pub fn with_min_ttl(mut self, min_ttl: Duration) -> Self {
+        self.min_ttl = min_ttl;
+        self
+    }
+
+    /// Configure an optional per-subscription outbound delivery rate limit in
+    /// deliveries per second.
+    #[must_use]
+    pub fn with_max_deliveries_per_second(mut self, rate: Option<u32>) -> Self {
+        self.max_deliveries_per_second = rate.map(|r| r.max(1));
+        self
+    }
+
+    /// Set the per-destination-host verification rate limit (burst capacity
+    /// and token refill interval).
+    #[must_use]
+    pub fn with_verification_rate_limit(mut self, burst: u32, refill_interval: Duration) -> Self {
+        self.verification_burst_per_host = burst.max(1);
+        self.verification_refill_interval = refill_interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Minimum finite TTL floor.
+    #[must_use]
+    pub fn min_ttl(&self) -> Duration {
+        self.min_ttl
+    }
+
+    /// Optional per-subscription outbound delivery rate limit (deliveries/sec).
+    #[must_use]
+    pub fn max_deliveries_per_second(&self) -> Option<u32> {
+        self.max_deliveries_per_second
+    }
+
+    /// Burst capacity for per-destination-host verification challenges.
+    #[must_use]
+    pub fn verification_burst_per_host(&self) -> u32 {
+        self.verification_burst_per_host
+    }
+
+    /// Refill interval for one verification token per destination host.
+    #[must_use]
+    pub fn verification_refill_interval(&self) -> Duration {
+        self.verification_refill_interval
+    }
 }
 
 /// A subscription request after URL and secret validation.
@@ -631,7 +693,16 @@ fn check_limits_locked(
 }
 
 impl WebhookService {
+    #[cfg(test)]
     pub(crate) fn new(config: WebhookConfig, delivery_gate: Arc<tokio::sync::Mutex<()>>) -> Self {
+        Self::with_limits(config, WebhookLimits::default(), delivery_gate)
+    }
+
+    pub(crate) fn with_limits(
+        config: WebhookConfig,
+        limits: WebhookLimits,
+        delivery_gate: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
         let http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -642,6 +713,7 @@ impl WebhookService {
             .expect("webhook reqwest::Client builder must succeed with default rustls config");
         Self {
             config,
+            limits,
             http_client,
             subscriptions: Mutex::new(HashMap::new()),
             verified: Mutex::new(HashMap::new()),
@@ -725,7 +797,7 @@ impl WebhookService {
             generation: AtomicU64::new(0),
             state: Arc::new(DeliveryState::new()),
             outbound_limiter: self
-                .config
+                .limits
                 .max_deliveries_per_second
                 .map(|rate| Mutex::new(OutboundRateLimiter::new(rate))),
             tx,
@@ -990,7 +1062,7 @@ impl WebhookService {
         let min_ttl = self
             .config
             .max_ttl
-            .map_or(self.config.min_ttl, |max| self.config.min_ttl.min(max));
+            .map_or(self.limits.min_ttl, |max| self.limits.min_ttl.min(max));
         let clamped = requested.max(min_ttl);
         Some(match self.config.max_ttl {
             Some(max) => clamped.min(max),
@@ -1042,9 +1114,9 @@ impl WebhookService {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let port = url.port_or_known_default().unwrap_or(443);
         let key = format!("{host}:{port}");
-        let burst = self.config.verification_burst_per_host.max(1);
+        let burst = self.limits.verification_burst_per_host.max(1);
         let refill = self
-            .config
+            .limits
             .verification_refill_interval
             .max(Duration::from_millis(1));
         let now = Instant::now();
@@ -2627,10 +2699,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn webhook_ttl_expiry_removes_the_subscription() {
         let (url, _delivered, _) = spawn_receiver(200).await;
-        let service = Arc::new(WebhookService::new(
-            WebhookConfig::new()
-                .insecure_for_tests()
-                .with_min_ttl(Duration::from_millis(10)),
+        let service = Arc::new(WebhookService::with_limits(
+            WebhookConfig::new().insecure_for_tests(),
+            WebhookLimits::new().with_min_ttl(Duration::from_millis(10)),
             Arc::new(tokio::sync::Mutex::new(())),
         ));
         let context = authenticated_context("alice");
@@ -2742,10 +2813,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stale_expiry_timer_does_not_remove_resubscribed_entry() {
         let (url, _delivered, _) = spawn_receiver(200).await;
-        let service = Arc::new(WebhookService::new(
-            WebhookConfig::new()
-                .insecure_for_tests()
-                .with_min_ttl(Duration::from_millis(10)),
+        let service = Arc::new(WebhookService::with_limits(
+            WebhookConfig::new().insecure_for_tests(),
+            WebhookLimits::new().with_min_ttl(Duration::from_millis(10)),
             Arc::new(tokio::sync::Mutex::new(())),
         ));
         let context = authenticated_context("alice");
@@ -2810,8 +2880,9 @@ mod tests {
 
     #[test]
     fn grant_ttl_enforces_min_ttl_floor_and_refuses_no_expiry() {
-        let service =
-            WebhookService::new(WebhookConfig::new(), Arc::new(tokio::sync::Mutex::new(())));
+        #[allow(deprecated)]
+        let config = WebhookConfig::new().allow_no_expiry(true);
+        let service = WebhookService::new(config, Arc::new(tokio::sync::Mutex::new(())));
         // Zero and sub-second requests clamp up to `min_ttl` (30s default).
         assert_eq!(
             service.grant_ttl(Some(Some(0))),
@@ -2989,9 +3060,10 @@ mod tests {
         config.insecure_allow_private_networks = true;
         config.verify_well_known = false;
         config.request_timeout = Duration::from_secs(2);
-        config = config.with_verification_rate_limit(2, Duration::from_secs(60));
-        let service = Arc::new(WebhookService::new(
+        let limits = WebhookLimits::new().with_verification_rate_limit(2, Duration::from_secs(60));
+        let service = Arc::new(WebhookService::with_limits(
             config,
+            limits,
             Arc::new(tokio::sync::Mutex::new(())),
         ));
         let ctx = authenticated_context("alice");
@@ -3294,11 +3366,11 @@ mod tests {
     #[tokio::test]
     async fn outbound_rate_limiter_reports_throttled_delivery_status() {
         let (url, mut delivered, _) = spawn_receiver(200).await;
-        let config = WebhookConfig::new()
-            .insecure_for_tests()
-            .with_max_deliveries_per_second(Some(1));
-        let service = Arc::new(WebhookService::new(
+        let config = WebhookConfig::new().insecure_for_tests();
+        let limits = WebhookLimits::new().with_max_deliveries_per_second(Some(1));
+        let service = Arc::new(WebhookService::with_limits(
             config,
+            limits,
             Arc::new(tokio::sync::Mutex::new(())),
         ));
         let ctx = authenticated_context("alice");

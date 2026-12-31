@@ -450,7 +450,7 @@ fn symlinked_root_skill_md_does_not_flip_namespace() {
 
 #[test]
 fn dotfiles_are_excluded_by_default_and_opt_in_via_options() {
-    use turbomcp_ext_skills::DirectoryOptions;
+    use turbomcp_ext_skills::DirectoryPolicy;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -473,9 +473,9 @@ fn dotfiles_are_excluded_by_default_and_opt_in_via_options() {
     assert!(!default_catalog.contains_file("skill://refunds/.git/config"));
     assert!(!default_catalog.contains_directory("skill://refunds/.git"));
 
-    let with_hidden = SkillCatalog::from_dir_with_options(
+    let with_hidden = SkillCatalog::from_dir_with_policy(
         root,
-        DirectoryOptions::default().with_include_hidden(true),
+        DirectoryPolicy::default().with_include_hidden(true),
     )
     .unwrap();
     assert!(with_hidden.contains_file("skill://refunds/.env"));

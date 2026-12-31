@@ -44,8 +44,8 @@ mod frontmatter;
 mod safe_fs;
 
 pub use catalog::{
-    CatalogError, CatalogFile, DirectoryEntry, DirectoryOptions, SkillCatalog, SkillCatalogBuilder,
-    SkillLimits, digest_of,
+    CatalogError, CatalogFile, DirectoryEntry, DirectoryOptions, DirectoryPolicy, SkillCatalog,
+    SkillCatalogBuilder, SkillLimits, digest_of,
 };
 pub use frontmatter::FrontmatterError;
 pub use wire::{

@@ -78,9 +78,9 @@ fn duplicate_manifest_entries_are_rejected() {
 
 #[test]
 fn skill_ref_uses_host_assigned_server_id() {
-    let a = SkillRef::new("host-github", "skill://refunds/SKILL.md");
-    let b = SkillRef::new("host-internal", "skill://refunds/SKILL.md");
-    assert_eq!(a.server_id, "host-github");
+    let a = SkillRef::for_server("host-github", "skill://refunds/SKILL.md");
+    let b = SkillRef::for_server("host-internal", "skill://refunds/SKILL.md");
+    assert_eq!(a.server_id(), Some("host-github"));
     assert_ne!(a, b);
 }
 

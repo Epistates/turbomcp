@@ -82,7 +82,7 @@ pub use client::{
 #[cfg(feature = "server")]
 pub use server::{
     EventHooks, EventSource, EventsExtension, EventsExtensionBuilder, HooksOnly, PollBatch,
-    PollContext, SourceRequest, SubscriptionContext, WebhookConfig, WebhookRetry,
+    PollContext, SourceRequest, SubscriptionContext, WebhookConfig, WebhookLimits, WebhookRetry,
 };
 
 #[cfg(any(feature = "server", feature = "schema-validation"))]
