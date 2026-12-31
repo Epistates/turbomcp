@@ -26,6 +26,9 @@ use tokio::process::Child;
 pub struct ServerProcess {
     child: Child,
     grace: Duration,
+    /// Whether shutdown and drop also signal/kill the child's process tree
+    /// (its process group on Unix; tree termination on Windows).
+    process_tree_cleanup: bool,
     /// The process group the server leads, taken at launch: once the server
     /// has exited and been reaped, its id is no longer on `child`, and what
     /// it started may still be running in the group.
@@ -50,6 +53,7 @@ impl ServerProcess {
         Self {
             child,
             grace: Self::DEFAULT_GRACE,
+            process_tree_cleanup: true,
             #[cfg(unix)]
             group,
         }
@@ -60,6 +64,17 @@ impl ServerProcess {
     #[must_use]
     pub fn with_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
+        self
+    }
+
+    /// Choose whether [`shutdown`](Self::shutdown) and [`Drop`] also stop
+    /// descendant processes started by the child (default: `true`).
+    ///
+    /// Pass `false` if the child manages its own session or process group and
+    /// should be signalled directly rather than by process group/tree.
+    #[must_use]
+    pub fn with_process_tree_cleanup(mut self, enabled: bool) -> Self {
+        self.process_tree_cleanup = enabled;
         self
     }
 
@@ -99,52 +114,99 @@ impl ServerProcess {
 
     /// Shut the server down: wait for it to exit (its input is closed when
     /// the [`Client`](crate::Client) closes or drops), then `SIGTERM`, then
-    /// `SIGKILL`, each after the [`with_grace`](Self::with_grace). Close the client
-    /// first; this waits for the exit either way.
-    ///
-    /// On Unix the sequence then runs again for anything the server left
-    /// running in its process group, so a server that exits when its input
-    /// closes doesn't leave what it started behind.
+    /// `SIGKILL`, each bounded by a single [`with_grace`](Self::with_grace)
+    /// deadline shared across the child and (when
+    /// [`with_process_tree_cleanup`](Self::with_process_tree_cleanup) is
+    /// enabled) its process group. Close the client first; this waits for the
+    /// exit either way.
     pub async fn shutdown(mut self) {
-        if !self.exits_within_grace().await {
-            self.signal(Signal::Term);
-            if !self.exits_within_grace().await {
-                self.signal(Signal::Kill);
-                let _ = self.child.wait().await;
-            }
+        #[cfg(unix)]
+        let group = self.process_tree_cleanup.then_some(self.group).flatten();
+
+        // Step 1: One unified stdin-EOF grace deadline shared by the child
+        // and any descendant processes in its group, so a grandchild whose
+        // launcher exited immediately on EOF still gets the full grace window
+        // to exit cleanly without receiving SIGTERM.
+        let eof_deadline = tokio::time::Instant::now() + self.grace;
+        let mut child_exited = self.wait_until(eof_deadline).await;
+        #[cfg(unix)]
+        if child_exited && let Some(pgid) = group {
+            wait_for_group_until(pgid, eof_deadline).await;
         }
         #[cfg(unix)]
-        self.shut_down_the_rest().await;
-    }
-
-    async fn exits_within_grace(&mut self) -> bool {
-        matches!(
-            tokio::time::timeout(self.grace, self.child.wait()).await,
-            Ok(Ok(_))
-        )
-    }
-
-    /// `SIGTERM` what is left of the server's process group, then `SIGKILL`
-    /// it after the grace. Runs straight after the server is reaped: the
-    /// group's id can't be reused while anything is still in the group, and
-    /// once nothing is, signalling it is refused.
-    #[cfg(unix)]
-    async fn shut_down_the_rest(&mut self) {
-        const POLL: Duration = Duration::from_millis(20);
-        let Some(group) = self.group.take() else {
-            return;
-        };
-        if rustix::process::kill_process_group(group, rustix::process::Signal::TERM).is_err() {
+        let all_exited = child_exited && group.is_none_or(|pgid| !group_exists(pgid));
+        #[cfg(not(unix))]
+        let all_exited = child_exited;
+        if all_exited {
+            #[cfg(unix)]
+            {
+                self.group = None;
+            }
             return;
         }
-        let deadline = tokio::time::Instant::now() + self.grace;
-        while tokio::time::Instant::now() < deadline {
-            if rustix::process::test_kill_process_group(group).is_err() {
+
+        // Step 2 (Unix): Send SIGTERM once (to the process group when tree
+        // cleanup is enabled, else directly to the child) and wait under one
+        // shared `term_deadline` so SIGKILL is never delayed across multiple
+        // grace intervals.
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = group {
+                let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM);
+            } else if let Some(pid) = self
+                .child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+            let term_deadline = tokio::time::Instant::now() + self.grace;
+            if !child_exited {
+                child_exited = self.wait_until(term_deadline).await;
+            }
+            let group_gone = match group {
+                Some(pgid) => wait_for_group_until(pgid, term_deadline).await,
+                None => true,
+            };
+            if child_exited && group_gone {
+                self.group = None;
                 return;
             }
-            tokio::time::sleep(POLL).await;
         }
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+
+        // Step 3: Escalate to SIGKILL / forced termination.
+        #[cfg(unix)]
+        if let Some(pgid) = group {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+            self.group = None;
+        }
+        #[cfg(windows)]
+        if self.process_tree_cleanup
+            && !child_exited
+            && let Some(pid) = self.child.id()
+        {
+            // Terminate the process tree without unsafe FFI; fall back to
+            // `start_kill` below if `taskkill` is unavailable.
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
+        if !child_exited {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
+    }
+
+    async fn wait_until(&mut self, deadline: tokio::time::Instant) -> bool {
+        matches!(
+            tokio::time::timeout_at(deadline, self.child.wait()).await,
+            Ok(Ok(_))
+        )
     }
 
     /// If the process has exited (or does within a moment), how, with the
@@ -176,43 +238,58 @@ impl ServerProcess {
         }
         Some(crate::ClientError::ServerExited { status, stderr })
     }
+}
 
-    /// Signal the process group on Unix (see the type docs); elsewhere there
-    /// is only killing the process.
-    fn signal(&mut self, signal: Signal) {
-        #[cfg(unix)]
-        if let Some(pid) = self.group {
-            let signal = match signal {
-                Signal::Term => rustix::process::Signal::TERM,
-                Signal::Kill => rustix::process::Signal::KILL,
-            };
-            if rustix::process::kill_process_group(pid, signal).is_ok() {
-                return;
-            }
-        }
-        let _ = signal;
-        let _ = self.child.start_kill();
+/// Whether any process remains in `group`.
+#[cfg(unix)]
+fn group_exists(group: rustix::process::Pid) -> bool {
+    match rustix::process::test_kill_process_group(group) {
+        Ok(()) => true,
+        Err(err) => err == rustix::io::Errno::PERM,
     }
+}
+
+/// Poll `group` until it empties or `deadline` passes. Returns `true` if the
+/// group emptied before the deadline.
+#[cfg(unix)]
+async fn wait_for_group_until(group: rustix::process::Pid, deadline: tokio::time::Instant) -> bool {
+    const POLL: Duration = Duration::from_millis(20);
+    while group_exists(group) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL.min(deadline - now)).await;
+    }
+    true
 }
 
 impl Drop for ServerProcess {
-    /// Kill the server and its process group. The group is signalled before
-    /// the server is reaped, while its id is still the group's.
+    /// Kill the server and (when process tree cleanup is enabled) its process
+    /// group. The group is signalled before the server is reaped, while its id
+    /// is still the group's.
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(group) = self.group.take() {
+        if self.process_tree_cleanup
+            && let Some(group) = self.group.take()
+        {
             let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         if matches!(self.child.try_wait(), Ok(None)) {
+            #[cfg(windows)]
+            if self.process_tree_cleanup
+                && let Some(pid) = self.child.id()
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             let _ = self.child.start_kill();
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Signal {
-    Term,
-    Kill,
 }
 
 /// The most of one stderr line logged.
@@ -425,6 +502,82 @@ mod tests {
         assert!(
             is_gone(grandchild).await,
             "the grandchild outlived the handle"
+        );
+    }
+
+    /// When a launcher exits immediately on stdin EOF, its grandchild gets the
+    /// remainder of the unified `eof_deadline` to exit cleanly without
+    /// receiving `SIGTERM`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grandchild_gets_eof_grace_when_launcher_exits_early() {
+        let dir =
+            std::env::temp_dir().join(format!("turbomcp-client-eof-grace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let term_marker = dir.join("got-term");
+        let _ = std::fs::remove_file(&term_marker);
+        let script = format!(
+            "sh -c 'trap \"touch {}\" TERM; sleep 0.08' & echo $! > \"$PID_FILE\"; read _ || exit 0",
+            term_marker.display()
+        );
+        let (mut child, grandchild) = with_grandchild("eof-grace", &script).await;
+        drop(child.stdin.take());
+        ServerProcess::new(child)
+            .with_grace(Duration::from_millis(500))
+            .shutdown()
+            .await;
+        assert!(is_gone(grandchild).await);
+        assert!(
+            !term_marker.exists(),
+            "grandchild exited within eof_deadline and should not have received SIGTERM"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A launcher that exits on `SIGTERM` and a stubborn grandchild that
+    /// ignores `SIGTERM` share one `term_deadline` (~2x grace total, never 3x).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_shares_single_term_deadline_across_group() {
+        let (child, grandchild) = with_grandchild(
+            "single-term",
+            "(trap '' TERM; while true; do sleep 1; done) & echo $! > \"$PID_FILE\"; trap 'exit 0' TERM; while true; do sleep 1; done",
+        )
+        .await;
+        let grace = Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        ServerProcess::new(child).with_grace(grace).shutdown().await;
+        let elapsed = started.elapsed();
+        assert!(is_gone(grandchild).await, "stubborn grandchild was killed");
+        // 1x EOF grace (150ms) + 1x shared TERM grace (150ms) = ~300ms.
+        // The old double-SIGTERM sequence waited up to 3x grace (450ms+).
+        assert!(
+            elapsed < Duration::from_millis(440),
+            "shutdown took {elapsed:?}; expected ~2x grace, not 3x"
+        );
+    }
+
+    /// `with_process_tree_cleanup(false)` signals only the direct child and
+    /// does not signal its process group.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabling_process_tree_cleanup_leaves_grandchild_alone() {
+        let (mut child, grandchild) = with_grandchild(
+            "no-tree",
+            "sleep 60 & echo $! > \"$PID_FILE\"; read _ || exit 0",
+        )
+        .await;
+        drop(child.stdin.take());
+        ServerProcess::new(child)
+            .with_grace(Duration::from_millis(100))
+            .with_process_tree_cleanup(false)
+            .shutdown()
+            .await;
+        let still_alive = rustix::process::test_kill_process(grandchild).is_ok();
+        let _ = rustix::process::kill_process(grandchild, rustix::process::Signal::KILL);
+        assert!(
+            still_alive,
+            "grandchild should not be signalled when process_tree_cleanup is false"
         );
     }
 }

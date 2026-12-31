@@ -42,6 +42,19 @@ use turbomcp_protocol::neutral;
 
 use crate::error::{ClientError, ClientResult};
 
+/// Where an inbound server→client request arrived from (SEP-2260).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InboundStreamOrigin {
+    /// Arrived on the response stream of this client's outbound request with
+    /// the given id (for example, a Streamable HTTP `POST` SSE stream).
+    OutboundRequest(turbomcp_core::RequestId),
+    /// Arrived without transport-level association to a specific outbound
+    /// request (for example, a standalone SSE `GET` stream, stdio, WebSocket,
+    /// or task polling).
+    Unassociated,
+}
+
 /// What a handler knows about the server request it is answering, beyond the
 /// request's own params: passed to every handler method.
 #[derive(Clone, Debug)]
@@ -68,6 +81,8 @@ pub struct HandlerContext {
     /// [`host_str`](url::Url::host_str) is that domain, and an
     /// internationalized one is in Punycode, its labels starting `xn--`.
     pub url: Option<url::Url>,
+    /// Which inbound stream delivered this server→client request (SEP-2260).
+    pub origin: InboundStreamOrigin,
 }
 
 impl HandlerContext {
@@ -87,6 +102,7 @@ impl HandlerContext {
                 .unwrap_or_default(),
             cancellation,
             url: None,
+            origin: InboundStreamOrigin::Unassociated,
         }
     }
 
@@ -97,6 +113,11 @@ impl HandlerContext {
 
     pub(crate) fn with_input_key(mut self, key: impl Into<String>) -> Self {
         self.input_key = Some(key.into());
+        self
+    }
+
+    pub(crate) fn with_origin(mut self, origin: InboundStreamOrigin) -> Self {
+        self.origin = origin;
         self
     }
 }
@@ -381,13 +402,6 @@ impl ClientHandlers {
         }
     }
 
-    /// Whether any server→client *request* handler (`elicitation`, `sampling`,
-    /// or `roots`) is registered. Excludes notification-only observers, which
-    /// cannot answer `inputRequests` or inline server requests.
-    pub(crate) fn has_request_handlers(&self) -> bool {
-        self.elicitation.is_some() || self.sampling.is_some() || self.roots.is_some()
-    }
-
     /// The extension claiming `result_type`, if one does.
     pub(crate) fn claiming_result(
         &self,
@@ -534,10 +548,6 @@ async fn dispatch_server_request_inner(
             Err(not_supported(method))
         }
         request::ELICITATION_CREATE => {
-            let handler = handlers
-                .elicitation
-                .as_ref()
-                .ok_or_else(|| not_supported(method))?;
             // The wire discriminates on `mode`; absent means form (the shape
             // that predates URL mode). Anything else — a mode from a future
             // revision, or a typo like "URL" — is a mode this client did not
@@ -545,7 +555,8 @@ async fn dispatch_server_request_inner(
             //
             // "Server sends an `elicitation/create` request with a mode not
             // declared in client capabilities: -32602" is a client MUST on
-            // both revisions that define modes. Declining instead tells the
+            // revisions that define elicitation, including when no elicitation
+            // capability was declared at all. Declining instead tells the
             // server the *user* refused, which is a different and untrue fact.
             match params
                 .as_ref()
@@ -553,6 +564,9 @@ async fn dispatch_server_request_inner(
                 .map(|m| m.as_str())
             {
                 None | Some(Some("form")) => {
+                    let Some(handler) = handlers.elicitation.as_ref() else {
+                        return Err(undeclared_elicitation_error(params.as_ref()));
+                    };
                     let request = parse_elicit_params(params, version)?;
                     let schema = request.requested_schema.clone();
                     let outcome = handler.elicit(ctx, request).await.map_err(handler_error)?;
@@ -560,11 +574,13 @@ async fn dispatch_server_request_inner(
                     Ok(outcome.to_wire(version))
                 }
                 Some(Some("url")) => {
-                    if !handler.supports_url_mode() {
-                        return Err(invalid_params(
-                            "this client did not declare elicitation.url",
-                        ));
-                    }
+                    let Some(handler) = handlers
+                        .elicitation
+                        .as_ref()
+                        .filter(|h| h.supports_url_mode())
+                    else {
+                        return Err(undeclared_elicitation_error(params.as_ref()));
+                    };
                     let (request, url) = parse_elicit_url_params(params, version)?;
                     let ctx = HandlerContext {
                         url: Some(url),
@@ -582,10 +598,7 @@ async fn dispatch_server_request_inner(
                     }
                     Ok(wire)
                 }
-                Some(other) => Err(invalid_params(&format!(
-                    "this client did not declare elicitation mode {}",
-                    other.unwrap_or("<non-string>")
-                ))),
+                Some(_) => Err(undeclared_elicitation_error(params.as_ref())),
             }
         }
         request::SAMPLING_CREATE_MESSAGE => {
@@ -594,10 +607,12 @@ async fn dispatch_server_request_inner(
                 .as_ref()
                 .ok_or_else(|| not_supported(method))?;
             let raw = params.unwrap_or(Value::Null);
-            // "if this field is provided": present at all, however it parses.
-            // Parsing drops a malformed tool or `toolChoice`, which used to
-            // make `"tools": [{}]` count as no tools.
-            let provides_tools = raw.get("tools").is_some() || raw.get("toolChoice").is_some();
+            // "if this field is provided": present and non-null, however it
+            // parses. Parsing drops a malformed tool or `toolChoice`, which
+            // used to make `"tools": [{}]` count as no tools, while an
+            // explicit JSON `null` means absent (`Option::None`).
+            let provides_tools = raw.get("tools").is_some_and(|v| !v.is_null())
+                || raw.get("toolChoice").is_some_and(|v| !v.is_null());
             let mut params = neutral::CreateMessageParams::from_wire(&raw)
                 .map_err(|e| invalid_params(&e.to_string()))?;
             // "The client MUST return an error if this field is provided but
@@ -758,15 +773,39 @@ fn parse_elicit_url_params(
     Ok((request, parsed))
 }
 
+/// `INVALID_PARAMS` error for an `elicitation/create` request whose mode was
+/// not declared in `ClientCapabilities.elicitation` (including when no
+/// `ElicitationHandler` is registered at all).
+pub(crate) fn undeclared_elicitation_error(params: Option<&Value>) -> JsonRpcError {
+    match params
+        .as_ref()
+        .and_then(|p| p.get("mode"))
+        .map(|m| m.as_str())
+    {
+        None | Some(Some("form")) => invalid_params(
+            "this client did not declare elicitation mode `form` (no handler registered)",
+        ),
+        Some(Some("url")) => {
+            invalid_params("this client did not declare elicitation.url (no handler registered)")
+        }
+        Some(other) => invalid_params(&format!(
+            "this client did not declare elicitation mode {} (no handler registered)",
+            other.unwrap_or("<non-string>")
+        )),
+    }
+}
+
 /// Compile a schema a server sent: its regular expressions are held to the
 /// budget's size and backtracking limits, far below the engine's own
-/// defaults. The caller has checked the schema against the budget.
+/// defaults, and external `$ref` resolution is disabled unconditionally via
+/// `.offline()`. The caller has checked the schema against the budget.
 #[cfg(feature = "schema-validation")]
 pub(crate) fn compile_peer_schema(
     schema: &Value,
 ) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
     use turbomcp_core::budget::{MAX_PATTERN_BACKTRACK, MAX_PATTERN_BYTES, MAX_PATTERN_DFA_BYTES};
     jsonschema::options()
+        .offline()
         .with_pattern_options(
             jsonschema::PatternOptions::fancy_regex()
                 .size_limit(MAX_PATTERN_BYTES)
@@ -1583,7 +1622,113 @@ mod must_tests {
             let err = dispatch(&handlers, request::ELICITATION_CREATE, Some(params))
                 .await
                 .expect_err(why);
-            assert_eq!(err.code, -32602, "{why}");
+            assert_eq!(err.code, turbomcp_core::codes::INVALID_PARAMS, "{why}");
+        }
+    }
+
+    /// Peer schemas are compiled offline so untrusted external `$ref`s (such
+    /// as a relative `$ref` under an `https:` `$id`, a `file://` URI, or an
+    /// `https://` URL) never perform network or filesystem I/O.
+    #[test]
+    #[cfg(feature = "schema-validation")]
+    fn compile_peer_schema_rejects_external_refs_offline() {
+        let relative_under_https_id = json!({
+            "$id": "https://example.com/schemas/root.json",
+            "$ref": "address.json"
+        });
+        assert!(
+            compile_peer_schema(&relative_under_https_id).is_err(),
+            "relative $ref under https: $id must fail offline"
+        );
+
+        let file_ref = json!({ "$ref": "file:///etc/passwd" });
+        assert!(
+            compile_peer_schema(&file_ref).is_err(),
+            "file:// $ref must fail offline"
+        );
+
+        let https_ref = json!({ "$ref": "https://169.254.169.254/latest/meta-data/" });
+        assert!(
+            compile_peer_schema(&https_ref).is_err(),
+            "https:// $ref must fail offline"
+        );
+
+        // Local fragment references continue to compile offline.
+        let local_ref = json!({
+            "$defs": { "count": { "type": "integer" } },
+            "type": "object",
+            "properties": { "n": { "$ref": "#/$defs/count" } }
+        });
+        assert!(compile_peer_schema(&local_ref).is_ok());
+    }
+
+    /// Even when no `ElicitationHandler` is registered at all, receiving
+    /// `elicitation/create` on a revision supporting elicitation returns
+    /// `INVALID_PARAMS` for the undeclared mode; pre-elicitation revisions
+    /// still return `METHOD_NOT_FOUND`.
+    #[tokio::test]
+    async fn elicitation_without_handler_returns_invalid_params() {
+        let none = ClientHandlers::default();
+        for version in [
+            ProtocolVersion::V2025_06_18,
+            ProtocolVersion::V2025_11_25,
+            ProtocolVersion::V2026_07_28,
+        ] {
+            for params in [
+                json!({ "message": "?", "requestedSchema": { "type": "object", "properties": {} } }),
+                json!({ "mode": "form", "message": "?", "requestedSchema": { "type": "object", "properties": {} } }),
+                json!({ "mode": "url", "message": "Sign in", "url": "https://e.example" }),
+                json!({ "mode": "voice", "message": "?" }),
+            ] {
+                let err = crate::handler::test_support::dispatch_on(
+                    version.clone(),
+                    &none,
+                    request::ELICITATION_CREATE,
+                    Some(params.clone()),
+                )
+                .await
+                .expect_err("no elicitation mode declared");
+                assert_eq!(
+                    err.code,
+                    turbomcp_core::codes::INVALID_PARAMS,
+                    "{version}: {params}"
+                );
+            }
+        }
+        let err = crate::handler::test_support::dispatch_on(
+            ProtocolVersion::V2025_03_26,
+            &none,
+            request::ELICITATION_CREATE,
+            Some(json!({ "message": "?" })),
+        )
+        .await
+        .expect_err("2025-03-26 has no elicitation");
+        assert_eq!(err.code, turbomcp_core::codes::METHOD_NOT_FOUND);
+    }
+
+    /// Explicit JSON `null` for `tools` or `toolChoice` means absent, not
+    /// tool-enabled sampling, so a plain sampler accepts it.
+    #[tokio::test]
+    async fn sampling_explicit_null_tools_and_tool_choice_are_ignored() {
+        let plain = ClientHandlers {
+            sampling: Some(Arc::new(PlainSampler)),
+            ..ClientHandlers::default()
+        };
+        for params in [
+            json!({ "messages": [], "maxTokens": 8, "tools": null }),
+            json!({ "messages": [], "maxTokens": 8, "toolChoice": null }),
+            json!({ "messages": [], "maxTokens": 8, "tools": null, "toolChoice": null }),
+        ] {
+            assert!(
+                dispatch(
+                    &plain,
+                    request::SAMPLING_CREATE_MESSAGE,
+                    Some(params.clone())
+                )
+                .await
+                .is_ok(),
+                "explicit null should be treated as absent: {params}"
+            );
         }
     }
 }

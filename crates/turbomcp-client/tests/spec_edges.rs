@@ -210,8 +210,9 @@ async fn a_read_that_asked_for_input_is_not_cached() {
     );
 }
 
-/// SEP-2260: "Clients receiving server-to-client requests with no associated
-/// outbound request SHOULD respond with a `-32602`." The handler never runs.
+/// `2026-07-28` removed all server-to-client requests (including `ping` and
+/// `sampling/createMessage`): on stdio/WS the client refuses them with
+/// `-32601` (`METHOD_NOT_FOUND`), and the handler never runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unassociated_server_request_is_refused() {
     let sampler = CountingSampler::default();
@@ -246,7 +247,7 @@ async fn an_unassociated_server_request_is_refused() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
     assert_eq!(answer["id"], "srv-1");
-    assert_eq!(answer["error"]["code"], -32602);
+    assert_eq!(answer["error"]["code"], -32601);
     assert_eq!(runs.load(SeqCst), 0, "the sampling handler never ran");
 }
 

@@ -98,7 +98,7 @@ impl SubscriptionEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SubscriptionEnd {
-    /// The server closed it gracefully (shutting down, typically).
+    /// The server closed it gracefully (its response to `subscriptions/listen`).
     Closed,
     /// The connection went away without the server closing it. The server
     /// keeps no subscription state across connections, so re-listen on a new
@@ -106,6 +106,8 @@ pub enum SubscriptionEnd {
     Lost,
     /// This client cancelled it.
     Cancelled,
+    /// The server cancelled it explicitly via `notifications/cancelled`.
+    ServerCancelled,
 }
 
 struct Route {
@@ -213,6 +215,18 @@ impl SubscriptionRoutes {
         match self.remove(id) {
             Some(route) => {
                 let _ = route.end.send(SubscriptionEnd::Closed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The server explicitly cancelled listen request `id` via
+    /// `notifications/cancelled`. `false` if no subscription has that id.
+    pub(crate) fn cancel_from_server(&self, id: &RequestId) -> bool {
+        match self.remove(id) {
+            Some(route) => {
+                let _ = route.end.send(SubscriptionEnd::ServerCancelled);
                 true
             }
             None => false,

@@ -33,8 +33,9 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -49,7 +50,9 @@ use turbomcp_service::Transport;
 
 use crate::cache::ResponseCache;
 use crate::error::{ClientError, ClientResult};
-use crate::handler::{ClientHandlers, HandlerContext, dispatch_server_request};
+use crate::handler::{
+    ClientHandlers, HandlerContext, InboundStreamOrigin, dispatch_server_request,
+};
 use crate::input::{Answerer, InputRoutes, RouteKey};
 use crate::progress::ProgressRoutes;
 use crate::subscription::SubscriptionRoutes;
@@ -58,8 +61,185 @@ use crate::subscription::SubscriptionRoutes;
 /// with [`ClientError::Timeout`] rather than hanging forever.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The waiting side of in-flight requests: id → the oneshot its caller awaits.
-type Pending = Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, ClientError>>>>;
+/// Requests with timeouts at or above this threshold (and without progress-reset
+/// or task-augmentation) share the actor's coarse deadline sweep instead of
+/// registering a per-call timer on Tokio's timer wheel.
+const COARSE_TIMEOUT_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// Tick cadence of the actor's coarse deadline sweep while requests are in flight.
+const COARSE_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum number of ready outbound frames drained per `tokio::select!` wake
+/// in [`actor`].
+const OUTBOUND_BATCH: usize = 8;
+
+/// Boxed future returned by [`DirectRequest::try_send_direct`].
+pub type DirectRequestFuture<'a> =
+    Pin<Box<dyn Future<Output = ClientResult<(JsonRpcResponse, Extensions)>> + Send + 'a>>;
+
+/// Transport capability for executing independent JSON-RPC requests directly
+/// on the caller's task, bypassing [`Connection`]'s single actor loop (for
+/// example, concurrent Streamable HTTP `POST`s).
+///
+/// The connection actor continues driving [`Transport::recv_with`] for
+/// standalone SSE `GET` streams, notifications, and server→client requests,
+/// and [`Transport::send_with`] for notifications, replies, and any request
+/// for which [`try_send_direct`](Self::try_send_direct) returns `None`.
+pub trait DirectRequest: Send + Sync + 'static {
+    /// Whether this transport currently handles direct requests.
+    fn supports_direct_requests(&self) -> bool {
+        false
+    }
+
+    /// Execute `request` directly on the caller's task if supported, or return
+    /// `None` to route it through [`Connection`]'s actor loop.
+    ///
+    /// Returning `None` avoids boxing and preserves actor-mediated ordering
+    /// (for example, `subscriptions/listen` or requests that need actor-owned
+    /// state). Dropping the returned future must cancel the in-flight request.
+    fn try_send_direct<'a>(
+        &'a self,
+        request: &'a JsonRpcRequest,
+        facts: &'a Extensions,
+    ) -> Option<DirectRequestFuture<'a>> {
+        let _ = (request, facts);
+        None
+    }
+}
+
+/// Extension of [`Transport`] for client transports that can optionally
+/// execute concurrent requests directly on the caller's task.
+///
+/// Any [`Transport`] works with [`Connection::new`] /
+/// [`ClientBuilder::connect`](crate::ClientBuilder::connect). A transport that
+/// also implements `ClientTransport` can be connected with
+/// [`Connection::connect_direct`] or
+/// [`ClientBuilder::connect_direct`](crate::ClientBuilder::connect_direct) so
+/// concurrent request/response calls bypass the single actor task while
+/// keeping inbound SSE, notification, and server-request routing intact.
+pub trait ClientTransport: Transport {
+    /// Optional direct-request executor. Defaults to `None` (all traffic goes
+    /// through the connection actor).
+    fn direct_requester(&self) -> Option<Arc<dyn DirectRequest>> {
+        None
+    }
+}
+
+/// One in-flight request waiting in [`PendingTable`].
+struct PendingEntry {
+    reply: oneshot::Sender<Result<Value, ClientError>>,
+    /// Set when the actor's coarse 250ms sweep enforces this request's
+    /// deadline instead of a per-call `sleep_until`.
+    deadline: Option<tokio::time::Instant>,
+    /// Original timeout duration, used to restore the full timeout after an
+    /// inbound server-request pause finishes.
+    timeout: Option<Duration>,
+    /// When the current inbound-request pause began (capped at `input_timeout`).
+    paused_since: Option<tokio::time::Instant>,
+}
+
+/// The waiting side of in-flight requests, paired with a lock-free count of
+/// entries managed by the actor's coarse deadline sweep.
+#[derive(Default)]
+struct PendingTable {
+    map: Mutex<HashMap<RequestId, PendingEntry>>,
+    coarse: AtomicUsize,
+}
+
+impl PendingTable {
+    fn insert(&self, id: RequestId, entry: PendingEntry) {
+        let is_coarse = entry.deadline.is_some();
+        let replaced = self.map.lock().insert(id, entry);
+        let was_coarse = replaced.is_some_and(|old| old.deadline.is_some());
+        match (was_coarse, is_coarse) {
+            (false, true) => {
+                self.coarse.fetch_add(1, Ordering::Release);
+            }
+            (true, false) => {
+                self.coarse.fetch_sub(1, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    fn remove(&self, id: &RequestId) -> Option<PendingEntry> {
+        let removed = self.map.lock().remove(id);
+        if removed.as_ref().is_some_and(|e| e.deadline.is_some()) {
+            self.coarse.fetch_sub(1, Ordering::Release);
+        }
+        removed
+    }
+
+    fn take_all(&self) -> HashMap<RequestId, PendingEntry> {
+        let taken = std::mem::take(&mut *self.map.lock());
+        self.coarse.store(0, Ordering::Release);
+        taken
+    }
+
+    fn clear(&self) {
+        self.map.lock().clear();
+        self.coarse.store(0, Ordering::Release);
+    }
+
+    fn len(&self) -> usize {
+        self.map.lock().len()
+    }
+
+    fn has_coarse(&self) -> bool {
+        self.coarse.load(Ordering::Acquire) > 0
+    }
+
+    fn only_key(&self) -> Option<RequestId> {
+        let map = self.map.lock();
+        (map.len() == 1)
+            .then(|| map.keys().next().cloned())
+            .flatten()
+    }
+
+    /// Expire coarse-managed entries whose deadline has passed, honoring
+    /// active inbound server-request pauses (up to `input_timeout`).
+    fn sweep_expired(&self, inflight: &HashMap<RequestId, Inflight>, input_timeout: Duration) {
+        let now = tokio::time::Instant::now();
+        let unattributed = inflight.values().any(|i| i.related.is_none());
+        let mut expired_ids = Vec::new();
+        let mut expired_senders = Vec::new();
+        {
+            let mut map = self.map.lock();
+            for (id, entry) in map.iter_mut() {
+                let Some(deadline) = entry.deadline else {
+                    continue;
+                };
+                let paused =
+                    unattributed || inflight.values().any(|i| i.related.as_ref() == Some(id));
+                if paused {
+                    let since = *entry.paused_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) < input_timeout {
+                        if let Some(timeout) = entry.timeout {
+                            entry.deadline = Some(now + timeout);
+                        }
+                        continue;
+                    }
+                } else {
+                    entry.paused_since = None;
+                }
+                if now >= deadline {
+                    expired_ids.push(id.clone());
+                }
+            }
+            for id in &expired_ids {
+                if let Some(entry) = map.remove(id) {
+                    if entry.deadline.is_some() {
+                        self.coarse.fetch_sub(1, Ordering::Release);
+                    }
+                    expired_senders.push(entry.reply);
+                }
+            }
+        }
+        for sender in expired_senders {
+            let _ = sender.send(Err(ClientError::Timeout));
+        }
+    }
+}
 
 /// Where one request's answer arrives.
 type Reply = oneshot::Receiver<Result<Value, ClientError>>;
@@ -118,7 +298,10 @@ struct Inner {
     /// `outbound` full waits for room (see [`Connection::cancel_on_wire`]).
     runtime: tokio::runtime::Handle,
     /// In-flight requests awaiting a response (shared with the actor).
-    pending: Arc<Pending>,
+    pending: Arc<PendingTable>,
+    /// Optional direct-request executor bypassing the single actor loop for
+    /// concurrent request/response calls (e.g., Streamable HTTP POSTs).
+    direct: Option<Arc<dyn DirectRequest>>,
     /// Monotonic request-id source (process-local; integer ids).
     next_id: AtomicI64,
     /// How long [`Connection::request`] waits before giving up.
@@ -194,7 +377,7 @@ impl core::fmt::Debug for Connection {
         f.debug_struct("Connection")
             .field("request_timeout", &self.inner.request_timeout)
             .field("closed", &self.inner.outbound.is_closed())
-            .field("in_flight", &self.inner.pending.lock().len())
+            .field("in_flight", &self.inner.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -231,6 +414,44 @@ impl Connection {
             ClientHandlers::default(),
             None,
             None,
+            None,
+        )
+    }
+
+    /// Spawn the connection over a [`ClientTransport`], enabling its
+    /// [`DirectRequest`] fast path if provided.
+    pub fn connect_direct<T>(transport: T, request_timeout: Duration) -> Self
+    where
+        T: ClientTransport,
+    {
+        let direct = transport.direct_requester();
+        Self::connect_with_cache(
+            transport,
+            (request_timeout, DEFAULT_INPUT_TIMEOUT),
+            ClientHandlers::default(),
+            None,
+            None,
+            direct,
+        )
+    }
+
+    /// Spawn the connection over `transport` with an explicit [`DirectRequest`]
+    /// executor bypassing the actor loop for concurrent RPCs.
+    pub fn connect_with_direct<T>(
+        transport: T,
+        request_timeout: Duration,
+        direct: Arc<dyn DirectRequest>,
+    ) -> Self
+    where
+        T: Transport,
+    {
+        Self::connect_with_cache(
+            transport,
+            (request_timeout, DEFAULT_INPUT_TIMEOUT),
+            ClientHandlers::default(),
+            None,
+            None,
+            Some(direct),
         )
     }
 
@@ -243,13 +464,14 @@ impl Connection {
         handler: ClientHandlers,
         cache: Option<Arc<ResponseCache>>,
         observer: Option<Arc<dyn crate::RequestObserver>>,
+        direct: Option<Arc<dyn DirectRequest>>,
     ) -> Self
     where
         T: Transport,
     {
         // Capacity mirrors the server driver's default outbound buffer.
         let (tx, rx) = mpsc::channel::<Frame>(1024);
-        let pending: Arc<Pending> = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<PendingTable> = Arc::new(PendingTable::default());
         let weak_out = tx.downgrade();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let done = tokio_util::sync::CancellationToken::new();
@@ -289,6 +511,7 @@ impl Connection {
                 outbound: tx,
                 runtime: tokio::runtime::Handle::current(),
                 pending,
+                direct,
                 next_id: AtomicI64::new(1),
                 request_timeout,
                 input_timeout,
@@ -483,7 +706,6 @@ impl Connection {
             }
             Err(tokio::sync::TryAcquireError::Closed) => return Err(ClientError::Closed),
         };
-        let (reply_tx, reply_rx) = oneshot::channel();
         // Routed before the request goes out: its server requests may arrive
         // before anything else does.
         let _input = wait.input.clone().map(|handlers| {
@@ -491,7 +713,47 @@ impl Connection {
                 .input
                 .register(RouteKey::Request(id.clone()), handlers)
         });
-        self.inner.pending.lock().insert(id.clone(), reply_tx);
+        let is_task_augmented = task_augmented(params.as_ref());
+        let notify_on_abandon = cancellable(&method, params.as_ref());
+        let request = JsonRpcRequest::new(id.clone(), method, params);
+
+        // Direct-request fast path (e.g., concurrent Streamable HTTP POSTs):
+        // runs on the caller's task, bypassing the single actor loop while
+        // preserving admission, observer, input routes, timeouts, cancellation,
+        // and background SSE/notification handling on the actor.
+        if !is_task_augmented
+            && let Some(direct) = &self.inner.direct
+            && direct.supports_direct_requests()
+            && let Some(direct_fut) = direct.try_send_direct(&request, &facts)
+        {
+            return self
+                .await_direct_request(
+                    id,
+                    direct_fut,
+                    deadline,
+                    timeout,
+                    wait.progress,
+                    notify_on_abandon,
+                )
+                .await;
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        // Default/long timeouts (>= 1s) without progress reset or task
+        // augmentation share the actor's coarse 250ms deadline sweep,
+        // avoiding per-call Tokio timer-wheel insert/cancel contention.
+        let use_coarse = timeout.is_some_and(|t| t >= COARSE_TIMEOUT_THRESHOLD)
+            && wait.progress.is_none()
+            && !is_task_augmented;
+        self.inner.pending.insert(
+            id.clone(),
+            PendingEntry {
+                reply: reply_tx,
+                deadline: use_coarse.then_some(deadline).flatten(),
+                timeout: use_coarse.then_some(timeout).flatten(),
+                paused_since: None,
+            },
+        );
 
         // The same deadline covers admission and the response. Register cleanup
         // before the first await, including a caller dropping an unsent request.
@@ -501,14 +763,11 @@ impl Connection {
             reason: Some("the caller dropped the request"),
             notify: false,
             sent: false,
+            registered_pending: true,
             reply: Some(reply_rx),
-            task_augmented: task_augmented(params.as_ref()),
+            task_augmented: is_task_augmented,
         };
-        let notify_on_abandon = cancellable(&method, params.as_ref());
-        let frame = Frame::new(
-            JsonRpcMessage::Request(JsonRpcRequest::new(id.clone(), method, params)),
-            facts,
-        );
+        let frame = Frame::new(JsonRpcMessage::Request(request), facts);
         // Fast path: skip Tokio timer-wheel registration when the queue has room.
         let sent = match self.inner.outbound.try_send(frame) {
             Ok(()) => Ok(()),
@@ -534,19 +793,110 @@ impl Connection {
         };
         let reply_rx = abandon.reply.as_mut().expect("held until the guard drops");
         let mut ticks = wait.progress;
-        let outcome = loop {
+        let outcome = if use_coarse {
+            let outcome = reply((&mut *reply_rx).await);
+            if matches!(&outcome, Err(ClientError::Timeout)) {
+                abandon.reason = Some("the client's request timeout elapsed");
+                return outcome;
+            }
+            outcome
+        } else if deadline.is_none() && ticks.is_none() {
+            reply((&mut *reply_rx).await)
+        } else {
+            loop {
+                tokio::select! {
+                    r = &mut *reply_rx => break reply(r),
+                    () = sleep_until(deadline) => {
+                        // Only a timed-out call needs a receiver of its own.
+                        let mut inbound = self.inner.inbound.clone();
+                        if inbound.borrow().pauses(&id) {
+                            // Paused: wait for the client to finish answering this
+                            // request's questions (for so long at most), then give
+                            // the request its full timeout again.
+                            let cap = self.inner.input_timeout;
+                            tokio::select! {
+                                r = &mut *reply_rx => break reply(r),
+                                answered = tokio::time::timeout(cap, inbound.wait_for(|a| !a.pauses(&id))) => {
+                                    match answered {
+                                        Ok(Ok(_)) => {
+                                            if let Some(timeout) = timeout {
+                                                deadline = Some(tokio::time::Instant::now() + timeout);
+                                            }
+                                            continue;
+                                        }
+                                        Ok(Err(_closed)) => break Err(ClientError::Closed),
+                                        Err(_elapsed) => {}
+                                    }
+                                }
+                            }
+                        }
+                        abandon.reason = Some("the client's request timeout elapsed");
+                        return Err(ClientError::Timeout);
+                    }
+                    res = async {
+                        match ticks.as_mut() {
+                            Some(ticks) => ticks.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match res {
+                            Ok(()) => {
+                                if let Some(timeout) = timeout {
+                                    deadline = Some(tokio::time::Instant::now() + timeout);
+                                }
+                            }
+                            Err(_) => ticks = None,
+                        }
+                    }
+                }
+            }
+        };
+        // Answered: `complete_pending` already took the entry, and there is
+        // nothing for the server to stop doing.
+        abandon.reason = None;
+        outcome
+    }
+
+    async fn await_direct_request(
+        &self,
+        id: RequestId,
+        mut direct_fut: DirectRequestFuture<'_>,
+        mut deadline: Option<tokio::time::Instant>,
+        timeout: Option<Duration>,
+        mut ticks: Option<watch::Receiver<()>>,
+        notify_on_abandon: bool,
+    ) -> ClientResult<Value> {
+        if self.inner.done.is_cancelled() {
+            return Err(ClientError::Closed);
+        }
+        let mut abandon = AbandonGuard {
+            conn: self,
+            id: id.clone(),
+            reason: Some("the caller dropped the request"),
+            notify: notify_on_abandon,
+            sent: true,
+            registered_pending: false,
+            reply: None,
+            task_augmented: false,
+        };
+        let done = &self.inner.done;
+        let result = loop {
             tokio::select! {
-                r = &mut *reply_rx => break reply(r),
-                () = sleep_until(deadline) => {
-                    // Only a timed-out call needs a receiver of its own.
+                () = done.cancelled() => {
+                    abandon.reason = None;
+                    return Err(ClientError::Closed);
+                }
+                res = &mut direct_fut => break res,
+                () = sleep_until(deadline), if deadline.is_some() => {
                     let mut inbound = self.inner.inbound.clone();
                     if inbound.borrow().pauses(&id) {
-                        // Paused: wait for the client to finish answering this
-                        // request's questions (for so long at most), then give
-                        // the request its full timeout again.
                         let cap = self.inner.input_timeout;
                         tokio::select! {
-                            r = &mut *reply_rx => break reply(r),
+                            () = done.cancelled() => {
+                                abandon.reason = None;
+                                return Err(ClientError::Closed);
+                            }
+                            res = &mut direct_fut => break res,
                             answered = tokio::time::timeout(cap, inbound.wait_for(|a| !a.pauses(&id))) => {
                                 match answered {
                                     Ok(Ok(_)) => {
@@ -555,7 +905,10 @@ impl Connection {
                                         }
                                         continue;
                                     }
-                                    Ok(Err(_closed)) => break Err(ClientError::Closed),
+                                    Ok(Err(_closed)) => {
+                                        abandon.reason = None;
+                                        return Err(ClientError::Closed);
+                                    }
                                     Err(_elapsed) => {}
                                 }
                             }
@@ -569,7 +922,7 @@ impl Connection {
                         Some(ticks) => ticks.changed().await,
                         None => std::future::pending().await,
                     }
-                } => {
+                }, if ticks.is_some() => {
                     match res {
                         Ok(()) => {
                             if let Some(timeout) = timeout {
@@ -581,10 +934,23 @@ impl Connection {
                 }
             }
         };
-        // Answered: `complete_pending` already took the entry, and there is
-        // nothing for the server to stop doing.
         abandon.reason = None;
-        outcome
+        let (resp, resp_facts) = result?;
+        if !self.inner.input.is_empty()
+            && let Some(task_id) = resp
+                .result
+                .as_ref()
+                .filter(|r| r.get("content").is_none())
+                .and_then(|r| r.get("task"))
+                .and_then(|t| t.get("taskId"))
+                .and_then(Value::as_str)
+        {
+            self.inner.input.became_task(&id, task_id);
+        }
+        let failure = resp_facts
+            .get::<turbomcp_service::TransportFailure>()
+            .cloned();
+        response_to_outcome(resp, failure)
     }
 
     /// Send a fire-and-forget notification (no response is expected).
@@ -670,7 +1036,7 @@ impl Connection {
     /// Drop a pending request that will never complete (timed out, or never
     /// reached the wire).
     fn forget(&self, id: &RequestId) {
-        self.inner.pending.lock().remove(id);
+        self.inner.pending.remove(id);
     }
 
     /// Request `id` asked to run as a task and was abandoned before its
@@ -784,6 +1150,8 @@ struct AbandonGuard<'a> {
     notify: bool,
     /// Whether the request actually reached the outbound queue.
     sent: bool,
+    /// Whether an entry was inserted in `conn.inner.pending`.
+    registered_pending: bool,
     /// Where the answer arrives, held here so an abandoned task-augmented
     /// request can still learn which task to cancel.
     reply: Option<Reply>,
@@ -801,7 +1169,9 @@ impl Drop for AbandonGuard<'_> {
             self.conn.cancel_task_when_named(self.id.clone(), reply);
             return;
         }
-        self.conn.forget(&self.id);
+        if self.registered_pending {
+            self.conn.forget(&self.id);
+        }
         if self.notify {
             self.conn.cancel_on_wire(&self.id, reason);
         }
@@ -845,7 +1215,7 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 /// itself: what a frame might complete, who answers it, and how to reply.
 struct SessionState {
     /// In-flight requests awaiting a response.
-    pending: Arc<Pending>,
+    pending: Arc<PendingTable>,
     /// How this client answers server→client requests.
     handler: ClientHandlers,
     /// Where a spawned handler task writes its reply. Weak so that dropping
@@ -920,6 +1290,67 @@ type Note = (
     Option<Box<dyn crate::InboundScope>>,
 );
 
+/// Outcome of writing one outbound frame to the transport in [`actor`].
+enum SendOutcome {
+    Sent,
+    Failed(String),
+    TimedOut,
+    Shutdown,
+}
+
+/// Write one frame via `transport.send_with`, polling once via `now_or_never()`
+/// before arming a 30s Tokio timer so uncontended pipe/channel writes skip the
+/// timer wheel entirely.
+async fn send_frame_with_timeout<T: Transport>(
+    transport: &mut T,
+    msg: JsonRpcMessage,
+    facts: Extensions,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> SendOutcome {
+    use futures::FutureExt as _;
+    if shutdown.is_cancelled() {
+        return SendOutcome::Shutdown;
+    }
+    let mut fut = std::pin::pin!(transport.send_with(msg, facts));
+    if let Some(result) = fut.as_mut().now_or_never() {
+        return match result {
+            Ok(()) => SendOutcome::Sent,
+            Err(e) => SendOutcome::Failed(e.to_string()),
+        };
+    }
+    tokio::select! {
+        () = shutdown.cancelled() => SendOutcome::Shutdown,
+        result = tokio::time::timeout(Duration::from_secs(30), fut) => match result {
+            Ok(Ok(())) => SendOutcome::Sent,
+            Ok(Err(e)) => SendOutcome::Failed(e.to_string()),
+            Err(_) => SendOutcome::TimedOut,
+        },
+    }
+}
+
+/// Write an inline reply via `transport.send`, polling once via
+/// `now_or_never()` before arming a 30s Tokio timer.
+async fn send_reply_with_timeout<T: Transport>(
+    transport: &mut T,
+    reply: JsonRpcMessage,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    use futures::FutureExt as _;
+    if shutdown.is_cancelled() {
+        return false;
+    }
+    let mut fut = std::pin::pin!(transport.send(reply));
+    if let Some(result) = fut.as_mut().now_or_never() {
+        return result.is_ok();
+    }
+    tokio::select! {
+        () = shutdown.cancelled() => false,
+        result = tokio::time::timeout(Duration::from_secs(30), fut) => {
+            matches!(result, Ok(Ok(())))
+        }
+    }
+}
+
 async fn actor<T>(
     mut transport: T,
     mut outbound: mpsc::Receiver<Frame>,
@@ -945,6 +1376,9 @@ async fn actor<T>(
     // connection: the waiting callers are told this rather than `Closed`.
     let mut refused: Option<String> = None;
     let mut was_answering = false;
+    // Coarse 250ms deadline ticker, active only while coarse-managed requests
+    // are in flight so idle connections wake zero times.
+    let mut sweep: Option<tokio::time::Interval> = None;
     loop {
         // Parked task requests whose task was announced, or whose wait ran
         // out: routed now, and never parked again.
@@ -961,13 +1395,7 @@ async fn actor<T>(
             dispatch.replaying = false;
             if let Some(reply) = reply {
                 dispatch.last_written = None;
-                let sent = tokio::select! {
-                    () = shutdown.cancelled() => false,
-                    result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
-                        matches!(result, Ok(Ok(())))
-                    }
-                };
-                if !sent {
+                if !send_reply_with_timeout(&mut transport, reply, &shutdown).await {
                     failed = true;
                     break;
                 }
@@ -976,12 +1404,28 @@ async fn actor<T>(
         if failed {
             break;
         }
-        let park_deadline = dispatch
-            .parked
-            .values()
-            .flatten()
-            .map(|parked| parked.since + PARK_FOR)
-            .min();
+        let park_deadline = if dispatch.parked.is_empty() {
+            None
+        } else {
+            dispatch
+                .parked
+                .values()
+                .flatten()
+                .map(|parked| parked.since + PARK_FOR)
+                .min()
+        };
+        if state.pending.has_coarse() {
+            if sweep.is_none() {
+                let mut interval = tokio::time::interval_at(
+                    tokio::time::Instant::now() + COARSE_SWEEP_INTERVAL,
+                    COARSE_SWEEP_INTERVAL,
+                );
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                sweep = Some(interval);
+            }
+        } else {
+            sweep = None;
+        }
         // Only publish while answering server requests and once on
         // returning to idle. Ordinary request/response traffic needs no
         // watch write lock on either side of the round trip.
@@ -1002,6 +1446,15 @@ async fn actor<T>(
         }
         tokio::select! {
             () = shutdown.cancelled() => break,
+            _ = async {
+                if let Some(interval) = sweep.as_mut() {
+                    interval.tick().await;
+                }
+            }, if sweep.is_some() => {
+                state
+                    .pending
+                    .sweep_expired(&dispatch.inflight, state.input_timeout);
+            },
             () = async {
                 if let Some(deadline) = park_deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -1030,7 +1483,7 @@ async fn actor<T>(
                     dispatch.inflight.remove(&id);
                 }
             },
-            // Outbound: a frame to put on the wire.
+            // Outbound: drain up to `OUTBOUND_BATCH` ready frames to put on the wire.
             out = outbound.recv() => {
                 match out {
                     // Cancellation abandons this frame even though it has
@@ -1040,39 +1493,58 @@ async fn actor<T>(
                     // not an oversight: `close()` is documented as "cancel this
                     // connection", so it has to return promptly rather than
                     // wait out a stalled peer for the write timeout below.
-                    Some(Frame { msg, facts, sent }) => {
-                        abort_related_if_cancelled(&msg, &mut dispatch);
-                        dispatch.last_written = match &msg {
-                            JsonRpcMessage::Request(request) => Some(request.id.clone()),
-                            _ => None,
-                        };
-                        tokio::select! {
-                            () = shutdown.cancelled() => break,
-                            result = tokio::time::timeout(Duration::from_secs(30), transport.send_with(msg, facts)) => {
-                                match result {
-                                    Ok(Ok(())) => {
-                                        if let Some(sent) = sent {
-                                            sent.written(Ok(()));
-                                        }
-                                    }
-                                    Ok(Err(e)) => {
-                                        let reason = e.to_string();
-                                        tracing::debug!(error = %reason, "client transport send_with failed; closing");
-                                        if let Some(sent) = sent {
-                                            sent.written(Err(ClientError::Transport(reason.clone())));
-                                        }
-                                        refused = Some(reason);
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        tracing::debug!("client transport send_with timed out; closing");
-                                        if let Some(sent) = sent {
-                                            sent.written(Err(ClientError::Timeout));
-                                        }
-                                        break;
+                    Some(first) => {
+                        let mut frame = first;
+                        let mut batch_ended = false;
+                        for idx in 0..OUTBOUND_BATCH {
+                            let Frame { msg, facts, sent } = frame;
+                            abort_related_if_cancelled(&msg, &mut dispatch);
+                            dispatch.last_written = match &msg {
+                                JsonRpcMessage::Request(request) => Some(request.id.clone()),
+                                _ => None,
+                            };
+                            match send_frame_with_timeout(&mut transport, msg, facts, &shutdown).await {
+                                SendOutcome::Sent => {
+                                    if let Some(sent) = sent {
+                                        sent.written(Ok(()));
                                     }
                                 }
+                                SendOutcome::Failed(reason) => {
+                                    tracing::debug!(error = %reason, "client transport send_with failed; closing");
+                                    if let Some(sent) = sent {
+                                        sent.written(Err(ClientError::Transport(reason.clone())));
+                                    }
+                                    refused = Some(reason);
+                                    batch_ended = true;
+                                    break;
+                                }
+                                SendOutcome::TimedOut => {
+                                    tracing::debug!("client transport send_with timed out; closing");
+                                    if let Some(sent) = sent {
+                                        sent.written(Err(ClientError::Timeout));
+                                    }
+                                    batch_ended = true;
+                                    break;
+                                }
+                                SendOutcome::Shutdown => {
+                                    batch_ended = true;
+                                    break;
+                                }
                             }
+                            if idx + 1 == OUTBOUND_BATCH {
+                                break;
+                            }
+                            match outbound.try_recv() {
+                                Ok(next) => frame = next,
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    batch_ended = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if batch_ended {
+                            break;
                         }
                     }
                     // All Connection handles dropped — nothing more to send.
@@ -1091,11 +1563,8 @@ async fn actor<T>(
                             route_inbound(msg, failure, related.as_ref(), &state, &mut dispatch)
                         {
                             dispatch.last_written = None;
-                            tokio::select! {
-                                () = shutdown.cancelled() => break,
-                                result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
-                                    if !matches!(result, Ok(Ok(()))) { break; }
-                                }
+                            if !send_reply_with_timeout(&mut transport, reply, &shutdown).await {
+                                break;
                             }
                         }
                     }
@@ -1104,11 +1573,8 @@ async fn actor<T>(
                         Ok(bad) => {
                             if let Some(reply) = invalid_from_server(&bad, &state.pending) {
                                 dispatch.last_written = None;
-                                tokio::select! {
-                                    () = shutdown.cancelled() => break,
-                                    result = tokio::time::timeout(Duration::from_secs(30), transport.send(reply)) => {
-                                        if !matches!(result, Ok(Ok(()))) { break; }
-                                    }
+                                if !send_reply_with_timeout(&mut transport, reply, &shutdown).await {
+                                    break;
                                 }
                             }
                         }
@@ -1130,10 +1596,12 @@ async fn actor<T>(
     // this receiver open during transport.close allowed a late registration
     // to enqueue successfully after the only pending cleanup had already run.
     outbound.close();
-    let waiting = std::mem::take(&mut *state.pending.lock());
+    let waiting = state.pending.take_all();
     if let Some(reason) = refused {
         for waiter in waiting.into_values() {
-            let _ = waiter.send(Err(ClientError::Transport(reason.clone())));
+            let _ = waiter
+                .reply
+                .send(Err(ClientError::Transport(reason.clone())));
         }
     }
 
@@ -1176,11 +1644,11 @@ impl Answering {
 }
 
 /// Drops every waiting caller's sender when the actor ends.
-struct ClearOnDrop(Arc<Pending>);
+struct ClearOnDrop(Arc<PendingTable>);
 
 impl Drop for ClearOnDrop {
     fn drop(&mut self) {
-        self.0.lock().clear();
+        self.0.clear();
     }
 }
 
@@ -1507,7 +1975,7 @@ fn route_inbound(
                     // the server is tearing down, which it does by "sending
                     // `notifications/cancelled` referencing the listen
                     // request's ID". On stdio nothing else ever ends it.
-                    subscriptions.close(&id);
+                    subscriptions.cancel_from_server(&id);
                 }
             }
             // "Clients MUST ignore completion notifications for unknown or
@@ -1558,13 +2026,10 @@ fn route_inbound(
             }
             None
         }
-        // Liveness is a protocol obligation rather than an application one:
-        // "the receiver MUST respond promptly with an empty response" (ping
-        // spec), so it is answered here, inline, whether or not this client
-        // installed a handler — and without queueing behind one that is busy
-        // asking a human something, which would defeat the point of a ping.
-        // `2026-07-28` dropped `ping`; answering a server that sends it anyway
-        // costs nothing and beats claiming the method does not exist.
+        // `2026-07-28` removed `ping` and all server→client requests: on
+        // Streamable HTTP the client MUST NOT send JSON-RPC responses at all
+        // (`None`), while on stdio/WebSocket every server request (including
+        // `ping`) is rejected with `METHOD_NOT_FOUND`.
         JsonRpcMessage::Request(req)
             if dispatch.http && *negotiated.lock() == ProtocolVersion::V2026_07_28 =>
         {
@@ -1581,34 +2046,29 @@ fn route_inbound(
             tracing::warn!(id = ?req.id, method = %req.method, "server reused the id of a request still in flight; ignored");
             None
         }
-        JsonRpcMessage::Request(req) if req.method == request::PING => answered(
-            state.receive(Some(&req.id), &req.method, req.params.as_ref()),
-            JsonRpcResponse::success(req.id, serde_json::json!({})),
-        ),
-        // `2026-07-28` carries sampling, elicitation and roots inside the
-        // call that needs them (`InputRequiredResult`); "the server MUST NOT
-        // write JSON-RPC requests" to stdio, and a request arriving outside
-        // any call is one this client won't act on: running it would let a
-        // server start model calls or prompt the user unasked. SEP-2260:
-        // "Clients receiving server-to-client requests with no associated
-        // outbound request SHOULD respond with a `-32602`."
         JsonRpcMessage::Request(req) if *negotiated.lock() == ProtocolVersion::V2026_07_28 => {
-            tracing::debug!(method = %req.method, "unassociated server request on 2026-07-28; refused");
+            tracing::debug!(method = %req.method, "server request on 2026-07-28; refused");
             answered(
                 state.receive(Some(&req.id), &req.method, req.params.as_ref()),
                 JsonRpcResponse::error(
                     req.id,
                     JsonRpcError {
-                        code: turbomcp_core::codes::INVALID_PARAMS,
-                        message: format!(
-                            "`{}` is not associated with any request from this client",
-                            req.method
-                        ),
+                        code: turbomcp_core::codes::METHOD_NOT_FOUND,
+                        message: format!("method `{}` is not supported on 2026-07-28", req.method),
                         data: None,
                     },
                 ),
             )
         }
+        // Liveness is a protocol obligation on stateful revisions: "the
+        // receiver MUST respond promptly with an empty response" (ping spec),
+        // so it is answered here, inline, whether or not this client installed
+        // a handler — and without queueing behind one that is busy asking a
+        // human something, which would defeat the point of a ping.
+        JsonRpcMessage::Request(req) if req.method == request::PING => answered(
+            state.receive(Some(&req.id), &req.method, req.params.as_ref()),
+            JsonRpcResponse::success(req.id, serde_json::json!({})),
+        ),
         JsonRpcMessage::Request(req) if dispatch.held() >= MAX_INBOUND_REQUESTS => {
             tracing::warn!(method = %req.method, "too many server requests in flight; refusing one");
             answered(
@@ -1642,12 +2102,7 @@ fn route_inbound(
             let scope = state.receive(Some(&req.id), &req.method, req.params.as_ref());
             // SEP-2260: a request that belongs to a call made with its own
             // handlers goes to them (see `crate::input`).
-            let only_pending = {
-                let pending = pending.lock();
-                (pending.len() == 1)
-                    .then(|| pending.keys().next().cloned())
-                    .flatten()
-            };
+            let only_pending = pending.only_key();
             // The task a `2025-11-25` task's request names says whose it is
             // where no stream does (stdio, WebSocket).
             let task = req
@@ -1713,9 +2168,16 @@ fn route_inbound(
                         .and_then(|m| m.get(turbomcp_core::meta::keys::RELATED_TASK))
                         .cloned();
                     let cancel = dispatch.cancel_root.child_token();
+                    let origin = match related {
+                        Some(outbound_id) => {
+                            InboundStreamOrigin::OutboundRequest(outbound_id.clone())
+                        }
+                        None => InboundStreamOrigin::Unassociated,
+                    };
                     let ctx =
                         HandlerContext::new(version.clone(), req.params.as_ref(), cancel.clone())
-                            .with_request_id(req.id.clone());
+                            .with_request_id(req.id.clone())
+                            .with_origin(origin);
                     let input_timeout = *input_timeout;
                     let span = scope
                         .as_ref()
@@ -1790,19 +2252,23 @@ fn route_inbound(
                     None
                 }
                 // No handler configured: refuse politely rather than hang the server.
+                // For `elicitation/create` on revisions supporting elicitation,
+                // the spec prescribes `INVALID_PARAMS` for any undeclared mode
+                // even when no elicitation capability was declared at all.
                 true => {
                     tracing::debug!(method = %req.method, "server→client request with no handler");
-                    answered(
-                        scope,
-                        JsonRpcResponse::error(
-                            req.id,
-                            JsonRpcError {
-                                code: turbomcp_core::codes::METHOD_NOT_FOUND,
-                                message: format!("method not found: {}", req.method),
-                                data: None,
-                            },
-                        ),
-                    )
+                    let err = if req.method == request::ELICITATION_CREATE
+                        && negotiated.lock().supports_elicitation()
+                    {
+                        crate::handler::undeclared_elicitation_error(req.params.as_ref())
+                    } else {
+                        JsonRpcError {
+                            code: turbomcp_core::codes::METHOD_NOT_FOUND,
+                            message: format!("method not found: {}", req.method),
+                            data: None,
+                        }
+                    };
+                    answered(scope, JsonRpcResponse::error(req.id, err))
                 }
             }
         }
@@ -1820,10 +2286,27 @@ fn acknowledged_subscription_id(params: Option<&Value>) -> Option<RequestId> {
 }
 
 /// Complete a waiting request with a successful value, if one is waiting.
-fn complete_pending_ok(id: &RequestId, value: Value, pending: &Arc<Pending>) {
-    let waiter = pending.lock().remove(id);
+fn complete_pending_ok(id: &RequestId, value: Value, pending: &Arc<PendingTable>) {
+    let waiter = pending.remove(id);
     if let Some(waiter) = waiter {
-        let _ = waiter.send(Ok(value));
+        let _ = waiter.reply.send(Ok(value));
+    }
+}
+
+/// Convert a JSON-RPC response plus any local [`TransportFailure`] into the
+/// caller's [`ClientResult`].
+fn response_to_outcome(
+    resp: JsonRpcResponse,
+    failure: Option<turbomcp_service::TransportFailure>,
+) -> ClientResult<Value> {
+    match (failure, resp.error) {
+        (Some(turbomcp_service::TransportFailure::StreamLost), _) => Err(ClientError::StreamLost),
+        (Some(turbomcp_service::TransportFailure::Http(err)), _) => {
+            Err(ClientError::Http(Box::new(err)))
+        }
+        (Some(other), _) => Err(ClientError::Protocol(other.to_string())),
+        (None, Some(err)) => Err(ClientError::Rpc(err)),
+        (None, None) => Ok(resp.result.unwrap_or(Value::Null)),
     }
 }
 
@@ -1838,13 +2321,13 @@ fn complete_pending_ok(id: &RequestId, value: Value, pending: &Arc<Pending>) {
 /// - Anything else (a banner line, an unreadable id) is skipped. Answering
 ///   stray stdout noise with error frames would only give the server
 ///   something to choke on.
-fn invalid_from_server(bad: &InvalidFrame, pending: &Arc<Pending>) -> Option<JsonRpcMessage> {
+fn invalid_from_server(bad: &InvalidFrame, pending: &Arc<PendingTable>) -> Option<JsonRpcMessage> {
     tracing::warn!(error = %bad, "invalid frame from server; skipping it");
     let id = bad.id.as_ref()?;
     if bad.is_response {
-        let waiter = pending.lock().remove(id);
+        let waiter = pending.remove(id);
         if let Some(waiter) = waiter {
-            let _ = waiter.send(Err(ClientError::Decode(format!(
+            let _ = waiter.reply.send(Err(ClientError::Decode(format!(
                 "the server's response was not a valid JSON-RPC message: {bad}"
             ))));
         }
@@ -1857,14 +2340,14 @@ fn invalid_from_server(bad: &InvalidFrame, pending: &Arc<Pending>) -> Option<Jso
 /// `last_written` is the request the last frame written was, if it was one.
 fn complete_pending(
     resp: JsonRpcResponse,
-    pending: &Arc<Pending>,
+    pending: &Arc<PendingTable>,
     subscriptions: &SubscriptionRoutes,
     failure: Option<turbomcp_service::TransportFailure>,
     last_written: Option<&RequestId>,
 ) {
     let waiter = {
-        let mut pending = pending.lock();
-        match &resp.id {
+        let mut map = pending.map.lock();
+        let removed = match &resp.id {
             // An error with no id: the server couldn't read a frame of ours
             // well enough to find one. With a single request outstanding,
             // and that request the last frame written, it is that one's;
@@ -1874,10 +2357,10 @@ fn complete_pending(
             // it may be about that frame instead, and with several requests
             // outstanding it names none of them.
             None if resp.error.is_some()
-                && pending.len() == 1
-                && last_written.is_some_and(|id| pending.contains_key(id)) =>
+                && map.len() == 1
+                && last_written.is_some_and(|id| map.contains_key(id)) =>
             {
-                last_written.and_then(|id| pending.remove(id))
+                last_written.and_then(|id| map.remove(id))
             }
             None => {
                 tracing::warn!(error = ?resp.error, "server answered an unreadable frame");
@@ -1887,18 +2370,22 @@ fn complete_pending(
             // echoed as `"1"`), which the base protocol forbids but some
             // peers do. A tolerated id can't name some other request: ours
             // are all integers.
-            Some(id) => pending.remove(id).or_else(|| {
+            Some(id) => map.remove(id).or_else(|| {
                 let coerced = match id {
                     RequestId::String(s) => s.parse::<i64>().ok().map(RequestId::Number),
                     RequestId::Number(n) => Some(RequestId::String(n.to_string())),
                 };
-                coerced.and_then(|id| pending.remove(&id))
+                coerced.and_then(|id| map.remove(&id))
             }),
+        };
+        if removed.as_ref().is_some_and(|e| e.deadline.is_some()) {
+            pending.coarse.fetch_sub(1, Ordering::Release);
         }
+        removed
     };
     let Some(id) = &resp.id else {
         if let (Some(waiter), Some(error)) = (waiter, resp.error) {
-            let _ = waiter.send(Err(ClientError::Rpc(error)));
+            let _ = waiter.reply.send(Err(ClientError::Rpc(error)));
         }
         return;
     };
@@ -1916,17 +2403,9 @@ fn complete_pending(
         }
         return;
     };
-    let outcome = match (failure, resp.error) {
-        (Some(turbomcp_service::TransportFailure::StreamLost), _) => Err(ClientError::StreamLost),
-        (Some(turbomcp_service::TransportFailure::Http(err)), _) => {
-            Err(ClientError::Http(Box::new(err)))
-        }
-        (Some(other), _) => Err(ClientError::Protocol(other.to_string())),
-        (None, Some(err)) => Err(ClientError::Rpc(err)),
-        (None, None) => Ok(resp.result.unwrap_or(Value::Null)),
-    };
+    let outcome = response_to_outcome(resp, failure);
     // The caller may have timed out and dropped the receiver — that's fine.
-    let _ = waiter.send(outcome);
+    let _ = waiter.reply.send(outcome);
 }
 
 #[cfg(test)]
@@ -1934,10 +2413,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn waiting(id: i64) -> (Arc<Pending>, oneshot::Receiver<Result<Value, ClientError>>) {
-        let pending: Arc<Pending> = Arc::default();
+    fn entry(tx: oneshot::Sender<Result<Value, ClientError>>) -> PendingEntry {
+        PendingEntry {
+            reply: tx,
+            deadline: None,
+            timeout: None,
+            paused_since: None,
+        }
+    }
+
+    fn waiting(
+        id: i64,
+    ) -> (
+        Arc<PendingTable>,
+        oneshot::Receiver<Result<Value, ClientError>>,
+    ) {
+        let pending: Arc<PendingTable> = Arc::default();
         let (tx, rx) = oneshot::channel();
-        pending.lock().insert(RequestId::Number(id), tx);
+        pending.insert(RequestId::Number(id), entry(tx));
         (pending, rx)
     }
 
@@ -1995,7 +2488,7 @@ mod tests {
 
         let (pending, mut first) = waiting(1);
         let (tx, mut second) = oneshot::channel();
-        pending.lock().insert(RequestId::Number(2), tx);
+        pending.insert(RequestId::Number(2), entry(tx));
         complete_pending(
             JsonRpcResponse::error_without_id(error()),
             &pending,
@@ -2004,7 +2497,7 @@ mod tests {
             Some(&RequestId::Number(2)),
         );
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
-        assert_eq!(pending.lock().len(), 2);
+        assert_eq!(pending.len(), 2);
     }
 
     /// The two carve-outs are MUST NOTs, and neither is reachable from an
@@ -2034,6 +2527,7 @@ mod tests {
             client,
             (Duration::from_secs(30), Duration::from_secs(30)),
             ClientHandlers::default(),
+            None,
             None,
             None,
         );
@@ -2110,22 +2604,24 @@ mod tests {
             ClientHandlers::default(),
             None,
             None,
+            None,
         );
         let id = RequestId::Number(42);
         let (tx, rx) = oneshot::channel();
-        conn.inner.pending.lock().insert(id.clone(), tx);
+        conn.inner.pending.insert(id.clone(), entry(tx));
         let guard = AbandonGuard {
             conn: &conn,
             id: id.clone(),
             reason: Some("abandoned before send"),
             notify: false,
             sent: false,
+            registered_pending: true,
             reply: Some(rx),
             task_augmented: true,
         };
         drop(guard);
         assert!(
-            !conn.inner.pending.lock().contains_key(&id),
+            !conn.inner.pending.map.lock().contains_key(&id),
             "unsent task-augmented request must be removed from pending synchronously"
         );
     }
@@ -2144,5 +2640,220 @@ mod tests {
             None,
         ));
         assert!(dispatch.has_inbound_id(&id));
+    }
+
+    /// On `2026-07-28`, ALL server-to-client requests (including `ping`) are
+    /// rejected with `METHOD_NOT_FOUND` on stdio/WS and silently dropped
+    /// (`None`) on Streamable HTTP.
+    #[test]
+    fn route_inbound_rejects_all_server_requests_including_ping_on_2026_07_28() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (inbound_tx, _inbound_rx) = watch::channel(Answering::default());
+        let state = SessionState {
+            pending: Arc::default(),
+            handler: ClientHandlers::default(),
+            weak_out: tx.downgrade(),
+            cache: None,
+            negotiated: Arc::new(Mutex::new(ProtocolVersion::V2026_07_28)),
+            progress: Arc::default(),
+            subscriptions: Arc::default(),
+            inbound: inbound_tx,
+            input: Arc::default(),
+            tools_generation: Arc::default(),
+            input_timeout: DEFAULT_INPUT_TIMEOUT,
+            observer: None,
+            network: None,
+            settled: Arc::new(AtomicBool::new(true)),
+        };
+
+        // Non-HTTP (stdio/WS): every server request including `ping` gets METHOD_NOT_FOUND.
+        let mut stdio_dispatch = Dispatch::new(
+            &ClientHandlers::default(),
+            false,
+            turbomcp_core::CancellationToken::new(),
+        );
+        for method in [
+            request::PING,
+            request::ROOTS_LIST,
+            request::SAMPLING_CREATE_MESSAGE,
+            request::ELICITATION_CREATE,
+        ] {
+            let reply = route_inbound(
+                JsonRpcMessage::Request(JsonRpcRequest::new(1, method, None)),
+                None,
+                None,
+                &state,
+                &mut stdio_dispatch,
+            );
+            let Some(JsonRpcMessage::Response(resp)) = reply else {
+                panic!("expected error response for {method}");
+            };
+            let err = resp.error.expect("error body");
+            assert_eq!(err.code, turbomcp_core::codes::METHOD_NOT_FOUND, "{method}");
+        }
+
+        // Streamable HTTP on 2026-07-28: client MUST NOT send JSON-RPC responses (`None`).
+        let mut http_dispatch = Dispatch::new(
+            &ClientHandlers::default(),
+            true,
+            turbomcp_core::CancellationToken::new(),
+        );
+        for method in [request::PING, request::ELICITATION_CREATE] {
+            let reply = route_inbound(
+                JsonRpcMessage::Request(JsonRpcRequest::new(1, method, None)),
+                None,
+                None,
+                &state,
+                &mut http_dispatch,
+            );
+            assert!(reply.is_none(), "HTTP 2026-07-28 must drop {method}");
+        }
+    }
+
+    /// Coarse actor-driven deadline sweep expires a >=1s request cleanly and
+    /// emits `notifications/cancelled` on the wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn coarse_deadline_sweep_times_out_and_cancels_on_wire() {
+        let (mut server, client) = turbomcp_service::memory::pair();
+        let conn = Connection::with_timeout(client, Duration::from_secs(1));
+        let started = Instant::now();
+        let err = conn
+            .request("tools/list", None)
+            .await
+            .expect_err("silent server must time out");
+        assert!(matches!(err, ClientError::Timeout), "{err:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(950) && elapsed < Duration::from_secs(2),
+            "coarse timeout elapsed {elapsed:?}"
+        );
+
+        let first = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let JsonRpcMessage::Request(req) = first else {
+            panic!("expected request first, got {first:?}");
+        };
+        let second = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let JsonRpcMessage::Notification(note) = second else {
+            panic!("expected cancellation notification, got {second:?}");
+        };
+        assert_eq!(note.method, notification::CANCELLED);
+        assert_eq!(
+            note.params.as_ref().and_then(|p| p.get("requestId")),
+            Some(&json!(req.id))
+        );
+    }
+
+    /// The `ClientTransport` / `DirectRequest` seam executes concurrent
+    /// requests directly on caller tasks while falling back to the actor when
+    /// `try_send_direct` returns `None`, preserving actor notifications and
+    /// `TransportFailure` mapping.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_request_seam_runs_concurrently_and_falls_back_to_actor() {
+        struct MockDirect {
+            barrier: Arc<tokio::sync::Barrier>,
+            direct_calls: Arc<AtomicUsize>,
+        }
+
+        impl DirectRequest for MockDirect {
+            fn supports_direct_requests(&self) -> bool {
+                true
+            }
+
+            fn try_send_direct<'a>(
+                &'a self,
+                request: &'a JsonRpcRequest,
+                _facts: &'a Extensions,
+            ) -> Option<DirectRequestFuture<'a>> {
+                if request.method == "direct/barrier" {
+                    let id = request.id.clone();
+                    let barrier = Arc::clone(&self.barrier);
+                    let calls = Arc::clone(&self.direct_calls);
+                    return Some(Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        barrier.wait().await;
+                        Ok((
+                            JsonRpcResponse::success(id, json!({ "direct": true })),
+                            Extensions::new(),
+                        ))
+                    }));
+                }
+                if request.method == "direct/http503" {
+                    let id = request.id.clone();
+                    return Some(Box::pin(async move {
+                        let mut facts = Extensions::new();
+                        facts.insert(turbomcp_service::TransportFailure::Http(
+                            turbomcp_service::HttpFailure::new(503, "unavailable"),
+                        ));
+                        Ok((
+                            JsonRpcResponse::error(
+                                id,
+                                JsonRpcError {
+                                    code: turbomcp_core::codes::INTERNAL_ERROR,
+                                    message: "unavailable".into(),
+                                    data: None,
+                                },
+                            ),
+                            facts,
+                        ))
+                    }));
+                }
+                None
+            }
+        }
+
+        let (mut server, client) = turbomcp_service::memory::pair();
+        let direct = Arc::new(MockDirect {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            direct_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let conn = Connection::connect_with_direct(
+            client,
+            Duration::from_secs(5),
+            Arc::clone(&direct) as Arc<dyn DirectRequest>,
+        );
+
+        // Two concurrent direct calls synchronize on a 2-party barrier —
+        // proves they execute concurrently on caller tasks without actor serialization.
+        let (a, b) = tokio::join!(
+            conn.request("direct/barrier", None),
+            conn.request("direct/barrier", None),
+        );
+        assert_eq!(a.unwrap(), json!({ "direct": true }));
+        assert_eq!(b.unwrap(), json!({ "direct": true }));
+        assert_eq!(direct.direct_calls.load(Ordering::SeqCst), 2);
+
+        // TransportFailure attached to a direct response surfaces cleanly.
+        let err = conn.request("direct/http503", None).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Http(ref f) if f.status == 503),
+            "{err:?}"
+        );
+
+        // Returning `None` from `try_send_direct` falls back cleanly to the actor.
+        let server_task = tokio::spawn(async move {
+            let msg = server.recv().await.unwrap().unwrap();
+            let JsonRpcMessage::Request(req) = msg else {
+                panic!("expected fallback request");
+            };
+            assert_eq!(req.method, "actor/fallback");
+            server
+                .send(JsonRpcMessage::Response(JsonRpcResponse::success(
+                    req.id,
+                    json!({ "via": "actor" }),
+                )))
+                .await
+                .unwrap();
+        });
+        let fallback = conn.request("actor/fallback", None).await.unwrap();
+        assert_eq!(fallback, json!({ "via": "actor" }));
+        server_task.await.unwrap();
     }
 }

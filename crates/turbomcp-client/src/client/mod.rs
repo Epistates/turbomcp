@@ -19,8 +19,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
-
-use parking_lot::Mutex;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -134,13 +132,14 @@ mod requests;
 mod tasks;
 
 pub use builder::{ClientBuilder, ConnectMode};
-use catalog::{Prepared, ToolCatalog, ToolFacts};
+use catalog::{CatalogState, Prepared, ToolCallSnapshot, ToolFacts};
 pub use raw::RawRequest;
 pub use requests::{
     CallToolAsRequest, CallToolRequest, CompleteRequest, GetPromptRequest, ListPromptsRequest,
     ListResourceTemplatesRequest, ListResourcesRequest, ListToolsRequest, ReadResourceRequest,
 };
 use tasks::{created_task, list_params};
+pub(crate) use tasks::{value_as_i64, value_as_u64};
 
 /// A connected, version-negotiated MCP client.
 ///
@@ -157,12 +156,14 @@ pub struct Client {
     capabilities: neutral::ServerCapabilities,
     instructions: Option<String>,
     request_meta: Map<String, Value>,
+    /// Pre-built `Value::Object(request_meta)` for fast-path `_meta` stamping.
+    request_meta_value: Value,
     wire_facts: Extensions,
     handler: ClientHandlers,
     /// Tool name → what `list_tools` last said about it: the `x-mcp-header`
     /// mirrors, its `taskSupport`, and its compiled `outputSchema`. Consulted
     /// on every `call_tool`.
-    tools: Arc<Mutex<ToolCatalog>>,
+    tools: Arc<CatalogState>,
     /// Held while the client lists tools on its own, so callers that need
     /// the catalog at once share one listing.
     relisting: Arc<tokio::sync::Mutex<()>>,
@@ -317,9 +318,8 @@ impl Client {
         )?;
         // Routed through `versioned_request` so the HTTP transport can stamp
         // the required `MCP-Protocol-Version` header on the POST.
-        self.versioned_request(request::PING, Map::new())
-            .await
-            .map(|_| ())
+        let v = self.versioned_request(request::PING, Map::new()).await?;
+        self.expect_empty_result(request::PING, v)
     }
 
     /// Issue a raw request for `method` with `params`, stamped with the
@@ -403,12 +403,16 @@ impl Client {
         discriminator: Option<&str>,
         per: Option<&Prepared>,
     ) -> ClientResult<Value> {
-        if let Some(cache) = &self.cache
+        let bypass_cache = per.is_some_and(|p| p.custom_meta);
+        if !bypass_cache
+            && let Some(cache) = &self.cache
             && let Some(hit) = cache.get(method, discriminator)
         {
             return Ok(hit);
         }
-        let requested = self.cache.as_ref().map(|cache| cache.requesting(method));
+        let requested = (!bypass_cache)
+            .then(|| self.cache.as_ref().map(|cache| cache.requesting(method)))
+            .flatten();
         let wait = match per {
             Some(per) => {
                 per.stamp(&mut params);
@@ -430,6 +434,14 @@ impl Client {
                     && method != request::RESOURCES_READ
                 {
                     cache.forget(method);
+                }
+                if !bypass_cache
+                    && is_stale_fallback_error(&e)
+                    && let Some(cache) = &self.cache
+                    && let Some(stale) = cache.get_stale(method, discriminator)
+                {
+                    tracing::debug!(method, error = %e, "serving stale cached response after transient failure");
+                    return Ok(stale);
                 }
                 return Err(e);
             }
@@ -526,7 +538,7 @@ impl Client {
         // schema compilation never blocks concurrent tool calls.
         let reset = cursor.is_none();
         let prev_snapshot: HashMap<String, ToolFacts> = {
-            let catalog = self.tools.lock();
+            let catalog = self.tools.read();
             if reset || catalog.generation != generation {
                 catalog.facts.clone()
             } else {
@@ -535,25 +547,26 @@ impl Client {
         };
         let (learned, rejected) =
             self.learn_tools(std::mem::take(&mut result.tools), &prev_snapshot);
-        let mut catalog = self.tools.lock();
-        if reset || catalog.generation != generation {
-            catalog.previous = std::mem::take(&mut catalog.facts);
-        }
-        catalog.generation = generation;
-        catalog.epoch += 1;
-        // A first page with no next one is the whole catalog; a first page
-        // with more after it leaves the facts partial until the caller (who
-        // is paging by hand) says otherwise.
-        if reset {
-            catalog.listed = result.next_cursor.is_none().then_some(generation);
-        }
-        for name in rejected {
-            catalog.facts.remove(&name);
-        }
-        for (tool, facts) in learned {
-            catalog.facts.insert(tool.name.clone(), facts);
-            result.tools.push(tool);
-        }
+        self.tools.write_with(|catalog| {
+            if reset || catalog.generation != generation {
+                catalog.previous = std::mem::take(&mut catalog.facts);
+            }
+            catalog.generation = generation;
+            catalog.epoch += 1;
+            // A first page with no next one is the whole catalog; a first page
+            // with more after it leaves the facts partial until the caller (who
+            // is paging by hand) says otherwise.
+            if reset {
+                catalog.listed = result.next_cursor.is_none().then_some(generation);
+            }
+            for name in rejected {
+                catalog.facts.remove(&name);
+            }
+            for (tool, facts) in learned {
+                catalog.facts.insert(tool.name.clone(), facts);
+                result.tools.push(tool);
+            }
+        });
         Ok(result)
     }
 
@@ -627,7 +640,7 @@ impl Client {
     pub async fn list_all_tools(&self) -> ClientResult<Vec<neutral::Tool>> {
         self.require_server_capability("tools", request::TOOLS_LIST)?;
         let generation = self.conn.tools_generation();
-        let prev_snapshot: HashMap<String, ToolFacts> = self.tools.lock().facts.clone();
+        let prev_snapshot: HashMap<String, ToolFacts> = self.tools.read().facts.clone();
         let pairs = self
             .collect_pages(request::TOOLS_LIST, |cursor| {
                 let prev_snapshot = &prev_snapshot;
@@ -644,14 +657,15 @@ impl Client {
             staged.insert(tool.name.clone(), facts);
             tools.push(tool);
         }
-        // Swap the complete catalog atomically under one lock acquisition
+        // Swap the complete catalog atomically under one write-lock acquisition
         // so concurrent callers never observe a half-populated catalog.
-        let mut catalog = self.tools.lock();
-        catalog.previous = std::mem::replace(&mut catalog.facts, staged);
-        catalog.generation = generation;
-        catalog.listed = Some(generation);
-        catalog.failed = None;
-        catalog.epoch += 1;
+        self.tools.write_with(|catalog| {
+            catalog.previous = std::mem::replace(&mut catalog.facts, staged);
+            catalog.generation = generation;
+            catalog.listed = Some(generation);
+            catalog.failed = None;
+            catalog.epoch += 1;
+        });
         Ok(tools)
     }
 
@@ -767,7 +781,7 @@ impl Client {
         let arguments = tool_arguments(arguments)?;
         self.run(options, async {
             let task = Some(options.task.flatten());
-            let v = self
+            let (v, snap) = self
                 .call_tool_answer(&name, arguments, options, task)
                 .await?;
             match created_task(&v) {
@@ -777,7 +791,7 @@ impl Client {
                     Some(name.clone()),
                 )))),
                 None => Ok(Detached::Done(
-                    self.settle_tool_call(&name, v, options.input.as_ref())
+                    self.settle_tool_call(&name, v, options.input.as_ref(), Some(&snap))
                         .await?,
                 )),
             }
@@ -800,10 +814,11 @@ impl Client {
         arguments: Map<String, Value>,
         options: &CallOptions,
     ) -> ClientResult<neutral::CallToolResult> {
-        let v = self
+        let (v, snap) = self
             .call_tool_answer(name, arguments, options, options.task)
             .await?;
-        self.settle_tool_call(name, v, options.input.as_ref()).await
+        self.settle_tool_call(name, v, options.input.as_ref(), Some(&snap))
+            .await
     }
 
     /// Send a `tools/call` and return its first answer: a result, or a task
@@ -815,41 +830,39 @@ impl Client {
         arguments: Map<String, Value>,
         options: &CallOptions,
         task: Option<Option<i64>>,
-    ) -> ClientResult<Value> {
+    ) -> ClientResult<(Value, ToolCallSnapshot)> {
         self.require_server_capability("tools", request::TOOLS_CALL)?;
         self.refresh_stale_tools().await;
         let per = self.prepare(options)?;
-        let task = task.map(|ttl| match ttl {
+        let task_req = task.map(|ttl| match ttl {
             Some(ttl) => json!({ "ttl": ttl }),
             None => json!({}),
         });
-        let task = self.task_augmentation(name, task.as_ref()).await?;
-        let build = |client: &Self, arguments: Map<String, Value>| {
-            let (mut params, facts, epoch) = client.tool_call_params(name, arguments);
+        // Gather mirrors, epoch, taskSupport, and output validator in one
+        // shared read lock (zero locks when the catalog is empty).
+        let snap = self.tool_call_snapshot(name, &arguments);
+        let task = self
+            .task_augmentation(name, task_req.as_ref(), snap.task_support)
+            .await?;
+        let epoch = snap.epoch;
+        let build_from = |mirrors: BTreeMap<String, String>, arguments: Map<String, Value>| {
+            let mut params = Map::new();
+            params.insert("name".into(), Value::String(name.to_owned()));
+            params.insert("arguments".into(), Value::Object(arguments));
+            let mut facts = Extensions::new();
+            if !mirrors.is_empty() {
+                facts.insert(ParamHeaders(mirrors));
+            }
             if let Some(task) = &task {
                 params.insert("task".into(), task.clone());
             }
-            (params, facts, epoch)
+            (params, facts)
         };
-        let (params, facts, epoch) = build(self, arguments);
+        let (params, facts) = build_from(snap.mirrors.clone(), arguments);
         let v = match self
             .mrtr_rounds_with_recovery(request::TOOLS_CALL, params, facts, &per)
             .await
         {
-            // HeaderMismatch: our mirror headers may be built from a stale
-            // schema. Per the transports spec, refresh `tools/list` (which
-            // rebuilds the header cache) and retry once. Calls that hit it
-            // together share the refresh, and one that finds the catalog
-            // already learned again since it was sent just retries. A failed
-            // refresh is logged, and the retry's own answer is what the
-            // caller sees. Re-issuing is safe
-            // only because a mismatch is refused before the tool runs — which
-            // is why this is keyed to the one spec-allocated code, on the one
-            // revision that has mirror headers. `-32001` (the RC's number) is
-            // implementation-defined: FastMCP answers "Not found" with it, and
-            // treating that as a header problem ran the tool a second time.
-            // Recover `arguments` from the single copy `mrtr_rounds` kept on
-            // `2026-07-28` so normal calls never clone `arguments` twice.
             Err(err) => {
                 let (e, original) = *err;
                 if self.version == ProtocolVersion::V2026_07_28
@@ -864,7 +877,8 @@ impl Client {
                         "HeaderMismatch; refreshing tools/list and retrying once"
                     );
                     self.relist_tools(|catalog, _| catalog.epoch == epoch).await;
-                    let (params, facts, _) = build(self, arguments);
+                    let (mirrors, _) = self.tool_header_mirrors_and_epoch(name, &arguments);
+                    let (params, facts) = build_from(mirrors, arguments);
                     self.mrtr_request_with(request::TOOLS_CALL, params, facts, &per)
                         .await?
                 } else {
@@ -873,7 +887,7 @@ impl Client {
             }
             Ok((v, _)) => v,
         };
-        Ok(v)
+        Ok((v, snap))
     }
 
     /// The `task` field this call carries, if any (`2025-11-25` §Tool-Level
@@ -891,13 +905,13 @@ impl Client {
         &self,
         name: &str,
         requested: Option<&Value>,
+        prefetched: Option<Option<neutral::TaskSupport>>,
     ) -> ClientResult<Option<Value>> {
         if self.version != ProtocolVersion::V2025_11_25
             || !self.server_supports("tasks.requests.tools.call")
         {
             return Ok(None);
         }
-        let known = |client: &Self| client.tool_task_support(name);
         // Whether this tool takes a task is only knowable from its
         // definition. Learn it once rather than guess: guessing wrong either
         // way is a `-32601` for a tool the server lists.
@@ -905,7 +919,7 @@ impl Client {
         // learned by listing again: that cost a full listing on every call.
         // A listing that fails leaves the support unknown, and the call goes
         // out plain rather than failing over a catalog it didn't ask for.
-        let support = match known(self) {
+        let support = match prefetched {
             Some(support) => support,
             None if self.listed_completely() => None,
             None => {
@@ -913,7 +927,7 @@ impl Client {
                     catalog.listed != Some(generation) && catalog.failed != Some(generation)
                 })
                 .await;
-                known(self).flatten()
+                self.tool_task_support(name).flatten()
             }
         };
         Ok(match support {
@@ -935,6 +949,7 @@ impl Client {
         name: &str,
         mut v: Value,
         input: Option<&ClientHandlers>,
+        snapshot: Option<&ToolCallSnapshot>,
     ) -> ClientResult<neutral::CallToolResult> {
         // Draft: a server MAY answer with a task handle instead of the result
         // (`resultType: "task"`, SEP-2663 — only ever sent to clients that
@@ -954,7 +969,7 @@ impl Client {
             v = self.drive_legacy_task(handle.clone(), true, input).await?;
         }
         let result = self.decode_tool_result(v)?;
-        self.check_output(name, &result).await?;
+        self.check_output(name, &result, snapshot).await?;
         Ok(result)
     }
 
@@ -993,7 +1008,7 @@ impl Client {
         };
         let result = self.decode_tool_result(v)?;
         if let Some(tool) = tool {
-            self.check_output(tool, &result).await?;
+            self.check_output(tool, &result, None).await?;
         }
         Ok(result)
     }
@@ -1014,10 +1029,15 @@ impl Client {
     /// the server lists now. The tool is not called again: the result is in
     /// hand. A schema that listing again doesn't change is the server's to
     /// fix, and its next violations are refused without a listing.
-    async fn check_output(&self, name: &str, result: &neutral::CallToolResult) -> ClientResult<()> {
+    async fn check_output(
+        &self,
+        name: &str,
+        result: &neutral::CallToolResult,
+        snapshot: Option<&ToolCallSnapshot>,
+    ) -> ClientResult<()> {
         #[cfg(not(feature = "schema-validation"))]
         {
-            let _ = (name, result);
+            let _ = (name, result, snapshot);
             Ok(())
         }
         #[cfg(feature = "schema-validation")]
@@ -1025,7 +1045,16 @@ impl Client {
             if result.is_error {
                 return Ok(());
             }
-            let Some((validator, rechecked, epoch)) = self.output_validator_at(name) else {
+            let prefetched = snapshot
+                .filter(|s| {
+                    s.generation == self.conn.tools_generation() && s.epoch == self.tools.epoch()
+                })
+                .map(|s| s.output_check.clone());
+            let entry = match prefetched {
+                Some(entry) => entry,
+                None => self.output_validator_at(name),
+            };
+            let Some((validator, rechecked, epoch)) = entry else {
                 return Ok(());
             };
             let Some(validator) = validator else {
@@ -1045,39 +1074,18 @@ impl Client {
             if !Arc::ptr_eq(&fresh, &validator) {
                 return conforms(name, &fresh, result);
             }
-            if let Some(facts) = self.tools.lock().facts.get_mut(name)
-                && facts
-                    .output
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &validator))
-            {
-                facts.rechecked = true;
-            }
+            self.tools.write_with(|catalog| {
+                if let Some(facts) = catalog.facts.get_mut(name)
+                    && facts
+                        .output
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &validator))
+                {
+                    facts.rechecked = true;
+                }
+            });
             Err(violation)
         }
-    }
-
-    /// Build `tools/call` params, and the `x-mcp-header` mirrors (header-name
-    /// → encoded value, from the `list_tools` cache) for the HTTP transport
-    /// to send as `Mcp-Param-*` headers. Values stay in `arguments`: headers
-    /// are copies, the body is authoritative. A parameter absent from
-    /// `arguments` (or non-primitive) is simply not mirrored, per the
-    /// extraction rule.
-    fn tool_call_params(
-        &self,
-        name: &str,
-        arguments: Map<String, Value>,
-    ) -> (Map<String, Value>, Extensions, u64) {
-        let (mirrors, epoch) = self.tool_header_mirrors_and_epoch(name, &arguments);
-
-        let mut params = Map::new();
-        params.insert("name".into(), Value::String(name.to_owned()));
-        params.insert("arguments".into(), Value::Object(arguments));
-        let mut facts = Extensions::new();
-        if !mirrors.is_empty() {
-            facts.insert(ParamHeaders(mirrors));
-        }
-        (params, facts, epoch)
     }
 
     /// List one page of the server's resources.
@@ -1141,32 +1149,59 @@ impl Client {
     ) -> ClientResult<neutral::ReadResourceResult> {
         self.require_server_capability("resources", request::RESOURCES_READ)?;
         let per = self.prepare(options)?;
+        let bypass_cache = per.custom_meta;
         // `resources/read` runs the MRTR loop, so it can't share
         // `cached_request`; the cache wraps the *settled* result (never an
         // `input_required` intermediate). A progress request is still cacheable
         // — the token only decides whether the server narrates on the way.
-        if let Some(cache) = &self.cache
+        if !bypass_cache
+            && let Some(cache) = &self.cache
             && let Some(hit) = cache.get(request::RESOURCES_READ, Some(&uri))
         {
             return self.decode::<v0728::ReadResourceResult, legacy::ReadResourceResult, _>(hit);
         }
         let mut params = Map::new();
         params.insert("uri".into(), json!(&uri));
-        let requested = self
-            .cache
-            .as_ref()
-            .map(|cache| cache.requesting(request::RESOURCES_READ));
-        let (v, retried) = self
+        let requested = (!bypass_cache)
+            .then(|| {
+                self.cache
+                    .as_ref()
+                    .map(|cache| cache.requesting(request::RESOURCES_READ))
+            })
+            .flatten();
+        let (v, retried) = match self
             .mrtr_rounds(request::RESOURCES_READ, params, Extensions::new(), &per)
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                if !bypass_cache
+                    && is_stale_fallback_error(&e)
+                    && let Some(cache) = &self.cache
+                    && let Some(stale) = cache.get_stale(request::RESOURCES_READ, Some(&uri))
+                {
+                    tracing::debug!(
+                        uri = %uri,
+                        error = %e,
+                        "serving stale cached resource read after transient failure"
+                    );
+                    return self
+                        .decode::<v0728::ReadResourceResult, legacy::ReadResourceResult, _>(stale);
+                }
+                return Err(e);
+            }
+        };
         // A result that answered a retry depended on what this caller was
         // asked and said (or on the server's sealed state): "Results from
         // requests that include `inputResponses` or `requestState` MUST NOT
-        // be cached", or the next read of the URI skips the question.
-        if let (Some(cache), Some(requested)) = (&self.cache, requested)
-            && !retried
-        {
-            cache.store(request::RESOURCES_READ, Some(&uri), &v, requested);
+        // be cached", or the next read of the URI skips the question. Evict
+        // any older cached entry for this URI too.
+        if let Some(cache) = &self.cache {
+            if retried {
+                cache.invalidate(request::RESOURCES_READ, Some(&uri));
+            } else if let Some(requested) = requested {
+                cache.store(request::RESOURCES_READ, Some(&uri), &v, requested);
+            }
         }
         self.decode::<v0728::ReadResourceResult, legacy::ReadResourceResult, _>(v)
     }
@@ -1388,8 +1423,23 @@ fn tool_arguments(arguments: impl serde::Serialize) -> ClientResult<Map<String, 
     }
 }
 
+/// Whether `error` qualifies for `CacheConfig::serve_stale_on_error` fallback:
+/// transient transport, timeout, or non-RPC HTTP `5xx` errors only. Never
+/// serves stale on `401`/`403`/`4xx`, JSON-RPC errors, decode failures, or
+/// caller cancellation.
+fn is_stale_fallback_error(error: &ClientError) -> bool {
+    match error {
+        ClientError::Timeout
+        | ClientError::Closed
+        | ClientError::StreamLost
+        | ClientError::Transport(_) => true,
+        ClientError::Http(failure) => failure.rpc.is_none() && (500..600).contains(&failure.status),
+        _ => false,
+    }
+}
+
 /// The JSON type of `value`, for an error message.
-fn json_kind(value: &Value) -> &'static str {
+pub(super) fn json_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "a boolean",

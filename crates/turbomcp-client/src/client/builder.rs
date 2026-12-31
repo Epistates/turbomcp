@@ -31,6 +31,7 @@ pub struct ClientBuilder {
     input_timeout: Duration,
     handler: ClientHandlers,
     response_cache: bool,
+    cache_config: crate::CacheConfig,
     lenient_lists: bool,
     lenient_tool_results: bool,
     log_level: Option<LogLevel>,
@@ -48,6 +49,7 @@ impl fmt::Debug for ClientBuilder {
             // the part that explains behaviour.
             .field("handler", &self.handler)
             .field("response_cache", &self.response_cache)
+            .field("cache_config", &self.cache_config)
             .field("lenient_lists", &self.lenient_lists)
             .field("lenient_tool_results", &self.lenient_tool_results)
             .field("log_level", &self.log_level)
@@ -68,6 +70,7 @@ impl ClientBuilder {
             input_timeout: crate::connection::DEFAULT_INPUT_TIMEOUT,
             handler: ClientHandlers::default(),
             response_cache: true,
+            cache_config: crate::CacheConfig::default(),
             lenient_lists: false,
             lenient_tool_results: false,
             log_level: None,
@@ -273,6 +276,17 @@ impl ClientBuilder {
         self
     }
 
+    /// Enable and configure the SEP-2549 response cache (byte budget, maximum
+    /// TTL cap, and optional `serve_stale_on_error` fallback for transient
+    /// transport/timeout/5xx failures). Inert when the `cache` feature is
+    /// disabled.
+    #[must_use]
+    pub fn with_cache_config(mut self, config: crate::CacheConfig) -> Self {
+        self.response_cache = true;
+        self.cache_config = config;
+        self
+    }
+
     /// Skip a list item this client can't decode instead of failing the
     /// whole list (default: off).
     ///
@@ -347,9 +361,53 @@ impl ClientBuilder {
     where
         T: Transport,
     {
+        self.connect_inner(transport, None).await
+    }
+
+    /// Spawn the connection over a [`ClientTransport`](crate::ClientTransport),
+    /// enabling its [`DirectRequest`](crate::DirectRequest) fast path when
+    /// provided, run the handshake, and return a ready [`Client`].
+    ///
+    /// # Errors
+    /// As [`connect`](Self::connect).
+    pub async fn connect_direct<T>(self, transport: T) -> ClientResult<Client>
+    where
+        T: crate::ClientTransport,
+    {
+        let direct = transport.direct_requester();
+        self.connect_inner(transport, direct).await
+    }
+
+    /// Spawn the connection over `transport` with an explicit
+    /// [`DirectRequest`](crate::DirectRequest) executor bypassing the actor
+    /// loop for concurrent RPCs, run the handshake, and return a ready
+    /// [`Client`].
+    ///
+    /// # Errors
+    /// As [`connect`](Self::connect).
+    pub async fn connect_with_direct<T>(
+        self,
+        transport: T,
+        direct: Arc<dyn crate::DirectRequest>,
+    ) -> ClientResult<Client>
+    where
+        T: Transport,
+    {
+        self.connect_inner(transport, Some(direct)).await
+    }
+
+    async fn connect_inner<T>(
+        self,
+        transport: T,
+        direct: Option<Arc<dyn crate::DirectRequest>>,
+    ) -> ClientResult<Client>
+    where
+        T: Transport,
+    {
         let cache = self.response_cache.then(|| {
-            Arc::new(ResponseCache::new(
+            Arc::new(ResponseCache::with_config(
                 !transport.capabilities().single_principal,
+                self.cache_config.clone(),
             ))
         });
         let conn = Connection::connect_with_cache(
@@ -358,6 +416,7 @@ impl ClientBuilder {
             self.handler.clone(),
             cache.clone(),
             self.observer.clone(),
+            direct,
         );
         self.handshake(conn, cache).await
     }
@@ -403,6 +462,7 @@ impl ClientBuilder {
             request_meta.insert(keys::LOG_LEVEL.into(), json!(level));
         }
 
+        let request_meta_value = Value::Object(request_meta.clone());
         let client = Client {
             conn,
             wire_facts: Extensions::new().with(WireVersion(outcome.version.clone())),
@@ -412,8 +472,9 @@ impl ClientBuilder {
             server_capabilities: outcome.server_capabilities,
             instructions: outcome.instructions,
             request_meta,
+            request_meta_value,
             handler: self.handler.clone(),
-            tools: Arc::new(Mutex::new(ToolCatalog::default())),
+            tools: Arc::new(CatalogState::default()),
             relisting: Arc::new(tokio::sync::Mutex::new(())),
             abandoned: Arc::new(tokio::sync::Semaphore::new(MAX_ABANDONED_CANCELS)),
             cache,
@@ -452,23 +513,15 @@ impl ClientBuilder {
         let version = ProtocolVersion::LATEST;
         let result = self.discover(conn).await?;
 
-        // The server lists what it serves; believe it. Proceeding on a
-        // successful discover alone would connect "fine" and then fail every
-        // subsequent request, since each one restates the version.
-        if let Some(supported) = result.get("supportedVersions").and_then(Value::as_array)
-            && !supported
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|v| v == version.as_str())
-        {
+        // The server must advertise a non-empty string array of supported
+        // versions; proceeding when `supportedVersions` is absent, malformed,
+        // or omits the stateless revision would accept a broken handshake.
+        let supported = parse_supported_versions(&result)?;
+        if !supported.contains(&version) {
             return Err(ClientError::VersionNegotiation {
                 method: request::DISCOVER.to_owned(),
                 requested: version,
-                supported: supported
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(ProtocolVersion::from_wire)
-                    .collect(),
+                supported,
             });
         }
 
@@ -513,16 +566,7 @@ impl ClientBuilder {
 
     /// What a `server/discover` answer says about the server's era.
     pub(super) fn probe_answered(&self, result: &Value) -> ClientResult<Option<Handshake>> {
-        let listed: Vec<ProtocolVersion> = result
-            .get("supportedVersions")
-            .and_then(Value::as_array)
-            .map(|v| {
-                v.iter()
-                    .filter_map(Value::as_str)
-                    .map(ProtocolVersion::from_wire)
-                    .collect()
-            })
-            .unwrap_or_else(|| vec![ProtocolVersion::LATEST]);
+        let listed = parse_supported_versions(result)?;
         if listed.contains(&ProtocolVersion::LATEST) {
             return Ok(Some(Handshake::from_result(
                 ProtocolVersion::LATEST,
@@ -599,14 +643,28 @@ impl ClientBuilder {
 
         // The *server* picks: it echoes what we asked for when it serves it,
         // otherwise it names another version it does serve (an older server
-        // answers `2025-06-18`). Speaking on in the requested shapes regardless
-        // would mean sending it fields it has never heard of, so adopt its
-        // answer — or give up, which is what the spec says to do when the
-        // answer is unusable.
-        let negotiated = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .map_or_else(|| requested.clone(), ProtocolVersion::from_wire);
+        // answers `2025-06-18`). `protocolVersion` is required by every
+        // revision's `InitializeResult` schema; silently defaulting a missing,
+        // non-string, or empty value would talk to a broken server.
+        let negotiated_wire = match result.get("protocolVersion") {
+            Some(Value::String(v)) if !v.is_empty() => v.as_str(),
+            None => {
+                return Err(ClientError::Decode(
+                    "initialize result is missing required `protocolVersion`".into(),
+                ));
+            }
+            Some(Value::String(_)) => {
+                return Err(ClientError::Decode(
+                    "initialize result `protocolVersion` must not be empty".into(),
+                ));
+            }
+            Some(_) => {
+                return Err(ClientError::Decode(
+                    "initialize result `protocolVersion` must be a string".into(),
+                ));
+            }
+        };
+        let negotiated = ProtocolVersion::from_wire(negotiated_wire);
         if !ProtocolVersion::CLIENT_STATEFUL.contains(&negotiated) {
             return Err(ClientError::VersionNegotiation {
                 method: request::INITIALIZE.to_owned(),
@@ -639,6 +697,41 @@ impl ClientBuilder {
         .await?;
         Ok(Handshake::from_result(negotiated, &result))
     }
+}
+
+/// Validate `supportedVersions` from a `server/discover` result: required,
+/// non-empty array of non-empty strings.
+fn parse_supported_versions(result: &Value) -> ClientResult<Vec<ProtocolVersion>> {
+    let arr = match result.get("supportedVersions") {
+        Some(Value::Array(arr)) => arr,
+        None => {
+            return Err(ClientError::Decode(
+                "server/discover result is missing required `supportedVersions`".into(),
+            ));
+        }
+        Some(_) => {
+            return Err(ClientError::Decode(
+                "server/discover result `supportedVersions` must be an array of strings".into(),
+            ));
+        }
+    };
+    if arr.is_empty() {
+        return Err(ClientError::Decode(
+            "server/discover result `supportedVersions` must not be empty".into(),
+        ));
+    }
+    let mut versions = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        match item.as_str() {
+            Some(s) if !s.is_empty() => versions.push(ProtocolVersion::from_wire(s)),
+            _ => {
+                return Err(ClientError::Decode(format!(
+                    "supportedVersions[{idx}]: must be a non-empty string"
+                )));
+            }
+        }
+    }
+    Ok(versions)
 }
 
 /// What a failed `server/discover` probe says about the server.

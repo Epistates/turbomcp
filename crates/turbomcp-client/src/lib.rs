@@ -54,16 +54,20 @@ pub use turbomcp_core::{
 pub use turbomcp_protocol::neutral;
 pub use turbomcp_service::Transport;
 
+pub use cache::CacheConfig;
 pub use client::{
     CallToolAsRequest, CallToolRequest, Client, ClientBuilder, CompleteRequest, ConnectMode,
     GetPromptRequest, ListPromptsRequest, ListResourceTemplatesRequest, ListResourcesRequest,
     ListToolsRequest, RawRequest, ReadResourceRequest,
 };
-pub use connection::{Connection, DEFAULT_REQUEST_TIMEOUT};
+pub use connection::{
+    ClientTransport, Connection, DEFAULT_REQUEST_TIMEOUT, DirectRequest, DirectRequestFuture,
+};
 pub use error::{ClientError, ClientResult, PaginationFailure};
 pub use extension::ClientExtension;
 pub use handler::{
-    ElicitationHandler, HandlerContext, NotificationHandler, RootsHandler, SamplingHandler,
+    ElicitationHandler, HandlerContext, InboundStreamOrigin, NotificationHandler, RootsHandler,
+    SamplingHandler,
 };
 pub use observe::{
     ClosedSession, InboundRequest, InboundScope, OutboundRequest, RequestObserver, RequestScope,

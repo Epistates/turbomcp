@@ -17,6 +17,75 @@
 //! only `cacheScope: "public"` results are kept: a `"private"` one (the
 //! default) is valid only "for the same authorization context".
 
+use std::time::Duration;
+
+/// Configuration for the SEP-2549 client-side response cache.
+///
+/// Pass to [`ClientBuilder::with_cache_config`](crate::ClientBuilder::with_cache_config).
+/// Inert when the `cache` feature is disabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CacheConfig {
+    /// Maximum estimated memory held by cached responses, in bytes
+    /// (default: 64 MiB).
+    pub max_bytes: u64,
+    /// Upper bound on any entry's fresh TTL regardless of the server's
+    /// `ttlMs` hint (default: 1 hour).
+    pub max_ttl: Duration,
+    /// When `true`, serve an expired cached response if refreshing from the
+    /// server fails with a transient transport, timeout, or HTTP `5xx` error
+    /// (default: `false`). Stale responses are never served on `401`/`403`,
+    /// JSON-RPC errors, decode failures, or caller cancellation, and their
+    /// `ttlMs` is rewritten to `0` so downstream callers do not re-cache them.
+    pub serve_stale_on_error: bool,
+}
+
+impl CacheConfig {
+    /// Default cache byte budget (64 MiB).
+    pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+    /// Default maximum TTL cap (1 hour).
+    pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(60 * 60);
+
+    /// Default cache configuration (64 MiB budget, 1 hour TTL cap,
+    /// `serve_stale_on_error: false`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the estimated memory budget in bytes.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Set the maximum TTL cap applied to server `ttlMs` hints.
+    #[must_use]
+    pub fn with_max_ttl(mut self, max_ttl: Duration) -> Self {
+        self.max_ttl = max_ttl;
+        self
+    }
+
+    /// Enable or disable serving stale cached entries when a refresh fails
+    /// with a transient transport, timeout, or HTTP `5xx` error.
+    #[must_use]
+    pub fn with_serve_stale_on_error(mut self, enabled: bool) -> Self {
+        self.serve_stale_on_error = enabled;
+        self
+    }
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: Self::DEFAULT_MAX_BYTES,
+            max_ttl: Self::DEFAULT_MAX_TTL,
+            serve_stale_on_error: false,
+        }
+    }
+}
+
 #[cfg(feature = "cache")]
 mod imp {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,30 +94,28 @@ mod imp {
     use serde_json::Value;
     use turbomcp_protocol::methods::{notification, request};
 
-    /// What the cache may hold, in estimated bytes of parsed results. A result
-    /// can be up to the frame limit, and a parsed `Value` is several times its
-    /// wire size, so a count of entries bounded nothing.
-    const CACHE_BYTES: u64 = 64 * 1024 * 1024;
+    use super::CacheConfig;
 
-    /// The longest a result is kept, whatever its `ttlMs` says. `ttlMs` is a
-    /// freshness hint, and a server's `u64::MAX` would otherwise mean forever.
-    const MAX_TTL: Duration = Duration::from_secs(60 * 60);
-
-    /// One cached raw result, how long it stays fresh, and its estimated size.
+    /// One cached raw result, when it expires, how long it stays fresh, and
+    /// its estimated size.
     #[derive(Clone, Debug)]
     struct Entry {
         value: Value,
         ttl: Duration,
+        expires_at: Instant,
         weight: u32,
     }
 
-    /// Each entry expires after its own `ttlMs`, counted again when a newer
-    /// result for the same key replaces it.
-    struct PerEntryTtl;
+    /// Each entry expires after its own `ttlMs` unless `serve_stale_on_error`
+    /// keeps expired entries available for transient failure fallback (still
+    /// bounded by the cache's byte budget and explicit invalidation).
+    struct PerEntryTtl {
+        keep_stale: bool,
+    }
 
     impl moka::Expiry<Key, Entry> for PerEntryTtl {
         fn expire_after_create(&self, _: &Key, entry: &Entry, _: Instant) -> Option<Duration> {
-            Some(entry.ttl)
+            (!self.keep_stale).then_some(entry.ttl)
         }
 
         fn expire_after_update(
@@ -58,7 +125,7 @@ mod imp {
             _: Instant,
             _: Option<Duration>,
         ) -> Option<Duration> {
-            Some(entry.ttl)
+            (!self.keep_stale).then_some(entry.ttl)
         }
     }
 
@@ -95,6 +162,8 @@ mod imp {
     #[derive(Debug)]
     pub(crate) struct ResponseCache {
         budget: u64,
+        max_ttl: Duration,
+        serve_stale_on_error: bool,
         entries: moka::sync::Cache<Key, Entry>,
         /// Whether only `cacheScope: "public"` results may be kept (see the
         /// module docs).
@@ -144,23 +213,35 @@ mod imp {
 
     impl ResponseCache {
         /// A cache that keeps only `cacheScope: "public"` results when
-        /// `public_only`.
-        pub(crate) fn new(public_only: bool) -> Self {
-            Self::with_budget(public_only, CACHE_BYTES)
-        }
-
-        fn with_budget(public_only: bool, bytes: u64) -> Self {
+        /// `public_only`, using the given [`CacheConfig`].
+        pub(crate) fn with_config(public_only: bool, config: CacheConfig) -> Self {
             Self {
-                budget: bytes,
+                budget: config.max_bytes,
+                max_ttl: config.max_ttl,
+                serve_stale_on_error: config.serve_stale_on_error,
                 entries: moka::sync::Cache::builder()
-                    .max_capacity(bytes)
+                    .max_capacity(config.max_bytes)
                     .weigher(|_: &Key, entry: &Entry| entry.weight)
-                    .expire_after(PerEntryTtl)
+                    .expire_after(PerEntryTtl {
+                        keep_stale: config.serve_stale_on_error,
+                    })
                     .support_invalidation_closures()
                     .build(),
                 public_only,
                 generations: Default::default(),
             }
+        }
+
+        /// A cache that keeps only `cacheScope: "public"` results when
+        /// `public_only`.
+        #[cfg(test)]
+        pub(crate) fn new(public_only: bool) -> Self {
+            Self::with_config(public_only, CacheConfig::default())
+        }
+
+        #[cfg(test)]
+        fn with_budget(public_only: bool, bytes: u64) -> Self {
+            Self::with_config(public_only, CacheConfig::default().with_max_bytes(bytes))
         }
 
         /// Drop every entry of `method`.
@@ -169,6 +250,13 @@ mod imp {
             let _ = self
                 .entries
                 .invalidate_entries_if(move |(m, _), _| m == method);
+        }
+
+        /// Evict a single key (e.g. when a response becomes uncacheable or
+        /// required MRTR input retries).
+        pub(crate) fn invalidate(&self, method: &str, discriminator: Option<&str>) {
+            let key = (method.to_owned(), discriminator.map(str::to_owned));
+            self.entries.invalidate(&key);
         }
 
         /// Forget every page of `method`: the server refused one of its cursors
@@ -186,9 +274,46 @@ mod imp {
         }
 
         /// A fresh cached result for `method` + `discriminator`, if any.
+        /// Rewrites `ttlMs` to the remaining freshness window in milliseconds
+        /// so downstream proxies cannot inflate TTL across hops.
         pub(crate) fn get(&self, method: &str, discriminator: Option<&str>) -> Option<Value> {
             let key = (method.to_owned(), discriminator.map(str::to_owned));
-            self.entries.get(&key).map(|entry| entry.value)
+            let entry = self.entries.get(&key)?;
+            let now = Instant::now();
+            if now >= entry.expires_at {
+                return None;
+            }
+            let remaining_ms =
+                u64::try_from(entry.expires_at.saturating_duration_since(now).as_millis())
+                    .unwrap_or(u64::MAX);
+            if remaining_ms == 0 {
+                return None;
+            }
+            let mut value = entry.value;
+            if let Some(obj) = value.as_object_mut()
+                && obj.contains_key("ttlMs")
+            {
+                obj.insert("ttlMs".into(), Value::from(remaining_ms));
+            }
+            Some(value)
+        }
+
+        /// Return a cached result even if expired, when `serve_stale_on_error`
+        /// is enabled. Rewrites `ttlMs` to `0` so downstream callers do not
+        /// re-cache a stale fallback response as fresh.
+        pub(crate) fn get_stale(&self, method: &str, discriminator: Option<&str>) -> Option<Value> {
+            if !self.serve_stale_on_error {
+                return None;
+            }
+            let key = (method.to_owned(), discriminator.map(str::to_owned));
+            let entry = self.entries.get(&key)?;
+            let mut value = entry.value;
+            if let Some(obj) = value.as_object_mut()
+                && obj.contains_key("ttlMs")
+            {
+                obj.insert("ttlMs".into(), Value::from(0u64));
+            }
+            Some(value)
         }
 
         /// Note the generation `method`'s family is at, before requesting it.
@@ -201,10 +326,11 @@ mod imp {
 
         /// Store a raw result if its `ttlMs` declares it cacheable. Per SEP-2549,
         /// `ttlMs: 0` means immediately stale and a missing `ttlMs` behaves like
-        /// `0` — neither is stored. Nor is one whose family a notification
-        /// invalidated after it was `requested`: "the cached response ... should
-        /// be considered immediately stale", and storing it late would make it
-        /// fresh for its whole `ttlMs`.
+        /// `0` — neither is stored and any existing cached entry for the key is
+        /// evicted. Nor is one whose family a notification invalidated after it
+        /// was `requested`: "the cached response ... should be considered
+        /// immediately stale", and storing it late would make it fresh for its
+        /// whole `ttlMs`.
         pub(crate) fn store(
             &self,
             method: &str,
@@ -212,6 +338,7 @@ mod imp {
             value: &Value,
             requested: Requested,
         ) {
+            let key = (method.to_owned(), discriminator.map(str::to_owned));
             if let (Some(family), Requested(Some(then))) = (Family::of_method(method), requested)
                 && self.generations[family as usize].load(Ordering::Acquire) != then
             {
@@ -219,14 +346,16 @@ mod imp {
             }
             let Some(ttl_ms) = value
                 .get("ttlMs")
-                .and_then(Value::as_u64)
+                .and_then(crate::client::value_as_u64)
                 .filter(|ms| *ms > 0)
             else {
+                self.entries.invalidate(&key);
                 return;
             };
             // `"private"` is the default scope.
             if self.public_only && value.get("cacheScope").and_then(Value::as_str) != Some("public")
             {
+                self.entries.invalidate(&key);
                 return;
             }
             // A cursor or URI can dwarf its result. Charge both, and skip
@@ -238,14 +367,21 @@ mod imp {
                 .unwrap_or(u32::MAX)
                 .saturating_add(weight(value));
             if u64::from(weight) > self.budget {
+                self.entries.invalidate(&key);
                 return;
             }
-            let key = (method.to_owned(), discriminator.map(str::to_owned));
+            let ttl = Duration::from_millis(ttl_ms).min(self.max_ttl);
+            if ttl.is_zero() {
+                self.entries.invalidate(&key);
+                return;
+            }
+            let expires_at = Instant::now() + ttl;
             self.entries.insert(
                 key.clone(),
                 Entry {
                     value: value.clone(),
-                    ttl: Duration::from_millis(ttl_ms).min(MAX_TTL),
+                    ttl,
+                    expires_at,
                     weight,
                 },
             );
@@ -303,7 +439,7 @@ mod imp {
 
     impl Default for ResponseCache {
         fn default() -> Self {
-            Self::new(false)
+            Self::with_config(false, CacheConfig::default())
         }
     }
 
@@ -391,9 +527,112 @@ mod imp {
             let cache = ResponseCache::default();
             let result = json!({ "tools": [], "ttlMs": 60_000 });
             cache.store("tools/list", None, &result, Requested(None));
-            assert_eq!(cache.get("tools/list", None), Some(result));
+            let hit = cache.get("tools/list", None).expect("cache hit");
+            assert_eq!(hit["tools"], json!([]));
+            let remaining = hit["ttlMs"].as_u64().expect("remaining ttlMs");
+            assert!((1..=60_000).contains(&remaining), "remaining={remaining}");
             // A different discriminator (cursor) is a different entry.
             assert!(cache.get("tools/list", Some("page2")).is_none());
+        }
+
+        #[test]
+        fn cache_hits_decrement_remaining_ttl_ms() {
+            let cache = ResponseCache::default();
+            cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": [], "ttlMs": 5_000 }),
+                Requested(None),
+            );
+            std::thread::sleep(Duration::from_millis(60));
+            let hit = cache.get("tools/list", None).expect("still fresh");
+            let remaining = hit["ttlMs"].as_u64().expect("ttlMs");
+            assert!(
+                remaining < 4_990 && remaining > 0,
+                "expected ttlMs to reflect remaining freshness, got {remaining}"
+            );
+        }
+
+        #[test]
+        fn uncacheable_or_rejected_store_evicts_existing_entry() {
+            let cache = ResponseCache::default();
+            cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": ["old"], "ttlMs": 60_000 }),
+                Requested(None),
+            );
+            assert!(cache.get("tools/list", None).is_some());
+
+            // ttlMs: 0 evicts the stale cached entry.
+            cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": ["new"], "ttlMs": 0 }),
+                Requested(None),
+            );
+            assert!(cache.get("tools/list", None).is_none());
+
+            // Absent ttlMs also evicts.
+            cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": ["v2"], "ttlMs": 60_000 }),
+                Requested(None),
+            );
+            cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": ["v3"] }),
+                Requested(None),
+            );
+            assert!(cache.get("tools/list", None).is_none());
+
+            // public_only cache evicts a prior public entry when overwritten by private.
+            let public_cache = ResponseCache::new(true);
+            public_cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": ["pub"], "ttlMs": 60_000, "cacheScope": "public" }),
+                Requested(None),
+            );
+            assert!(public_cache.get("tools/list", None).is_some());
+            public_cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": ["priv"], "ttlMs": 60_000, "cacheScope": "private" }),
+                Requested(None),
+            );
+            assert!(public_cache.get("tools/list", None).is_none());
+        }
+
+        #[test]
+        fn serve_stale_on_error_returns_expired_entry_with_zero_ttl() {
+            let cache = ResponseCache::with_config(
+                false,
+                CacheConfig::new().with_serve_stale_on_error(true),
+            );
+            cache.store(
+                "tools/list",
+                None,
+                &json!({ "tools": ["cached"], "ttlMs": 20 }),
+                Requested(None),
+            );
+            assert!(cache.get("tools/list", None).is_some());
+            std::thread::sleep(Duration::from_millis(45));
+            assert!(
+                cache.get("tools/list", None).is_none(),
+                "expired for normal get"
+            );
+            let stale = cache
+                .get_stale("tools/list", None)
+                .expect("stale fallback available");
+            assert_eq!(stale["tools"], json!(["cached"]));
+            assert_eq!(stale["ttlMs"], json!(0));
+
+            // Notification invalidation clears even stale fallback entries.
+            cache.on_notification(notification::TOOLS_LIST_CHANGED);
+            assert!(cache.get_stale("tools/list", None).is_none());
         }
 
         #[test]
@@ -447,7 +686,7 @@ mod imp {
             assert!(cache.entries.weighted_size() <= 20_000);
         }
 
-        /// `ttlMs` is a hint; a server's "forever" is kept for at most an hour.
+        /// `ttlMs` is a hint; a server's "forever" is kept for at most `max_ttl`.
         #[test]
         fn a_ttl_is_capped() {
             let cache = ResponseCache::default();
@@ -461,7 +700,23 @@ mod imp {
                 .entries
                 .get(&("tools/list".to_owned(), None))
                 .expect("stored");
-            assert_eq!(entry.ttl, MAX_TTL);
+            assert_eq!(entry.ttl, CacheConfig::DEFAULT_MAX_TTL);
+
+            let custom = ResponseCache::with_config(
+                false,
+                CacheConfig::new().with_max_ttl(Duration::from_secs(30)),
+            );
+            custom.store(
+                "tools/list",
+                None,
+                &json!({ "tools": [], "ttlMs": 120_000 }),
+                Requested(None),
+            );
+            let entry = custom
+                .entries
+                .get(&("tools/list".to_owned(), None))
+                .expect("stored");
+            assert_eq!(entry.ttl, Duration::from_secs(30));
         }
 
         #[test]
@@ -543,7 +798,13 @@ mod imp {
 
             let after_forget = cache.requesting(request::TOOLS_LIST);
             cache.store(request::TOOLS_LIST, None, &fresh, after_forget);
-            assert_eq!(cache.get(request::TOOLS_LIST, None), Some(fresh));
+            let hit = cache.get(request::TOOLS_LIST, None).expect("fresh cached");
+            assert_eq!(hit["tools"], fresh["tools"]);
+            assert!(
+                hit["ttlMs"]
+                    .as_u64()
+                    .is_some_and(|ms| (1..=60_000).contains(&ms))
+            );
         }
 
         #[test]
@@ -564,6 +825,8 @@ pub(crate) use imp::ResponseCache;
 mod noop {
     use serde_json::Value;
 
+    use super::CacheConfig;
+
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Requested;
 
@@ -571,11 +834,19 @@ mod noop {
     pub(crate) struct ResponseCache;
 
     impl ResponseCache {
-        pub(crate) fn new(_public_only: bool) -> Self {
+        pub(crate) fn with_config(_public_only: bool, _config: CacheConfig) -> Self {
             Self
         }
+        pub(crate) fn invalidate(&self, _method: &str, _discriminator: Option<&str>) {}
         pub(crate) fn forget(&self, _method: &str) {}
         pub(crate) fn get(&self, _method: &str, _discriminator: Option<&str>) -> Option<Value> {
+            None
+        }
+        pub(crate) fn get_stale(
+            &self,
+            _method: &str,
+            _discriminator: Option<&str>,
+        ) -> Option<Value> {
             None
         }
         pub(crate) fn requesting(&self, _method: &str) -> Requested {
