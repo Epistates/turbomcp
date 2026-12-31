@@ -527,7 +527,9 @@ fn from_dir_percent_encodes_spaces_and_special_chars_and_builder_rejects_encoded
         &skill_md("refunds", "Process refunds"),
     );
     write(&root.join("refunds/my guide.md"), b"guide body");
-    write(&root.join("refunds/100% done?.md"), b"percent body");
+    write(&root.join("refunds/100% done#1.md"), b"percent body");
+    #[cfg(unix)]
+    write(&root.join("refunds/query?.md"), b"query body");
     write(
         &root.join("caf\u{00e9}/SKILL.md"),
         &skill_md("caf\u{00e9}", "Unicode skill name"),
@@ -540,10 +542,15 @@ fn from_dir_percent_encodes_spaces_and_special_chars_and_builder_rejects_encoded
     );
     assert_eq!(
         catalog
-            .file("skill://refunds/100%25%20done%3F.md")
+            .file("skill://refunds/100%25%20done%231.md")
             .unwrap()
             .bytes,
         b"percent body"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        catalog.file("skill://refunds/query%3F.md").unwrap().bytes,
+        b"query body"
     );
     assert!(
         catalog

@@ -547,3 +547,19 @@ pub struct ReadResourceDirectoryResult {
 
 /// The constant `resultType` value on every result in this extension.
 pub const RESULT_TYPE_COMPLETE: &str = "complete";
+
+#[cfg(test)]
+mod tests {
+    use super::percent_encode_segment;
+
+    #[test]
+    fn percent_encode_segment_encodes_reserved_and_utf8_bytes() {
+        assert_eq!(
+            percent_encode_segment("100% done?.md"),
+            "100%25%20done%3F.md"
+        );
+        assert_eq!(percent_encode_segment("a#b c"), "a%23b%20c");
+        assert_eq!(percent_encode_segment("a-zA-Z0-9._~"), "a-zA-Z0-9._~");
+        assert_eq!(percent_encode_segment("caf\u{00e9}"), "caf%C3%A9");
+    }
+}

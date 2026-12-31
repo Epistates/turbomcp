@@ -88,6 +88,25 @@ async fn drain<E: std::fmt::Debug>(server: tokio::task::JoinHandle<Result<(), E>
         .expect("server shutdown failed");
 }
 
+async fn wait_for_progress(seen: &Mutex<Vec<f64>>, notify: &Notify, expected: usize) -> Vec<f64> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let guard = seen.lock().await;
+                if guard.len() >= expected {
+                    return guard.clone();
+                }
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {expected} rmcp progress notifications"))
+}
+
 // ============================================================================
 // Shared skill fixtures (used by both rmcp and turbomcp servers)
 // ============================================================================
@@ -839,6 +858,7 @@ struct RmcpFlowClient {
     tools_changed: Arc<Notify>,
     progress: ProgressDispatcher,
     progress_seen: Arc<Mutex<Vec<f64>>>,
+    progress_notify: Arc<Notify>,
     enable_tasks: bool,
 }
 
@@ -905,6 +925,7 @@ impl ClientHandler for RmcpFlowClient {
         _context: NotificationContext<RoleClient>,
     ) {
         self.progress_seen.lock().await.push(params.progress);
+        self.progress_notify.notify_waiters();
         self.progress.handle_notification(params).await;
     }
 }
@@ -1060,6 +1081,7 @@ async fn rmcp_http_sse_standalone_get_and_delete_with_turbomcp_server() {
     let handler = RmcpFlowClient::default();
     let tools_changed = Arc::clone(&handler.tools_changed);
     let progress_seen = Arc::clone(&handler.progress_seen);
+    let progress_notify = Arc::clone(&handler.progress_notify);
     let client = handler
         .serve(StreamableHttpClientTransport::from_uri(url.clone()))
         .await
@@ -1082,9 +1104,9 @@ async fn rmcp_http_sse_standalone_get_and_delete_with_turbomcp_server() {
         panic!("expected CallToolResult, got {resp:?}");
     };
     assert_eq!(rmcp_text(&call_result), "progressed");
-    // rmcp dispatches notification callbacks concurrently across tasks; verify
-    // all three progress steps arrived.
-    let mut got_progress = progress_seen.lock().await.clone();
+    // rmcp spawns notification callbacks concurrently across tasks; wait until
+    // all three progress steps have been recorded.
+    let mut got_progress = wait_for_progress(&progress_seen, &progress_notify, 3).await;
     got_progress.sort_by(f64::total_cmp);
     assert_eq!(got_progress, vec![1.0, 2.0, 3.0]);
 
@@ -1926,6 +1948,7 @@ async fn rmcp_client_cancel_and_progress_with_turbomcp_server() {
 
     let handler = RmcpFlowClient::default();
     let progress_seen = Arc::clone(&handler.progress_seen);
+    let progress_notify = Arc::clone(&handler.progress_notify);
     let client = handler.serve(client_io).await.expect("rmcp connect");
 
     // 1) Progress notifications delivered in order.
@@ -1943,9 +1966,9 @@ async fn rmcp_client_cancel_and_progress_with_turbomcp_server() {
         panic!("expected CallToolResult, got {reply:?}");
     };
     assert_eq!(rmcp_text(&call_res), "progressed");
-    // rmcp dispatches notification callbacks concurrently across tasks; verify
-    // all three progress steps arrived.
-    let mut got_progress = progress_seen.lock().await.clone();
+    // rmcp spawns notification callbacks concurrently across tasks; wait until
+    // all three progress steps have been recorded.
+    let mut got_progress = wait_for_progress(&progress_seen, &progress_notify, 3).await;
     got_progress.sort_by(f64::total_cmp);
     assert_eq!(got_progress, vec![1.0, 2.0, 3.0]);
 
