@@ -714,14 +714,19 @@ impl Connection {
                 .register(RouteKey::Request(id.clone()), handlers)
         });
         let is_task_augmented = task_augmented(params.as_ref());
+        let has_progress = wait.progress.is_some() || has_progress_token(params.as_ref());
         let notify_on_abandon = cancellable(&method, params.as_ref());
         let request = JsonRpcRequest::new(id.clone(), method, params);
 
         // Direct-request fast path (e.g., concurrent Streamable HTTP POSTs):
         // runs on the caller's task, bypassing the single actor loop while
         // preserving admission, observer, input routes, timeouts, cancellation,
-        // and background SSE/notification handling on the actor.
+        // and background SSE/notification handling on the actor. Progress-bearing
+        // requests stay on the actor path so `notifications/progress` frames
+        // queued ahead of the response are delivered strictly before the call
+        // returns and drops its progress route.
         if !is_task_augmented
+            && !has_progress
             && let Some(direct) = &self.inner.direct
             && direct.supports_direct_requests()
             && let Some(direct_fut) = direct.try_send_direct(&request, &facts)
@@ -1133,6 +1138,13 @@ fn cancellable(method: &str, params: Option<&Value>) -> bool {
 /// Whether a request asks to run as a task (`2025-11-25`): its `task` field.
 fn task_augmented(params: Option<&Value>) -> bool {
     params.is_some_and(|p| p.get("task").is_some())
+}
+
+fn has_progress_token(params: Option<&Value>) -> bool {
+    params
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get(turbomcp_core::meta::keys::PROGRESS_TOKEN))
+        .is_some_and(|v| !v.is_null())
 }
 
 /// Retracts an abandoned request unless disarmed, covering both ways a caller
@@ -2855,5 +2867,98 @@ mod tests {
         let fallback = conn.request("actor/fallback", None).await.unwrap();
         assert_eq!(fallback, json!({ "via": "actor" }));
         server_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_request_routes_progress_bearing_calls_through_actor() {
+        struct AlwaysDirect {
+            direct_calls: Arc<AtomicUsize>,
+        }
+
+        impl DirectRequest for AlwaysDirect {
+            fn supports_direct_requests(&self) -> bool {
+                true
+            }
+
+            fn try_send_direct<'a>(
+                &'a self,
+                request: &'a JsonRpcRequest,
+                _facts: &'a Extensions,
+            ) -> Option<DirectRequestFuture<'a>> {
+                let id = request.id.clone();
+                let calls = Arc::clone(&self.direct_calls);
+                Some(Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok((
+                        JsonRpcResponse::success(id, json!({ "direct": true })),
+                        Extensions::new(),
+                    ))
+                }))
+            }
+        }
+
+        let (mut server, client) = turbomcp_service::memory::pair();
+        let direct = Arc::new(AlwaysDirect {
+            direct_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let conn = Connection::connect_with_direct(
+            client,
+            Duration::from_secs(5),
+            Arc::clone(&direct) as Arc<dyn DirectRequest>,
+        );
+        let reports = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reports);
+        let reg = conn.progress_routes().register(Some(Arc::new(move |p| {
+            sink.lock().push((p.progress, p.total));
+        })));
+        let token = reg.token.clone();
+
+        let server_task = tokio::spawn(async move {
+            let msg = server.recv().await.unwrap().unwrap();
+            let JsonRpcMessage::Request(req) = msg else {
+                panic!("expected tools/call request");
+            };
+            assert_eq!(req.method, "tools/call");
+            for progress in [1.0, 2.0, 3.0] {
+                server
+                    .send(JsonRpcMessage::Notification(
+                        turbomcp_core::JsonRpcNotification::new(
+                            "notifications/progress",
+                            Some(json!({
+                                "progressToken": token,
+                                "progress": progress,
+                                "total": 3.0,
+                            })),
+                        ),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            server
+                .send(JsonRpcMessage::Response(JsonRpcResponse::success(
+                    req.id,
+                    json!({ "ok": true }),
+                )))
+                .await
+                .unwrap();
+        });
+
+        let result = conn
+            .request_with(
+                "tools/call",
+                Some(json!({ "_meta": { "progressToken": reg.token } })),
+                Extensions::new(),
+            )
+            .await
+            .unwrap();
+        drop(reg);
+        server_task.await.unwrap();
+
+        assert_eq!(result, json!({ "ok": true }));
+        assert_eq!(direct.direct_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *reports.lock(),
+            [(1.0, Some(3.0)), (2.0, Some(3.0)), (3.0, Some(3.0))]
+        );
     }
 }
