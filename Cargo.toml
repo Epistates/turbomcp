@@ -92,7 +92,6 @@ jsonschema = { version = "0.68", default-features = false }
 
 # HTTP/WebSocket/Network
 reqwest = { version = "0.13.6", default-features = false, features = ["json", "stream", "rustls", "http2", "brotli", "gzip", "form", "query"] }
-eventsource-stream2 = "0.4.0"
 axum = { version = "0.8.9", features = ["tracing"] }
 # The HTTP transport's accept loop (header-read timeout, connection cap): the
 # hyper stack axum already builds on.

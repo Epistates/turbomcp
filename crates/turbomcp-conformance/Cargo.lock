@@ -628,17 +628,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eventsource-stream2"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c3a8f583b8c642fc093f90ace35d72169d0802bc96d54702f17c40e7a7a0db"
-dependencies = [
- "futures-core",
- "memchr",
- "pin-project-lite",
-]
-
-[[package]]
 name = "fancy-regex"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2921,6 +2910,7 @@ dependencies = [
  "thiserror",
  "time",
  "turbomcp-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -3068,7 +3058,6 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
- "eventsource-stream2",
  "futures",
  "http",
  "http-body",

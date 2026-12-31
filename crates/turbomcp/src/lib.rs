@@ -620,9 +620,57 @@ pub mod client {
     #[cfg(feature = "http-client")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
     pub use turbomcp_transport_http::{
-        FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport, fetch_server_card,
-        fetch_server_card_with, reqwest,
+        DirectHttpFuture, FetchedCard, HttpClientError, HttpClientLimits, HttpClientTransport,
+        HttpDirectRequester, fetch_server_card, fetch_server_card_with, reqwest,
     };
+
+    #[cfg(feature = "http-client")]
+    struct HttpDirectAdapter(HttpDirectRequester);
+
+    #[cfg(feature = "http-client")]
+    impl turbomcp_client::DirectRequest for HttpDirectAdapter {
+        fn supports_direct_requests(&self) -> bool {
+            true
+        }
+
+        fn try_send_direct<'a>(
+            &'a self,
+            request: &'a turbomcp_core::JsonRpcRequest,
+            facts: &'a turbomcp_core::Extensions,
+        ) -> Option<turbomcp_client::DirectRequestFuture<'a>> {
+            if !HttpDirectRequester::supports_request(request) {
+                return None;
+            }
+            Some(Box::pin(async move {
+                self.0
+                    .send_request(request, facts)
+                    .await
+                    .map_err(|err| match err {
+                        HttpClientError::Closed => ClientError::Closed,
+                        HttpClientError::InvalidFrame(frame) => {
+                            ClientError::Decode(frame.to_string())
+                        }
+                        other => ClientError::Transport(other.to_string()),
+                    })
+            }))
+        }
+    }
+
+    /// Connect a [`Client`] using a pre-configured [`HttpClientTransport`],
+    /// executing independent HTTP requests directly on the caller's task
+    /// rather than serializing them through the connection actor.
+    ///
+    /// # Errors
+    /// Propagates handshake failures.
+    #[cfg(feature = "http-client")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http-client")))]
+    pub async fn connect_http_transport(
+        builder: ClientBuilder,
+        transport: HttpClientTransport,
+    ) -> ClientResult<Client> {
+        let direct = std::sync::Arc::new(HttpDirectAdapter(transport.direct_requester()));
+        builder.connect_with_direct(transport, direct).await
+    }
 
     /// Connect a [`Client`] to an MCP server over Streamable HTTP at `url`,
     /// running the handshake.
@@ -638,7 +686,7 @@ pub mod client {
     ) -> ClientResult<Client> {
         let transport =
             HttpClientTransport::new(url).map_err(|e| ClientError::Protocol(e.to_string()))?;
-        builder.connect(transport).await
+        connect_http_transport(builder, transport).await
     }
 
     #[cfg(feature = "websocket-client")]
