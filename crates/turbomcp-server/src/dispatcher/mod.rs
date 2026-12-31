@@ -821,11 +821,35 @@ impl<S: McpServerCore> Service<McpRequest> for VersionDispatcher<S> {
             _ => None,
         };
         Box::pin(async move {
-            let reply = turbomcp_service::spi::catch_handler_panic(
-                reply_id,
+            let reply = match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 handle(server, router, supported, shared, msg, ext, tracked),
-            )
-            .await;
+            ))
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(payload) => {
+                    let detail = panic_detail(&*payload);
+                    match reply_id {
+                        Some(id) => {
+                            tracing::error!(
+                                panic = detail,
+                                request_id = ?id,
+                                "handler panicked; answering -32603"
+                            );
+                            let error = JsonRpcError {
+                                code: turbomcp_core::codes::INTERNAL_ERROR,
+                                message: "internal error: handler panicked".to_owned(),
+                                data: None,
+                            };
+                            Ok(Some(JsonRpcResponse::error(id, error).into()))
+                        }
+                        None => {
+                            tracing::error!(panic = detail, "handler panicked on a notification");
+                            Ok(None)
+                        }
+                    }
+                }
+            };
             if mask {
                 // Every internal error this dispatcher answers, whichever path
                 // produced it, passes here on its way out.
@@ -872,9 +896,9 @@ async fn handle<S: McpServerCore>(
             // via the connection's writer, so it can't share `handle_request`'s
             // always-respond contract.
             if req.method == methods::request::SUBSCRIPTIONS_LISTEN {
-                return handle_subscriptions_listen(
+                return Box::pin(handle_subscriptions_listen(
                     &server, &router, &supported, &shared, &req, &ext, &cancel,
-                )
+                ))
                 .await;
             }
 
@@ -899,7 +923,7 @@ async fn handle<S: McpServerCore>(
             // A handshake abandoned after it made its session (its call timed
             // out, or its client hung up, as it finished) leaves a session no
             // client was told the id of; see `handshake::abandon`.
-            let abandoned_handshake = (req.method == methods::request::INITIALIZE)
+            let mut abandoned_handshake = (req.method == methods::request::INITIALIZE)
                 .then(|| session_for_cancel.clone())
                 .flatten()
                 .map(|session| (session, shared.clone()));
@@ -908,6 +932,9 @@ async fn handle<S: McpServerCore>(
             if let Some(clock) = &clock {
                 ext.insert(clock.clone());
             }
+            // Freeze per-request entries so every `ext.clone()` / `ctx.clone()`
+            // during dispatch is a zero-allocation `Arc::clone`.
+            ext.freeze();
             let abort_on_cancel = shared.cancellation == Cancellation::Abort;
             let admission = ext.get::<turbomcp_service::spi::Admission>().cloned();
             let grace = shared.cancellation_grace;
@@ -921,155 +948,43 @@ async fn handle<S: McpServerCore>(
                     .await
                 }
             };
-            let out = if abort_on_cancel {
-                tokio::pin!(call);
-                // Fast-path synchronous completion before arming `select!`.
-                if let std::task::Poll::Ready(out) = futures::poll!(call.as_mut()) {
-                    out
-                } else {
-                    let limit = async {
-                        match &clock {
-                            Some(clock) => {
-                                clock.run_out().await;
-                                cancel.is_cancelled()
-                            }
-                            None => std::future::pending().await,
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => {
-                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
-                                handshake::abandon(&shared_for_handshake, &session).await;
-                            }
-                            return cancellation_outcome(&guard, session_for_cancel.as_ref());
-                        }
-                        out = &mut call => out,
-                        cancelled = limit => {
-                            cancel.cancel();
-                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
-                                handshake::abandon(&shared_for_handshake, &session).await;
-                            }
-                            if cancelled {
-                                return cancellation_outcome(&guard, session_for_cancel.as_ref());
-                            }
-                            return Ok(Some(error_response(
-                                id,
-                                &McpError::timeout("the call exceeded the server's time limit"),
-                            )));
-                        }
-                    }
-                }
+            let mut call = Box::pin(call);
+            let out = if let Poll::Ready(out) = futures::poll!(call.as_mut()) {
+                out
             } else {
-                // Cooperatively, poll the handler once first on the current
-                // task: requests that finish without yielding avoid spawning a
-                // task, cloning the tracing span, or constructing `within_grace`
-                // and `select!`. Only if the first poll returns `Pending` do we
-                // hand the boxed future to a detached grace task.
-                let mut call = Box::pin(call);
-                if let std::task::Poll::Ready(out) = futures::poll!(call.as_mut()) {
-                    out
+                let pending = if abort_on_cancel {
+                    await_abort_pending(
+                        call,
+                        &cancel,
+                        clock.as_ref(),
+                        abandoned_handshake.take(),
+                        &guard,
+                        session_for_cancel.as_ref(),
+                        id,
+                    )
+                    .await
                 } else {
-                    let held = admission.as_ref().and_then(|slot| slot.take());
-                    let abandoned = cancel.clone().drop_guard();
-                    let cancelled_in_task = cancel.clone();
-                    let grace_cancel = cancel.clone();
-                    let span = tracing::Span::current();
-                    let spawned = tokio::spawn(tracing::Instrument::instrument(
-                        async move {
-                            let _held = held;
-                            match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                                within_grace(call, grace_cancel, grace),
-                            ))
-                            .await
-                            {
-                                Ok(res) => res,
-                                Err(panic) if cancelled_in_task.is_cancelled() => {
-                                    tracing::error!(
-                                        panic = panic_detail(&*panic),
-                                        "a handler panicked after its request was cancelled"
-                                    );
-                                    None
-                                }
-                                Err(panic) => std::panic::resume_unwind(panic),
-                            }
-                        },
-                        span,
-                    ));
-                    let id_for_stopped = id.clone();
-                    let cancelled_for_join = cancel.clone();
-                    let dispatch = async move {
-                        let out = spawned.await;
-                        abandoned.disarm();
-                        match out {
-                            Ok(Some(out)) => out,
-                            // Stopped at the end of its grace: its token has
-                            // fired, so this answer is never sent.
-                            Ok(None) => stopped(id_for_stopped),
-                            // A panicking handler reaches our panic guard as it
-                            // does unspawned, unless its request was cancelled:
-                            // that one is owed no answer, `-32603` included.
-                            Err(e) => match e.try_into_panic() {
-                                Ok(panic) if !cancelled_for_join.is_cancelled() => {
-                                    std::panic::resume_unwind(panic)
-                                }
-                                Ok(panic) => {
-                                    tracing::error!(
-                                        panic = panic_detail(&*panic),
-                                        "a handler panicked after its request was cancelled"
-                                    );
-                                    stopped(id_for_stopped)
-                                }
-                                Err(_) => stopped(id_for_stopped),
-                            },
-                        }
-                    };
-                    let limit = async {
-                        match &clock {
-                            Some(clock) => {
-                                clock.run_out().await;
-                                cancel.is_cancelled()
-                            }
-                            None => std::future::pending().await,
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        // Under `Cancellation::Cooperative`, the spawned
-                        // `within_grace` task detaches and finishes within
-                        // `cancellation_grace`, while `handle()` returns
-                        // immediately so the SSE stream, `RequestLifetime`,
-                        // and `InFlightGuard` release without stalling.
-                        () = cancel.cancelled() => {
-                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
-                                handshake::abandon(&shared_for_handshake, &session).await;
-                            }
-                            return cancellation_outcome(&guard, session_for_cancel.as_ref());
-                        }
-                        out = dispatch => out,
-                        cancelled = limit => {
-                            // The handler is dropped here; firing the token
-                            // tells anything it spawned to stop too.
-                            cancel.cancel();
-                            if let Some((session, shared_for_handshake)) = abandoned_handshake {
-                                handshake::abandon(&shared_for_handshake, &session).await;
-                            }
-                            // A request cancelled before its limit is owed
-                            // nothing, the timeout error included.
-                            if cancelled {
-                                return cancellation_outcome(&guard, session_for_cancel.as_ref());
-                            }
-                            return Ok(Some(error_response(
-                                id,
-                                &McpError::timeout("the call exceeded the server's time limit"),
-                            )));
-                        }
-                    }
+                    await_cooperative_pending(
+                        call,
+                        &cancel,
+                        clock.as_ref(),
+                        grace,
+                        admission,
+                        abandoned_handshake.take(),
+                        &guard,
+                        session_for_cancel.as_ref(),
+                        id,
+                    )
+                    .await
+                };
+                match pending {
+                    PendingOutcome::Answered(out) => out,
+                    PendingOutcome::Early(result) => return result,
                 }
             };
             if cancel.is_cancelled() {
                 if let Some((session, shared_for_handshake)) = abandoned_handshake {
-                    handshake::abandon(&shared_for_handshake, &session).await;
+                    Box::pin(handshake::abandon(&shared_for_handshake, &session)).await;
                 }
                 return cancellation_outcome(&guard, session_for_cancel.as_ref());
             }
@@ -1080,7 +995,7 @@ async fn handle<S: McpServerCore>(
             Ok(Some(out))
         }
         JsonRpcMessage::Notification(n) => {
-            handle_notification(&server, &shared, &n, &ext).await;
+            Box::pin(handle_notification(&server, &shared, &n, &ext)).await;
             Ok(None)
         }
         JsonRpcMessage::Response(resp) => {
@@ -1280,38 +1195,41 @@ async fn handle_request<S: McpServerCore>(
             .find(|e| e.methods().contains(&method) && e.protocol_versions().contains(&version))
             .cloned()
     {
-        let mut ctx = if matches!(route, VersionRoute::Legacy(_)) {
-            match legacy_context(shared, &req, ext).await? {
-                Ok(ctx) => ctx,
-                Err(response) => return Ok(response),
+        return Box::pin(async move {
+            let mut ctx = if matches!(route, VersionRoute::Legacy(_)) {
+                match legacy_context(shared, &req, ext).await? {
+                    Ok(ctx) => ctx,
+                    Err(response) => return Ok(response),
+                }
+            } else {
+                build_context(&req, ext)
+            };
+            ctx.cancellation = cancel;
+            if matches!(route, VersionRoute::Legacy(_))
+                && let Some(sid) = session_id(ext)
+            {
+                subs.legacy_touch(sid, ext);
             }
-        } else {
-            build_context(&req, ext)
-        };
-        ctx.cancellation = cancel;
-        if matches!(route, VersionRoute::Legacy(_))
-            && let Some(sid) = session_id(ext)
-        {
-            subs.legacy_touch(sid, ext);
-        }
-        if extension.requires_client_declaration() && !ctx.supports_extension(extension.id()) {
-            // "Servers MUST return this error [-32021] for non-declaring
-            // clients issuing `tasks/get`, `tasks/update`, and `tasks/cancel`
-            // requests." `-32601` (a 404 over HTTP) told a client that forgot
-            // to re-declare on this request that the server had no Tasks at
-            // all; this names what to declare.
-            return Ok(missing_capability_response(
-                id,
-                &ctx.protocol_version,
-                extension.id(),
-            ));
-        }
-        return Ok(extension
-            .dispatch(ExtensionRequest {
-                request: req,
-                context: ctx,
-            })
-            .await);
+            if extension.requires_client_declaration() && !ctx.supports_extension(extension.id()) {
+                // "Servers MUST return this error [-32021] for non-declaring
+                // clients issuing `tasks/get`, `tasks/update`, and `tasks/cancel`
+                // requests." `-32601` (a 404 over HTTP) told a client that forgot
+                // to re-declare on this request that the server had no Tasks at
+                // all; this names what to declare.
+                return Ok(missing_capability_response(
+                    id,
+                    &ctx.protocol_version,
+                    extension.id(),
+                ));
+            }
+            Ok(extension
+                .dispatch(ExtensionRequest {
+                    request: req,
+                    context: ctx,
+                })
+                .await)
+        })
+        .await;
     }
 
     // A method the stateless wire removed is unknown *on that wire*, however
@@ -1378,19 +1296,23 @@ async fn handle_request<S: McpServerCore>(
 
         // Stateful handshake (2025-11-25 and earlier).
         methods::request::INITIALIZE => {
-            // Bound stale-session growth: reclaim idle sessions (and their
-            // routes) whenever a new one is minted.
-            shared.sweep_idle_sessions().await;
-            let reply =
-                handle_initialize(&server, router, supported, shared, &req, ext, &cancel).await?;
-            // A successfully initialized session gets a delivery route, so
-            // list_changed notifications can reach it from the start.
-            if matches!(&reply, JsonRpcMessage::Response(r) if r.error.is_none())
-                && let Some(sid) = session_id(ext)
-            {
-                subs.legacy_touch(sid, ext);
-            }
-            Ok(reply)
+            Box::pin(async {
+                // Bound stale-session growth: reclaim idle sessions (and their
+                // routes) whenever a new one is minted.
+                shared.sweep_idle_sessions().await;
+                let reply =
+                    handle_initialize(&server, router, supported, shared, &req, ext, &cancel)
+                        .await?;
+                // A successfully initialized session gets a delivery route, so
+                // list_changed notifications can reach it from the start.
+                if matches!(&reply, JsonRpcMessage::Response(r) if r.error.is_none())
+                    && let Some(sid) = session_id(ext)
+                {
+                    subs.legacy_touch(sid, ext);
+                }
+                Ok(reply)
+            })
+            .await
         }
 
         // Version-gated methods (every capability `*/list|read|get|call|complete`).
@@ -1417,32 +1339,42 @@ async fn handle_request<S: McpServerCore>(
                     // converted into a task (`CreateTaskResult`) instead of
                     // running synchronously. The extension decides per call; a
                     // `None` here falls through to the normal dispatch.
-                    if method == methods::request::TOOLS_CALL {
-                        match try_augment_call(
-                            &server,
-                            router,
-                            &req,
-                            &ctx,
-                            shared,
-                            &shared.extensions,
-                            &id,
-                        )
-                        .await
-                        {
-                            augment::AugmentOutcome::Handled(resp) => return Ok(resp),
-                            augment::AugmentOutcome::PassThrough(Some((params, tool))) => {
-                                return Ok(capability::call_prepared_tool::<S, DraftWire>(
-                                    server,
-                                    router,
-                                    &req,
-                                    &ctx,
-                                    shared,
-                                    capability::PreparedToolCall { id, params, tool },
-                                )
-                                .await);
+                    if !shared.extensions.is_empty()
+                        && method == methods::request::TOOLS_CALL
+                        && let Some(resp) = Box::pin(async {
+                            match try_augment_call(
+                                &server,
+                                router,
+                                &req,
+                                &ctx,
+                                shared,
+                                &shared.extensions,
+                                &id,
+                            )
+                            .await
+                            {
+                                augment::AugmentOutcome::Handled(resp) => Some(resp),
+                                augment::AugmentOutcome::PassThrough(Some((params, tool))) => Some(
+                                    capability::call_prepared_tool::<S, DraftWire>(
+                                        server.clone(),
+                                        router,
+                                        &req,
+                                        &ctx,
+                                        shared,
+                                        capability::PreparedToolCall {
+                                            id: id.clone(),
+                                            params,
+                                            tool,
+                                        },
+                                    )
+                                    .await,
+                                ),
+                                augment::AugmentOutcome::PassThrough(None) => None,
                             }
-                            augment::AugmentOutcome::PassThrough(None) => {}
-                        }
+                        })
+                        .await
+                    {
+                        return Ok(resp);
                     }
                     Ok(
                         dispatch_capability::<S, DraftWire>(server, router, &req, &ctx, shared, id)
@@ -1450,104 +1382,109 @@ async fn handle_request<S: McpServerCore>(
                     )
                 }
                 VersionRoute::Legacy(revision) => {
-                    let mut ctx = match legacy_context(shared, &req, ext).await? {
-                        Ok(ctx) => ctx,
-                        Err(response) => return Ok(response),
-                    };
-                    ctx.cancellation = cancel;
-                    // Keep the session's stdio delivery route fresh for
-                    // server-initiated notifications.
-                    if let Some(sid) = session_id(ext) {
-                        subs.legacy_touch(sid, ext);
-                    }
-                    // Core Tasks (2025-11-25 only): an augmented tools/call
-                    // detaches into a task. (`tools/list` advertises
-                    // `taskSupport` on the shared path.) `2025-06-18` predates
-                    // Tasks, so a `task` field on a call from that revision is
-                    // an unknown param it ignores.
-                    if let Some(store) = tasks.as_ref().filter(|_| revision.has_tasks())
-                        && method == methods::request::TOOLS_CALL
-                    {
-                        // Resolved (and visibility-checked) once, so a hidden
-                        // tool is refused as unknown before its task support
-                        // could say anything about it.
-                        let (params, tool) = match capability::prepare_tool::<S, LegacyWire>(
-                            &server,
-                            router,
-                            &req,
-                            &ctx,
-                            shared,
-                            id.clone(),
-                        )
-                        .await
-                        {
-                            Ok(prepared) => prepared,
-                            Err(response) => return Ok(*response),
+                    Box::pin(async {
+                        let mut ctx = match legacy_context(shared, &req, ext).await? {
+                            Ok(ctx) => ctx,
+                            Err(response) => return Ok(response),
                         };
-                        let support =
-                            legacy_tasks::effective_task_support(&tool, shared.undeclared_tasks);
-                        let as_task = has_task_field(req.params.as_ref());
-                        // tasks.mdx §Tool-Level Negotiation: a `forbidden` tool
-                        // invoked as a task SHOULD get `-32601`, and a
-                        // `required` one invoked without MUST.
-                        let refused = match support {
-                            TaskSupport::Forbidden => as_task,
-                            TaskSupport::Required => !as_task,
-                            TaskSupport::Optional => false,
-                        };
-                        if refused {
-                            let why = if as_task {
-                                format!("tool `{}` cannot run as a task", tool.name)
-                            } else {
-                                format!("tool `{}` must be invoked as a task", tool.name)
-                            };
-                            return Ok(error_response_for(
-                                id,
-                                &revision.version(),
-                                &McpError::method_not_found(why),
-                            ));
+                        ctx.cancellation = cancel;
+                        // Keep the session's stdio delivery route fresh for
+                        // server-initiated notifications.
+                        if let Some(sid) = session_id(ext) {
+                            subs.legacy_touch(sid, ext);
                         }
-                        if as_task {
-                            return Ok(task_augmented_call(
+                        // Core Tasks (2025-11-25 only): an augmented tools/call
+                        // detaches into a task. (`tools/list` advertises
+                        // `taskSupport` on the shared path.) `2025-06-18` predates
+                        // Tasks, so a `task` field on a call from that revision is
+                        // an unknown param it ignores.
+                        if let Some(store) = tasks.as_ref().filter(|_| revision.has_tasks())
+                            && method == methods::request::TOOLS_CALL
+                        {
+                            // Resolved (and visibility-checked) once, so a hidden
+                            // tool is refused as unknown before its task support
+                            // could say anything about it.
+                            let (params, tool) = match capability::prepare_tool::<S, LegacyWire>(
+                                &server,
+                                router,
+                                &req,
+                                &ctx,
+                                shared,
+                                id.clone(),
+                            )
+                            .await
+                            {
+                                Ok(prepared) => prepared,
+                                Err(response) => return Ok(*response),
+                            };
+                            let support = legacy_tasks::effective_task_support(
+                                &tool,
+                                shared.undeclared_tasks,
+                            );
+                            let as_task = has_task_field(req.params.as_ref());
+                            // tasks.mdx §Tool-Level Negotiation: a `forbidden` tool
+                            // invoked as a task SHOULD get `-32601`, and a
+                            // `required` one invoked without MUST.
+                            let refused = match support {
+                                TaskSupport::Forbidden => as_task,
+                                TaskSupport::Required => !as_task,
+                                TaskSupport::Optional => false,
+                            };
+                            if refused {
+                                let why = if as_task {
+                                    format!("tool `{}` cannot run as a task", tool.name)
+                                } else {
+                                    format!("tool `{}` must be invoked as a task", tool.name)
+                                };
+                                return Ok(error_response_for(
+                                    id,
+                                    &revision.version(),
+                                    &McpError::method_not_found(why),
+                                ));
+                            }
+                            if as_task {
+                                return Ok(task_augmented_call(
+                                    server,
+                                    router,
+                                    (store, &shared.task_input),
+                                    &req,
+                                    legacy_tasks::LegacyTaskCall {
+                                        ctx,
+                                        id,
+                                        params,
+                                        validators: shared.validators.clone(),
+                                        output_schema: tool.output_schema.clone(),
+                                        grace: shared.handler_grace(),
+                                    },
+                                )
+                                .await);
+                            }
+                            return Ok(capability::call_prepared_tool::<S, LegacyWire>(
                                 server,
                                 router,
-                                (store, &shared.task_input),
                                 &req,
-                                legacy_tasks::LegacyTaskCall {
-                                    ctx,
-                                    id,
-                                    params,
-                                    validators: shared.validators.clone(),
-                                    output_schema: tool.output_schema.clone(),
-                                    grace: shared.handler_grace(),
-                                },
+                                &ctx,
+                                shared,
+                                capability::PreparedToolCall { id, params, tool },
                             )
                             .await);
                         }
-                        return Ok(capability::call_prepared_tool::<S, LegacyWire>(
-                            server,
-                            router,
-                            &req,
-                            &ctx,
-                            shared,
-                            capability::PreparedToolCall { id, params, tool },
-                        )
-                        .await);
-                    }
-                    Ok(match revision {
-                        LegacyRevision::V2025_11_25 => {
-                            dispatch_capability::<S, LegacyWire>(
-                                server, router, &req, &ctx, shared, id,
-                            )
-                            .await
-                        }
-                        LegacyRevision::V2025_06_18 => {
-                            dispatch_capability::<S, Legacy0618Wire>(
-                                server, router, &req, &ctx, shared, id,
-                            )
-                            .await
-                        }
+                        Ok(match revision {
+                            LegacyRevision::V2025_11_25 => {
+                                dispatch_capability::<S, LegacyWire>(
+                                    server, router, &req, &ctx, shared, id,
+                                )
+                                .await
+                            }
+                            LegacyRevision::V2025_06_18 => {
+                                dispatch_capability::<S, Legacy0618Wire>(
+                                    server, router, &req, &ctx, shared, id,
+                                )
+                                .await
+                            }
+                        })
                     })
+                    .await
                 }
                 VersionRoute::Unsupported(requested) => {
                     Ok(unsupported_version(id, requested, supported))
@@ -1559,90 +1496,104 @@ async fn handle_request<S: McpServerCore>(
         // Legacy resource subscriptions (2025-11-25; the draft subscribes via
         // `subscriptions/listen` instead).
         methods::request::RESOURCES_SUBSCRIBE | methods::request::RESOURCES_UNSUBSCRIBE => {
-            match route {
-                VersionRoute::Legacy(revision) => {
-                    let version = revision.version();
-                    let ctx = match legacy_context(shared, &req, ext).await? {
-                        Ok(ctx) => ctx,
-                        Err(response) => return Ok(response),
-                    };
-                    // Served exactly when `resources.subscribe` is advertised.
-                    if !router.capability_flags(&server).resources_subscribe {
-                        return Ok(error_response_for(
-                            id,
-                            &version,
-                            &McpError::method_not_found(method),
-                        ));
-                    }
-                    let uri = match parse_uri_param(req.params.as_ref(), method) {
-                        Ok(uri) => uri,
-                        Err(e) => return Ok(error_response_for(id, &version, &e)),
-                    };
-                    // `legacy_context` proved the session id is present.
-                    let sid = session_id(ext).unwrap_or_default();
-                    if method == methods::request::RESOURCES_SUBSCRIBE {
-                        // A hidden resource is unreachable, and that has to
-                        // include watching it: every `resources/updated` names
-                        // its URI, so a subscription the policy would refuse a
-                        // read of is the same disclosure on a timer. It must
-                        // also be *answered* as a URI the server does not have
-                        // is — subscribe never checks existence, so that is a
-                        // plain success — or the refusal itself enumerates
-                        // what is hidden. So it succeeds and records nothing.
-                        match resource_hidden(shared, router, &server, &ctx, &uri).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                if let Err(e) = subs.legacy_subscribe(sid, ext, uri, &ctx) {
-                                    return Ok(error_response_for(id, &version, &e));
-                                }
-                            }
-                            Err(e) => return Ok(error_response_for(id, &version, &e)),
+            Box::pin(async {
+                match route {
+                    VersionRoute::Legacy(revision) => {
+                        let version = revision.version();
+                        let ctx = match legacy_context(shared, &req, ext).await? {
+                            Ok(ctx) => ctx,
+                            Err(response) => return Ok(response),
+                        };
+                        // Served exactly when `resources.subscribe` is advertised.
+                        if !router.capability_flags(&server).resources_subscribe {
+                            return Ok(error_response_for(
+                                id,
+                                &version,
+                                &McpError::method_not_found(method),
+                            ));
                         }
-                    } else {
-                        subs.legacy_unsubscribe(sid, &uri);
+                        let uri = match parse_uri_param(req.params.as_ref(), method) {
+                            Ok(uri) => uri,
+                            Err(e) => return Ok(error_response_for(id, &version, &e)),
+                        };
+                        // `legacy_context` proved the session id is present.
+                        let sid = session_id(ext).unwrap_or_default();
+                        if method == methods::request::RESOURCES_SUBSCRIBE {
+                            // A hidden resource is unreachable, and that has to
+                            // include watching it: every `resources/updated` names
+                            // its URI, so a subscription the policy would refuse a
+                            // read of is the same disclosure on a timer. It must
+                            // also be *answered* as a URI the server does not have
+                            // is — subscribe never checks existence, so that is a
+                            // plain success — or the refusal itself enumerates
+                            // what is hidden. So it succeeds and records nothing.
+                            match resource_hidden(shared, router, &server, &ctx, &uri).await {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    if let Err(e) = subs.legacy_subscribe(sid, ext, uri, &ctx) {
+                                        return Ok(error_response_for(id, &version, &e));
+                                    }
+                                }
+                                Err(e) => return Ok(error_response_for(id, &version, &e)),
+                            }
+                        } else {
+                            subs.legacy_unsubscribe(sid, &uri);
+                        }
+                        Ok(JsonRpcResponse::success(id, serde_json::json!({})).into())
                     }
-                    Ok(JsonRpcResponse::success(id, serde_json::json!({})).into())
+                    VersionRoute::Modern => {
+                        Ok(error_response(id, &McpError::method_not_found(method)))
+                    }
+                    VersionRoute::Unsupported(requested) => {
+                        Ok(unsupported_version(id, requested, supported))
+                    }
+                    VersionRoute::InvalidEnvelope(field) => {
+                        Ok(invalid_envelope(id, field, supported))
+                    }
                 }
-                VersionRoute::Modern => Ok(error_response(id, &McpError::method_not_found(method))),
-                VersionRoute::Unsupported(requested) => {
-                    Ok(unsupported_version(id, requested, supported))
-                }
-                VersionRoute::InvalidEnvelope(field) => Ok(invalid_envelope(id, field, supported)),
-            }
+            })
+            .await
         }
 
         // Legacy per-session log-level opt-in (2025-11-25; the draft replaced
         // the RPC with the per-request `_meta` `logLevel` key).
         methods::request::LOGGING_SET_LEVEL => {
-            match route {
-                VersionRoute::Legacy(_) => {
-                    if let Err(response) = legacy_context(shared, &req, ext).await? {
-                        return Ok(response);
-                    }
-                    if !router.has_logging() {
-                        return Ok(error_response(id, &McpError::method_not_found(method)));
-                    }
-                    let level = match parse_set_level_params(req.params.as_ref()) {
-                        Ok(level) => level,
-                        Err(e) => return Ok(error_response(id, &e)),
-                    };
-                    // `legacy_context` proved the session id is present.
-                    if let Some(sid) = ext.get::<SessionId>() {
-                        let updated = sessions
-                            .update(sid, &|state| state.log_level = Some(level))
-                            .await?;
-                        if !updated {
-                            return Err(ProtocolError::UnknownSession(sid.as_str().to_owned()));
+            Box::pin(async {
+                match route {
+                    VersionRoute::Legacy(_) => {
+                        if let Err(response) = legacy_context(shared, &req, ext).await? {
+                            return Ok(response);
                         }
+                        if !router.has_logging() {
+                            return Ok(error_response(id, &McpError::method_not_found(method)));
+                        }
+                        let level = match parse_set_level_params(req.params.as_ref()) {
+                            Ok(level) => level,
+                            Err(e) => return Ok(error_response(id, &e)),
+                        };
+                        // `legacy_context` proved the session id is present.
+                        if let Some(sid) = ext.get::<SessionId>() {
+                            let updated = sessions
+                                .update(sid, &|state| state.log_level = Some(level))
+                                .await?;
+                            if !updated {
+                                return Err(ProtocolError::UnknownSession(sid.as_str().to_owned()));
+                            }
+                        }
+                        Ok(JsonRpcResponse::success(id, serde_json::json!({})).into())
                     }
-                    Ok(JsonRpcResponse::success(id, serde_json::json!({})).into())
+                    VersionRoute::Modern => {
+                        Ok(error_response(id, &McpError::method_not_found(method)))
+                    }
+                    VersionRoute::Unsupported(requested) => {
+                        Ok(unsupported_version(id, requested, supported))
+                    }
+                    VersionRoute::InvalidEnvelope(field) => {
+                        Ok(invalid_envelope(id, field, supported))
+                    }
                 }
-                VersionRoute::Modern => Ok(error_response(id, &McpError::method_not_found(method))),
-                VersionRoute::Unsupported(requested) => {
-                    Ok(unsupported_version(id, requested, supported))
-                }
-                VersionRoute::InvalidEnvelope(field) => Ok(invalid_envelope(id, field, supported)),
-            }
+            })
+            .await
         }
 
         // Core Tasks methods (2025-11-25; `2026-07-28` serves Tasks as an
@@ -1651,45 +1602,52 @@ async fn handle_request<S: McpServerCore>(
         | methods::request::TASKS_GET
         | methods::request::TASKS_CANCEL
         | methods::request::TASKS_RESULT => {
-            match route {
-                // `2025-06-18` predates Tasks entirely, so its clients get the
-                // same `-32601` the draft's do (the draft serves Tasks as an
-                // extension instead).
-                VersionRoute::Legacy(rev) if !rev.has_tasks() => {
-                    Ok(error_response(id, &McpError::method_not_found(method)))
-                }
-                VersionRoute::Legacy(_) => {
-                    // Same session gate as every other legacy method.
-                    if let Err(response) = legacy_context(shared, &req, ext).await? {
-                        return Ok(response);
+            Box::pin(async {
+                match route {
+                    // `2025-06-18` predates Tasks entirely, so its clients get the
+                    // same `-32601` the draft's do (the draft serves Tasks as an
+                    // extension instead).
+                    VersionRoute::Legacy(rev) if !rev.has_tasks() => {
+                        Ok(error_response(id, &McpError::method_not_found(method)))
                     }
-                    // Served exactly when advertised: `initialize` offers the
-                    // `tasks` capability only to a server that has tools.
-                    let Some(store) = tasks.as_ref().filter(|_| router.has_tools()) else {
-                        return Ok(error_response_for(
+                    VersionRoute::Legacy(_) => {
+                        // Same session gate as every other legacy method.
+                        if let Err(response) = legacy_context(shared, &req, ext).await? {
+                            return Ok(response);
+                        }
+                        // Served exactly when advertised: `initialize` offers the
+                        // `tasks` capability only to a server that has tools.
+                        let Some(store) = tasks.as_ref().filter(|_| router.has_tools()) else {
+                            return Ok(error_response_for(
+                                id,
+                                &ProtocolVersion::V2025_11_25,
+                                &McpError::method_not_found(method),
+                            ));
+                        };
+                        // `legacy_context` proved the session id is present.
+                        let sid = session_id(ext).unwrap_or_default().to_owned();
+                        Ok(handle_tasks_method(
+                            (store, &shared.task_input),
+                            &sid,
+                            method,
+                            &req,
+                            ext,
                             id,
-                            &ProtocolVersion::V2025_11_25,
-                            &McpError::method_not_found(method),
-                        ));
-                    };
-                    // `legacy_context` proved the session id is present.
-                    let sid = session_id(ext).unwrap_or_default().to_owned();
-                    Ok(handle_tasks_method(
-                        (store, &shared.task_input),
-                        &sid,
-                        method,
-                        &req,
-                        ext,
-                        id,
-                    )
-                    .await)
+                        )
+                        .await)
+                    }
+                    VersionRoute::Modern => {
+                        Ok(error_response(id, &McpError::method_not_found(method)))
+                    }
+                    VersionRoute::Unsupported(requested) => {
+                        Ok(unsupported_version(id, requested, supported))
+                    }
+                    VersionRoute::InvalidEnvelope(field) => {
+                        Ok(invalid_envelope(id, field, supported))
+                    }
                 }
-                VersionRoute::Modern => Ok(error_response(id, &McpError::method_not_found(method))),
-                VersionRoute::Unsupported(requested) => {
-                    Ok(unsupported_version(id, requested, supported))
-                }
-                VersionRoute::InvalidEnvelope(field) => Ok(invalid_envelope(id, field, supported)),
-            }
+            })
+            .await
         }
 
         other => Ok(error_response(id, &McpError::method_not_found(other))),
@@ -1953,6 +1911,172 @@ fn missing_capability_response(
     JsonRpcResponse::error(id, err).into()
 }
 
+enum PendingOutcome {
+    Answered(Result<JsonRpcMessage, ProtocolError>),
+    Early(Result<Option<JsonRpcMessage>, ProtocolError>),
+}
+
+#[cold]
+fn await_abort_pending<'a>(
+    mut call: futures::future::BoxFuture<'a, Result<JsonRpcMessage, ProtocolError>>,
+    cancel: &'a CancellationToken,
+    clock: Option<&'a crate::clock::CallClock>,
+    abandoned_handshake: Option<(SessionId, Shared)>,
+    guard: &'a Option<crate::inflight::InFlightGuard>,
+    session_for_cancel: Option<&'a SessionId>,
+    id: RequestId,
+) -> futures::future::BoxFuture<'a, PendingOutcome> {
+    Box::pin(async move {
+        let limit = async {
+            match clock {
+                Some(clock) => {
+                    clock.run_out().await;
+                    cancel.is_cancelled()
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                    handshake::abandon(&shared_for_handshake, &session).await;
+                }
+                PendingOutcome::Early(cancellation_outcome(guard, session_for_cancel))
+            }
+            out = &mut call => PendingOutcome::Answered(out),
+            cancelled = limit => {
+                cancel.cancel();
+                if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                    handshake::abandon(&shared_for_handshake, &session).await;
+                }
+                if cancelled {
+                    PendingOutcome::Early(cancellation_outcome(guard, session_for_cancel))
+                } else {
+                    PendingOutcome::Early(Ok(Some(error_response(
+                        id,
+                        &McpError::timeout("the call exceeded the server's time limit"),
+                    ))))
+                }
+            }
+        }
+    })
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn await_cooperative_pending<'a>(
+    call: futures::future::BoxFuture<'static, Result<JsonRpcMessage, ProtocolError>>,
+    cancel: &'a CancellationToken,
+    clock: Option<&'a crate::clock::CallClock>,
+    grace: Option<std::time::Duration>,
+    admission: Option<turbomcp_service::spi::Admission>,
+    abandoned_handshake: Option<(SessionId, Shared)>,
+    guard: &'a Option<crate::inflight::InFlightGuard>,
+    session_for_cancel: Option<&'a SessionId>,
+    id: RequestId,
+) -> futures::future::BoxFuture<'a, PendingOutcome> {
+    Box::pin(async move {
+        let held = admission.as_ref().and_then(|slot| slot.take());
+        let abandoned = cancel.clone().drop_guard();
+        let cancelled_in_task = cancel.clone();
+        let grace_cancel = cancel.clone();
+        let span = tracing::Span::current();
+        let spawned =
+            tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    let _held = held;
+                    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                        within_grace(call, grace_cancel, grace),
+                    ))
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(panic) if cancelled_in_task.is_cancelled() => {
+                            tracing::error!(
+                                panic = panic_detail(&*panic),
+                                "a handler panicked after its request was cancelled"
+                            );
+                            None
+                        }
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    }
+                },
+                span,
+            ));
+        let id_for_stopped = id.clone();
+        let cancelled_for_join = cancel.clone();
+        let dispatch = async move {
+            let out = spawned.await;
+            abandoned.disarm();
+            match out {
+                Ok(Some(out)) => out,
+                // Stopped at the end of its grace: its token has
+                // fired, so this answer is never sent.
+                Ok(None) => stopped(id_for_stopped),
+                // A panicking handler reaches our panic guard as it
+                // does unspawned, unless its request was cancelled:
+                // that one is owed no answer, `-32603` included.
+                Err(e) => match e.try_into_panic() {
+                    Ok(panic) if !cancelled_for_join.is_cancelled() => {
+                        std::panic::resume_unwind(panic)
+                    }
+                    Ok(panic) => {
+                        tracing::error!(
+                            panic = panic_detail(&*panic),
+                            "a handler panicked after its request was cancelled"
+                        );
+                        stopped(id_for_stopped)
+                    }
+                    Err(_) => stopped(id_for_stopped),
+                },
+            }
+        };
+        let limit = async {
+            match clock {
+                Some(clock) => {
+                    clock.run_out().await;
+                    cancel.is_cancelled()
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            // Under `Cancellation::Cooperative`, the spawned
+            // `within_grace` task detaches and finishes within
+            // `cancellation_grace`, while `handle()` returns
+            // immediately so the SSE stream, `RequestLifetime`,
+            // and `InFlightGuard` release without stalling.
+            () = cancel.cancelled() => {
+                if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                    handshake::abandon(&shared_for_handshake, &session).await;
+                }
+                PendingOutcome::Early(cancellation_outcome(guard, session_for_cancel))
+            }
+            out = dispatch => PendingOutcome::Answered(out),
+            cancelled = limit => {
+                // The handler is dropped here; firing the token
+                // tells anything it spawned to stop too.
+                cancel.cancel();
+                if let Some((session, shared_for_handshake)) = abandoned_handshake {
+                    handshake::abandon(&shared_for_handshake, &session).await;
+                }
+                // A request cancelled before its limit is owed
+                // nothing, the timeout error included.
+                if cancelled {
+                    PendingOutcome::Early(cancellation_outcome(guard, session_for_cancel))
+                } else {
+                    PendingOutcome::Early(Ok(Some(error_response(
+                        id,
+                        &McpError::timeout("the call exceeded the server's time limit"),
+                    ))))
+                }
+            }
+        }
+    })
+}
+
 pub(super) fn unsupported_version(
     id: RequestId,
     requested: Option<String>,
@@ -1963,4 +2087,67 @@ pub(super) fn unsupported_version(
         supported.iter().map(|v| v.as_str().to_owned()).collect(),
     );
     error_response_for(id, &ProtocolVersion::LATEST, &err)
+}
+
+#[cfg(test)]
+mod future_size_tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct NoopServer;
+
+    impl McpServerCore for NoopServer {
+        fn server_info(&self) -> turbomcp_core::Implementation {
+            turbomcp_core::Implementation::new("noop", "1.0.0")
+        }
+    }
+
+    #[test]
+    fn dispatch_future_sizes_stay_bounded() {
+        let dispatcher = VersionDispatcher::new(NoopServer, MethodRouter::new());
+        let req = JsonRpcRequest::new(
+            1_i64,
+            "tools/call",
+            Some(serde_json::json!({
+                "name": "add",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            })),
+        );
+        let ext = Extensions::new();
+        let handle_fut = handle(
+            dispatcher.server.clone(),
+            Arc::clone(&dispatcher.router),
+            Arc::clone(&dispatcher.supported),
+            dispatcher.shared.clone(),
+            JsonRpcMessage::Request(req.clone()),
+            ext.clone(),
+            None,
+        );
+        let handle_req_fut = handle_request(
+            dispatcher.server.clone(),
+            &dispatcher.router,
+            &dispatcher.supported,
+            &dispatcher.shared,
+            req,
+            &ext,
+            CancellationToken::new(),
+            VersionRoute::Modern,
+        );
+        let handle_bytes = std::mem::size_of_val(&handle_fut);
+        let handle_req_bytes = std::mem::size_of_val(&handle_req_fut);
+        println!("handle future size: {handle_bytes} bytes");
+        println!("handle_request future size: {handle_req_bytes} bytes");
+        assert!(
+            handle_bytes <= 2048,
+            "handle future too large: {handle_bytes} bytes"
+        );
+        assert!(
+            handle_req_bytes <= 4096,
+            "handle_request future too large: {handle_req_bytes} bytes"
+        );
+    }
 }

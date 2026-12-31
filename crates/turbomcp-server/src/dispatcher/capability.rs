@@ -710,44 +710,125 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             finish::<_, W::ListResourceTemplates>(id, method, &W::VERSION, fut).await
         }
         methods::request::RESOURCES_READ => {
-            let params = match parse_read_resource_params(req.params.as_ref()) {
-                Ok(p) => p,
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            };
-            let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
-                Ok(h) => h,
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            };
-            let uri = params.uri.clone();
-            // A result that answered a retry depended on what the client was
-            // asked and said: "Results from requests that include
-            // `inputResponses` or `requestState` MUST NOT be cached", so it
-            // gets no lifetime, whatever the default.
-            let retried = req.params.as_ref().is_some_and(|p| {
-                p.get("inputResponses").is_some() || p.get("requestState").is_some()
-            });
-            // An extension that claims the URI owns the answer, before the
-            // core router decides resources are absent. It also bypasses the
-            // core visibility lookup: its own catalog policy decides.
-            if let Some(result) =
-                extension::read_resource(&shared.extensions, &W::VERSION, &params.uri, &ctx).await
-            {
-                let fut = async move {
-                    let mut read = result?;
-                    if read.contents.is_empty() {
-                        return Err(McpError::resource_not_found(uri));
+            Box::pin(async {
+                let params = match parse_read_resource_params(req.params.as_ref()) {
+                    Ok(p) => p,
+                    Err(e) => return error_response_for(id, &W::VERSION, &e),
+                };
+                let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
+                    Ok(h) => h,
+                    Err(e) => return error_response_for(id, &W::VERSION, &e),
+                };
+                let uri = params.uri.clone();
+                // A result that answered a retry depended on what the client was
+                // asked and said: "Results from requests that include
+                // `inputResponses` or `requestState` MUST NOT be cached", so it
+                // gets no lifetime, whatever the default.
+                let retried = req.params.as_ref().is_some_and(|p| {
+                    p.get("inputResponses").is_some() || p.get("requestState").is_some()
+                });
+                // An extension that claims the URI owns the answer, before the
+                // core router decides resources are absent. It also bypasses the
+                // core visibility lookup: its own catalog policy decides.
+                if let Some(result) =
+                    extension::read_resource(&shared.extensions, &W::VERSION, &params.uri, &ctx)
+                        .await
+                {
+                    let fut = async move {
+                        let mut read = result?;
+                        if read.contents.is_empty() {
+                            return Err(McpError::resource_not_found(uri));
+                        }
+                        if retried {
+                            *neutral::Cacheable::cache_policy_mut(&mut read) =
+                                Some(neutral::CachePolicy::NO_CACHE);
+                        }
+                        Ok(read)
                     }
-                    if retried {
-                        *neutral::Cacheable::cache_policy_mut(&mut read) =
-                            Some(neutral::CachePolicy::NO_CACHE);
-                    }
-                    Ok(read)
+                    .boxed();
+                    // Only a client that declared the extension reaches this
+                    // path; a shared cache must not hand its result to anyone else.
+                    let fut = with_cache_default(Some(fut), shared.cache.resources_read, true);
+                    return finish_mrtr::<_, W::ReadResource>(
+                        id,
+                        MrtrTurn {
+                            req,
+                            identity: &ctx.identity,
+                            version: &W::VERSION,
+                            handle: &handle,
+                            sealer,
+                            mrtr_enabled: W::MRTR,
+                        },
+                        fut,
+                    )
+                    .await;
                 }
-                .boxed();
-                // Only a client that declared the extension reaches this
-                // path; a shared cache must not hand its result to anyone else.
-                let fut = with_cache_default(Some(fut), shared.cache.resources_read, true);
-                return finish_mrtr::<_, W::ReadResource>(
+                if !router.has_resources()
+                    && !extension::contributes_resources_for(&shared.extensions, &W::VERSION)
+                {
+                    return error_response_for(
+                        id,
+                        &W::VERSION,
+                        &McpError::method_not_found(method),
+                    );
+                }
+                match lookup_resource_component(router, &server, &ctx, &params.uri).await {
+                    Ok(Some(found)) => {
+                        let (kind, comp_id, meta) = found.kind_id_meta();
+                        if policy_hides(shared, &ctx, kind, comp_id, meta) {
+                            return error_response_for(
+                                id,
+                                &W::VERSION,
+                                &McpError::resource_not_found(params.uri),
+                            );
+                        }
+                        if let Err(e) = enforce_declared_scopes(&ctx, meta) {
+                            return error_response_for(id, &W::VERSION, &e);
+                        }
+                    }
+                    Ok(None) => {
+                        if shared.visibility.is_some() {
+                            return error_response_for(
+                                id,
+                                &W::VERSION,
+                                &McpError::resource_not_found(params.uri),
+                            );
+                        }
+                    }
+                    Err(e) => return error_response_for(id, &W::VERSION, &e),
+                }
+                let fut = router
+                    .dispatch_read_resource(
+                        server,
+                        ReadResourceContext::new(ctx.clone())
+                            .with_client(handle.clone())
+                            .with_progress(progress_reporter::<W>(req, &ctx))
+                            .with_log(log_sender::<W>(&ctx, router.has_logging())),
+                        params,
+                    )
+                    .map(|f| {
+                        async move {
+                            let mut read = f.await?;
+                            // "Servers MUST NOT return an empty `contents` array
+                            // for a non-existent resource": an empty read is a
+                            // missing one.
+                            if read.contents.is_empty() {
+                                return Err(McpError::resource_not_found(uri));
+                            }
+                            if retried {
+                                *neutral::Cacheable::cache_policy_mut(&mut read) =
+                                    Some(neutral::CachePolicy::NO_CACHE);
+                            }
+                            Ok(read)
+                        }
+                        .boxed()
+                    });
+                let fut = with_cache_default(
+                    fut,
+                    shared.cache.resources_read,
+                    shared.visibility.is_some() || ctx.identity.is_authenticated(),
+                );
+                finish_mrtr::<_, W::ReadResource>(
                     id,
                     MrtrTurn {
                         req,
@@ -759,81 +840,8 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
                     },
                     fut,
                 )
-                .await;
-            }
-            if !router.has_resources()
-                && !extension::contributes_resources_for(&shared.extensions, &W::VERSION)
-            {
-                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
-            }
-            match lookup_resource_component(router, &server, &ctx, &params.uri).await {
-                Ok(Some(found)) => {
-                    let (kind, comp_id, meta) = found.kind_id_meta();
-                    if policy_hides(shared, &ctx, kind, comp_id, meta) {
-                        return error_response_for(
-                            id,
-                            &W::VERSION,
-                            &McpError::resource_not_found(params.uri),
-                        );
-                    }
-                    if let Err(e) = enforce_declared_scopes(&ctx, meta) {
-                        return error_response_for(id, &W::VERSION, &e);
-                    }
-                }
-                Ok(None) => {
-                    if shared.visibility.is_some() {
-                        return error_response_for(
-                            id,
-                            &W::VERSION,
-                            &McpError::resource_not_found(params.uri),
-                        );
-                    }
-                }
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            }
-            let fut = router
-                .dispatch_read_resource(
-                    server,
-                    ReadResourceContext::new(ctx.clone())
-                        .with_client(handle.clone())
-                        .with_progress(progress_reporter::<W>(req, &ctx))
-                        .with_log(log_sender::<W>(&ctx, router.has_logging())),
-                    params,
-                )
-                .map(|f| {
-                    async move {
-                        let mut read = f.await?;
-                        // "Servers MUST NOT return an empty `contents` array
-                        // for a non-existent resource": an empty read is a
-                        // missing one.
-                        if read.contents.is_empty() {
-                            return Err(McpError::resource_not_found(uri));
-                        }
-                        if retried {
-                            *neutral::Cacheable::cache_policy_mut(&mut read) =
-                                Some(neutral::CachePolicy::NO_CACHE);
-                        }
-                        Ok(read)
-                    }
-                    .boxed()
-                });
-            let fut = with_cache_default(
-                fut,
-                shared.cache.resources_read,
-                shared.visibility.is_some() || ctx.identity.is_authenticated(),
-            );
-            finish_mrtr::<_, W::ReadResource>(
-                id,
-                MrtrTurn {
-                    req,
-                    identity: &ctx.identity,
-                    version: &W::VERSION,
-                    handle: &handle,
-                    sealer,
-                    mrtr_enabled: W::MRTR,
-                },
-                fut,
-            )
+                .await
+            })
             .await
         }
         methods::request::PROMPTS_LIST => {
@@ -848,111 +856,132 @@ pub(super) async fn dispatch_capability<S: McpServerCore, W: WireFamily>(
             finish::<_, W::ListPrompts>(id, method, &W::VERSION, fut).await
         }
         methods::request::PROMPTS_GET => {
-            if !router.has_prompts() {
-                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
-            }
-            let params = match parse_get_prompt_params(req.params.as_ref()) {
-                Ok(p) => p,
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            };
-            let looked_up = match router.dispatch_lookup_prompt(
-                server.clone(),
-                ListPromptsContext::new(ctx.clone()),
-                params.name.clone(),
-            ) {
-                Some(fut) => match fut.await {
+            Box::pin(async {
+                if !router.has_prompts() {
+                    return error_response_for(
+                        id,
+                        &W::VERSION,
+                        &McpError::method_not_found(method),
+                    );
+                }
+                let params = match parse_get_prompt_params(req.params.as_ref()) {
                     Ok(p) => p,
                     Err(e) => return error_response_for(id, &W::VERSION, &e),
-                },
-                None => None,
-            };
-            match looked_up {
-                Some(prompt) => {
-                    if policy_hides(
-                        shared,
-                        &ctx,
-                        ComponentKind::Prompt,
-                        &prompt.name,
-                        &prompt.meta,
-                    ) {
-                        return error_response_for(
-                            id,
-                            &W::VERSION,
-                            &McpError::invalid_params(format!("unknown prompt: {}", params.name)),
-                        );
+                };
+                let looked_up = match router.dispatch_lookup_prompt(
+                    server.clone(),
+                    ListPromptsContext::new(ctx.clone()),
+                    params.name.clone(),
+                ) {
+                    Some(fut) => match fut.await {
+                        Ok(p) => p,
+                        Err(e) => return error_response_for(id, &W::VERSION, &e),
+                    },
+                    None => None,
+                };
+                match looked_up {
+                    Some(prompt) => {
+                        if policy_hides(
+                            shared,
+                            &ctx,
+                            ComponentKind::Prompt,
+                            &prompt.name,
+                            &prompt.meta,
+                        ) {
+                            return error_response_for(
+                                id,
+                                &W::VERSION,
+                                &McpError::invalid_params(format!(
+                                    "unknown prompt: {}",
+                                    params.name
+                                )),
+                            );
+                        }
+                        // Found and visible: telemetry may name it, whatever happens next.
+                        if let Some(found) =
+                            ctx.extensions.get::<turbomcp_service::spi::TargetFound>()
+                        {
+                            found.set();
+                        }
+                        if let Err(e) = enforce_declared_scopes(&ctx, &prompt.meta) {
+                            return error_response_for(id, &W::VERSION, &e);
+                        }
                     }
-                    // Found and visible: telemetry may name it, whatever happens next.
-                    if let Some(found) = ctx.extensions.get::<turbomcp_service::spi::TargetFound>()
-                    {
-                        found.set();
-                    }
-                    if let Err(e) = enforce_declared_scopes(&ctx, &prompt.meta) {
-                        return error_response_for(id, &W::VERSION, &e);
+                    None => {
+                        if shared.visibility.is_some() {
+                            return error_response_for(
+                                id,
+                                &W::VERSION,
+                                &McpError::invalid_params(format!(
+                                    "unknown prompt: {}",
+                                    params.name
+                                )),
+                            );
+                        }
                     }
                 }
-                None => {
-                    if shared.visibility.is_some() {
-                        return error_response_for(
-                            id,
-                            &W::VERSION,
-                            &McpError::invalid_params(format!("unknown prompt: {}", params.name)),
-                        );
-                    }
-                }
-            }
-            let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
-                Ok(h) => h,
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            };
-            let fut = router.dispatch_get_prompt(
-                server,
-                GetPromptContext::new(ctx.clone())
-                    .with_client(handle.clone())
-                    .with_progress(progress_reporter::<W>(req, &ctx))
-                    .with_log(log_sender::<W>(&ctx, router.has_logging())),
-                params,
-            );
-            finish_mrtr::<_, W::GetPrompt>(
-                id,
-                MrtrTurn {
-                    req,
-                    identity: &ctx.identity,
-                    version: &W::VERSION,
-                    handle: &handle,
-                    sealer,
-                    mrtr_enabled: W::MRTR,
-                },
-                fut,
-            )
+                let handle = match mrtr_handle::<W>(req, &ctx, shared).await {
+                    Ok(h) => h,
+                    Err(e) => return error_response_for(id, &W::VERSION, &e),
+                };
+                let fut = router.dispatch_get_prompt(
+                    server,
+                    GetPromptContext::new(ctx.clone())
+                        .with_client(handle.clone())
+                        .with_progress(progress_reporter::<W>(req, &ctx))
+                        .with_log(log_sender::<W>(&ctx, router.has_logging())),
+                    params,
+                );
+                finish_mrtr::<_, W::GetPrompt>(
+                    id,
+                    MrtrTurn {
+                        req,
+                        identity: &ctx.identity,
+                        version: &W::VERSION,
+                        handle: &handle,
+                        sealer,
+                        mrtr_enabled: W::MRTR,
+                    },
+                    fut,
+                )
+                .await
+            })
             .await
         }
         methods::request::COMPLETION_COMPLETE => {
-            // An unadvertised capability is `-32601` before anything else is
-            // looked at, whatever the request names or carries.
-            if !router.has_completions() {
-                return error_response_for(id, &W::VERSION, &McpError::method_not_found(method));
-            }
-            let params = match parse_complete_params(req.params.as_ref()) {
-                Ok(p) => p,
-                Err(e) => return error_response_for(id, &W::VERSION, &e),
-            };
-            // Completion is reachability-bearing like every other method that
-            // names a component: autocompleting a hidden prompt's arguments
-            // discloses that it exists, and its values. Hidden means
-            // indistinguishable from absent, so this answers exactly what an
-            // unknown ref would — the same refusal `prompts/get` gives above.
-            // A reference kind this build cannot resolve to a component cannot
-            // be visibility-checked, so it is refused rather than waved
-            // through — the same answer `parse_complete_params` gives an
-            // unknown `ref` type, which is the only way to reach it.
-            match completion_refusal(shared, router, &server, &ctx, &params.reference).await {
-                Ok(None) => {}
-                Ok(Some(refusal)) | Err(refusal) => {
-                    return error_response_for(id, &W::VERSION, &refusal);
+            Box::pin(async {
+                // An unadvertised capability is `-32601` before anything else is
+                // looked at, whatever the request names or carries.
+                if !router.has_completions() {
+                    return error_response_for(
+                        id,
+                        &W::VERSION,
+                        &McpError::method_not_found(method),
+                    );
                 }
-            }
-            let fut = router.dispatch_complete(server, CompleteContext::new(ctx), params);
-            finish::<_, W::Complete>(id, method, &W::VERSION, fut).await
+                let params = match parse_complete_params(req.params.as_ref()) {
+                    Ok(p) => p,
+                    Err(e) => return error_response_for(id, &W::VERSION, &e),
+                };
+                // Completion is reachability-bearing like every other method that
+                // names a component: autocompleting a hidden prompt's arguments
+                // discloses that it exists, and its values. Hidden means
+                // indistinguishable from absent, so this answers exactly what an
+                // unknown ref would — the same refusal `prompts/get` gives above.
+                // A reference kind this build cannot resolve to a component cannot
+                // be visibility-checked, so it is refused rather than waved
+                // through — the same answer `parse_complete_params` gives an
+                // unknown `ref` type, which is the only way to reach it.
+                match completion_refusal(shared, router, &server, &ctx, &params.reference).await {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) | Err(refusal) => {
+                        return error_response_for(id, &W::VERSION, &refusal);
+                    }
+                }
+                let fut = router.dispatch_complete(server, CompleteContext::new(ctx), params);
+                finish::<_, W::Complete>(id, method, &W::VERSION, fut).await
+            })
+            .await
         }
         _ => unreachable!("dispatch_capability called with an unrouted method"),
     }
