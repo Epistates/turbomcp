@@ -319,22 +319,28 @@ async fn an_unknown_session_is_404_with_a_body() {
     assert!(v["error"]["code"].is_i64());
 }
 
-/// An `Mcp-Session-Id` that can't name a session (given twice, or not
-/// visible ASCII) is a `400` Invalid Request. The header belongs to the
-/// `2025-*` wires, which have no header-mismatch code.
+/// A duplicate `Mcp-Session-Id` is rejected with `400` + `HEADER_MISMATCH`
+/// unconditionally, while a single non-visible-ASCII `Mcp-Session-Id` is a
+/// `400` Invalid Request.
 #[tokio::test]
 async fn a_session_header_that_names_no_session_is_an_invalid_request() {
     let app = app(HttpConfig::new());
     let sid = legacy_session(&app).await;
     let call = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {} });
     let version = ("MCP-Protocol-Version", "2025-11-25");
-    for headers in [
-        vec![
-            ("mcp-session-id", sid.as_str()),
-            ("mcp-session-id", sid.as_str()),
-            version,
-        ],
-        vec![("mcp-session-id", "has space"), version],
+    for (headers, expected_code) in [
+        (
+            vec![
+                ("mcp-session-id", sid.as_str()),
+                ("mcp-session-id", sid.as_str()),
+                version,
+            ],
+            codes::HEADER_MISMATCH,
+        ),
+        (
+            vec![("mcp-session-id", "has space"), version],
+            codes::INVALID_REQUEST,
+        ),
     ] {
         let resp = app
             .clone()
@@ -343,11 +349,7 @@ async fn a_session_header_that_names_no_session_is_an_invalid_request() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{headers:?}");
         let v = json_body(resp).await;
-        assert_eq!(
-            v["error"]["code"],
-            codes::INVALID_REQUEST,
-            "{headers:?}: {v}"
-        );
+        assert_eq!(v["error"]["code"], expected_code, "{headers:?}: {v}");
     }
 }
 

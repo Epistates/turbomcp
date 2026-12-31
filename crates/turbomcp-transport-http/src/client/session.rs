@@ -181,16 +181,27 @@ pub(super) async fn reinitialize(
     let body = bounded_body(resp, &shared.limits)
         .await
         .map_err(|e| format!("re-initialize body failed: {e}"))?;
-    if !is_sse
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
-        && val.get("error").is_some()
-    {
+    let frame = extract_handshake_frame(&body, is_sse)
+        .ok_or_else(|| "re-initialize returned no JSON-RPC frame".to_owned())?;
+    if frame.get("error").is_some() {
         return Err("re-initialize returned a JSON-RPC error".into());
     }
-    let negotiated = handshake_version(&body, is_sse);
-    let expected = shared.version.lock().clone();
+    let result = frame
+        .get("result")
+        .ok_or_else(|| "re-initialize returned no result".to_owned())?;
+    let negotiated = result
+        .get("protocolVersion")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if negotiated
+        .as_deref()
+        .is_some_and(|v| !ProtocolVersion::from_wire(v).is_stateful())
+    {
+        return Err("re-initialize negotiated a stateless protocol version".into());
+    }
+    let expected = shared.version.get();
     if let (Some(negotiated), Some(expected)) = (&negotiated, &expected)
-        && negotiated != expected
+        && negotiated.as_str() != expected.as_ref()
     {
         return Err(format!(
             "the replacement session negotiated {negotiated}, not {expected}"
@@ -212,8 +223,8 @@ pub(super) async fn reinitialize(
         .header(headers::SESSION_ID, sid.as_str())
         .timeout(shared.limits.body_timeout)
         .body(initialized);
-    if let Some(version) = shared.version.lock().clone() {
-        req = req.header(headers::PROTOCOL_VERSION, version);
+    if let Some(version) = shared.version.get() {
+        req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
     }
     if let Some(source) = &shared.bearer
         && let Some(token) = source.bearer().await
@@ -268,8 +279,8 @@ async fn restore(shared: &Shared, sid: &str, replay: Vec<JsonRpcMessage>) {
             .header(CONTENT_TYPE, "application/json")
             .header(headers::SESSION_ID, sid)
             .body(body);
-        if let Some(version) = shared.version.lock().clone() {
-            req = req.header(headers::PROTOCOL_VERSION, version);
+        if let Some(version) = shared.version.get() {
+            req = req.header(headers::PROTOCOL_VERSION, version.as_ref());
         }
         let req = shared.authorize(req).await;
         match tokio::time::timeout(shared.limits.header_timeout, req.send()).await {
@@ -286,22 +297,22 @@ async fn restore(shared: &Shared, sid: &str, replay: Vec<JsonRpcMessage>) {
     }
 }
 
-/// The `protocolVersion` a handshake answer carries, in a JSON body or an
-/// SSE stream's `data` lines.
-pub(super) fn handshake_version(body: &[u8], is_sse: bool) -> Option<String> {
-    let version = |frame: serde_json::Value| {
-        frame
-            .get("result")?
-            .get("protocolVersion")?
-            .as_str()
-            .map(str::to_owned)
-    };
+/// Extract the first JSON-RPC frame from an `initialize` response body
+/// (plain JSON or SSE stream decoded per WHATWG §9.2.6).
+pub(super) fn extract_handshake_frame(body: &[u8], is_sse: bool) -> Option<serde_json::Value> {
     if !is_sse {
-        return serde_json::from_slice(body).ok().and_then(version);
+        return serde_json::from_slice(body).ok();
     }
-    String::from_utf8_lossy(body)
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .filter_map(|data| serde_json::from_str(data.trim()).ok())
-        .find_map(version)
+    let mut decoder = sse::SseDecoder::new(body.len().saturating_add(16));
+    let _ = decoder.feed(body);
+    decoder.finish();
+    while let Some(ev) = decoder.next_event() {
+        if let Some(data) = ev.data
+            && !data.trim().is_empty()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&data)
+        {
+            return Some(val);
+        }
+    }
+    None
 }

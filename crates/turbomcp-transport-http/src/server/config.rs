@@ -24,6 +24,18 @@ pub(super) const DEFAULT_SSE_UPGRADE_AFTER: Duration = Duration::from_secs(5);
 /// How long a detached, resumable `GET` stream waits to be resumed.
 pub(super) const DEFAULT_DETACHED_STREAM_TTL: Duration = Duration::from_secs(5 * 60);
 
+/// Default grace period `DELETE` waits for a terminated session's in-flight
+/// handlers to wind down before answering `204 No Content`.
+pub(super) const DEFAULT_SESSION_CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// Default idle timeout before the periodic sweeper closes an inactive
+/// session's streams and resumable state (matches `SessionStore`'s default).
+pub(super) const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Default file permission mode for bound Unix domain sockets (`0600`).
+#[cfg(unix)]
+pub(super) const DEFAULT_UNIX_SOCKET_MODE: u32 = 0o600;
+
 /// Where a request's `Origin` header is checked against (DNS-rebinding guard).
 #[derive(Clone, Debug)]
 pub(super) enum OriginPolicy {
@@ -123,6 +135,12 @@ pub struct HttpConfig {
     pub(super) event_store: Option<Arc<dyn EventStore>>,
     pub(super) sse_polling: Option<SsePolling>,
     pub(super) detached_stream_ttl: Duration,
+    pub(super) session_close_grace: Duration,
+    pub(super) session_idle_timeout: Option<Duration>,
+    pub(super) session_sweep_interval: Option<Duration>,
+    pub(super) allow_unauthenticated_remote: bool,
+    #[cfg(unix)]
+    pub(super) unix_socket_mode: u32,
     #[cfg(feature = "websocket-server")]
     pub(super) websocket: Option<WebSocketConfig>,
 }
@@ -168,7 +186,18 @@ impl core::fmt::Debug for HttpConfig {
             .field("health_path", &self.health_path)
             .field("event_store", &self.event_store.is_some())
             .field("sse_polling", &self.sse_polling)
-            .field("detached_stream_ttl", &self.detached_stream_ttl);
+            .field("detached_stream_ttl", &self.detached_stream_ttl)
+            .field("session_close_grace", &self.session_close_grace)
+            .field("session_idle_timeout", &self.session_idle_timeout)
+            .field(
+                "allow_unauthenticated_remote",
+                &self.allow_unauthenticated_remote,
+            );
+        #[cfg(unix)]
+        f.field(
+            "unix_socket_mode",
+            &format_args!("{:#o}", self.unix_socket_mode),
+        );
         #[cfg(feature = "websocket-server")]
         f.field("websocket", &self.websocket);
         f.finish()
@@ -209,6 +238,12 @@ impl Default for HttpConfig {
             event_store: Some(Arc::new(super::resume::InMemoryEventStore::default())),
             sse_polling: None,
             detached_stream_ttl: DEFAULT_DETACHED_STREAM_TTL,
+            session_close_grace: DEFAULT_SESSION_CLOSE_GRACE,
+            session_idle_timeout: Some(DEFAULT_SESSION_IDLE_TIMEOUT),
+            session_sweep_interval: None,
+            allow_unauthenticated_remote: false,
+            #[cfg(unix)]
+            unix_socket_mode: DEFAULT_UNIX_SOCKET_MODE,
             #[cfg(feature = "websocket-server")]
             websocket: None,
         }
@@ -689,6 +724,60 @@ impl HttpConfig {
     #[must_use]
     pub fn with_session_terminator(mut self, terminator: Arc<dyn SessionTerminator>) -> Self {
         self.session_terminator = Some(terminator);
+        self
+    }
+
+    /// How long `DELETE` waits for a terminated session's in-flight handlers
+    /// to finish after cancelling them before answering `204 No Content`
+    /// (default 5 s).
+    #[must_use]
+    pub fn with_session_close_grace(mut self, grace: Duration) -> Self {
+        self.session_close_grace = grace;
+        self
+    }
+
+    /// How long an inactive session stays live before the periodic sweeper
+    /// closes its streams, resumable store, and server session (default 1 hour;
+    /// `None` disables the periodic sweeper).
+    ///
+    /// By default the sweeper ticks every `(idle_timeout / 4).clamp(5s, 60s)`.
+    #[must_use]
+    pub fn with_session_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.session_idle_timeout = timeout;
+        self
+    }
+
+    /// Override the periodic idle-session sweep tick interval (defaults to
+    /// `(idle_timeout / 4).clamp(5s, 60s)`). Useful in tests or short-TTL
+    /// deployments that need sub-5-second sweep cadence.
+    #[must_use]
+    pub fn with_session_sweep_interval(mut self, interval: Duration) -> Self {
+        self.session_sweep_interval = Some(interval.max(Duration::from_millis(1)));
+        self
+    }
+
+    /// Allow serving on a non-loopback network address without an
+    /// [`HttpAuthenticator`] configured (default `false`).
+    ///
+    /// By default, [`Http`](crate::Http) refuses to serve on a non-loopback
+    /// address (`0.0.0.0`, `[::]`, or any routable interface) when no
+    /// authenticator is configured, preventing accidental network exposure of
+    /// MCP tools. Loopback binds (`127.0.0.1`, `::1`) and Unix domain sockets
+    /// are permitted without authentication by default.
+    #[must_use]
+    pub fn with_unauthenticated_remote_allowed(mut self, allowed: bool) -> Self {
+        self.allow_unauthenticated_remote = allowed;
+        self
+    }
+
+    /// File permission mode applied to Unix domain sockets created by
+    /// [`Http::bind_unix`](crate::Http::bind_unix) (default `0o600`, owner
+    /// read/write only).
+    #[cfg(unix)]
+    #[cfg_attr(docsrs, doc(cfg(unix)))]
+    #[must_use]
+    pub fn with_unix_socket_mode(mut self, mode: u32) -> Self {
+        self.unix_socket_mode = mode;
         self
     }
 }
