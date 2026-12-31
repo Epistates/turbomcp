@@ -13,12 +13,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use turbomcp::client::{
-    ClientBuilder, ClientError, ConnectMode, HttpClientError, HttpClientTransport, OutboundRequest,
-    RequestObserver, RequestScope,
+    ClientBuilder, ClientError, ConnectMode, DirectRequest, DirectRequestFuture, HttpClientError,
+    HttpClientTransport, HttpDirectRequester, OutboundRequest, RequestObserver, RequestScope,
 };
 use turbomcp::http::{HttpConfig, service};
 use turbomcp::{Transport, TransportCapabilities};
-use turbomcp_core::{Extensions, InvalidFrame, JsonRpcMessage, RequestId};
+use turbomcp_core::{Extensions, InvalidFrame, JsonRpcMessage, JsonRpcRequest, RequestId};
 
 /// Power-of-two shard count for in-flight request start timestamps, eliminating
 /// single-mutex contention between concurrent callers and the transport actor.
@@ -71,6 +71,7 @@ struct Stats {
     /// transport actor.
     samples: Mutex<Vec<(Duration, JsonRpcMessage)>>,
     accepts: AtomicUsize,
+    direct_calls: AtomicUsize,
 }
 
 struct Scope;
@@ -147,6 +148,56 @@ impl Transport for Probe {
     }
 }
 
+struct ProbeDirect {
+    inner: HttpDirectRequester,
+    stats: Arc<Stats>,
+}
+
+impl DirectRequest for ProbeDirect {
+    fn supports_direct_requests(&self) -> bool {
+        true
+    }
+
+    fn try_send_direct<'a>(
+        &'a self,
+        request: &'a JsonRpcRequest,
+        facts: &'a Extensions,
+    ) -> Option<DirectRequestFuture<'a>> {
+        if !HttpDirectRequester::supports_request(request) {
+            return None;
+        }
+        let sampled = if request.method == "tools/call" {
+            let now = Instant::now();
+            let start = self.stats.pending.remove(&request.id).unwrap();
+            let call_num = self.stats.direct_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            // A prime interval avoids locking onto one worker at 16 or 64 callers.
+            call_num
+                .is_multiple_of(97)
+                .then(|| (now - start, JsonRpcMessage::Request(request.clone())))
+        } else {
+            None
+        };
+        Some(Box::pin(async move {
+            let result = self
+                .inner
+                .send_request(request, facts)
+                .await
+                .map_err(|err| match err {
+                    HttpClientError::Closed => ClientError::Closed,
+                    HttpClientError::InvalidFrame(frame) => ClientError::Decode(frame.to_string()),
+                    other => ClientError::Transport(other.to_string()),
+                });
+            // Record the sample after dispatching to `inner.send_request`, and defer
+            // JSON serialization timing until after the burst so the probe never
+            // stalls the hot path mid-window.
+            if let Some(sample) = sampled {
+                self.stats.samples.lock().unwrap().push(sample);
+            }
+            result
+        }))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "explicit release HTTP diagnostics"]
 async fn profile() {
@@ -171,15 +222,23 @@ async fn profile() {
             HttpConfig::new(),
         ));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = HttpClientTransport::new(url).unwrap();
+        let direct = Arc::new(ProbeDirect {
+            inner: http.direct_requester(),
+            stats: stats.clone(),
+        });
         let client = Arc::new(
             ClientBuilder::new("profile", "1")
                 .with_connect_mode(mode)
                 .with_observer(stats.clone())
-                .connect(Probe {
-                    http: HttpClientTransport::new(url).unwrap(),
-                    stats: stats.clone(),
-                    calls: 0,
-                })
+                .connect_with_direct(
+                    Probe {
+                        http,
+                        stats: stats.clone(),
+                        calls: 0,
+                    },
+                    direct,
+                )
                 .await
                 .unwrap(),
         );
@@ -187,6 +246,7 @@ async fn profile() {
             for seconds in [1, 5] {
                 stats.samples.lock().unwrap().clear();
                 stats.accepts.store(0, Ordering::Relaxed);
+                stats.direct_calls.store(0, Ordering::Relaxed);
                 let end = Instant::now() + Duration::from_secs(seconds);
                 let mut workers = tokio::task::JoinSet::new();
                 for _ in 0..n {
@@ -208,6 +268,7 @@ async fn profile() {
                     continue;
                 }
                 let accepts = stats.accepts.load(Ordering::Relaxed);
+                assert_eq!(stats.direct_calls.load(Ordering::Relaxed), calls);
                 assert!(stats.pending.is_empty());
                 let captured = std::mem::take(&mut *stats.samples.lock().unwrap());
                 let len = captured.len();
@@ -257,4 +318,53 @@ fn sharded_pending_tracks_numeric_and_string_ids() {
         );
     }
     assert!(pending.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_direct_forwards_and_records_samples() {
+    for mode in [ConnectMode::Stateful, ConnectMode::Stateless] {
+        let stats = Arc::new(Stats::default());
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback_service(service(
+            adders::TurboAdder.into_server().build(),
+            HttpConfig::new(),
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = HttpClientTransport::new(url).unwrap();
+        let direct = Arc::new(ProbeDirect {
+            inner: http.direct_requester(),
+            stats: stats.clone(),
+        });
+        assert!(direct.supports_direct_requests());
+        let sub_req = JsonRpcRequest::new(1_i64, "subscriptions/listen", None);
+        assert!(
+            direct
+                .try_send_direct(&sub_req, &Extensions::new())
+                .is_none()
+        );
+        let client = ClientBuilder::new("probe-test", "1")
+            .with_connect_mode(mode)
+            .with_observer(stats.clone())
+            .connect_with_direct(
+                Probe {
+                    http,
+                    stats: stats.clone(),
+                    calls: 0,
+                },
+                direct,
+            )
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            adders::turbomcp_call(&client).await;
+        }
+        assert_eq!(stats.direct_calls.load(Ordering::Relaxed), 100);
+        assert!(stats.pending.is_empty());
+        assert_eq!(stats.samples.lock().unwrap().len(), 1);
+        drop(client);
+        server.abort();
+    }
 }
