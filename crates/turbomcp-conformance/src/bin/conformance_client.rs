@@ -47,7 +47,7 @@ struct ContextToolCall {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct ScenarioContext {
-    #[serde(default)]
+    #[serde(default, alias = "toolCalls")]
     tool_calls: Vec<ContextToolCall>,
     /// Pre-issued client id, for scenarios that skip dynamic registration.
     /// An `https://` value is a Client ID Metadata Document URL, not a plain
@@ -56,6 +56,41 @@ struct ScenarioContext {
     client_id: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
+    /// PKCS#8 PEM private key for RFC 7523 `private_key_jwt` authentication.
+    #[serde(default)]
+    private_key_pem: Option<String>,
+    /// JWS algorithm name (`ES256`, `RS256`, …) for `private_key_jwt`.
+    #[serde(default)]
+    signing_algorithm: Option<String>,
+    /// Enterprise-managed authorization (SEP-990) IdP client id.
+    #[serde(default)]
+    idp_client_id: Option<String>,
+    /// Enterprise-managed authorization (SEP-990) IdP client secret.
+    #[serde(default)]
+    idp_client_secret: Option<String>,
+    /// Enterprise-managed authorization (SEP-990) OIDC ID token from the IdP.
+    #[serde(default)]
+    idp_id_token: Option<String>,
+    /// Enterprise-managed authorization (SEP-990) refresh token from the IdP.
+    #[serde(default)]
+    idp_refresh_token: Option<String>,
+    /// Enterprise-managed authorization (SEP-990) IdP issuer URL.
+    #[serde(default)]
+    idp_issuer: Option<String>,
+    /// Enterprise-managed authorization (SEP-990) IdP token endpoint URL.
+    #[serde(default)]
+    idp_token_endpoint: Option<String>,
+    /// Workload identity federation (SEP-1933) valid workload JWT assertion.
+    #[serde(default)]
+    valid_jwt: Option<String>,
+    /// Workload identity federation (SEP-1933) wrong-audience JWT assertion.
+    #[serde(default)]
+    #[allow(dead_code, reason = "parsed from WIF conformance context")]
+    wrong_audience_jwt: Option<String>,
+    /// Workload identity federation (SEP-1933) expired JWT assertion.
+    #[serde(default)]
+    #[allow(dead_code, reason = "parsed from WIF conformance context")]
+    expired_jwt: Option<String>,
 }
 
 impl ScenarioContext {
@@ -448,15 +483,43 @@ async fn run_auth(url: &str, context: &ScenarioContext) -> Result<(), String> {
         oauth,
         std::sync::Arc::new(MockConsent),
     ));
+    run_bearer_session(url, source, None).await
+}
+
+/// Discover the resource's primary authorization-server issuer URL from its
+/// RFC 9728 Protected Resource Metadata under the localhost-permissive policy.
+async fn discover_issuer(url: &str) -> Result<String, String> {
+    let http = turbomcp::auth::NetworkPolicy::default()
+        .policy_client()
+        .map_err(|e| e.to_string())?;
+    let prm = turbomcp::auth::client::discovery::discover_protected_resource_with(&http, url, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    prm.authorization_servers
+        .into_iter()
+        .next()
+        .ok_or_else(|| "protected resource metadata named no authorization server".to_owned())
+}
+
+/// Connect over HTTP with `source` as the bearer provider, enumerate and call
+/// every advertised tool, and cleanly close the session.
+async fn run_bearer_session(
+    url: &str,
+    source: std::sync::Arc<dyn turbomcp::client::BearerSource>,
+    extension: Option<(&'static str, Value)>,
+) -> Result<(), String> {
     let transport = turbomcp::client::HttpClientTransport::new(url)
         .map_err(|e| e.to_string())?
         .with_bearer_source(source);
-    let client = ClientBuilder::new("turbomcp-conformance-client", env!("CARGO_PKG_VERSION"))
+    let mut builder = ClientBuilder::new("turbomcp-conformance-client", env!("CARGO_PKG_VERSION"))
         .with_elicitation(AutoAnswer)
         .with_sampling(AutoAnswer)
         .with_roots(AutoAnswer)
-        .with_connect_mode(connect_mode())
-        .connect(transport)
+        .with_connect_mode(connect_mode());
+    if let Some((id, settings)) = extension {
+        builder = builder.with_extension(id, settings);
+    }
+    let client = turbomcp::client::connect_http_transport(builder, transport)
         .await
         .map_err(|e| e.to_string())?;
     let tools = client.list_all_tools().await.map_err(|e| e.to_string())?;
@@ -475,6 +538,246 @@ async fn run_auth(url: &str, context: &ScenarioContext) -> Result<(), String> {
     }
     close(client).await;
     refusal.map_or(Ok(()), Err)
+}
+
+/// Client-credentials flow with `client_secret_basic` (SEP-1046).
+async fn run_client_credentials_basic(url: &str, context: &ScenarioContext) -> Result<(), String> {
+    use turbomcp::auth::client::{
+        ClientAuthMethod, ClientCredentials, MachineAuthorization, machine,
+    };
+
+    let client_id = context
+        .client_id
+        .as_deref()
+        .unwrap_or("conformance-test-client");
+    let client_secret = context
+        .client_secret
+        .as_deref()
+        .unwrap_or("conformance-test-secret");
+    let issuer = discover_issuer(url).await?;
+    let engine = MachineAuthorization::new(
+        url,
+        issuer,
+        ClientCredentials::confidential(client_id, client_secret),
+    )
+    .with_network_policy(turbomcp::auth::NetworkPolicy::default())
+    .map_err(|e| e.to_string())?
+    .with_client_auth_method(ClientAuthMethod::ClientSecretBasic);
+    let source = std::sync::Arc::new(turbomcp::client::oauth::MachineSession::client_credentials(
+        engine,
+    ));
+    run_bearer_session(
+        url,
+        source,
+        Some((machine::EXTENSION_ID, serde_json::json!({}))),
+    )
+    .await
+}
+
+/// Client-credentials flow with RFC 7523 `private_key_jwt` (SEP-1046).
+async fn run_client_credentials_jwt(url: &str, context: &ScenarioContext) -> Result<(), String> {
+    use turbomcp::auth::client::{
+        ClientAssertion, ClientCredentials, MachineAuthorization, machine,
+    };
+    use turbomcp::auth::{Algorithm, SigningKey};
+
+    let client_id = context
+        .client_id
+        .as_deref()
+        .unwrap_or("conformance-test-client");
+    let pem = context
+        .private_key_pem
+        .as_deref()
+        .ok_or_else(|| "missing private_key_pem in scenario context".to_owned())?;
+    let alg_name = context
+        .signing_algorithm
+        .as_deref()
+        .ok_or_else(|| "missing signing_algorithm in scenario context".to_owned())?;
+    let (algorithm, key) = match alg_name {
+        "RS256" => (Algorithm::RS256, SigningKey::from_rsa_pem(pem.as_bytes())),
+        "RS384" => (Algorithm::RS384, SigningKey::from_rsa_pem(pem.as_bytes())),
+        "RS512" => (Algorithm::RS512, SigningKey::from_rsa_pem(pem.as_bytes())),
+        "PS256" => (Algorithm::PS256, SigningKey::from_rsa_pem(pem.as_bytes())),
+        "PS384" => (Algorithm::PS384, SigningKey::from_rsa_pem(pem.as_bytes())),
+        "PS512" => (Algorithm::PS512, SigningKey::from_rsa_pem(pem.as_bytes())),
+        "ES256" => (Algorithm::ES256, SigningKey::from_ec_pem(pem.as_bytes())),
+        "ES384" => (Algorithm::ES384, SigningKey::from_ec_pem(pem.as_bytes())),
+        "EdDSA" => (Algorithm::EdDSA, SigningKey::from_ed_pem(pem.as_bytes())),
+        other => return Err(format!("unsupported signing_algorithm: {other}")),
+    };
+    let key = key.map_err(|e| format!("parse private_key_pem ({alg_name}): {e}"))?;
+    let issuer = discover_issuer(url).await?;
+    let engine = MachineAuthorization::new(url, issuer, ClientCredentials::public(client_id))
+        .with_network_policy(turbomcp::auth::NetworkPolicy::default())
+        .map_err(|e| e.to_string())?
+        .with_private_key_jwt(ClientAssertion::new(key, algorithm));
+    let source = std::sync::Arc::new(turbomcp::client::oauth::MachineSession::client_credentials(
+        engine,
+    ));
+    run_bearer_session(
+        url,
+        source,
+        Some((machine::EXTENSION_ID, serde_json::json!({}))),
+    )
+    .await
+}
+
+/// Which enterprise SSO credential the EMA scenario hands the client.
+enum EmaSubject {
+    /// `auth/enterprise-managed-authorization`: an OIDC ID token.
+    IdToken,
+    /// `auth/enterprise-managed-authorization-refresh-token`: an IdP refresh token.
+    RefreshToken,
+}
+
+struct StaticAssertion(turbomcp::auth::client::IdentityAssertion);
+
+#[turbomcp::client::async_trait]
+impl turbomcp::client::oauth::AssertionSource for StaticAssertion {
+    async fn identity_assertion(&self) -> Option<turbomcp::auth::client::IdentityAssertion> {
+        Some(self.0.clone())
+    }
+}
+
+/// Enterprise-Managed Authorization (SEP-990): IdP token exchange for an ID-JAG
+/// followed by RFC 7523 JWT bearer redemption at the resource authorization server.
+async fn run_enterprise_managed_auth(
+    url: &str,
+    context: &ScenarioContext,
+    subject: EmaSubject,
+) -> Result<(), String> {
+    use turbomcp::auth::client::{
+        AssertionKind, ClientCredentials, EnterpriseAuthorization, IdentityAssertion,
+        IdentityProvider, enterprise,
+    };
+
+    let client_id = context
+        .client_id
+        .as_deref()
+        .ok_or_else(|| "missing client_id in scenario context".to_owned())?;
+    let res_creds = match context.client_secret.as_deref() {
+        Some(secret) => ClientCredentials::confidential(client_id, secret),
+        None => ClientCredentials::public(client_id),
+    };
+    let idp_client_id = context
+        .idp_client_id
+        .as_deref()
+        .ok_or_else(|| "missing idp_client_id in scenario context".to_owned())?;
+    let idp_token_endpoint = context
+        .idp_token_endpoint
+        .as_deref()
+        .ok_or_else(|| "missing idp_token_endpoint in scenario context".to_owned())?;
+
+    let (idp_creds, assertion) = match subject {
+        EmaSubject::IdToken => {
+            let id_token = context
+                .idp_id_token
+                .as_deref()
+                .ok_or_else(|| "missing idp_id_token in scenario context".to_owned())?;
+            let creds = match context.idp_client_secret.as_deref() {
+                Some(secret) => ClientCredentials::confidential(idp_client_id, secret),
+                None => ClientCredentials::public(idp_client_id),
+            };
+            (creds, IdentityAssertion::id_token(id_token))
+        }
+        EmaSubject::RefreshToken => {
+            let refresh_token = context
+                .idp_refresh_token
+                .as_deref()
+                .ok_or_else(|| "missing idp_refresh_token in scenario context".to_owned())?;
+            let secret = context
+                .idp_client_secret
+                .as_deref()
+                .ok_or_else(|| "missing idp_client_secret in scenario context".to_owned())?;
+            (
+                ClientCredentials::confidential(idp_client_id, secret),
+                IdentityAssertion::new(refresh_token, AssertionKind::RefreshToken),
+            )
+        }
+    };
+
+    let idp = match context.idp_issuer.as_deref() {
+        Some(idp_issuer) => {
+            IdentityProvider::with_issuer(idp_issuer, idp_token_endpoint, idp_creds)
+        }
+        None => IdentityProvider::new(idp_token_endpoint, idp_creds),
+    };
+    let issuer = discover_issuer(url).await?;
+    // The conformance mock AS omits `authorization_grant_profiles_supported` in
+    // its RFC 8414 metadata; allow discovery without that optional hint here.
+    let engine = EnterpriseAuthorization::new(url, issuer, idp, res_creds)
+        .with_network_policy(turbomcp::auth::NetworkPolicy::default())
+        .map_err(|e| e.to_string())?
+        .with_require_grant_profile(false);
+    let source = std::sync::Arc::new(turbomcp::client::oauth::EnterpriseSession::new(
+        engine,
+        std::sync::Arc::new(StaticAssertion(assertion)),
+    ));
+    run_bearer_session(
+        url,
+        source,
+        Some((enterprise::EXTENSION_ID, serde_json::json!({}))),
+    )
+    .await
+}
+
+/// Cross-app access flow (SEP-1046): delegates to enterprise token exchange when
+/// IdP context is supplied, otherwise falls back to standard OAuth 2.1.
+async fn run_cross_app_access(url: &str, context: &ScenarioContext) -> Result<(), String> {
+    if context.idp_token_endpoint.is_some() {
+        if context.idp_id_token.is_some() {
+            return run_enterprise_managed_auth(url, context, EmaSubject::IdToken).await;
+        }
+        if context.idp_refresh_token.is_some() {
+            return run_enterprise_managed_auth(url, context, EmaSubject::RefreshToken).await;
+        }
+    }
+    run_auth(url, context).await
+}
+
+struct StaticWorkloadAssertion(String);
+
+impl turbomcp::auth::client::WorkloadAssertionSource for StaticWorkloadAssertion {
+    fn workload_assertion<'a>(
+        &'a self,
+        _audience: &'a str,
+        _resource: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        turbomcp::client::Zeroizing<String>,
+                        turbomcp::auth::client::OAuthClientError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let token = turbomcp::client::Zeroizing::new(self.0.clone());
+        Box::pin(std::future::ready(Ok(token)))
+    }
+}
+
+/// Workload Identity Federation (`jwt-bearer`, SEP-1933 / RFC 7523 §2.1).
+async fn run_wif_jwt_bearer(url: &str, context: &ScenarioContext) -> Result<(), String> {
+    use turbomcp::auth::client::{ClientCredentials, WorkloadIdentityAuthorization};
+
+    let assertion = context
+        .valid_jwt
+        .as_deref()
+        .ok_or_else(|| "missing valid_jwt in scenario context".to_owned())?;
+    let issuer = discover_issuer(url).await?;
+    let mut engine = WorkloadIdentityAuthorization::new(url, issuer)
+        .with_network_policy(turbomcp::auth::NetworkPolicy::default())
+        .map_err(|e| e.to_string())?;
+    if let Some(client_id) = context.client_id.as_deref() {
+        engine = engine.with_credentials(ClientCredentials::public(client_id));
+    }
+    let source = std::sync::Arc::new(turbomcp::client::oauth::WorkloadSession::new(
+        engine,
+        std::sync::Arc::new(StaticWorkloadAssertion(assertion.to_owned())),
+    ));
+    run_bearer_session(url, source, None).await
 }
 
 struct MockConsent;
@@ -688,9 +991,35 @@ async fn main() -> ExitCode {
 
         "sse-retry" => run_sse_retry(&url).await,
 
-        // Everything namespaced `auth/` runs the same OAuth flow; what varies
-        // is how the scenario's mock authorization server misbehaves, and the
-        // referee scores what we did about it.
+        // OAuth extension scenarios (SEP-1046, SEP-990, SEP-1933).
+        "auth/client-credentials-basic" => run_client_credentials_basic(&url, &context)
+            .await
+            .map_err(|err| format!("auth/client-credentials-basic: {err}")),
+        "auth/client-credentials-jwt" => run_client_credentials_jwt(&url, &context)
+            .await
+            .map_err(|err| format!("auth/client-credentials-jwt: {err}")),
+        "auth/enterprise-managed-authorization" => {
+            run_enterprise_managed_auth(&url, &context, EmaSubject::IdToken)
+                .await
+                .map_err(|err| format!("auth/enterprise-managed-authorization: {err}"))
+        }
+        "auth/enterprise-managed-authorization-refresh-token" => {
+            run_enterprise_managed_auth(&url, &context, EmaSubject::RefreshToken)
+                .await
+                .map_err(|err| {
+                    format!("auth/enterprise-managed-authorization-refresh-token: {err}")
+                })
+        }
+        "auth/cross-app-access-complete-flow" => run_cross_app_access(&url, &context)
+            .await
+            .map_err(|err| format!("auth/cross-app-access-complete-flow: {err}")),
+        "auth/wif-jwt-bearer" => run_wif_jwt_bearer(&url, &context)
+            .await
+            .map_err(|err| format!("auth/wif-jwt-bearer: {err}")),
+
+        // Remaining `auth/` scenarios run the standard Authorization Code + PKCE
+        // flow; what varies is how the scenario's mock authorization server
+        // misbehaves, and the referee scores what we did about it.
         auth if auth.starts_with("auth/") => run_auth(&url, &context)
             .await
             .map_err(|err| format!("{auth}: {err}")),
@@ -708,5 +1037,75 @@ async fn main() -> ExitCode {
             eprintln!("conformance-client: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scenario_context_accepts_camel_case_tool_calls() {
+        let context: ScenarioContext = serde_json::from_value(json!({
+            "toolCalls": [{
+                "name": "test_custom_headers",
+                "arguments": { "region": "us-west1" }
+            }]
+        }))
+        .expect("valid conformance context");
+
+        assert_eq!(context.tool_calls.len(), 1);
+        assert_eq!(context.tool_calls[0].name, "test_custom_headers");
+        assert_eq!(
+            context.tool_calls[0]
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("region"))
+                .and_then(Value::as_str),
+            Some("us-west1")
+        );
+    }
+
+    #[test]
+    fn scenario_context_decodes_extension_fields() {
+        let context: ScenarioContext = serde_json::from_value(json!({
+            "tool_calls": [{ "name": "ping" }],
+            "client_id": "cid",
+            "client_secret": "csec",
+            "private_key_pem": "-----BEGIN PRIVATE KEY-----\n...",
+            "signing_algorithm": "ES256",
+            "idp_client_id": "idp-cid",
+            "idp_client_secret": "idp-csec",
+            "idp_id_token": "id-tok",
+            "idp_refresh_token": "ref-tok",
+            "idp_issuer": "http://127.0.0.1:9000",
+            "idp_token_endpoint": "http://127.0.0.1:9000/token",
+            "valid_jwt": "eyJ.valid.sig",
+            "wrong_audience_jwt": "eyJ.wrong.sig",
+            "expired_jwt": "eyJ.expired.sig"
+        }))
+        .expect("valid extension context");
+
+        assert_eq!(context.tool_calls.len(), 1);
+        assert_eq!(context.client_id.as_deref(), Some("cid"));
+        assert_eq!(context.client_secret.as_deref(), Some("csec"));
+        assert_eq!(
+            context.private_key_pem.as_deref(),
+            Some("-----BEGIN PRIVATE KEY-----\n...")
+        );
+        assert_eq!(context.signing_algorithm.as_deref(), Some("ES256"));
+        assert_eq!(context.idp_client_id.as_deref(), Some("idp-cid"));
+        assert_eq!(context.idp_client_secret.as_deref(), Some("idp-csec"));
+        assert_eq!(context.idp_id_token.as_deref(), Some("id-tok"));
+        assert_eq!(context.idp_refresh_token.as_deref(), Some("ref-tok"));
+        assert_eq!(context.idp_issuer.as_deref(), Some("http://127.0.0.1:9000"));
+        assert_eq!(
+            context.idp_token_endpoint.as_deref(),
+            Some("http://127.0.0.1:9000/token")
+        );
+        assert_eq!(context.valid_jwt.as_deref(), Some("eyJ.valid.sig"));
+        assert_eq!(context.wrong_audience_jwt.as_deref(), Some("eyJ.wrong.sig"));
+        assert_eq!(context.expired_jwt.as_deref(), Some("eyJ.expired.sig"));
     }
 }

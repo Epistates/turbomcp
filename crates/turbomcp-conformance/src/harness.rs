@@ -467,6 +467,7 @@ pub fn assert_inventory(suite: &str, version: &str, checks: &[CheckResult]) {
     let raw = match suite {
         "client" if raw_upstream() => include_str!("../conformance-inventory-client-upstream.json"),
         "client" => include_str!("../conformance-inventory-client.json"),
+        "client-extensions" => include_str!("../conformance-inventory-client-extensions.json"),
         "server" => include_str!("../conformance-inventory-server.json"),
         _ => panic!("unknown conformance suite"),
     };
@@ -508,15 +509,22 @@ pub fn assert_inventory(suite: &str, version: &str, checks: &[CheckResult]) {
 /// leave the other versions' entries alone. For a harness update only; the
 /// diff is what gets reviewed.
 fn bless_inventory(suite: &str, version: &str, checks: &[CheckResult]) {
+    let baseline_file = match suite {
+        "client-extensions" => "conformance-baseline-client-extensions.json",
+        "client" => "conformance-baseline-client.json",
+        _ => "conformance-baseline-server.json",
+    };
+    let baseline = load_baseline(&Path::new(env!("CARGO_MANIFEST_DIR")).join(baseline_file));
     assert!(
         !checks
             .iter()
-            .any(|c| c.spec_version == version && c.is_fail()),
-        "refusing to bless {suite} {version} inventory while checks are failing"
+            .any(|c| c.spec_version == version && c.is_fail() && !baseline.contains(&c.id())),
+        "refusing to bless {suite} {version} inventory while unexpected checks are failing"
     );
     let file = match suite {
         "client" if raw_upstream() => "conformance-inventory-client-upstream.json",
         "client" => "conformance-inventory-client.json",
+        "client-extensions" => "conformance-inventory-client-extensions.json",
         _ => "conformance-inventory-server.json",
     };
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);

@@ -21,6 +21,7 @@ use turbomcp::ext_tasks::TasksExtension;
 use turbomcp::http::{Http, HttpConfig};
 use turbomcp::prelude::*;
 use turbomcp::{Audio, CancellationToken, Image, Json};
+use turbomcp_ext_skills::{Skill, SkillCatalog, SkillsExtension};
 
 /// A one-turn sampling conversation: the shape every sampling scenario here
 /// asks for.
@@ -888,6 +889,62 @@ impl Everything {
     }
 }
 
+/// Fixture skills mounted by [`serve`] for the SEP-2640 Skills extension
+/// conformance scenarios (`sep-2640-skills-enumeration`,
+/// `sep-2640-skills-manifest`, `sep-2640-skills-directory`).
+///
+/// Mirrors the four fixture shapes:
+/// - `pdf-processing`: nested templates directory tree with complete manifest
+/// - `acme/billing`: outer skill whose manifest includes nested `refunds` files
+/// - `acme/billing/refunds`: nested skill with extra frontmatter (`license`)
+/// - `live-metrics`: dynamic skill (`resources: "dynamic"`)
+fn build_skills_extension() -> SkillsExtension {
+    const PDF_SKILL: &[u8] = b"---\nname: pdf-processing\ndescription: Extract, fill, and assemble PDF documents\n---\n\n# PDF processing\n\nChoose the matching template from `templates/`.\n";
+    const PDF_INVOICE: &[u8] = b"# Invoice\n\nBill-to, line items, total.\n";
+    const PDF_PO: &[u8] = b"# Purchase order\n\nVendor, items, approval.\n";
+    const PDF_EU: &[u8] = b"# EU invoice\n\nVAT number required.\n";
+    const BILLING_SKILL: &[u8] = b"---\nname: billing\ndescription: Issue and track customer invoices\n---\n\n# Billing\n\nFor refunds, see the nested `refunds` skill.\n";
+    const REFUNDS_SKILL: &[u8] = b"---\nname: refunds\ndescription: Process customer refund requests per company policy\nlicense: Apache-2.0\n---\n\n# Refunds\n\nFollow `examples/email.md` when writing to the customer.\n";
+    const REFUNDS_EMAIL: &[u8] = b"Subject: Your refund has been processed\n";
+    const LIVE_METRICS_SKILL: &[u8] = b"---\nname: live-metrics\ndescription: Metrics regenerated on every read\n---\n\n# Live metrics\n";
+
+    let pdf_uri = "skill://pdf-processing/SKILL.md";
+    let billing_uri = "skill://acme/billing/SKILL.md";
+    let refunds_uri = "skill://acme/billing/refunds/SKILL.md";
+    let live_uri = "skill://live-metrics/SKILL.md";
+
+    let pdf = Skill::from_skill_md(pdf_uri, PDF_SKILL).expect("valid pdf-processing SKILL.md");
+    let billing = Skill::from_skill_md(billing_uri, BILLING_SKILL).expect("valid billing SKILL.md");
+    let refunds = Skill::from_skill_md(refunds_uri, REFUNDS_SKILL).expect("valid refunds SKILL.md");
+    let live_frontmatter = Skill::from_skill_md(live_uri, LIVE_METRICS_SKILL)
+        .expect("valid live-metrics SKILL.md")
+        .frontmatter;
+    let live = Skill::dynamic(live_uri, live_frontmatter);
+
+    let catalog = SkillCatalog::builder()
+        .file(pdf_uri, PDF_SKILL)
+        .file("skill://pdf-processing/templates/invoice.md", PDF_INVOICE)
+        .file("skill://pdf-processing/templates/purchase-order.md", PDF_PO)
+        .file("skill://pdf-processing/templates/regional/eu.md", PDF_EU)
+        .file(billing_uri, BILLING_SKILL)
+        .file(refunds_uri, REFUNDS_SKILL)
+        .file(
+            "skill://acme/billing/refunds/examples/email.md",
+            REFUNDS_EMAIL,
+        )
+        .file(live_uri, LIVE_METRICS_SKILL)
+        .skill(pdf)
+        .skill(billing)
+        .skill(refunds)
+        .skill(live)
+        .build()
+        .expect("valid conformance skills catalog");
+
+    SkillsExtension::new(catalog)
+        .with_directory_read(true)
+        .with_list_resources(true)
+}
+
 /// Serve [`Everything`] over Streamable HTTP on `listener` until `shutdown`
 /// fires, the way the conformance harness expects to find it.
 ///
@@ -917,6 +974,7 @@ pub async fn serve(
             .into_server()
             .with_logging()
             .with_extension(Arc::new(TasksExtension::new()))
+            .with_extension(Arc::new(build_skills_extension()))
             .build(),
     );
     let notifier = server.notifier();

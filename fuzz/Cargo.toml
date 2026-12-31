@@ -22,7 +22,9 @@ turbomcp-server = { path = "../crates/turbomcp-server" }
 turbomcp-protocol = { path = "../crates/turbomcp-protocol", features = ["std"] }
 turbomcp-transport-http = { path = "../crates/turbomcp-transport-http", features = ["http-server", "http-client"] }
 turbomcp-auth = { path = "../crates/turbomcp-auth", features = ["jwt", "oauth-client", "network"] }
+turbomcp-ext-skills = { path = "../crates/turbomcp-ext-skills", default-features = false }
 turbomcp-telemetry = { path = "../crates/turbomcp-telemetry", features = ["client"] }
+tungstenite = { version = "0.30", default-features = false }
 tokio = { version = "1", features = ["rt", "io-util"] }
 futures = { version = "0.3", features = ["executor"] }
 
@@ -141,6 +143,27 @@ bench = false
 [[bin]]
 name = "telemetry_propagation"
 path = "fuzz_targets/telemetry_propagation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "skills_frontmatter"
+path = "fuzz_targets/skills_frontmatter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_frames"
+path = "fuzz_targets/ws_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_card"
+path = "fuzz_targets/server_card.rs"
 test = false
 doc = false
 bench = false
