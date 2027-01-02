@@ -211,7 +211,7 @@ jobs:
         toolchain: stable
 
     - name: Install cargo-hack
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: cargo-hack
 
@@ -227,7 +227,7 @@ jobs:
         restore-keys: ${{ runner.os }}-cargo-features-
 
     - name: Install just
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: just
 
@@ -298,7 +298,7 @@ jobs:
       with:
         command: check advisories bans licenses sources
 
-    - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+    - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: just,cargo-audit
 
@@ -330,7 +330,7 @@ jobs:
         components: rustfmt
 
     - name: Install just
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: just
 
@@ -446,7 +446,7 @@ jobs:
         components: llvm-tools-preview
 
     - name: Install cargo-llvm-cov
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: cargo-llvm-cov
 
@@ -456,7 +456,7 @@ jobs:
     # updated the justfile and left this workflow silently counting ~9k lines of
     # @generated wire types.
     - name: Install just
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: just
 
@@ -746,7 +746,7 @@ jobs:
       run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
 
     - name: Install just
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: just
 
@@ -812,12 +812,12 @@ jobs:
         toolchain: stable
 
     - name: Install cargo-semver-checks
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: cargo-semver-checks
 
     - name: Install just
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
       with:
         tool: just
 
